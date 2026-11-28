@@ -1,7 +1,6 @@
 # Native storage distribution notices
 
-This notice describes CodeVetra `v4.0.9`, RocksDB 11.12.0, and its
-`rust-rocksdb` 0.54.0 binding.
+CodeVetra links RocksDB 11.12.0 through the `rust-rocksdb` 0.54.1 binding.
 CodeVetra code remains MIT licensed. The executable now includes native
 RocksDB and compression libraries; their upstream terms remain in force.
 
@@ -14,16 +13,29 @@ Each release archive contains exactly:
 - `share/codevetra/NATIVE-STORAGE-NOTICE.md` (this document)
 - `share/codevetra/THIRD-PARTY-STORAGE-LICENSES.txt`
 
-The storage license bundle reproduces the pinned upstream texts for
-`rust-rocksdb` (Apache-2.0), RocksDB 11.12.0 (Apache-2.0 selected), LevelDB
-portions (BSD-3-Clause), LZ4 1.10.0 library (BSD-2-Clause), and Zstandard 1.5.7
-library (BSD-3-Clause), the zstd-sys 2.1.3 binding and its legacy decoder
-notices (BSD-3-Clause AND BSD-2-Clause), plus lz4_flex 0.14.2 (MIT) for publication blocks.
+## Dependency licenses
+
+| Dependency | License | Use |
+| --- | --- | --- |
+| rust-rocksdb 0.54.1 | Apache-2.0 | Rust storage binding |
+| RocksDB 11.12.0 | Apache-2.0 selected | Embedded database |
+| LevelDB portions of RocksDB | BSD-3-Clause | Embedded database |
+| LZ4 1.10.0 | BSD-2-Clause | Storage compression |
+| Zstandard 1.6.0 | BSD-3-Clause | Storage compression |
+| zstd-sys 2.2.0 | BSD-3-Clause AND BSD-2-Clause | Bindings and legacy decoders |
+| lz4_flex 0.14.2 | MIT | Lossless publication blocks |
+| xxhash-rust 0.8.21 | BSL-1.0 | Content hashing for notify's polling watcher |
+
+The packaged license bundle reproduces the pinned database, compression and
+xxhash-rust license texts. The Boost Software License requires distributors of xxhash-rust
+source to retain the copyright notices and license. Its notice requirement
+exempts compiled object code, including the CodeVetra binary. [Boost Software License 1.0](https://opensource.org/license/BSL-1.0)
+
 Disabled Snappy/bzip2/zlib features are not part of this
 storage build. Other Rust dependencies retain their declared licenses and
 remain subject to the strict dependency license/advisory gate.
 
-The Rust binding is pinned to published version `0.54.0` in Cargo.toml, with
+The Rust binding is pinned to published version `0.54.1` in Cargo.toml, with
 its registry checksum recorded in Cargo.lock. Build from
 those reviewed sources and preserve notices when distributing the executable.
 
@@ -37,7 +49,7 @@ notices remain part of their original archives and release records.
 Upstream sources:
 
 - [rust-rocksdb](https://github.com/zaidoon1/rust-rocksdb)
-- [RocksDB](https://github.com/facebook/rocksdb)
+- [RocksDB](https://github.com/meta/rocksdb)
 - [LevelDB](https://github.com/google/leveldb)
 - [LZ4](https://github.com/lz4/lz4)
 - [lz4_flex](https://github.com/PSeitz/lz4_flex)

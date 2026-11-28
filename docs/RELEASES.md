@@ -107,6 +107,7 @@ Dated records of dependency selection and maintenance reviews.
 
 | Date | Shipped in | Record | Scope |
 | --- | --- | --- | --- |
+| 2026-11-28 | v4.0.10 | [Dependency update](v2/DEPENDENCY-UPDATE-2026-11-28.md) | Rust 1.100.1, Rust crates, native storage bindings, build tools, CI actions and image digests |
 | 2026-11-16 | [v4.0.6](releases/v4.0.6.md) | [Dependency update](v2/DEPENDENCY-UPDATE-2026-11-16.md) | Rust 1.100.0, Jiff 1.0, LZ4, CI and verification tooling, and refreshed image digests |
 | 2026-10-31 | [v4.0.0](releases/v4.0.0.md) | [Dependency update](v2/DEPENDENCY-UPDATE-2026-10-31.md) | RocksDB 11.12.0, compatible Rust crates, CI actions and Linux images; wrapper maintenance review |
 | 2026-10-26 | [v3.0.6](releases/v3.0.6.md) | [Dependency update](v2/DEPENDENCY-UPDATE-2026-10-26.md) | notify and Ada grammar; 16 package upgrades; 90 direct dependencies, 289 registry names, actions, and Linux images audited |

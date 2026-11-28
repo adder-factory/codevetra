@@ -261,6 +261,11 @@ See [storage operations](STORAGE-BACKENDS.md) for policy values and limits.
 
 ## Auto-sync and MCP routing
 
+When the filesystem watcher reports missed events, the owner reloads the
+project's source filters and queues a project-wide source check, even if the
+notification carries no paths. Repeated notifications share the existing
+single-slot queue, debounce deadline and retry limits.
+
 | Variable | Effect |
 | --- | --- |
 | `CODEVETRA_WATCH_DEBOUNCE_MS` | MCP auto-sync quiet window, 50 through 60,000 ms; an unset, unparsable, or out-of-range value uses the 150 ms default. See [Performance tuning](PERF-TUNING.md#auto-sync-watcher) for the coalescing deadline |

@@ -1,9 +1,8 @@
 function Invoke-WindowsReleaseCargo {
   param([Parameter(Mandatory = $true)][string[]]$CargoArguments)
 
-  # sccache 0.19 expands rustc arguments while collecting dependencies. The
-  # resulting command can exceed CreateProcessW's limit even when Cargo's
-  # original command fits. Let Cargo invoke rustc with its argfile fallback.
+  # Release archives use Cargo's direct rustc invocation and its argument-file
+  # support, independent of compiler wrappers configured by the caller.
   $SavedWrappers = @{}
   foreach ($Name in @(
     'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',

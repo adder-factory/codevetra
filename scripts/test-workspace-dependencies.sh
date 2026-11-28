@@ -252,6 +252,12 @@ run_parser_regressions()
 run_architecture_regressions()
 
 root = Path(sys.argv[1]).resolve()
+# cargo-deny 0.22 defaults to reporting unmaintained direct dependencies only.
+for policy in ("deny.toml", "verification/shuttle/deny.toml"):
+    advisories = load_toml(root / policy, policy).get("advisories", {})
+    if not isinstance(advisories, dict) or advisories.get("unmaintained") != "all":
+        fail(f"{policy} must check unmaintained transitive dependencies")
+
 metadata_process = subprocess.run(
     ["cargo", "metadata", "--locked", "--format-version", "1", "--all-features"],
     cwd=root,

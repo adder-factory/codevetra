@@ -608,7 +608,7 @@ fn watcher_handler(context: WatcherContext) -> impl FnMut(notify::Result<Event>)
     } = context;
     move |result| match result {
         Ok(event) if event_relevant(&root, &event, &filter) => {
-            if event_changes_config(&root, &event) {
+            if event.need_rescan() || event_changes_config(&root, &event) {
                 match ProjectWatchFilter::load(&root) {
                     Ok(reloaded) => match filter.write() {
                         Ok(mut current) => *current = reloaded,
@@ -897,6 +897,10 @@ const fn project_error_code(error: &ProjectError) -> &'static str {
 }
 
 fn event_relevant(root: &Path, event: &Event, filter: &RwLock<ProjectWatchFilter>) -> bool {
+    // After an overflow the backend may have lost every path, including the config.
+    if event.need_rescan() {
+        return true;
+    }
     if matches!(event.kind, EventKind::Access(_)) {
         return false;
     }
@@ -991,6 +995,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pathless_rescans_reload_watch_policy_and_coalesce_into_one_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let source = Path::new("src/lib.rs");
+        let filter = Arc::new(RwLock::new(ProjectWatchFilter::load(root)?));
+        let (events, mut requests) = mpsc::channel(WATCH_CHANNEL_CAPACITY);
+        let mut dispatch = watcher_handler(WatcherContext {
+            root: root.to_path_buf(),
+            events,
+            state: Arc::new(AutoSyncState::default()),
+            filter: Arc::clone(&filter),
+        });
+        assert!(relevant_relative_path(source, &filter));
+        std::fs::create_dir(root.join(".codevetra"))?;
+        std::fs::write(root.join(CONFIG_RELATIVE_PATH), r#"{"exclude":["src/**"]}"#)?;
+
+        dispatch(Ok(Event::new(EventKind::Other)));
+        assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        for _ in 0..2 {
+            dispatch(Ok(
+                Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+            ));
+        }
+        assert_eq!(requests.try_recv(), Ok(()));
+        assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert!(!relevant_relative_path(source, &filter));
+        Ok(())
+    }
+
+    #[test]
     fn event_filter_ignores_reads_internal_churn_and_default_excludes() {
         let fixture = tempfile::tempdir()
             .unwrap_or_else(|error| panic!("watch filter tempdir failed: {error}"));
@@ -1004,9 +1039,11 @@ mod tests {
             paths: vec![root.join(relative)],
             attrs: notify::event::EventAttributes::new(),
         };
-        assert!(!event_relevant(
+        let read = event(EventKind::Access(AccessKind::Any), "src/lib.rs");
+        assert!(!event_relevant(&root, &read, &filter));
+        assert!(event_relevant(
             &root,
-            &event(EventKind::Access(AccessKind::Any), "src/lib.rs"),
+            &read.set_flag(notify::event::Flag::Rescan),
             &filter,
         ));
         assert!(!event_relevant(
