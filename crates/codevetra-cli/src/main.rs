@@ -123,7 +123,7 @@ enum Command {
         #[command(subcommand)]
         command: backend::BackendCommand,
     },
-    /// Build and atomically publish a complete native source generation.
+    /// Atomically publish a native source generation and report skipped canonical items.
     #[command(alias = "quickstart")]
     Index {
         /// Existing project root to index.
@@ -156,7 +156,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
-    /// Report current generation counts and live-source freshness.
+    /// Report current counts, freshness, skipped items and the last failed index attempt.
     Status {
         /// Existing project root whose state should be inspected.
         #[arg(default_value = ".")]
@@ -183,7 +183,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
-    /// Embed missing current-generation documents through the configured endpoint.
+    /// Embed missing documents in a published generation through the configured endpoint.
     Embed {
         /// Existing indexed project whose search documents should be embedded.
         #[arg(default_value = ".")]
@@ -3219,6 +3219,14 @@ fn render_status_text(value: &Value) {
         .and_then(Value::as_str)
         .unwrap_or("unknown");
     println!("CodeVetra {version} — {storage}");
+    match DoctorIndexDiagnostics::from_status(&value["project"]) {
+        Ok(diagnostics) => {
+            let mut detail = String::new();
+            diagnostics.write(&mut detail);
+            print!("{detail}");
+        }
+        Err(error) => println!("{error}"),
+    }
     render_database_storage(value);
     let current = value
         .pointer("/project/snapshot/current")
@@ -3236,6 +3244,12 @@ fn render_status_text(value: &Value) {
             counts.get("symbols").and_then(Value::as_u64).unwrap_or(0),
             counts.get("edges").and_then(Value::as_u64).unwrap_or(0),
             if value
+                .pointer("/project/freshness_state")
+                .and_then(Value::as_str)
+                == Some("unavailable")
+            {
+                "unavailable"
+            } else if value
                 .pointer("/project/fresh")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
@@ -3428,6 +3442,9 @@ fn print_index_report(report: &IndexReport, format: OutputFormat) -> Result<(), 
                     "already current"
                 }
             );
+            let mut detail = String::new();
+            write_skipped_items(&mut detail, &report.skipped_items);
+            print!("{detail}");
             println!("Workers: {}", report.workers);
             println!("Source revision: {}", report.source_revision);
             println!("Logical digest: {}", report.content_digest);
@@ -3748,6 +3765,8 @@ impl ReadinessLabel for OverallOnboardingReadinessState {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DoctorReport {
+    #[serde(flatten)]
+    index_diagnostics: DoctorIndexDiagnostics,
     ready: bool,
     capabilities_ready: bool,
     project_readiness: ProjectReadiness,
@@ -3758,6 +3777,82 @@ struct DoctorReport {
     checks: Vec<DoctorCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     database: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DoctorIndexDiagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_failed_generation: Option<codevetra_db::FailedGeneration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_items: Option<codevetra_db::SkippedIndexItems>,
+}
+
+impl DoctorIndexDiagnostics {
+    fn from_status(status: &Value) -> Result<Self, String> {
+        let decode_error = |_| "native index diagnostics are malformed".to_owned();
+        let last_failed_generation = status
+            .pointer("/snapshot/last_failed_generation")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(decode_error)?;
+        let skipped_items = status
+            .pointer("/snapshot/current/skipped_items")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(decode_error)?;
+        Ok(Self {
+            last_failed_generation,
+            skipped_items,
+        })
+    }
+
+    fn write(&self, output: &mut String) {
+        if let Some(failure) = &self.last_failed_generation {
+            let _ = write!(
+                output,
+                "Last failed generation at {} during {} ({})",
+                failure.time, failure.stage, failure.code
+            );
+            if let Some(location) = &failure.location {
+                let _ = write!(output, " in {}", location.path.as_str().escape_debug());
+            }
+            output.push('\n');
+        }
+        if let Some(skipped) = &self.skipped_items {
+            write_skipped_items(output, skipped);
+        }
+    }
+}
+
+fn write_skipped_items(output: &mut String, skipped: &codevetra_db::SkippedIndexItems) {
+    if skipped.count() == 0 {
+        return;
+    }
+    let _ = writeln!(
+        output,
+        "Skipped {} canonical items ({} shown)",
+        skipped.count(),
+        skipped.items().len()
+    );
+    for item in skipped.items() {
+        let _ = writeln!(
+            output,
+            "  {}:{}:{} {} {} = {:?}",
+            item.path.as_str().escape_debug(),
+            item.line,
+            item.column,
+            item.symbol_kind.as_str(),
+            item.field.as_str(),
+            item.value
+        );
+    }
+    output.push_str(
+        "Correct the field or exclude its path in .codevetraignore, then run codevetra index.\n",
+    );
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -3899,6 +3994,7 @@ async fn build_doctor_report_with_settings(
         }
     }
     let NativeDoctorObservation {
+        index_diagnostics,
         database,
         project_index,
         semantic,
@@ -3924,6 +4020,7 @@ async fn build_doctor_report_with_settings(
         live_transport: HostVerificationReadinessState::NotChecked,
     });
     Ok(DoctorReport {
+        index_diagnostics,
         ready: capabilities_ready,
         capabilities_ready,
         project_readiness,
@@ -3940,6 +4037,7 @@ async fn build_doctor_report_with_settings(
 }
 
 struct NativeDoctorObservation {
+    index_diagnostics: DoctorIndexDiagnostics,
     embedding: Option<SemanticReadinessReport>,
     database: Option<Value>,
     project_index: ProjectIndexObservation,
@@ -3979,6 +4077,7 @@ async fn probe_native_doctor(
         .unwrap_or(SemanticRetrievalReadinessState::Unavailable);
     }
     let mut embedding = None;
+    let mut index_diagnostics = DoctorIndexDiagnostics::default();
     let database = match observation {
         Ok(result) if !result.is_error() => {
             let value: Value = serde_json::from_str(
@@ -3992,6 +4091,7 @@ async fn probe_native_doctor(
                 "RocksDB format, project identity and owned worker access passed.",
             ));
             if !skip_project_checks {
+                index_diagnostics = DoctorIndexDiagnostics::from_status(&value["project"])?;
                 (project_index, semantic, embedding) =
                     observe_native_doctor_project(&value, checks)?;
             }
@@ -4008,6 +4108,7 @@ async fn probe_native_doctor(
         }
     };
     Ok(NativeDoctorObservation {
+        index_diagnostics,
         embedding,
         database,
         project_index,
@@ -4037,6 +4138,9 @@ fn observe_native_doctor_project(
             "No complete native generation is published.",
             "Run codevetra index <project>.".to_owned(),
         )
+    } else if status["freshness_state"] == "unavailable" {
+        doctor_warn("project-index", "The published graph is available, but the source scan could not complete.",
+            "Inspect the source path and project indexing configuration, then run codevetra status.".to_owned())
     } else if !fresh {
         doctor_warn(
             "project-index",
@@ -4156,7 +4260,7 @@ fn project_index_observation(status: &Value) -> ProjectIndexObservation {
         } else {
             IndexReadinessState::NotIndexed
         },
-        freshness: if !indexed {
+        freshness: if !indexed || status["freshness_state"] == "unavailable" {
             FreshnessReadinessState::Unavailable
         } else if status["fresh"] == true {
             FreshnessReadinessState::Current
@@ -4759,6 +4863,7 @@ fn render_doctor_report(report: &DoctorReport) -> String {
     } else {
         "\nOne or more hard requirements failed. CodeVetra v4 is not ready.\n"
     });
+    report.index_diagnostics.write(&mut output);
     output
 }
 
@@ -5051,6 +5156,7 @@ mod tests {
             live_transport: HostVerificationReadinessState::NotChecked,
         });
         let report = DoctorReport {
+            index_diagnostics: DoctorIndexDiagnostics::default(),
             ready: true,
             capabilities_ready: true,
             project_readiness,
@@ -5073,6 +5179,7 @@ mod tests {
     #[test]
     fn text_report_includes_actionable_failure_and_terminal_state() {
         let report = DoctorReport {
+            index_diagnostics: DoctorIndexDiagnostics::default(),
             embedding: None,
             ready: false,
             capabilities_ready: false,
@@ -5119,6 +5226,7 @@ mod tests {
             live_transport: HostVerificationReadinessState::NotChecked,
         });
         let report = DoctorReport {
+            index_diagnostics: DoctorIndexDiagnostics::default(),
             embedding: None,
             ready: true,
             capabilities_ready: true,

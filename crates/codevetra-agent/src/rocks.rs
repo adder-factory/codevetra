@@ -48,6 +48,9 @@ pub use query::{RocksQuery, RocksQueryResult};
 /// Public failures preserve native errors without source, credentials, or paths.
 #[derive(Debug, thiserror::Error)]
 pub enum RocksProjectError {
+    /// The primary error survived a separate failure to write its diagnostic record.
+    #[error("{0}. The last failed generation could not be recorded.")]
+    Unrecorded(Box<Self>),
     /// Shared source discovery or policy failure.
     #[error(transparent)]
     Source(#[from] ProjectError),
@@ -495,9 +498,41 @@ impl RocksProjectRuntime {
             .indexing
             .try_lock()
             .map_err(|_| RocksError::WriterBusy)?;
-        index::IndexRun::new(self, request)
+        let result = index::IndexRun::new(self, request)
             .execute(options, &mut warm)
-            .await
+            .await;
+        if let Err(primary) = result {
+            let error = crate::runtime::classify_native_error(&primary);
+            if !matches!(
+                error,
+                ProjectError::RequestCancelled | ProjectError::IndexLeaseBusy
+            ) && let Some(code) = crate::index_stage_failure_code(&error)
+            {
+                let (stage, path) = match &error {
+                    ProjectError::IndexStageFileFailed { stage, failure } => {
+                        (stage.as_str(), Some(failure.path().clone()))
+                    }
+                    ProjectError::IndexStageFailed { stage }
+                    | ProjectError::IndexStageFailedWithReason { stage, .. } => {
+                        (stage.as_str(), None)
+                    }
+                    ProjectError::SourceScanFailed => ("discover", None),
+                    ProjectError::SourceChangedDuringIndex => ("verify_source", None),
+                    ProjectError::IndexPublicationFailed => ("publish", None),
+                    _ => ("index", None),
+                };
+                if self
+                    .database
+                    .record_index_failure(stage, code, path)
+                    .await
+                    .is_err()
+                {
+                    return Err(RocksProjectError::Unrecorded(Box::new(primary)));
+                }
+            }
+            return Err(primary);
+        }
+        result
     }
 
     async fn verify_publication(
@@ -616,6 +651,12 @@ impl RocksProjectRuntime {
         // Check the bytes actually parsed, not only pre/post filesystem scans.
         // Sorting the bounded borrowed file set also prevents an ABA edit from
         // publishing facts under an unrelated source revision.
+        if input.skipped_items().unindexable_files() > 0
+            && input.skipped_items().observed_source_manifest()
+                != Some(&source.admitted_source_digest)
+        {
+            return Err(RocksProjectError::SourceChanged);
+        }
         let manifest = tokio::task::block_in_place(|| {
             let mut entries = input
                 .files()
@@ -628,6 +669,24 @@ impl RocksProjectRuntime {
                     ))
                 })
                 .collect::<Result<Vec<_>, ProjectError>>()?;
+            // A path rejected before parsing contributes no graph rows. Its exact
+            // admission-time hash still participates in the full source fence.
+            let skipped = input.skipped_items().unindexable_files();
+            if skipped > 0 {
+                let before = entries.len();
+                entries.extend(
+                    source
+                        .admitted_manifest
+                        .iter()
+                        .filter(|(path, _)| {
+                            codevetra_db::CanonicalField::NormalizedPath.rejects(path.as_str())
+                        })
+                        .cloned(),
+                );
+                if u64::try_from(entries.len() - before).ok() != Some(skipped) {
+                    return Err(ProjectError::SourceChangedDuringIndex);
+                }
+            }
             entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             finish_source_manifest(&entries)
         })?;

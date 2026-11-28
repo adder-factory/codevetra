@@ -43,6 +43,21 @@ async APIs do not enable Linux io_uring or RocksDB native AsyncIO.
 
 ## Graph publication and freshness
 
+Typed graph format 2 stores each symbol's PageRank and sampled betweenness in
+a separate eight-byte versioned record. A full rebuild compares declaration
+contents and scores independently. Reads join both records under one immutable
+revision. Structural inventory and coverage scans read declarations directly
+under their original row budgets. Format 1 snapshots retain their inline scores. The next full
+publication upgrades the layout atomically.
+
+Private graph staging batches append to the WAL. The synchronous seal makes
+all preceding batches durable before the independent synchronous commit moves
+the current pointer. Standalone staging calls retain synchronous acknowledgement.
+`index --format json` reports newly encoded graph-version bytes in
+`changed_bytes`. Status retains the publication's total under
+`project.snapshot.current.changed_bytes`. WAL framing, metadata writes,
+compression and compaction affect physical device writes separately.
+
 Canonical extraction, identities, and generation digests remain deterministic.
 Revisions store only changed records; packed adjacency blocks support bounded
 graph traversal. Generation-scoped name postings seek directly to simple or

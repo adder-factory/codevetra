@@ -193,7 +193,33 @@ fn parse_failure_json_names_relative_input_and_preserves_the_current_generation(
             status["project"]["snapshot"]["current"]["generation_id"],
             initial_generation
         );
+        let last = &status["project"]["snapshot"]["last_failed_generation"];
+        assert_eq!(last["stage"], "parse");
+        assert_eq!(last["code"], report["error"]["code"]);
+        assert_eq!(last["location"]["path"], "src/fatal-output.c");
+        assert!(last["time"].is_string());
+        let doctor = json_success(
+            project.path(),
+            &["doctor", &project_path, "--format", "json"],
+        );
+        assert_eq!(&doctor["lastFailedGeneration"], last);
         assert_eq!(status["project"]["fresh"], false);
+        std::fs::remove_file(project.path().join("src/fatal-output.c"))
+            .unwrap_or_else(|error| panic!("could not repair the fixture: {error}"));
+        let repaired = json_success(
+            project.path(),
+            &["index", &project_path, "--force", "--format", "json"],
+        );
+        assert_ne!(repaired["generation_id"], initial_generation);
+        let recovered = json_success(
+            project.path(),
+            &["status", &project_path, "--format", "json"],
+        );
+        assert_eq!(recovered["project"]["fresh"], true);
+        assert_eq!(
+            &recovered["project"]["snapshot"]["last_failed_generation"],
+            last
+        );
     }));
 
     if let Err(payload) = outcome {

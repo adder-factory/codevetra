@@ -84,6 +84,30 @@ name JSON payload modifier and is still passed unchanged to the retrieval tool.
 
 ### Index failure reporting
 
+A successful index lists omitted canonical source items in `skipped_items`.
+Rejecting a declaration produces one entry and removes its dependent references
+and numerical sites. A reference with an independently invalid name gets its own entry.
+The report includes up to 32 locations, the exact omitted example count, and
+a recovery hint. Each example carries the normalized project-relative path,
+one-based line, zero-based byte column, declaration kind, rejected field,
+bounded value preview and original byte length for text fields. Structured
+metadata and source-bearing search text are redacted. A no-op index returns the
+same report. `status --format json` exposes it under
+`project.snapshot.current.skipped_items`, and `doctor --format json` exposes
+`skippedItems`. The source manifest can be fresh while a file has partial facts.
+`unindexable_files`, when present, counts discovered paths the canonical graph
+cannot represent. The accompanying `observed_source_manifest` binds the complete
+ordered path and hash set observed by the builder before it skipped those files.
+
+After a failed index, `project.snapshot.last_failed_generation` in status and
+`lastFailedGeneration` in doctor retain the time, stage, code and available
+source location, including failures before storage could reserve a revision.
+The previous publication keeps its own identity and skipped-item report.
+If live-source verification fails, the durable snapshot remains available and
+status reports `freshness_state: "unavailable"`.
+Before the first publication, `embed` reports `no_published_generation` and
+does not contact the model endpoint.
+
 A non-recoverable file-local index failure keeps the previous generation visible
 and reports one exact normalized project-relative path plus an allowlisted
 reason. Text escapes control characters in the path. `index --format json` exits
@@ -96,6 +120,7 @@ nonzero and writes a structured `error` object to stderr:
 | `stage` | The index stage of the failure |
 | `previous_generation_visible` | Read from the native current-revision pointer after the failure: `true` when a published generation is still current, `false` when the project has none (for example, before its first successful index), and `null` when that bounded lookup itself failed |
 | `file_failure.path`, `file_failure.reason`, `file_failure.description` | The project-relative path, allowlisted reason, and description of a non-recoverable file-local failure |
+| `failure_record_error` | Optional secondary error if native storage could not retain the failure diagnostic |
 | `cleanup_failure` | Optional secondary failure; see [Cleanup failures](#cleanup-failures) |
 
 The object never renders the absolute checkout root, source text, literal

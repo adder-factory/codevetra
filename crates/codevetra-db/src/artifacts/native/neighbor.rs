@@ -9,7 +9,7 @@ use crate::{
         NeighborSummarySaveRequest, NeighborSummarySource, PendingNeighborSummary,
         PendingNeighborSummaryQuery, validate_limit,
     },
-    retrieval::native::visit_symbols,
+    retrieval::native::visit_declarations,
     rocks::StateNamespace,
     semantic::{
         SemanticStorageError,
@@ -47,7 +47,7 @@ impl NativeDatabase {
                     limit,
                     |a: &crate::SymbolInput, b| a.symbol_id.cmp(&b.symbol_id),
                 );
-                visit_symbols(&graph, budget, |symbol, budget| {
+                visit_declarations(&graph, budget, |symbol, budget| {
                     if summary_kind(&symbol.symbol_kind)
                         && embedded.contains(&symbol.symbol_id)
                         && after.as_ref().is_none_or(|after| &symbol.symbol_id > after)

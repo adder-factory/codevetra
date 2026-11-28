@@ -10,7 +10,7 @@ use crate::{
         PendingRoleSymbol, PendingStructuralSummary, PendingStructuralSummaryQuery, RoleSweepModel,
         StructuralSummaryEdge, validate_limit, validate_model,
     },
-    retrieval::native::visit_symbols,
+    retrieval::native::visit_declarations,
     rocks::{GraphSnapshot, ReadBudget, RocksError, StateTransaction},
 };
 use codevetra_domain::{DocumentKind, SymbolId, Visibility};
@@ -197,7 +197,7 @@ impl NativeDatabase {
                 } else {
                     RoleSweepModel::Judge(&model)
                 };
-                visit_symbols(&graph, budget, |symbol, budget| {
+                visit_declarations(&graph, budget, |symbol, budget| {
                     if matches!(symbol.symbol_kind.as_str(), "file" | "import" | "parameter") {
                         return Ok(());
                     }
@@ -276,7 +276,7 @@ impl Reader<'_, '_, '_> {
             crate::retrieval::native::RankedRows::new(limit, |a: &SymbolInput, b| {
                 a.symbol_id.cmp(&b.symbol_id)
             });
-        visit_symbols(graph, budget, |symbol, budget| {
+        visit_declarations(graph, budget, |symbol, budget| {
             if summary_kind(&symbol.symbol_kind)
                 && after.is_none_or(|after| &symbol.symbol_id > after)
                 && lengths.get(&symbol.symbol_id).copied().unwrap_or(0) < threshold

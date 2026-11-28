@@ -8,7 +8,7 @@ use crate::{
         DEFAULT_INSIGHT_TIMEOUT, FileTestImpact, FileTestImpactQuery, FileTestImpactResult,
         StructuralCoverageRow, validate_limit,
     },
-    retrieval::native::{visit_files, visit_symbols},
+    retrieval::native::{visit_declarations, visit_files},
     rocks::{GraphSnapshot, ReadBudget, RocksError},
 };
 use codevetra_domain::{DocumentKind, EdgeKind, FileId, SymbolId};
@@ -105,7 +105,7 @@ impl NativeDatabase {
                         .then(a.0.symbol_id.cmp(&b.0.symbol_id))
                 },
             );
-            visit_symbols(graph, budget, |symbol, budget| {
+            visit_declarations(graph, budget, |symbol, budget| {
                 if matches!(symbol.symbol_kind.as_str(), "file" | "import" | "parameter") {
                     return Ok(());
                 }
@@ -180,7 +180,7 @@ impl ImpactReader<'_, '_, '_> {
         let budget = &mut *self.budget;
 
         let mut roots = BTreeSet::new();
-        visit_symbols(graph, budget, |symbol, _| {
+        visit_declarations(graph, budget, |symbol, _| {
             if seeds.contains_key(&symbol.file_id) {
                 admit_smallest(&mut roots, symbol.symbol_id, maximum + 1);
             }

@@ -11,6 +11,62 @@ use codevetra_extract::{
 const SOURCE_LIMIT: usize = 1024 * 1024;
 
 #[test]
+fn adjacent_python_sql_literals_keep_the_table_and_its_source_span()
+-> Result<(), Box<dyn std::error::Error>> {
+    for tail in ["t AS r", "(SELECT k FROM t) AS r"] {
+        let source = format!(
+            "def counts(db):\n    return db.sql(\n        \"SELECT n FROM \"\n        \"{tail}\"\n    )\n"
+        );
+        let file = extract("counts.py", &source);
+        let reference = sql_reference(&file, "t", "read");
+        let start = usize::try_from(reference.span.start_byte())?;
+        let end = usize::try_from(reference.span.end_byte())?;
+        assert_eq!(source.get(start..end), Some("t"));
+        assert_eq!(reference.span.start_line(), 4);
+        assert!(
+            file.references
+                .iter()
+                .all(|item| !item.name.trim().is_empty())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn static_sql_pieces_preserve_identifier_anchors_and_screen_the_whole_query() {
+    let rust = r#"fn counts() { let _ = std::concat!("SELECT n FROM ", "records AS r"); }"#;
+    let file = extract("lib.rs", rust);
+    assert_eq!(references(&file, "records", "read"), 1);
+    let split = extract("counts.py", r#"query = ("SELECT n FROM rec" "ords AS r")"#);
+    let target = sql_reference(&split, "records", "read");
+    assert_eq!(target.span.start_byte(), target.span.end_byte());
+    for source in [
+        r#"query = ("SELECT n FROM records " f"WHERE n={value}")"#,
+        r#"query = ("SELECT n FROM records WHERE endpoint='https://user:" "pass@example.invalid/'")"#,
+    ] {
+        let file = extract("counts.py", source);
+        assert_eq!(references(&file, "records", "read"), 0);
+    }
+}
+
+#[test]
+fn unqualified_and_shadowed_concat_report_cross_literal_sql_without_guessing_the_macro() {
+    for declaration in [
+        "",
+        "macro_rules! concat { ($($arg:expr),*) => { \"unused\" }; }",
+    ] {
+        let source = format!(
+            "{declaration}\nfn query() {{ let _ = concat!(\"SELECT n FROM \", \"records AS r\"); }}"
+        );
+        let file = extract("lib.rs", &source);
+        assert_eq!(references(&file, "records", "read"), 0);
+        assert!(file.diagnostics.iter().any(|d| d.code
+            == codevetra_extract::DiagnosticCode::UnprovenSqlConcatenation
+            && d.span.is_some()));
+    }
+}
+
+#[test]
 fn embedded_sql_literals_screen_credentials_before_table_projection() {
     credential_support::assert_screened(
         "query.ts",

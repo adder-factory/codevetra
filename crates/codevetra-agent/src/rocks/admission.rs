@@ -110,4 +110,46 @@ mod tests {
         runtime.shutdown().await?;
         Ok(())
     }
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn equal_skipped_file_counts_do_not_authorize_another_source_manifest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let path_a = root.path().join("1:a.py");
+        let path_b = root.path().join("2:b.py");
+        std::fs::write(&path_a, "def f(): pass\n")?;
+        std::fs::write(root.path().join("main.py"), "def retained(): pass\n")?;
+        let request = StorageRequest::new(Duration::from_secs(30))?;
+        let runtime = RocksProjectRuntime::open(root.path(), &request).await?;
+        let admission = SourceAdmission::default();
+        let (original, _) = runtime
+            .scan_with_admission(&request, false, admission.clone())
+            .await?;
+        std::fs::rename(&path_a, &path_b)?;
+        let (source, policy) = runtime
+            .scan_with_admission(&request, false, admission.clone())
+            .await?;
+        let (input, _, _) = runtime
+            .build_graph(GraphBuild {
+                source,
+                policy,
+                options: &RocksIndexOptions::default(),
+                base: GraphBase::Empty,
+                request: &request,
+                progress: &NativeBuildProgress::default(),
+                admission: &admission,
+                publication_policy: GraphPolicy::default(),
+            })
+            .await?;
+        assert_eq!(input.skipped_items().unindexable_files(), 1);
+        std::fs::rename(&path_b, &path_a)?;
+        assert!(matches!(
+            runtime
+                .verify_graph_source(&input, &original, &request)
+                .await,
+            Err(RocksProjectError::SourceChanged)
+        ));
+        runtime.shutdown().await?;
+        Ok(())
+    }
 }

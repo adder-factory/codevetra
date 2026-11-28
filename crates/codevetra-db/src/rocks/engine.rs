@@ -37,6 +37,13 @@ const FAMILY_WRITE_BUFFERS: i32 = 3;
 const BLOOM_BITS_PER_KEY: f64 = 10.0;
 
 mod lifecycle;
+/// A private graph batch remains invisible until its synchronous seal and publish.
+#[derive(Clone, Copy)]
+pub(in crate::rocks) enum WalSync {
+    Immediate,
+    AtGraphSeal,
+}
+
 mod writer;
 pub(in crate::rocks) use writer::RevisionSeal;
 mod lookup;
@@ -567,9 +574,13 @@ impl ProjectStore {
     }
 
     fn write(&self, batch: &WriteBatch) -> Result<()> {
+        self.write_wal(batch, WalSync::Immediate)
+    }
+
+    fn write_wal(&self, batch: &WriteBatch, sync: WalSync) -> Result<()> {
         self.check_control()?;
         let mut options = WriteOptions::default();
-        options.set_sync(true);
+        options.set_sync(matches!(sync, WalSync::Immediate));
         options.disable_wal(false);
         self.inner
             .database
@@ -758,6 +769,18 @@ fn put_revision(
         #[serde(flatten)]
         revision: &'a StoredRevision,
         run_excludes: &'a [String],
+    }
+    if revision.state == RevisionState::Failed {
+        let failure = crate::FailedGeneration::new("publish", "publication_interrupted", None);
+        let key = state::key_bytes(
+            super::StateNamespace::Metadata,
+            crate::FailedGeneration::KEY,
+        )?;
+        batch.put_cf(
+            meta,
+            key,
+            serde_json::to_vec(&failure).map_err(|_| operation("encode_index_failure"))?,
+        );
     }
     let bytes = serde_json::to_vec(&DurableRevision {
         revision,

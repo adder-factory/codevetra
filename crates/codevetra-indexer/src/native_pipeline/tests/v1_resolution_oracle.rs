@@ -44,6 +44,7 @@
 //! tables. Mutation tests delete/retarget real resolved edges through this gate.
 
 use super::super::*;
+use codevetra_db::validate_generation_facts;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeSet, fs, path::Path, sync::OnceLock};
 

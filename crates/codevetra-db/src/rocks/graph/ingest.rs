@@ -15,6 +15,7 @@ use crate::{
 use super::super::{
     Collection, ReadBudget, RecordChange, RecordKey, RevisionSnapshot, RevisionWriter,
 };
+use super::CENTRALITY;
 use super::{
     DOCUMENT, EDGE, FILE, GraphBase, GraphPublication, GraphPublicationError,
     GraphPublicationInput, GraphRetention, GraphWriteReport, INCOMING, MANIFEST, NUMERICAL,
@@ -40,6 +41,7 @@ pub(super) struct EdgeProperties {
 pub(super) enum Row<'a> {
     File(&'a FileInput),
     Symbol(&'a SymbolInput),
+    Centrality(&'a SymbolInput),
     Edge(&'a EdgeInput),
     Reference(&'a ReferenceInput),
     Numerical(&'a NumericalSiteInput),
@@ -86,6 +88,7 @@ fn row_at<'a>(
     match prefix {
         FILE => facts.files().get(index).map(Row::File),
         SYMBOL => facts.symbols().get(index).map(Row::Symbol),
+        CENTRALITY => facts.symbols().get(index).map(Row::Centrality),
         EDGE => facts.edges().get(index).map(Row::Edge),
         REFERENCE => facts.references().get(index).map(Row::Reference),
         NUMERICAL => facts.numerical_sites().get(index).map(Row::Numerical),
@@ -107,7 +110,13 @@ impl Row<'_> {
     fn encode(self) -> Result<Vec<u8>> {
         match self {
             Self::File(row) => codec::encode(row),
-            Self::Symbol(row) => codec::encode(row),
+            Self::Symbol(row) => {
+                let mut declaration = row.clone();
+                declaration.pagerank_ppb = None;
+                declaration.betweenness_ppb = None;
+                codec::encode(&declaration)
+            }
+            Self::Centrality(row) => Ok(codec::centrality(row)),
             Self::Edge(row) => codec::encode(&EdgeProperties {
                 confidence: row.confidence,
                 provenance: row.provenance.clone(),
@@ -231,7 +240,16 @@ impl<'a, 'store> Publication<'a, 'store> {
         check_base(&input.identity.base, current.as_ref())?;
         drop(current);
         let lexical = lexical_index::statistics(previous, request)?;
-        let changes = input.changes.take().filter(|_| lexical.is_some());
+        let previous_layout = previous
+            .map(|snapshot| {
+                snapshot
+                    .graph(&mut read_budget(request)?)
+                    .map(|graph| (graph.info().format_version, graph.info().name_index_version))
+            })
+            .transpose()?;
+        let changes = input.changes.take().filter(|_| {
+            lexical.is_some() && previous_layout.is_some_and(|(format, _)| format == 2)
+        });
         let sparse = changes.is_some();
         let mut delta = Delta {
             publication: self,
@@ -254,14 +272,7 @@ impl<'a, 'store> Publication<'a, 'store> {
             delta.apply_payload(&mut input.payload, reclaim)?;
         }
         let name_index_version = info.name_index_version;
-        let previous_name_version = previous
-            .map(|snapshot| {
-                snapshot
-                    .graph(&mut read_budget(request)?)
-                    .map(|graph| graph.info().name_index_version)
-            })
-            .transpose()?
-            .unwrap_or(0);
+        let previous_name_version = previous_layout.map_or(0, |(_, names)| names);
         if (!sparse || previous_name_version != name_index_version)
             && let super::GraphPayload::Resident(facts) = &input.payload
         {
@@ -346,6 +357,7 @@ fn replace_tables(
     let tables = [
         (Collection::Graph, FILE),
         (Collection::Graph, SYMBOL),
+        (Collection::Graph, CENTRALITY),
         (Collection::Graph, EDGE),
         (Collection::Graph, REFERENCE),
         (Collection::Graph, NUMERICAL),
@@ -415,7 +427,7 @@ impl<'a> CanonicalTable<'a> {
     ) -> Result<Self> {
         let length = match prefix {
             FILE => facts.files().len(),
-            SYMBOL => facts.symbols().len(),
+            SYMBOL | CENTRALITY => facts.symbols().len(),
             EDGE => facts.edges().len(),
             REFERENCE => facts.references().len(),
             NUMERICAL => facts.numerical_sites().len(),
@@ -537,6 +549,7 @@ impl Row<'_> {
         match self {
             Self::File(row) => uuid_key(FILE, row.file_id.as_str()),
             Self::Symbol(row) => uuid_key(SYMBOL, row.symbol_id.as_str()),
+            Self::Centrality(row) => uuid_key(CENTRALITY, row.symbol_id.as_str()),
             Self::Edge(row) => edge_key(row),
             Self::Reference(row) => reference_key(row),
             Self::Numerical(row) => uuid_key(NUMERICAL, row.site_id.as_str()),
@@ -724,6 +737,7 @@ impl Delta<'_, '_> {
                 self.publication.writer,
                 &self.pending,
                 Some(self.publication.request),
+                crate::rocks::engine::WalSync::AtGraphSeal,
             )?;
             self.pending.clear();
             self.pending_bytes = 0;

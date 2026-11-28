@@ -60,6 +60,10 @@ impl GenerationStorageSummary {
 /// Durable metadata for one project's visible generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProjectCurrentGeneration {
+    /// Omitted canonical source items, read from the same graph snapshot as counts.
+    pub skipped_items: crate::SkippedIndexItems,
+    /// Encoded changed-version bytes for this publication.
+    pub changed_bytes: u64,
     /// Immutable generation identity.
     pub generation_id: GenerationId,
     /// Monotonic project-local publication sequence.
@@ -116,9 +120,57 @@ impl GenerationSourceAdmission {
     }
 }
 
+/// Last unsuccessful index attempt, retained even before any graph is published.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FailedGeneration {
+    /// UTC timestamp of the failed attempt.
+    pub time: String,
+    /// Supervised pipeline or lifecycle stage.
+    pub stage: String,
+    /// Stable public failure code.
+    pub code: String,
+    /// Project-relative source, when the failure identifies one.
+    pub location: Option<IndexFailureLocation>,
+}
+
+/// File location of a fatal file-local index error.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IndexFailureLocation {
+    /// Normalized path from the project root.
+    pub path: codevetra_domain::NormalizedPath,
+}
+
+impl FailedGeneration {
+    pub(crate) const KEY: &'static [u8] = b"last_failed_generation";
+    pub(crate) fn new(
+        stage: &'static str,
+        code: &'static str,
+        path: Option<codevetra_domain::NormalizedPath>,
+    ) -> Self {
+        Self {
+            time: jiff::Timestamp::now().to_string(),
+            stage: stage.to_owned(),
+            code: code.to_owned(),
+            location: path.map(|path| IndexFailureLocation { path }),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let token = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 80
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        token(&self.stage) && token(&self.code) && self.time.parse::<jiff::Timestamp>().is_ok()
+    }
+}
+
 /// Read-only project state used by CLI, MCP, and freshness checks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProjectSnapshot {
+    /// Most recent failed attempt, independent of the current revision or retention.
+    pub last_failed_generation: Option<FailedGeneration>,
     /// Stable database identity for the project.
     pub project_id: ProjectId,
     /// The currently visible generation, absent before first publication.

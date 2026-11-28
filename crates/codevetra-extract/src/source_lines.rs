@@ -48,7 +48,7 @@ impl LineMap {
         tree_sitter::Point::new(line_index, byte.saturating_sub(line_start))
     }
 
-    fn position(&self, byte: usize) -> Result<SourcePosition, ExtractError> {
+    pub(crate) fn position(&self, byte: usize) -> Result<SourcePosition, ExtractError> {
         let line_index = self.starts.partition_point(|start| *start <= byte) - 1;
         SourcePosition::new(
             u64::try_from(byte).map_err(|_| ExtractError::InvalidSpan)?,

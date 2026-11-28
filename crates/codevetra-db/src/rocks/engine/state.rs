@@ -399,7 +399,7 @@ fn require_key(key: &[u8]) -> Result<()> {
     }
 }
 
-fn key_bytes(namespace: StateNamespace, key: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn key_bytes(namespace: StateNamespace, key: &[u8]) -> Result<Vec<u8>> {
     if key.len() > KEY_BYTES {
         return Err(RocksError::Limit {
             resource: "state_key_bytes",

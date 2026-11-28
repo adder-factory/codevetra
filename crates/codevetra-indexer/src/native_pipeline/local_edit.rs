@@ -103,9 +103,14 @@ async fn local_edit(
         };
         let parsed = block_in_place(|| input.parse_local_edit(path, &old, request));
         request.check()?;
-        let Some(next) = parsed else {
+        let Some(mut next) = parsed else {
             return Ok(None);
         };
+        let mut skipped = codevetra_db::SkippedIndexItems::default();
+        super::canonical_items::quarantine(&mut next, &mut skipped);
+        if skipped.count() > 0 {
+            return Ok(None);
+        }
         let manifest = SourceManifestEntry {
             path: path.clone(),
             language: next.language,

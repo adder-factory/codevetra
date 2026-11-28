@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use codevetra_domain::{ReferenceKind, SourceLanguage};
 use tree_sitter::Node;
@@ -70,6 +70,7 @@ impl Token {
 }
 
 struct SqlHit {
+    keyword_start: usize,
     name: String,
     operation: SqlOperation,
     start: usize,
@@ -199,6 +200,30 @@ fn scan_literals(
     } = input;
     budget.visits.observe(builder, depth)?;
     let language = builder.context.snapshot.language();
+    if language == SourceLanguage::Rust
+        && node.kind() == "macro_invocation"
+        && let Some(name) = node.child_by_field_name("macro")
+        && matches!(
+            builder.context.text(name),
+            "concat" | "::std::concat" | "::core::concat" | "std::concat" | "core::concat"
+        )
+        && let Some(tokens) = named_children(node).find(|child| child.kind() == "token_tree")
+        && literal_arguments(tokens)
+    {
+        return scan_literal(
+            builder,
+            LiteralInput {
+                node: tokens,
+                lines,
+                budget,
+            },
+        );
+    }
+    if matches!(node.kind(), "concatenated_string" | "chained_string")
+        && contains_dynamic_fragment(node)
+    {
+        return Ok(());
+    }
     if string_literal_node(node, language)
         && !node
             .parent()
@@ -268,16 +293,10 @@ fn scan_literal(
         lines,
         budget,
     } = input;
-    let raw = builder.context.text(node);
-    let Some((content_start, content_end)) = literal_content_bounds(raw) else {
+    let Some(literal) = LiteralSql::from_node(node, builder.context.source())? else {
         return Ok(());
     };
-    let Some(content) = raw.get(content_start..content_end) else {
-        return Ok(());
-    };
-    if content.len() > MAX_LITERAL_BYTES {
-        return Err(ExtractError::OutputLimit);
-    }
+    let content = literal.text.as_ref();
     if content.contains("${") || super::specifier_safety::specifier_may_carry_credential(content) {
         return Ok(());
     }
@@ -285,30 +304,167 @@ fn scan_literal(
     if tokens.is_empty() || !has_sql_anchor(&tokens, content) {
         return Ok(());
     }
+    let unknown_concat = node.kind() == "token_tree"
+        && node
+            .parent()
+            .and_then(|parent| parent.child_by_field_name("macro"))
+            .is_some_and(|name| builder.context.text(name) == "concat");
+    let anchored_pieces: BTreeSet<_> = if unknown_concat {
+        tokens
+            .iter()
+            .filter(|token| sql_anchor(**token, content))
+            .map(|token| literal.piece_index(token.source_start))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let hits = collect_hits(&tokens, content)?;
     let owner = owner_for_node(builder, node);
     let source_len = builder.context.source().len();
-    let base = node
-        .start_byte()
-        .checked_add(content_start)
-        .ok_or(ExtractError::InvalidSpan)?;
     for hit in hits {
         builder.context.ensure_active()?;
         budget.admit_reference()?;
-        let start = base
-            .checked_add(hit.start)
+        let start = literal.source_byte(hit.start)?;
+        let end = literal
+            .source_byte(hit.end.checked_sub(1).ok_or(ExtractError::InvalidSpan)?)?
+            .checked_add(1)
             .ok_or(ExtractError::InvalidSpan)?;
-        let end = base.checked_add(hit.end).ok_or(ExtractError::InvalidSpan)?;
+        let span = if end.checked_sub(start) == hit.end.checked_sub(hit.start) {
+            lines.span(SourceByteRange::new(start, end, source_len))?
+        } else {
+            // A name assembled from several source ranges has no single exact token.
+            codevetra_domain::SourceSpan::synthetic(lines.position(start)?)
+        };
+        if unknown_concat {
+            let piece = literal.piece_index(hit.keyword_start);
+            if piece != literal.piece_index(hit.end.saturating_sub(1))
+                || !anchored_pieces.contains(&piece)
+            {
+                builder.sql_diagnostics.push(crate::ExtractionDiagnostic {
+                    code: crate::DiagnosticCode::UnprovenSqlConcatenation,
+                    span: Some(span),
+                });
+                continue;
+            }
+        }
         let resolution_name = resolution_name(builder, hit.operation, &hit.name)?;
         builder.emit_reference(ExtractedReference {
             owner: owner.clone(),
             name: hit.name,
             resolution_name: Some(resolution_name),
             kind: ReferenceKind::References,
-            span: lines.span(SourceByteRange::new(start, end, source_len))?,
+            span,
         })?;
     }
     Ok(())
+}
+
+/// The SQL scanner sees only literal contents. Each offset is translated back
+/// to the original file, including when the table is in a later literal.
+struct LiteralSql<'a> {
+    text: Cow<'a, str>,
+    base: usize,
+    pieces: Vec<(usize, usize)>,
+}
+
+impl<'a> LiteralSql<'a> {
+    fn from_node(node: Node<'_>, source: &'a str) -> Result<Option<Self>, ExtractError> {
+        if !matches!(
+            node.kind(),
+            "concatenated_string" | "chained_string" | "token_tree"
+        ) {
+            return Ok(Self::piece(node, source)?.map(|(text, base)| Self {
+                text: Cow::Borrowed(text),
+                base,
+                pieces: Vec::new(),
+            }));
+        }
+        if node.byte_range().len() > MAX_LITERAL_BYTES {
+            return Err(ExtractError::OutputLimit);
+        }
+        let mut text = String::new();
+        let mut pieces = Vec::new();
+        for child in named_children(node).filter(|child| !child.is_extra()) {
+            if !matches!(
+                child.kind(),
+                "string" | "string_literal" | "raw_string_literal"
+            ) {
+                return Ok(None);
+            }
+            let Some((piece, base)) = Self::piece(child, source)? else {
+                return Ok(None);
+            };
+            if !piece.is_empty() {
+                if pieces.len() >= MAX_TOKENS_PER_LITERAL {
+                    return Err(ExtractError::OutputLimit);
+                }
+                pieces.push((text.len(), base));
+                text.push_str(piece);
+            }
+        }
+        Ok(Some(Self {
+            text: Cow::Owned(text),
+            base: 0,
+            pieces,
+        }))
+    }
+
+    fn piece(node: Node<'_>, source: &'a str) -> Result<Option<(&'a str, usize)>, ExtractError> {
+        let raw = source
+            .get(node.byte_range())
+            .ok_or(ExtractError::InvalidSpan)?;
+        let Some((start, end)) = literal_content_bounds(raw) else {
+            return Ok(None);
+        };
+        let text = raw.get(start..end).ok_or(ExtractError::InvalidSpan)?;
+        if text.len() > MAX_LITERAL_BYTES {
+            return Err(ExtractError::OutputLimit);
+        }
+        let base = node
+            .start_byte()
+            .checked_add(start)
+            .ok_or(ExtractError::InvalidSpan)?;
+        Ok(Some((text, base)))
+    }
+
+    fn piece_index(&self, offset: usize) -> usize {
+        self.pieces.partition_point(|&(start, _)| start <= offset)
+    }
+
+    fn source_byte(&self, offset: usize) -> Result<usize, ExtractError> {
+        let (start, base) = self.pieces
+            [..self.pieces.partition_point(|&(start, _)| start <= offset)]
+            .last()
+            .copied()
+            .unwrap_or((0, self.base));
+        base.checked_add(offset - start)
+            .ok_or(ExtractError::InvalidSpan)
+    }
+}
+
+fn literal_arguments(node: Node<'_>) -> bool {
+    if node.has_error() || node.child_count() < 3 {
+        return false;
+    }
+    let Ok(arguments) = usize::try_from(node.child_count().saturating_sub(2)) else {
+        return false;
+    };
+    let mut cursor = node.walk();
+    let mut literal = true;
+    for token in node
+        .children(&mut cursor)
+        .skip(1)
+        .take(arguments)
+        .filter(|token| !token.is_extra())
+    {
+        if (literal && !matches!(token.kind(), "string_literal" | "raw_string_literal"))
+            || (!literal && token.kind() != ",")
+        {
+            return false;
+        }
+        literal = !literal;
+    }
+    true
 }
 
 fn literal_content_bounds(raw: &str) -> Option<(usize, usize)> {
@@ -378,7 +534,7 @@ fn quoted_sql_identifier(bytes: &[u8], index: usize) -> Option<(Token, usize)> {
         start: index,
         close,
     });
-    (end > index.saturating_add(1)).then_some((
+    (end > index.saturating_add(1) && bytes.get(end.saturating_sub(1)) == Some(&close)).then_some((
         Token {
             kind: TokenKind::QuotedIdentifier,
             source_start: index,
@@ -480,14 +636,16 @@ fn identifier_continue(byte: u8) -> bool {
 }
 
 fn has_sql_anchor(tokens: &[Token], source: &str) -> bool {
-    tokens.iter().any(|token| {
-        [
-            "select", "insert", "update", "delete", "merge", "create", "alter", "drop", "truncate",
-            "with",
-        ]
-        .iter()
-        .any(|keyword| token.is_keyword(source, keyword))
-    })
+    tokens.iter().any(|&token| sql_anchor(token, source))
+}
+
+fn sql_anchor(token: Token, source: &str) -> bool {
+    [
+        "select", "insert", "update", "delete", "merge", "create", "alter", "drop", "truncate",
+        "with",
+    ]
+    .iter()
+    .any(|keyword| token.is_keyword(source, keyword))
 }
 
 fn collect_hits(tokens: &[Token], source: &str) -> Result<Vec<SqlHit>, ExtractError> {
@@ -532,6 +690,7 @@ fn sql_hit_at(site: SqlTokenSite<'_>) -> Result<Option<SqlHit>, ExtractError> {
         return Ok(None);
     }
     Ok(Some(SqlHit {
+        keyword_start: site.token.source_start,
         name,
         operation,
         start,

@@ -92,7 +92,7 @@ impl<'store> RevisionSnapshot<'store> {
             .get(Collection::Graph, &codec::key(MANIFEST, &[])?, budget)?
             .ok_or(RocksError::Format)?;
         let info: GraphInfo = codec::decode(&bytes)?;
-        if info.format_version != 1 || info.name_index_version > 1 {
+        if !matches!(info.format_version, 1 | 2) || info.name_index_version > 1 {
             return Err(RocksError::Format);
         }
         if self.revision().content_digest.as_ref() != Some(&info.content_digest) {
@@ -127,6 +127,31 @@ impl<'view, 'store> GraphSnapshot<'view, 'store> {
             .page(after, limit, budget)
     }
 
+    /// Read structural declarations without a centrality lookup. Both score
+    /// fields are absent in this projection, including for older inline layouts.
+    /// # Errors
+    /// Returns cursor, decoding, read-budget or storage failures.
+    pub fn declarations(
+        &self,
+        after: Option<&RecordKey>,
+        limit: u16,
+        budget: &mut ReadBudget,
+    ) -> Result<(Vec<SymbolInput>, Option<RecordKey>)> {
+        let (mut rows, next): (Vec<SymbolInput>, _) = self
+            .table(Collection::Graph, SYMBOL)
+            .page(after, limit, budget)?;
+        for row in &mut rows {
+            if self.info.format_version == 2
+                && (row.pagerank_ppb.is_some() || row.betweenness_ppb.is_some())
+            {
+                return Err(codec::corrupt());
+            }
+            row.pagerank_ppb = None;
+            row.betweenness_ppb = None;
+        }
+        Ok((rows, next))
+    }
+
     /// Read a finite canonical symbol page from this revision.
     ///
     /// # Errors
@@ -137,8 +162,13 @@ impl<'view, 'store> GraphSnapshot<'view, 'store> {
         limit: u16,
         budget: &mut ReadBudget,
     ) -> Result<(Vec<SymbolInput>, Option<RecordKey>)> {
-        self.table(Collection::Graph, SYMBOL)
-            .page(after, limit, budget)
+        let (mut symbols, next): (Vec<SymbolInput>, _) = self
+            .table(Collection::Graph, SYMBOL)
+            .page(after, limit, budget)?;
+        for symbol in &mut symbols {
+            self.load_centrality(symbol, budget)?;
+        }
+        Ok((symbols, next))
     }
 
     /// Bind this lookup to one immutable graph and its query identity.
@@ -224,8 +254,28 @@ impl<'view, 'store> GraphSnapshot<'view, 'store> {
     /// # Errors
     /// Returns read-budget, decoding, or storage failures.
     pub fn symbol(&self, id: &SymbolId, budget: &mut ReadBudget) -> Result<Option<SymbolInput>> {
-        self.table(Collection::Graph, SYMBOL)
-            .get(&codec::uuid(id.as_str())?, budget)
+        let mut symbol = self
+            .table(Collection::Graph, SYMBOL)
+            .get(&codec::uuid(id.as_str())?, budget)?;
+        if let Some(row) = &mut symbol {
+            self.load_centrality(row, budget)?;
+        }
+        Ok(symbol)
+    }
+
+    fn load_centrality(&self, symbol: &mut SymbolInput, budget: &mut ReadBudget) -> Result<()> {
+        if self.info.format_version == 2 {
+            if symbol.pagerank_ppb.is_some() || symbol.betweenness_ppb.is_some() {
+                return Err(codec::corrupt());
+            }
+            let key = codec::key(super::CENTRALITY, &codec::uuid(symbol.symbol_id.as_str())?)?;
+            let bytes = self
+                .point_readers
+                .get(Collection::Graph, &key, budget)?
+                .ok_or_else(codec::corrupt)?;
+            codec::apply_centrality(symbol, &bytes)?;
+        }
+        Ok(())
     }
 
     /// Read one static numerical evidence record.

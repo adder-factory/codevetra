@@ -27,6 +27,7 @@ pub use read::{
 
 const MIB: usize = 1_048_576;
 const FILE: &[u8] = b"cg1/f/";
+const CENTRALITY: &[u8] = b"cg2/c/";
 const SYMBOL: &[u8] = b"cg1/s/";
 const EDGE: &[u8] = b"cg1/e/";
 const REFERENCE: &[u8] = b"cg1/r/";
@@ -106,6 +107,7 @@ pub struct GraphPublicationInput {
     identity: GraphRevision,
     payload: GraphPayload,
     changes: Option<ingest::FileChanges>,
+    skipped_items: crate::SkippedIndexItems,
     policy: GraphPolicy,
     retained_bytes: u64,
     run_excludes: Vec<String>,
@@ -114,7 +116,7 @@ pub struct GraphPublicationInput {
 
 enum GraphPayload {
     Resident(Arc<CanonicalGenerationFacts>),
-    Packed(packed::PackedGraph),
+    Packed(Box<packed::PackedGraph>),
 }
 
 impl GraphPublicationInput {
@@ -150,10 +152,15 @@ impl GraphPublicationInput {
     pub fn info(&self) -> Result<GraphInfo> {
         let facts = match &self.payload {
             GraphPayload::Resident(facts) => facts,
-            GraphPayload::Packed(graph) => return Ok(graph.info.clone()),
+            GraphPayload::Packed(graph) => {
+                let mut info = graph.info.clone();
+                info.skipped_items = self.skipped_items.clone();
+                return Ok(info);
+            }
         };
         Ok(GraphInfo {
-            format_version: 1,
+            skipped_items: self.skipped_items.clone(),
+            format_version: 2,
             name_index_version: names::version(facts, self.policy),
             content_digest: facts.digest().clone(),
             files: count(facts.files().len())?,
@@ -163,6 +170,33 @@ impl GraphPublicationInput {
             numerical_sites: count(facts.numerical_sites().len())?,
             documents: count(facts.documents().len())?,
         })
+    }
+
+    /// Exact index omissions carried by this publication.
+    #[must_use]
+    pub const fn skipped_items(&self) -> &crate::SkippedIndexItems {
+        &self.skipped_items
+    }
+
+    /// Attach bounded omitted-item evidence to the same atomic graph manifest.
+    /// # Errors
+    /// Rejects a handoff exceeding the existing storage input reservation.
+    pub fn with_skipped_items(mut self, report: crate::SkippedIndexItems) -> Result<Self> {
+        if !report.valid() {
+            return Err(RocksError::InvalidInput {
+                field: "skipped_items",
+            });
+        }
+        self.retained_bytes = self
+            .retained_bytes
+            .checked_sub(count(self.skipped_items.retained_bytes())?)
+            .and_then(|n| n.checked_add(u64::try_from(report.retained_bytes()).ok()?))
+            .ok_or_else(limit)?;
+        if self.retained_bytes > self.policy.maximum_input_bytes {
+            return Err(limit());
+        }
+        self.skipped_items = report;
+        Ok(self)
     }
 
     /// Canonical source manifest for the owner's pre-publication source fence.
@@ -244,6 +278,9 @@ impl GraphPublicationInput {
 /// Exact canonical row counts and physical graph-format identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphInfo {
+    /// Canonical source items omitted in this exact published generation.
+    #[serde(default)]
+    pub skipped_items: crate::SkippedIndexItems,
     /// Version of the typed records and compact adjacency representation.
     pub format_version: u8,
     /// Exact-name postings format; zero requires bounded scan fallback.

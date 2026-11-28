@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     EdgeInput, FileInput, GraphDirection, NativeDatabase,
-    retrieval::native::{RankedRows, in_directory, visit_files, visit_symbols},
+    retrieval::native::{RankedRows, in_directory, visit_declarations, visit_files},
     rocks::{GraphLink, GraphSnapshot, ReadBudget, RocksError},
 };
 use codevetra_domain::{FileId, GenerationId, SymbolId};
@@ -302,7 +302,7 @@ fn file_symbols(
     anchor: &FileId,
 ) -> Result<Vec<SymbolId>, RocksError> {
     let mut symbols = Vec::new();
-    visit_symbols(graph, budget, |symbol, _| {
+    visit_declarations(graph, budget, |symbol, _| {
         if &symbol.file_id != anchor {
             return Ok(());
         }
@@ -334,7 +334,7 @@ fn file_rows(
         files.insert(file.file_id.clone(), (file, 0_u64));
         Ok(())
     })?;
-    visit_symbols(graph, budget, |symbol, _| {
+    visit_declarations(graph, budget, |symbol, _| {
         if symbol.symbol_kind != "file" {
             let (_, count) = files.get_mut(&symbol.file_id).ok_or(RocksError::Format)?;
             *count = count.checked_add(1).ok_or(RocksError::Format)?;
