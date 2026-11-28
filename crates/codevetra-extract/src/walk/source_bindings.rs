@@ -73,8 +73,10 @@ pub(super) fn fence(
         .map_err(|_| ExtractError::OutputLimit)?;
     for binding in std::mem::take(&mut builder.facts.import_bindings) {
         builder.context.ensure_active()?;
-        if binding.kind != ImportBindingKind::Namespace
-            || binding.local_name != "*"
+        if !matches!(
+            binding.kind,
+            ImportBindingKind::Namespace | ImportBindingKind::ShellScriptRelative
+        ) || binding.local_name != "*"
             || binding.span.start_byte() < first
         {
             retained.push(binding);

@@ -29,10 +29,10 @@ use std::{
 };
 
 type BenchResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
-// V36 identity for the frozen fixture; its inputs and fingerprint stay fixed.
-// An independent wire encoder reproduced V25, V27, V30, V31, V32, V33, V34 and V35 before deriving V36.
+// V37 identity for the frozen fixture; its inputs and fingerprint stay fixed.
+// An independent wire encoder reproduced V25, V27, V30, V31, V32, V33, V34 V35 and V36 before deriving V37.
 const EXPECTED_LOGICAL_DIGEST: &str =
-    "64d5985a004bf5e9a58457897ce08cc821efbf1350951b4a28744aa90505dc20";
+    "799401d340fa0f963e33cca68c6f01db32c8a3705a378f0c019d6f6bf45b6b3d";
 const NATIVE_WORKER_POLICY: WorkerPolicy = WorkerPolicy {
     threads: 2,
     pending_jobs: 32,

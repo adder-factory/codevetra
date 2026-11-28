@@ -247,6 +247,12 @@ substantial logic.
 benign 0/1/2 rules, so typed spellings such as Rust `0_u32` retain their
 numeric meaning.
 
+In JavaScript and TypeScript, decimal integers from 100 through 599 are
+recognized in HTTP status properties, member comparisons and assignments,
+response setters, supported redirect and response helpers, and arguments bound
+to a same-file `status` or `statusCode` parameter. The same integers still
+count in arithmetic, in other argument positions and in unresolved callbacks.
+
 **`hardcoded_url`.** Context classified:
 
 - Request/client destinations and values assigned to endpoint-like
@@ -288,6 +294,18 @@ such a cue abstain.
 
 ### Correctness and performance rules
 
+**`empty_catch`.** A catch containing only a comment with a letter or digit
+records a documented swallow. Bare catches, punctuation-only comments and
+bare returns still count as empty catches.
+
+**`agent_debug_log`.** Application logger calls retain their ordinary meaning.
+An exported logging adapter whose sole operation writes its event parameter
+through `console.log(JSON.stringify(event))` qualifies when a resolved call
+from another file establishes its use. An exported logger's level methods
+can establish that role locally. Source-only comparisons keep unverified
+standalone adapters visible. Ad-hoc payloads, multiple console arguments,
+`console.debug` and `debugger` still count.
+
 **`forof_await`.** Specific to JavaScript-family `for ... of` loops whose own
 body contains an `await`.
 
@@ -322,6 +340,12 @@ a downstream clause such as `WHERE`, `JOIN`, `GROUP`, `ORDER`, `LIMIT`,
 `OFFSET`, or `HAVING`. Presentation prose such as an accessibility label
 containing “select ... from” therefore abstains.
 
+String literals, template substitutions and additions made entirely from
+immutable string bindings produce no site. Indexed findings can also prove
+named relative imports from a unique constant string export. Source-only
+comparisons keep unverified imports visible. Parameters, mutable bindings,
+property reads, calls, missing imports and exhausted proofs remain actionable.
+
 ### Evidence and architecture rules
 
 **`high_fan_out`.** Measures distinct resolved target symbols.
@@ -351,6 +375,14 @@ declarations.
   possible; otherwise their typed read/write/DDL provenance remains an explicit
   external-schema boundary rather than project-code symbol pressure.
 - Relative and project-local imports stay actionable.
+- TypeScript declarations bind their own type parameters. Conditional
+  `infer` names bind the true branch and mapped keys bind the remapping
+  and value types. Out-of-scope names stay eligible for resolution.
+- Shell calls can bind through a top-level literal `source` or `.` load,
+  including the quoted `"$(dirname "$0")/lib/steps.sh"` spelling. That
+  spelling selects the path relative to an entry script. Known sourced
+  libraries inherit the caller's `$0` and abstain. A shadowed `dirname`,
+  dynamic suffix or arbitrary command substitution also supplies no target.
 - The references remain queryable; this classification does not fabricate a
   target or convert ambiguity into a resolved edge.
 

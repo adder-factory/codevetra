@@ -3,7 +3,7 @@ use super::{
     ExtractedImportBinding, FileId, HashMap, ImportBindingKind, ModuleFileMatch, NativeFileFacts,
     RESOLUTION_MAP_NODE_ALLOWANCE, ReferenceKind, ReferenceResolution, ResolutionCandidate,
     ResolutionIndex, ResolutionIndexTarget, ResolutionRequest, ResolvedTarget, StageItemFailure,
-    SymbolKind, module_file_match, normalize_relative_module_path, normalize_root_module_path,
+    SymbolKind, module_file_match, normalize_include_path, normalize_root_module_path,
     shell_command_language, size_of, try_clone_text, usize_to_u64,
 };
 
@@ -13,8 +13,14 @@ type Functions = HashMap<String, Option<SourceFunction>>;
 
 #[derive(Default)]
 pub(super) struct SourceIndex {
-    loads: HashMap<FileId, Option<HashMap<FileId, u64>>>,
+    loads: HashMap<FileId, ScriptLoads>,
     functions: HashMap<FileId, Functions>,
+}
+
+struct ScriptLoads {
+    paths: HashMap<FileId, u64>,
+    complete: bool,
+    uses_entry_directory: bool,
 }
 
 struct SourceFunction {
@@ -24,7 +30,10 @@ struct SourceFunction {
 
 pub(super) fn metadata_binding(language: &str, binding: &ExtractedImportBinding) -> bool {
     shell_command_language(language)
-        && binding.kind == ImportBindingKind::Namespace
+        && matches!(
+            binding.kind,
+            ImportBindingKind::Namespace | ImportBindingKind::ShellScriptRelative
+        )
         && binding.local_name == "*"
 }
 
@@ -65,10 +74,7 @@ where
     }
     target.budget.charge(
         RESOLUTION_MAP_NODE_ALLOWANCE
-            + usize_to_u64(
-                size_of::<(FileId, Option<HashMap<FileId, u64>>)>()
-                    + file.file.file_id.as_str().len(),
-            ),
+            + usize_to_u64(size_of::<(FileId, ScriptLoads)>() + file.file.file_id.as_str().len()),
     )?;
     target
         .index
@@ -77,12 +83,17 @@ where
         .loads
         .try_reserve(1)
         .map_err(|_| StageItemFailure)?;
-    target
-        .index
-        .languages
-        .shell_sources
-        .loads
-        .insert(file.file.file_id.clone(), proven.then_some(loads));
+    target.index.languages.shell_sources.loads.insert(
+        file.file.file_id.clone(),
+        ScriptLoads {
+            paths: loads,
+            complete: proven,
+            uses_entry_directory: file
+                .import_bindings
+                .iter()
+                .any(|binding| binding.kind == ImportBindingKind::ShellScriptRelative),
+        },
+    );
     Ok(())
 }
 
@@ -92,14 +103,23 @@ fn loaded_file<'a>(
 ) -> Option<&'a FileId> {
     let (file, binding) = query;
     let language = &file.file.language;
-    let script =
-        normalize_relative_module_path(&file.file.normalized_path, &binding.module_specifier)?;
-    let root = normalize_root_module_path(&binding.module_specifier);
+    let anchored = binding.kind == ImportBindingKind::ShellScriptRelative;
+    if !anchored && !binding.module_specifier.contains('/') {
+        return None;
+    }
+    let script = normalize_include_path(&file.file.normalized_path, &binding.module_specifier)?;
     let script = module_file_match(
         index.modules.exact.get(&script),
         &index.modules.files,
         language,
     );
+    if anchored {
+        return match script {
+            ModuleFileMatch::Unique(file) => Some(file),
+            ModuleFileMatch::Missing | ModuleFileMatch::Ambiguous => None,
+        };
+    }
+    let root = normalize_root_module_path(&binding.module_specifier);
     let root = root.as_deref().map_or(ModuleFileMatch::Missing, |path| {
         module_file_match(
             index.modules.exact.get(path),
@@ -122,8 +142,8 @@ pub(super) fn finalize<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    let blocked = blocked_sources(target, cancelled)?;
     let functions = index_functions(target, cancelled)?;
+    let blocked = blocked_sources(target, &functions, cancelled)?;
     for (source, loads) in std::mem::take(&mut target.index.languages.shell_sources.loads) {
         if cancelled() {
             return Err(StageItemFailure);
@@ -131,10 +151,7 @@ where
         if blocked.contains(&source) {
             continue;
         }
-        let Some(loads) = loads else {
-            continue;
-        };
-        let names = loaded_functions(target, (&functions, loads), cancelled)?;
+        let names = loaded_functions(target, (&functions, loads.paths), cancelled)?;
         target.budget.charge(
             RESOLUTION_MAP_NODE_ALLOWANCE
                 + usize_to_u64(size_of::<(FileId, Functions)>() + source.as_str().len()),
@@ -191,6 +208,7 @@ struct LoadEffects {
 
 fn blocked_sources<Cancel>(
     target: &mut ResolutionIndexTarget<'_>,
+    functions: &HashMap<FileId, Functions>,
     cancelled: &mut Cancel,
 ) -> Result<HashSet<FileId>, StageItemFailure>
 where
@@ -201,21 +219,68 @@ where
         mut blocked,
         mut queue,
     } = load_effects(target, cancelled)?;
+    let mut shadows = HashSet::new();
+    let mut pending = Vec::new();
+    for (file, definitions) in functions {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if definitions.contains_key("dirname") {
+            add_blocked((target.budget, &mut shadows, &mut pending), file)?;
+        }
+    }
+    propagate_to_sources(
+        &parents,
+        (target.budget, &mut shadows, &mut pending),
+        cancelled,
+    )?;
+    for file in shadows {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if target
+            .index
+            .languages
+            .shell_sources
+            .loads
+            .get(&file)
+            .is_some_and(|loads| loads.uses_entry_directory)
+        {
+            add_blocked((target.budget, &mut blocked, &mut queue), &file)?;
+        }
+    }
+    propagate_to_sources(
+        &parents,
+        (target.budget, &mut blocked, &mut queue),
+        cancelled,
+    )?;
+    Ok(blocked)
+}
+
+fn propagate_to_sources(
+    parents: &HashMap<FileId, Vec<FileId>>,
+    state: (
+        &mut super::ResolveBudget,
+        &mut HashSet<FileId>,
+        &mut Vec<FileId>,
+    ),
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<(), StageItemFailure> {
+    let (budget, reached, queue) = state;
     while let Some(file) = queue.pop() {
         if cancelled() {
             return Err(StageItemFailure);
         }
-        let Some(parents) = parents.get(&file) else {
-            continue;
-        };
-        for parent in parents {
-            if cancelled() {
-                return Err(StageItemFailure);
+        if let Some(callers) = parents.get(&file) {
+            for caller in callers {
+                if cancelled() {
+                    return Err(StageItemFailure);
+                }
+                add_blocked((budget, reached, queue), caller)?;
             }
-            add_blocked((target.budget, &mut blocked, &mut queue), parent)?;
         }
     }
-    Ok(blocked)
+    Ok(())
 }
 
 fn load_effects<Cancel>(
@@ -232,15 +297,25 @@ where
         if cancelled() {
             return Err(StageItemFailure);
         }
-        let Some(loads) = loads else {
+        if !loads.complete {
             add_blocked((target.budget, &mut blocked, &mut queue), source)?;
-            continue;
-        };
-        for loaded in loads.keys() {
+        }
+        for loaded in loads.paths.keys() {
             if cancelled() {
                 return Err(StageItemFailure);
             }
             add_parent((target.budget, &mut parents), (loaded, source))?;
+            if target
+                .index
+                .languages
+                .shell_sources
+                .loads
+                .get(loaded)
+                .is_some_and(|lib| lib.uses_entry_directory)
+            {
+                // Sourcing a library preserves the entry script's $0.
+                add_blocked((target.budget, &mut blocked, &mut queue), loaded)?;
+            }
         }
     }
     Ok(LoadEffects {

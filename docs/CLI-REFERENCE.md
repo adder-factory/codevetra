@@ -64,7 +64,7 @@ codevetra affected --symbol-id <SYMBOL_ID> [--depth 5] [--max-nodes 200]
 codevetra show <SYMBOL_ID>
 codevetra review --ref <GIT_REF>
 codevetra doctor [PROJECT]
-codevetra admin biomarkers-refresh [--no-dry-run --confirm]
+codevetra admin biomarkers-refresh [--project-path <path>] [--no-dry-run --confirm] [--format json]
   [--database-query-timeout-ms 240000]
 codevetra admin scip-export [--out index.scip] [--maximum-rows 5000000]
 codevetra admin scip-import [--in index.scip] [--maximum-rows 10000000]
@@ -443,6 +443,11 @@ replaces it.
 | --- | --- |
 | `featureReadiness.biomarkers` `state: pending`, `reason: not_computed` | Before the first computation. `codevetra biomarkers` returns the same typed state without mutation, and requested status rollups return `biomarkers: []` plus `biomarkerRollupState: not_computed` instead of failing |
 | `state: unavailable` with `reason: timeout` or `reason: database_error` | Remains reserved for a storage read that genuinely failed |
+
+When a CLI biomarker query needs an index or a refresh, its hint includes a
+shell-quoted `--project-path` for the selected project. The `admin` command
+accepts `--format json`. The same project-qualified refresh command appears
+in pending biomarker details from `status`, `review risk` and `review agent-audit`.
 
 `codevetra admin biomarkers-refresh` is dry-run-first. Execute mode requires
 `--no-dry-run --confirm` and accepts a native operation deadline through

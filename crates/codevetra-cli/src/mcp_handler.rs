@@ -18928,6 +18928,11 @@ async fn current_project(
     Ok((project_id, freshness))
 }
 
+pub(super) const NO_PROJECT_INDEX: &str =
+    "CodeVetra has no project index; call codevetra_admin with action index";
+pub(super) const NO_PUBLISHED_INDEX: &str =
+    "CodeVetra has no published project index; call codevetra_admin with action index";
+
 async fn current_project_generation(
     handler: &CodeVetraMcpHandler,
     cancellation: ProjectCancellation,
@@ -18938,17 +18943,11 @@ async fn current_project_generation(
         .await
         .map_err(|error| project_error(&error))?;
     let Some(snapshot) = status.snapshot else {
-        return Err(safe_error(
-            ToolErrorCode::NotReady,
-            "CodeVetra has no project index; call codevetra_admin with action index",
-        ));
+        return Err(safe_error(ToolErrorCode::NotReady, NO_PROJECT_INDEX));
     };
-    let current = snapshot.current.ok_or_else(|| {
-        safe_error(
-            ToolErrorCode::NotReady,
-            "CodeVetra has no published project index; call codevetra_admin with action index",
-        )
-    })?;
+    let current = snapshot
+        .current
+        .ok_or_else(|| safe_error(ToolErrorCode::NotReady, NO_PUBLISHED_INDEX))?;
     Ok((
         snapshot.project_id,
         current.generation_id,

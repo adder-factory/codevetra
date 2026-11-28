@@ -359,7 +359,7 @@ fn validate_command(raw: Option<&str>) -> Result<String, String> {
     }
 }
 
-fn shell_quote(value: &str) -> String {
+pub(super) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

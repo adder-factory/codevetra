@@ -370,17 +370,19 @@ pub enum GenerationDigestVersion {
     V35 = 35,
     /// Same-impl Rust receiver edges and generation-owned inline test classification.
     V36 = 36,
+    /// Scoped JavaScript-family health and type parameters, and script-relative shell libraries.
+    V37 = 37,
 }
 
 impl GenerationDigestVersion {
     /// Current digest contract emitted by this CodeVetra v2 binary.
-    pub const CURRENT: Self = Self::V36;
+    pub const CURRENT: Self = Self::V37;
 
     /// Every admitted contract version in ascending order.
     ///
     /// A new version is added here and nowhere else; validation walks this list
     /// rather than repeating one guarded arm per version.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::V1,
         Self::V2,
         Self::V3,
@@ -417,6 +419,7 @@ impl GenerationDigestVersion {
         Self::V34,
         Self::V35,
         Self::V36,
+        Self::V37,
     ];
 
     /// Stable PostgreSQL `smallint` representation.
@@ -781,7 +784,8 @@ mod tests {
     const DIGEST_V34_DATABASE_VALUE: i16 = 34;
     const DIGEST_V35_DATABASE_VALUE: i16 = 35;
     const DIGEST_V36_DATABASE_VALUE: i16 = 36;
-    const UNKNOWN_DIGEST_DATABASE_VALUE: i16 = 37;
+    const DIGEST_V37_DATABASE_VALUE: i16 = 37;
+    const UNKNOWN_DIGEST_DATABASE_VALUE: i16 = 38;
 
     #[test]
     fn branded_ids_canonicalize_and_validate_deserialized_values() {
@@ -856,6 +860,7 @@ mod tests {
             (DIGEST_V34_DATABASE_VALUE, GenerationDigestVersion::V34),
             (DIGEST_V35_DATABASE_VALUE, GenerationDigestVersion::V35),
             (DIGEST_V36_DATABASE_VALUE, GenerationDigestVersion::V36),
+            (DIGEST_V37_DATABASE_VALUE, GenerationDigestVersion::V37),
         ];
         for (value, version) in versions {
             assert_eq!(version.database_value(), value);
@@ -866,7 +871,7 @@ mod tests {
         }
         assert_eq!(
             GenerationDigestVersion::CURRENT.database_value(),
-            DIGEST_V36_DATABASE_VALUE
+            DIGEST_V37_DATABASE_VALUE
         );
         assert!(
             GenerationDigestVersion::from_database_value(UNKNOWN_DIGEST_DATABASE_VALUE).is_err()
