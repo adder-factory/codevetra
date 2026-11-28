@@ -33,7 +33,7 @@ use super::{
     ExtractionBuilder,
     javascript_bindings::{BindingMatch, scan_bound_names},
     javascript_members, module_system,
-    syntax::{descendants_including_root, named_children},
+    syntax::named_children,
 };
 
 /// Most binding-target nodes scanned for one scope's parameters, `catch`,
@@ -153,7 +153,7 @@ enum Form {
 struct ScopeNames<'source> {
     names: BTreeMap<&'source str, Form>,
     /// The type parameters the scope's declaration introduces (`<T>`).
-    type_parameters: Vec<&'source str>,
+    type_parameters: Vec<(&'source str, std::ops::Range<usize>)>,
     /// The types the scope's statements declare: type aliases, interfaces,
     /// classes, enums, and import aliases.
     types: Vec<&'source str>,
@@ -188,7 +188,7 @@ enum ScopeLevel {
 
 /// Every scope of one file, in source (pre-)order.
 #[derive(Default)]
-struct ScopeIndex<'source> {
+pub(crate) struct ScopeIndex<'source> {
     writes: writes::Writes<'source>,
     scopes: Vec<IndexedScope<'source>>,
     /// Values and types declared in blocks, by the function or class that
@@ -226,7 +226,55 @@ struct BlockDeclarations<'source> {
 /// Per-tree scope index, reset before a program or template expression is walked.
 #[derive(Default)]
 pub(super) struct LexicalScopes<'source> {
-    index: Option<ScopeIndex<'source>>,
+    pub(super) index: Option<ScopeIndex<'source>>,
+}
+
+pub(super) fn prepare_health_scopes(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    node: Node<'_>,
+) -> Result<(), ExtractError> {
+    scope_index(builder, node).map(|_| ())
+}
+
+impl ScopeIndex<'_> {
+    /// A nearer project type or type parameter overrides an HTTP type name.
+    pub(super) fn has_local_type(&self, node: Node<'_>, name: &str) -> bool {
+        if self.overflowed {
+            return true;
+        }
+        let mut current = self.innermost(node);
+        while let Some(index) = current {
+            let scope = &self.scopes[index];
+            if scope.names.overflowed
+                || scope.names.types.contains(&name)
+                || scope.names.binds_type_parameter(node, name)
+            {
+                return true;
+            }
+            current = scope.parent;
+        }
+        false
+    }
+    /// The proposed declaration must be visible at the use, including
+    /// through nested functions, and its name must have no unproved writes.
+    pub(super) fn proves_health_binding(
+        &self,
+        node: Node<'_>,
+        name: &str,
+        scope: Node<'_>,
+    ) -> bool {
+        if self.overflowed || !self.writes.proven(name) {
+            return false;
+        }
+        let binding = self.binding(node, name);
+        if binding.nearest == NearestBinding::Unknown {
+            return false;
+        }
+        match binding.scope {
+            Some((start, end)) => scope.start_byte() == start && scope.end_byte() == end,
+            None => scope.kind() == "program" && binding.module_bound,
+        }
+    }
 }
 
 /// What the name the identifier `node` reads is bound to.
@@ -267,6 +315,53 @@ pub(super) fn type_name_resolves(
         return Ok(false);
     };
     Ok(scope_index(builder, node)?.is_some_and(|index| index.type_resolves(node, name)))
+}
+
+/// A locally bound TypeScript type variable has no project declaration.
+pub(super) fn is_local_type_parameter(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    node: Node<'_>,
+) -> Result<bool, ExtractError> {
+    let Some(parent) = node.parent() else {
+        return Ok(false);
+    };
+    if parent.kind() == "nested_type_identifier" {
+        return Ok(false);
+    }
+    if (matches!(parent.kind(), "type_parameter" | "mapped_type_clause")
+        && parent.child_by_field_name("name") == Some(node))
+        || (parent.kind() == "infer_type"
+            && named_children(parent).find(|child| child.kind() != "comment") == Some(node))
+    {
+        return Ok(true);
+    }
+    let source = builder.context.snapshot.source();
+    let Some(name) = source.get(node.byte_range()) else {
+        return Ok(false);
+    };
+    let Some(index) = scope_index(builder, node)? else {
+        return Ok(false);
+    };
+    let mut current = index.innermost(node);
+    while let Some(id) = current {
+        let scope = &index.scopes[id];
+        if scope.names.binds_type_parameter(node, name) {
+            return Ok(true);
+        }
+        if scope.names.types.contains(&name) {
+            break;
+        }
+        current = scope.parent;
+    }
+    Ok(false)
+}
+
+impl ScopeNames<'_> {
+    fn binds_type_parameter(&self, node: Node<'_>, name: &str) -> bool {
+        self.type_parameters.iter().any(|(bound, scope)| {
+            *bound == name && scope.contains(&node.start_byte()) && node.end_byte() <= scope.end
+        })
+    }
 }
 
 /// The file's scope index, built on first use from the tree containing
@@ -485,7 +580,7 @@ impl ScopeIndex<'_> {
             if scope.level == ScopeLevel::Module {
                 break;
             }
-            if scope.names.overflowed || scope.names.type_parameters.contains(&name) {
+            if scope.names.overflowed || scope.names.binds_type_parameter(node, name) {
                 return false;
             }
             if scope.names.types.contains(&name) {
@@ -818,7 +913,7 @@ impl ScopeCollector<'_> {
     /// Record what a scope node itself binds; a function body's hoisted
     /// `var`s are collected separately.
     fn collect(&mut self, builder: &ExtractionBuilder<'_, '_>, scope: Node<'_>) {
-        self.type_parameters(scope.child_by_field_name("type_parameters"));
+        self.type_parameters(scope);
         if !self.collect_signature(scope) {
             self.collect_block(builder, scope);
         }
@@ -829,7 +924,7 @@ impl ScopeCollector<'_> {
     fn collect_signature(&mut self, scope: Node<'_>) -> bool {
         let field = |name| scope.child_by_field_name(name);
         match scope.kind() {
-            "conditional_type" => self.inferred_types(field("right")),
+            "conditional_type" => self.inferred_types(scope),
             "index_signature" => self.mapped_type_parameter(scope),
             kind if FUNCTION_SCOPE_KINDS.contains(&kind) => {
                 let parameters = field("parameters").or_else(|| field("parameter"));
@@ -851,11 +946,15 @@ impl ScopeCollector<'_> {
     /// Record the key name a mapped type clause (`[K in Keys]`) introduces.
     fn mapped_type_parameter(&mut self, scope: Node<'_>) {
         let mapped = named_children(scope).find(|child| child.kind() == "mapped_type_clause");
-        if let Some(name) = mapped
-            .and_then(|clause| clause.child_by_field_name("name"))
-            .and_then(|name| self.source.get(name.start_byte()..name.end_byte()))
+        if let Some(clause) = mapped
+            && let Some(domain) = clause.child_by_field_name("type")
+            && let Some(name) = clause
+                .child_by_field_name("name")
+                .and_then(|name| self.source.get(name.start_byte()..name.end_byte()))
         {
-            self.names.type_parameters.push(name);
+            self.names
+                .type_parameters
+                .push((name, domain.end_byte()..scope.end_byte()));
         }
     }
 
@@ -893,8 +992,8 @@ impl ScopeCollector<'_> {
     }
 
     /// Record the names of a declaration's type parameters (`<T, U>`).
-    fn type_parameters(&mut self, parameters: Option<Node<'_>>) {
-        let Some(parameters) = parameters else {
+    fn type_parameters(&mut self, scope: Node<'_>) {
+        let Some(parameters) = scope.child_by_field_name("type_parameters") else {
             return;
         };
         for parameter in named_children(parameters) {
@@ -902,29 +1001,42 @@ impl ScopeCollector<'_> {
                 .child_by_field_name("name")
                 .and_then(|name| self.source.get(name.start_byte()..name.end_byte()))
             {
-                self.names.type_parameters.push(name);
+                self.names.type_parameters.push((name, scope.byte_range()));
             }
         }
     }
 
     /// Record the `infer X` names a conditional type's `extends` clause
-    /// introduces (for its branches; over-approximated to both).
-    fn inferred_types(&mut self, clause: Option<Node<'_>>) {
-        let Some(clause) = clause else {
+    /// introduces in its true branch. Nested conditionals own their own binders.
+    fn inferred_types(&mut self, conditional: Node<'_>) {
+        let (Some(clause), Some(branch)) = (
+            conditional.child_by_field_name("right"),
+            conditional.child_by_field_name("consequence"),
+        ) else {
             return;
         };
-        for node in descendants_including_root(clause) {
+        let mut cursor = clause.walk();
+        loop {
             let Some(remaining) = self.binding_budget.checked_sub(1) else {
                 self.names.overflowed = true;
                 return;
             };
             self.binding_budget = remaining;
+            let node = cursor.node();
             if node.kind() == "infer_type"
                 && let Some(name) = named_children(node)
                     .find(|child| child.kind() == "type_identifier")
                     .and_then(|name| self.source.get(name.start_byte()..name.end_byte()))
             {
-                self.names.type_parameters.push(name);
+                self.names.type_parameters.push((name, branch.byte_range()));
+            }
+            if node.kind() != "conditional_type" && cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return;
+                }
             }
         }
     }

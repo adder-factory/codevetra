@@ -73,7 +73,9 @@
 //!  "native":[]}],"policy":{"rows":[],"definitions":[]},"problems":["unmatched"]}
 //! ```
 //! `counterexamples.jsonl`: review regressions, usually with real corpus input
-//! and edits to the native extraction before checking the same gate.
+//! and edits to the native extraction before checking the same gate. To delete
+//! one member of an alignment, `"mutations":{"delete":<pin>}` requires a
+//! unique canonical pin and checks that the gate reports that exact pin missing.
 //! ```json
 //! {"name":"changed symbol kind","cases":[{"language":"cpp",
 //!  "captured":[{"file":"a.cpp","pin":{"key":["S","class","A","1","A"]}}],
@@ -278,7 +280,15 @@ struct Example {
 struct NativeInput {
     path: String,
     source: Option<String>,
-    mutations: Vec<Mutation>,
+    mutations: Mutations,
+}
+
+/// An indexed edit sequence or a single deletion identified by its alignment pin.
+#[derive(Clone, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Mutations {
+    Indexed(Vec<Mutation>),
+    Delete { delete: Pin },
 }
 
 /// One deletion or field edit, optionally selecting an owner by its symbol key.
@@ -1311,7 +1321,16 @@ fn small_inputs_and_review_counterexamples_exercise_the_real_gate() {
                 let file = must(extract(&input.path, source.as_bytes()));
                 example.cases[0].native = native(&file);
                 verified(&example.cases, &example.policy);
-                example.cases[0].native = native(&mutate(&file, input.mutations));
+                let mutations = match input.mutations {
+                    Mutations::Indexed(edits) => edits,
+                    Mutations::Delete { delete } => {
+                        example
+                            .problems
+                            .push(format!("{delete:?}; native observations []"));
+                        vec![delete_by_pin(&file, &example.cases[0].native, &delete)]
+                    }
+                };
+                example.cases[0].native = native(&mutate(&file, mutations));
             }
             let problems = check(&example.cases, &example.policy).problems;
             assert!(
@@ -1325,6 +1344,36 @@ fn small_inputs_and_review_counterexamples_exercise_the_real_gate() {
             );
             println!("caught {}", example.name);
         }
+    }
+}
+
+/// Find the actual extraction row to remove. Projection preserves collection
+/// order and appends synthetic file-root containments after the real ones.
+fn delete_by_pin(file: &ExtractedFile, observed: &[Fact], pin: &Pin) -> Mutation {
+    let kind = pin.key.first().map(String::as_str);
+    let (collection, count) = match kind {
+        Some("R") => ("references", file.references.len()),
+        Some("C") => ("containments", file.containments.len()),
+        Some("B") => ("import_bindings", file.import_bindings.len()),
+        _ => panic!("unsupported deletion pin {pin:?}"),
+    };
+    let mut matches = observed
+        .iter()
+        .filter(|fact| fact.pin.key.first().map(String::as_str) == kind)
+        .take(count)
+        .enumerate()
+        .filter(|(_, fact)| {
+            fact.pin.key == pin.key && pin.end.is_none_or(|end| fact.pin.end == Some(end))
+        });
+    let (Some((index, _)), None) = (matches.next(), matches.next()) else {
+        panic!("deletion must select exactly one native {collection} row for {pin:?}");
+    };
+    Mutation {
+        collection: collection.to_owned(),
+        index,
+        field: None,
+        value: serde_json::Value::Null,
+        symbol: None,
     }
 }
 

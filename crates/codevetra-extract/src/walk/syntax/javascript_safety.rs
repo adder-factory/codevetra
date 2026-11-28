@@ -5,10 +5,26 @@ use crate::{ExtractError, HealthOperationSite, SymbolHealthMetrics};
 use codevetra_domain::biomarkers::SourceHealthMetric as Metric;
 use tree_sitter::Node;
 
+mod http_status;
+mod logging;
+mod sql;
+pub(in crate::walk) use logging::exported_sink;
+pub(in crate::walk) use sql::constant_export;
+
 const MAX_BINDINGS: usize = 4096;
 const MAX_SCOPE_NODES: usize = 100_000;
 const MAX_SITES_PER_METRIC: usize = 16;
 const MAX_ANCESTORS: usize = 256;
+fn simple_const(declaration: Node<'_>) -> bool {
+    declaration.kind() == "variable_declarator"
+        && declaration
+            .child_by_field_name("name")
+            .is_some_and(|name| name.kind() == "identifier")
+        && declaration
+            .parent()
+            .and_then(|p| p.child_by_field_name("kind"))
+            .is_some_and(|k| k.kind() == "const")
+}
 
 fn needs_scope(node: Node<'_>, source: &str) -> bool {
     matches!(
@@ -42,9 +58,20 @@ impl<'tree, 'source> Analysis<'tree, 'source> {
         metrics: &mut SymbolHealthMetrics,
         node: Node<'tree>,
         cancelled: &mut dyn FnMut() -> bool,
-    ) -> Result<(), ExtractError> {
+    ) -> Result<bool, ExtractError> {
+        if node.kind() == "number" {
+            let scope = match &self.state {
+                ScopeState::Ready(scope) => Some(scope),
+                _ => None,
+            };
+            return Ok(http_status::is_status_literal(
+                node,
+                self.input.source,
+                scope,
+            ));
+        }
         if matches!(self.state, ScopeState::Unavailable) || !needs_scope(node, self.input.source) {
-            return Ok(());
+            return Ok(false);
         }
         let result = (|| {
             if matches!(self.state, ScopeState::Pending) {
@@ -53,7 +80,7 @@ impl<'tree, 'source> Analysis<'tree, 'source> {
             if let ScopeState::Ready(scope) = &self.state {
                 scope.record(metrics, node)?;
             }
-            Ok(())
+            Ok(false)
         })();
         if result == Err(ExtractError::OutputLimit) {
             // Scope bounds are optional detector bounds, not extraction limits.
@@ -70,7 +97,7 @@ impl<'tree, 'source> Analysis<'tree, 'source> {
             metrics.sync_io_in_async = 0;
             metrics.insecure_hash = 0;
             metrics.sql_string_concatenation = 0;
-            return Ok(());
+            return Ok(false);
         }
         result
     }
@@ -78,6 +105,7 @@ impl<'tree, 'source> Analysis<'tree, 'source> {
 
 struct Binding<'tree> {
     name: String,
+    identifier: Node<'tree>,
     scope: Node<'tree>,
     declaration: Node<'tree>,
 }
@@ -98,8 +126,13 @@ impl<'tree, 'source> Scope<'tree, 'source> {
             input,
             bindings: Vec::new(),
         };
-        let mut work = vec![(body, true)];
-        scope.collect_enclosing_bindings(&mut work)?;
+        let root = if is_callable_node(body.kind()) {
+            body.child_by_field_name("body").unwrap_or(body)
+        } else {
+            body
+        };
+        let mut work = vec![(root, true)];
+        scope.collect_enclosing_bindings(root, &mut work)?;
         let mut visited = 0_usize;
         while let Some((node, descend)) = work.pop() {
             visited += 1;
@@ -132,12 +165,29 @@ impl<'tree, 'source> Scope<'tree, 'source> {
 
     fn collect_enclosing_bindings(
         &mut self,
+        root: Node<'tree>,
         work: &mut Vec<(Node<'tree>, bool)>,
     ) -> Result<(), ExtractError> {
-        let mut ancestor = self.input.body.parent();
+        let mut ancestor = root.parent();
         while let Some(node) = ancestor {
-            if let Some(parameters) = node.child_by_field_name("parameters") {
+            if let Some(parameters) = node
+                .child_by_field_name("parameters")
+                .or_else(|| node.child_by_field_name("parameter"))
+            {
                 self.pattern(parameters, node, node)?;
+            }
+            if matches!(node.kind(), "function_expression" | "class")
+                && let Some(name) = node.child_by_field_name("name")
+            {
+                self.pattern(name, node, node)?;
+            }
+            if node.kind() == "for_in_statement" {
+                self.declaration(node)?;
+            }
+            if node.kind() == "for_statement"
+                && let Some(init) = node.child_by_field_name("initializer")
+            {
+                work.push((init, false));
             }
             if matches!(node.kind(), "program" | "statement_block") {
                 work.extend(named_children(node).map(|child| (child, false)));
@@ -149,6 +199,18 @@ impl<'tree, 'source> Scope<'tree, 'source> {
 
     fn declaration(&mut self, node: Node<'tree>) -> Result<(), ExtractError> {
         validate_ancestry(node)?;
+        if node.kind() == "catch_clause" {
+            if let Some(parameter) = node.child_by_field_name("parameter") {
+                self.pattern(parameter, node, node)?;
+            }
+            return Ok(());
+        }
+        if node.kind() == "for_in_statement"
+            && node.child_by_field_name("kind").is_some()
+            && let Some(left) = node.child_by_field_name("left")
+        {
+            self.pattern(left, node, node)?;
+        }
         let pattern = match node.kind() {
             "variable_declarator" | "function_declaration" | "class_declaration" => {
                 node.child_by_field_name("name")
@@ -175,7 +237,14 @@ impl<'tree, 'source> Scope<'tree, 'source> {
             while let Some(parent) = scope {
                 if parent.kind() == "program"
                     || (function_scoped && is_callable_node(parent.kind()))
-                    || (!function_scoped && parent.kind() == "statement_block")
+                    || (!function_scoped
+                        && matches!(
+                            parent.kind(),
+                            "statement_block"
+                                | "switch_body"
+                                | "for_statement"
+                                | "for_in_statement"
+                        ))
                 {
                     return self.pattern(pattern, parent, node);
                 }
@@ -207,6 +276,7 @@ impl<'tree, 'source> Scope<'tree, 'source> {
                 }
                 self.bindings.push(Binding {
                     name: text_for(self.input.source, node).to_owned(),
+                    identifier: node,
                     scope,
                     declaration,
                 });
@@ -229,6 +299,37 @@ impl<'tree, 'source> Scope<'tree, 'source> {
             .min_by_key(|binding| binding.scope.byte_range().len())
     }
 
+    /// A precision exemption needs one nearest declaration. A shadow,
+    /// destructuring pattern or ambiguous same-scope declaration proves nothing.
+    fn unique_binding(&self, identifier: Node<'tree>) -> Option<&Binding<'tree>> {
+        if identifier.kind() != "identifier" {
+            return None;
+        }
+        let name = text_for(self.input.source, identifier);
+        let nearest = self.binding(name, identifier)?;
+        if !self
+            .input
+            .scopes
+            .is_some_and(|scopes| scopes.proves_health_binding(identifier, name, nearest.scope))
+        {
+            return None;
+        }
+        if self.bindings.iter().any(|other| {
+            other.name == name
+                && other.scope == nearest.scope
+                && other.identifier != nearest.identifier
+        }) {
+            return None;
+        }
+        Some(nearest)
+    }
+
+    fn unique_declaration(&self, identifier: Node<'tree>) -> Option<Node<'tree>> {
+        let binding = self.unique_binding(identifier)?;
+        (binding.declaration.child_by_field_name("name") == Some(binding.identifier))
+            .then_some(binding.declaration)
+    }
+
     fn record(
         &self,
         metrics: &mut SymbolHealthMetrics,
@@ -237,7 +338,7 @@ impl<'tree, 'source> Scope<'tree, 'source> {
         let source = self.input.source;
         validate_ancestry(node)?;
         if outer_dynamic_sql(node, source) {
-            add(metrics, Metric::SqlStringConcatenation, node)?;
+            self.record_sql(metrics, node)?;
         }
         if node.kind() == "debugger_statement" {
             add(metrics, Metric::DebugLogs, node)?;
@@ -319,6 +420,7 @@ impl<'tree, 'source> Scope<'tree, 'source> {
         if member(function, source).is_some_and(|(object, method)| {
             object == "console" && matches!(method, "log" | "debug")
         }) && self.binding("console", node).is_none()
+            && !self.level_logger_sink(node, function)
         {
             add(metrics, Metric::DebugLogs, node)?;
         }
@@ -441,6 +543,12 @@ impl<'tree, 'source> Scope<'tree, 'source> {
         }
         false
     }
+}
+
+fn only_expression(node: Node<'_>) -> Option<Node<'_>> {
+    let mut children = named_children(node).filter(|child| child.kind() != "comment");
+    let value = children.next()?;
+    children.next().is_none().then_some(value)
 }
 
 fn validate_ancestry(node: Node<'_>) -> Result<(), ExtractError> {
@@ -619,6 +727,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arithmetic_status_range_values_do_not_consume_optional_scope_capacity() {
+        use std::fmt::Write as _;
+        let mut source = String::from("export function score(input) { return input * 404; }\n");
+        // One lexical declaration with enough names to exceed the call-local
+        // safety analysis bound if the arithmetic literal accidentally requests it.
+        source.push_str("const {");
+        for i in 0..4100 {
+            write!(source, "v{i},").unwrap_or_else(|error| panic!("fixture: {error}"));
+        }
+        source.push_str("} = values;");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap_or_else(|error| panic!("grammar: {error}"));
+        let tree = parser
+            .parse(&source, None)
+            .unwrap_or_else(|| panic!("tree"));
+        let function = tree
+            .root_node()
+            .named_child(0)
+            .and_then(|export| export.child_by_field_name("declaration"))
+            .unwrap_or_else(|| panic!("score"));
+        let language = codevetra_domain::SourceLanguage::TypeScript;
+        let health = super::super::symbol_health_metrics(
+            super::super::SymbolHealthInput {
+                declaration: function,
+                body: function.child_by_field_name("body"),
+                symbol_kind: codevetra_domain::SymbolKind::Function,
+                symbol_name: "score",
+                signature: None,
+                docstring: None,
+                language,
+                async_symbol: false,
+                source: &source,
+                scopes: None,
+            },
+            &mut || false,
+        )
+        .unwrap_or_else(|error| panic!("health: {error}"));
+        assert_eq!(health.analyzed_language, Some(language));
+        assert_eq!(health.magic_numbers, 1);
+    }
+
+    #[test]
     fn scope_ancestry_overflow_marks_health_unavailable() {
         let source = format!(
             "function deep(input) {{ JSON.parse(input); {}JSON.parse(input);{} }}",
@@ -647,6 +799,7 @@ mod tests {
                 language: codevetra_domain::SourceLanguage::TypeScript,
                 async_symbol: false,
                 source: &source,
+                scopes: None,
             },
             &mut || false,
         )

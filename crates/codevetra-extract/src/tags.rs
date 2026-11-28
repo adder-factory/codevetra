@@ -643,6 +643,7 @@ fn build_tag_definition(
             language: input.snapshot.language(),
             async_symbol: false,
             source: input.source,
+            scopes: None,
         },
         cancelled,
     )?;

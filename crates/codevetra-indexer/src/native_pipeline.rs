@@ -17,6 +17,7 @@ mod framework_resolution;
 mod generic_resolution;
 mod go_module_paths;
 mod go_path_resolution;
+mod health_imports;
 mod intrinsic_names;
 mod javascript_alias_exports;
 mod javascript_config;
@@ -2808,6 +2809,7 @@ struct ResolutionCandidate {
 struct ProjectExport {
     symbol_id: SymbolId,
     default_export: bool,
+    declaration_syntax: DeclarationSyntax,
 }
 
 struct ProjectReExport {
@@ -5106,6 +5108,8 @@ where
                 .map_err(|_| classify_resolve_failure(output.budget))?;
         }
     }
+    health_imports::confirm_logging_adapters(&index, &mut facts, &mut budget, &mut cancelled)
+        .map_err(|_| classify_resolve_failure(&budget))?;
     append_derived_resolution_evidence(DerivedResolutionEvidence {
         index: &index,
         facts: &mut facts,
@@ -8078,6 +8082,7 @@ fn index_project_export(
         Some(ProjectExport {
             symbol_id: symbol.input.symbol_id.clone(),
             default_export: symbol.export.default_export,
+            declaration_syntax: symbol.declaration_syntax,
         }),
     );
     Ok(())
@@ -8127,7 +8132,8 @@ fn index_project_reexports(
             | ImportBindingKind::ReExportUncertain
             | ImportBindingKind::IncludeQuoted
             | ImportBindingKind::IncludeSystem
-            | ImportBindingKind::RustFileModule => continue,
+            | ImportBindingKind::RustFileModule
+            | ImportBindingKind::ShellScriptRelative => continue,
         };
         let source_symbol_id = if namespace {
             let mut owners = file.symbols.iter().filter(|symbol| {
@@ -8825,7 +8831,7 @@ struct FileReferencesInput<'file> {
 impl ResolutionOutput<'_> {
     fn append_file<Cancel>(
         &mut self,
-        file: NativeFileFacts,
+        mut file: NativeFileFacts,
         cancelled: &mut Cancel,
     ) -> Result<(), StageItemFailure>
     where
@@ -8835,6 +8841,7 @@ impl ResolutionOutput<'_> {
             return Err(StageItemFailure);
         }
         self.budget.charge(file.anticipated_output_bytes())?;
+        health_imports::refine_sql(self.index, &mut file, self.budget, cancelled)?;
         let NativeFileFacts {
             file,
             line_count,
@@ -11340,7 +11347,8 @@ where
             | ImportBindingKind::ReExportUncertain
             | ImportBindingKind::ReExportNamespace
             | ImportBindingKind::ReExportNamed
-            | ImportBindingKind::RustFileModule => {}
+            | ImportBindingKind::RustFileModule
+            | ImportBindingKind::ShellScriptRelative => {}
         }
     }
     match matched {
@@ -12322,7 +12330,8 @@ fn runtime_binding_target_name<'a>(
         | ImportBindingKind::ReExportAll
         | ImportBindingKind::ReExportUncertain
         | ImportBindingKind::ReExportNamespace
-        | ImportBindingKind::ReExportNamed => None,
+        | ImportBindingKind::ReExportNamed
+        | ImportBindingKind::ShellScriptRelative => None,
     }
 }
 
@@ -14803,15 +14812,15 @@ mod tests {
 
     const FULL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::FULL;
     const STRUCTURAL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::STRUCTURAL;
-    // V36 changes only the domain for these frozen fixtures.
-    // Independent encoding reproduces each V35 digest before deriving its V36 pin.
+    // V37 changes only the domain for these frozen fixtures.
+    // Independent encoding reproduces each V36 digest before deriving its V37 pin.
     const PARSER_ONLY_FILE_COUNT: usize = 6;
     const EXPECTED_PARSER_ONLY_DIGEST: &str =
-        "de60c61bff6f84204d5c4945efc3e9f03b3bf82ae4e8fb29ec3c6c70fc4de07b";
+        "66809e8ad76f4cf172d691122f073bdc87d9f044c536d18e0ee590aa0b586874";
     const EXPECTED_PARSER_ONLY_PROJECTION: (usize, usize, usize, usize, usize) = (6, 6, 0, 0, 6);
     const ADMITTED_FAMILY_FILE_COUNT: usize = 14;
     const EXPECTED_ADMITTED_FAMILY_DIGEST: &str =
-        "092e188642c3202e4ea3d4b0ee378fe262585f628280a793f72288b4bd231149";
+        "57ced02e33a4f0408bee359c59078924673b43058187d0ebad98cabcb0810374";
     const EXPECTED_ADMITTED_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =
         (14, 33, 19, 6, 33);
     const GENERIC_FAMILY_FILE_COUNT: usize = 28;
@@ -14838,7 +14847,7 @@ mod tests {
     // references and centrality; bridge_digest_proof then removes six alias
     // links to recover 04a9f9b9... exactly under the V23 domain.
     const EXPECTED_GENERIC_FAMILY_DIGEST: &str =
-        "e22cf4e2bb26d52277f24b1ecdf9ba65f23f4e75409d5a498476310d1c9e68f3";
+        "8ee9bb0d9af1fd7b0920679ca9feaec6053f29223551a0128253db9690717d5e";
     const EXPECTED_GENERIC_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =
         (28, 260, 292, 135, 260);
     const CUSTOM_FAMILY_FILE_COUNT: usize = 13;
@@ -14849,7 +14858,7 @@ mod tests {
     // frameworks::routes::mybatis_local_sql_roles_preserve_the_frozen_custom_digest
     // regression removes the hint and compares every fact table and digest.
     const EXPECTED_CUSTOM_FAMILY_DIGEST: &str =
-        "6b934f4c5daef174bfeeaf557566f776a6721cb89ad8079c012abe9b717dae2d";
+        "d63b4b1608f4ba0626664f55461672bf12af0377d6ab649b15ca4d44ca440792";
     // A Liquid `{% render %}` partner is a Component as well as an Import
     // (+1 symbol and its containment).
     const EXPECTED_CUSTOM_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =

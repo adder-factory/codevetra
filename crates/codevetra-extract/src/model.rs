@@ -259,6 +259,10 @@ pub enum DeclarationSyntax {
     DartConstructor,
     /// A Rust declaration explicitly visible throughout its own crate.
     RustCrateVisible,
+    /// A JavaScript-family immutable declaration with a proved string value.
+    JavaScriptConstantString,
+    /// An exported callable whose entire body serializes its event parameter to the console.
+    JavaScriptLogAdapter,
 }
 
 /// One normalized declaration emitted by a native language extractor.
@@ -574,6 +578,8 @@ pub enum ImportBindingKind {
     Named,
     /// `import * as Local from './module'`.
     Namespace,
+    /// A literal shell library anchored at the calling script's directory.
+    ShellScriptRelative,
     /// Rust external module with an exact, source-relative `#[path = "..."]` file.
     RustFileModule,
     /// `export * from './module'`, expanded after project-wide module resolution.

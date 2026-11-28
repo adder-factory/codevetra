@@ -349,6 +349,10 @@ fn same_symbol_resolution(
         && span == &next.span
         && signature == &next.signature
         && health.parameter_count == next.health.parameter_count
+        // Local replacement lacks the current cross-file SQL proof.
+        && !health.operation_sites.needs_sql_imports()
+        && !next.health.operation_sites.needs_sql_imports()
+        && *declaration_syntax != codevetra_extract::DeclarationSyntax::JavaScriptLogAdapter
         && implementation == &next.implementation
         && export == &next.export
         && execution == &next.execution

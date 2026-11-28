@@ -1216,6 +1216,18 @@ fn push_node_reference(
     builder: &mut ExtractionBuilder<'_, '_>,
     reference: NodeReference<'_>,
 ) -> Result<(), ExtractError> {
+    if matches!(
+        reference.kind,
+        ReferenceKind::TypeOf | ReferenceKind::Returns
+    ) && reference.name.kind() == "type_identifier"
+        && matches!(
+            builder.context.snapshot.language(),
+            SourceLanguage::TypeScript | SourceLanguage::Tsx
+        )
+        && super::javascript_scopes::is_local_type_parameter(builder, reference.name)?
+    {
+        return Ok(());
+    }
     let name = builder.context.owned_text(reference.name)?;
     push_reference(
         builder,

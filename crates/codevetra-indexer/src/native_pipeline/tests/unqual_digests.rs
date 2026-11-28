@@ -1,6 +1,6 @@
 //! V24 retains the merged tracks' facts while reconstructing the removed Lua
 //! subfeature: three symbol flags, three document records and two provenances.
-//! V36 changes the digest domain; facts unchanged in the restored projection.
+//! V37 changes the digest domain; facts unchanged in the restored projection.
 use super::{
     CanonicalGenerationFacts, EXPECTED_GENERIC_FAMILY_DIGEST, GenerationFacts, PipelineStage,
     SERIAL_WORKERS, SearchDocumentInput, SymbolExportFlags, TEST_GENERATION_BYTES, build,
@@ -57,7 +57,7 @@ async fn deleting_lua_proof_restores_the_legacy_digest_fact_by_fact() {
         .unwrap_or_else(|error| panic!("legacy fact validation failed: {error}"));
     assert_eq!(
         legacy.digest().as_str(),
-        "6873b43299d986374495912a99511ca6175f58725e4ae658c89d34debb90ebdc"
+        "11aef36028470e2bcf46027ce108605ff5c1db148f3498fab4e5c7b17a4e2bdc"
     );
     assert_eq!(current.edges(), legacy.edges());
     assert_eq!(
