@@ -231,13 +231,20 @@ struct CompletionInput<'project> {
     registrations_before: Vec<InstallTargetDetection>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegisteredHosts {
+    None,
+    Client,
+    SshProject,
+}
+
 #[derive(Clone, Copy)]
 struct CompletionGuidance<'report> {
+    hosts: RegisteredHosts,
     launcher_warning: Option<&'report str>,
     project_reconciliation: Option<&'report ProjectReconciliation>,
     registration_repair: &'report RegistrationRepair,
     completed: bool,
-    host_configured: bool,
     restart_required: bool,
 }
 
@@ -603,12 +610,22 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         path,
         launcher_warning,
     } = installed;
-    let project_reconciliation =
-        if project_upgrade_is_configured(project_path, &registrations_before) {
+    let project = project_path.to_path_buf();
+    let executable = path.clone();
+    let ownership =
+        tokio::task::spawn_blocking(move || install::remote_only_project(&project, &executable))
+            .await;
+    let remote_only = matches!(ownership, Ok(Ok(true)));
+    let project_reconciliation = match ownership {
+        Ok(Ok(false)) if project_upgrade_is_configured(project_path, &registrations_before) => {
             Some(reconcile_project(&path, project_path, &installed_version).await)
-        } else {
-            None
-        };
+        }
+        Ok(Ok(_)) => None,
+        Ok(Err(_)) | Err(_) => Some(blocked_project_reconciliation(
+            "Project MCP registrations could not be inspected. Repair the unreadable or invalid host configuration and retry the upgrade.",
+            None,
+        )),
+    };
     let project_ready = project_reconciliation
         .as_ref()
         .is_none_or(ProjectReconciliation::upgrade_completed);
@@ -624,18 +641,36 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
     let host_configured = registrations
         .iter()
         .any(|registration| registration.codevetra_configured);
-    let restart_required =
-        host_restart_required(binary_applied, &registration_repair, host_configured);
+    let client_binary_registered = registrations.iter().any(|registration| {
+        registration.codevetra_configured && registration.command_state != "remote_ssh"
+    });
+    let restart_required = host_restart_required(
+        binary_applied,
+        &registration_repair,
+        client_binary_registered,
+    );
     let next_steps = completion_next_steps(CompletionGuidance {
+        hosts: if remote_only {
+            RegisteredHosts::SshProject
+        } else if host_configured {
+            RegisteredHosts::Client
+        } else {
+            RegisteredHosts::None
+        },
         launcher_warning: launcher_warning.as_deref(),
         project_reconciliation: project_reconciliation.as_ref(),
         registration_repair: &registration_repair,
         completed,
-        host_configured,
         restart_required,
     });
     let status = completion_status(completed, binary_applied);
-    let message = completion_message(completed, binary_applied, &installed_version);
+    let message = if remote_only && completed {
+        format!(
+            "CodeVetra {installed_version} is installed on this client. The project uses SSH registrations."
+        )
+    } else {
+        completion_message(completed, binary_applied, &installed_version)
+    };
     UpgradeReport {
         status,
         current_version: running_version,
@@ -689,7 +724,9 @@ fn completion_next_steps(input: CompletionGuidance<'_>) -> Vec<String> {
             "After reopening, verify the attached version, `tools/list`, `codevetra_status`, and one real query."
                 .to_owned(),
         ]);
-    } else if input.completed && input.host_configured {
+    } else if input.completed && input.hosts == RegisteredHosts::SshProject {
+        next_steps.push("The client retained its SSH project registration.".to_owned());
+    } else if input.completed && input.hosts == RegisteredHosts::Client {
         next_steps.push(
             "Configured MCP registrations already use the current launcher, and this invocation made no host-loaded change; no additional reopen is required. This does not prove the version of a process attached before an earlier upgrade."
                 .to_owned(),
@@ -697,6 +734,12 @@ fn completion_next_steps(input: CompletionGuidance<'_>) -> Vec<String> {
     } else if input.completed {
         next_steps.push(
             "No MCP registration was found for this project; install one when an agent host should attach."
+                .to_owned(),
+        );
+    }
+    if input.hosts == RegisteredHosts::SshProject {
+        next_steps.push(
+            "Run codevetra upgrade --apply on the mirror to upgrade the serving binary and graph."
                 .to_owned(),
         );
     }
@@ -2223,11 +2266,11 @@ mod tests {
     #[test]
     fn idempotent_registered_upgrade_does_not_request_another_reopen() {
         let steps = completion_next_steps(CompletionGuidance {
+            hosts: RegisteredHosts::Client,
             launcher_warning: None,
             project_reconciliation: None,
             registration_repair: &RegistrationRepair::default(),
             completed: true,
-            host_configured: true,
             restart_required: false,
         });
         assert_eq!(steps.len(), 1);

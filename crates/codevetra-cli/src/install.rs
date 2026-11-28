@@ -1,6 +1,8 @@
 mod hermes;
 mod jsonc;
 mod registration;
+mod remote;
+pub(crate) use remote::{RemoteRegistration, is_ssh, remote_only_project};
 
 use std::{
     env, fs,
@@ -46,6 +48,8 @@ evidence. Start coding tasks with `codevetra_context`, narrow with
 freshness explicit, and run the repository's real quality gates before claiming
 completion. If MCP transport is unavailable, say so and use the native CLI as a
 control path; a CLI result does not prove an already-open host restarted MCP.
+For SSH registrations, run CLI checks and index operations on the server mirror.
+The client checkout does not need a local database.
 
 If legacy `.cartograph/` state exists, stop its host and run
 `codevetra migrate-name --project-path <project>` before indexing. Preserve the
@@ -341,6 +345,7 @@ pub(crate) struct InstallRequest {
     command_override: Option<String>,
     permissions: bool,
     use_environment: bool,
+    remote: Option<RemoteRegistration>,
 }
 
 impl InstallRequest {
@@ -377,6 +382,7 @@ impl InstallRequest {
             command_override,
             permissions,
             use_environment: true,
+            remote: None,
         })
     }
 
@@ -409,9 +415,16 @@ impl InstallRequest {
         config.path.exists() || config.path.parent().is_some_and(std::path::Path::exists)
     }
 
-    /// The command written into the registration: the `--command` override,
-    /// or the stable launcher of the absolute native executable.
+    pub(crate) fn with_remote(mut self, remote: Option<RemoteRegistration>) -> Self {
+        self.remote = remote;
+        self
+    }
+
+    /// The executable the agent host launches for this registration.
     pub(crate) fn command(&self) -> &str {
+        if self.remote.is_some() {
+            return "ssh";
+        }
         self.command_override.as_deref().unwrap_or(&self.executable)
     }
 
@@ -420,6 +433,9 @@ impl InstallRequest {
     }
 
     fn server_args(&self) -> Result<Vec<String>, InstallError> {
+        if let Some(remote) = &self.remote {
+            return Ok(remote.args());
+        }
         let mut args = vec!["serve".to_owned(), "--mcp".to_owned()];
         if self.local() {
             args.push("--project-path".to_owned());
@@ -807,8 +823,21 @@ pub(crate) fn install_registration(
         });
     }
     let config = request.config_location()?;
+    // The writer below remains authoritative for validation, conflict handling and repair.
+    let preserved_ssh = request.remote.is_none()
+        && request.local()
+        && request
+            .registered_command()
+            .ok()
+            .flatten()
+            .as_deref()
+            .is_some_and(is_ssh);
     let files = vec![install_config(request, &config)?];
-    Ok(report(request, files))
+    let mut report = report(request, files);
+    if preserved_ssh {
+        "ssh".clone_into(&mut report.executable);
+    }
+    Ok(report)
 }
 
 pub(crate) fn uninstall(request: &InstallRequest) -> Result<InstallReport, InstallError> {
@@ -960,6 +989,22 @@ fn entry(request: &InstallRequest) -> Result<Value, InstallError> {
     Ok(value)
 }
 
+fn merged_entry(request: &InstallRequest, existing: Option<&Value>) -> Result<Value, InstallError> {
+    if let Some(existing) = existing {
+        if request.remote.is_some() {
+            return remote::merge_json(request, existing);
+        }
+        if remote::json_command(existing).is_some_and(is_ssh) {
+            return Ok(existing.clone());
+        }
+    }
+    Ok(registration::merge_json_entry(
+        existing,
+        entry(request)?,
+        request.command(),
+    ))
+}
+
 fn install_json(
     request: &InstallRequest,
     config: &ConfigLocation,
@@ -987,11 +1032,7 @@ fn install_json(
     }
     let servers = object_field(&mut root, wrapper)?;
     let migrated_name = migrate_json_registration_name(servers)?;
-    let desired = registration::merge_json_entry(
-        servers.get("codevetra"),
-        entry(request)?,
-        request.command(),
-    );
+    let desired = merged_entry(request, servers.get("codevetra"))?;
     if !migrated_name && servers.get("codevetra") == Some(&desired) {
         return Ok(file_report(&config.path, InstallAction::Unchanged));
     }
@@ -1057,8 +1098,7 @@ fn install_jsonc(
         .as_deref()
         .and_then(jsonc::parse)
         .and_then(|value| value.pointer(&format!("/{wrapper}/codevetra")).cloned());
-    let desired =
-        registration::merge_json_entry(existing.as_ref(), entry(request)?, request.command());
+    let desired = merged_entry(request, existing.as_ref())?;
     if !migrated_name && existing.as_ref() == Some(&desired) {
         return Ok(file_report(&config.path, InstallAction::Unchanged));
     }
@@ -1113,11 +1153,7 @@ fn install_claude(
         .ok_or(InstallError::InvalidConfig)?;
     let servers = object_field(project, "mcpServers")?;
     let migrated_name = migrate_json_registration_name(servers)?;
-    let desired = registration::merge_json_entry(
-        servers.get("codevetra"),
-        entry(request)?,
-        request.command(),
-    );
+    let desired = merged_entry(request, servers.get("codevetra"))?;
     if !migrated_name && servers.get("codevetra") == Some(&desired) {
         return Ok(file_report(&config.path, InstallAction::Unchanged));
     }
@@ -1191,6 +1227,38 @@ fn write_codex_table(
         .get_mut("codevetra")
         .and_then(Item::as_table_like_mut)
     {
+        if request.remote.is_none()
+            && existing
+                .get("command")
+                .and_then(Item::as_str)
+                .is_some_and(is_ssh)
+        {
+            return Ok(());
+        }
+        if request.remote.is_some() {
+            let command = existing
+                .get("command")
+                .and_then(Item::as_str)
+                .ok_or(InstallError::RemoteWrapper)?;
+            let previous = match existing.get("args") {
+                None => Vec::new(),
+                Some(value) => value
+                    .as_array()
+                    .ok_or(InstallError::RemoteWrapper)?
+                    .iter()
+                    .map(toml_edit::Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(InstallError::RemoteWrapper)?,
+            };
+            let mut args = server_args;
+            remote::merge_args(command, &previous, &mut args)?;
+            if command != "ssh" || !args.iter().map(String::as_str).eq(previous) {
+                existing.insert("command", value("ssh"));
+                let args: Array = args.into_iter().collect();
+                existing.insert("args", value(args));
+            }
+            return Ok(());
+        }
         registration::merge_codex_server(
             existing,
             &registration::DesiredServer {
@@ -2289,6 +2357,14 @@ pub(crate) enum InstallError {
     WriteConfig,
     #[error("agent configuration requires UTF-8 project and executable paths")]
     NonUtf8Path,
+    #[error("--remote requires an SSH host alias or user@host of at most 255 bytes")]
+    InvalidRemoteHost,
+    #[error("invalid pathMap or remote project path; use a normalized absolute server directory")]
+    InvalidRemotePath,
+    #[error(
+        "cannot replace a custom launch wrapper with managed SSH; remove the wrapper explicitly first"
+    )]
+    RemoteWrapper,
     #[error("--command must be non-blank, single-line, and at most 4096 bytes")]
     InvalidCommand,
     #[error("{target} does not support project-local MCP configuration")]

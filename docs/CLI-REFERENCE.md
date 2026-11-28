@@ -311,6 +311,16 @@ The 19 concrete host target IDs are:
 - `uninstall` takes no `--yes` flag; without `--target` it removes entries for
   every known target.
 
+### SSH project registration
+
+`codevetra install --remote <ssh-host>` selects SSH stdio and defaults to
+`--location local`. Use `--remote-project-path <absolute-server-path>` for a
+mirror at another location, or configure `pathMap` in the client project. The
+client registers `ssh` with noninteractive, no-PTY options and the remote
+`codevetra serve --mcp --project-path` command. SSH project installs skip local
+index and hook setup. `--remote` and `--command` are mutually exclusive.
+[Central server](CENTRAL-SERVER.md)
+
 ### What install and uninstall change
 
 - Install/uninstall preserves unrelated entries and pins the absolute native
@@ -321,7 +331,7 @@ The 19 concrete host target IDs are:
 - With `--location local`, installation modifies only project-local agent
   configuration. Each project uses its own native storage owner.
 
-- A local install then indexes the project through its native storage owner
+- A local install using the native executable then indexes the project through its native storage owner
   and installs Git hooks unless
   `--no-hooks`. If that index fails or is interrupted, install exits nonzero
   before installing hooks, in either output format; with `--format json` the

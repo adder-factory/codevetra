@@ -53,6 +53,9 @@ fn repin(lines: &mut [String], executable: &str) -> Result<(), InstallError> {
     };
     let command = scalar(lines[*command_index].trim_start_matches("    command:"))
         .ok_or(InstallError::InvalidConfig)?;
+    if super::is_ssh(&command) {
+        return Ok(());
+    }
     if crate::host::is_codevetra_executable(&command) {
         lines[*command_index] = format!("    command: {}", yaml_quote(executable));
         return Ok(());

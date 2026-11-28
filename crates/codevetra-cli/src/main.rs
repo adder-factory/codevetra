@@ -559,7 +559,8 @@ enum Command {
         #[arg(short = 't', long)]
         target: Option<String>,
         /// Install globally for all projects or privately in this project.
-        #[arg(short = 'l', long, value_enum, default_value_t = InstallLocation::Global)]
+        #[arg(short = 'l', long, value_enum, default_value_t = InstallLocation::Global,
+              default_value_if("remote", clap::builder::ArgPredicate::IsPresent, Some("local")))]
         location: InstallLocation,
         /// Existing project root to expose through the MCP server.
         #[arg(long, default_value = ".")]
@@ -573,6 +574,12 @@ enum Command {
         /// Skip managed Git hooks for project-local installation.
         #[arg(long)]
         no_hooks: bool,
+        /// Register this project's MCP over SSH, using a host alias or user@host (implies local).
+        #[arg(long, value_name = "SSH_HOST", conflicts_with = "command")]
+        remote: Option<String>,
+        /// Absolute POSIX checkout on the SSH server. Defaults to the `pathMap` translation of this checkout.
+        #[arg(long, value_name = "PATH", requires = "remote")]
+        remote_project_path: Option<String>,
         /// Command or absolute executable path written into host configuration.
         #[arg(long)]
         command: Option<String>,
@@ -929,6 +936,8 @@ struct IndexArguments {
 }
 
 struct AgentInstallArguments {
+    remote: Option<String>,
+    remote_project_path: Option<String>,
     target: Option<String>,
     location: InstallLocation,
     project_path: PathBuf,
@@ -1354,6 +1363,8 @@ async fn run_operator_command(command: Command) -> Result<ExitCode, String> {
             llm_commands::run(llm_commands::LlmCommand::Install(arguments)).await
         }
         Command::Install {
+            remote,
+            remote_project_path,
             target,
             location,
             project_path,
@@ -1365,6 +1376,8 @@ async fn run_operator_command(command: Command) -> Result<ExitCode, String> {
             format,
         } => {
             run_agent_install(AgentInstallArguments {
+                remote,
+                remote_project_path,
                 target,
                 location,
                 project_path,
@@ -1387,6 +1400,8 @@ async fn run_operator_command(command: Command) -> Result<ExitCode, String> {
             format,
         } => {
             run_agent_install(AgentInstallArguments {
+                remote: None,
+                remote_project_path: None,
                 target,
                 location,
                 project_path,
@@ -2403,6 +2418,7 @@ fn print_review_report(report: &ReviewReport, format: OutputFormat) -> Result<()
 }
 
 struct AgentInstallContext {
+    remote: Option<install::RemoteRegistration>,
     project_path: PathBuf,
     executable: PathBuf,
     location: AgentInstallLocation,
@@ -2422,7 +2438,7 @@ impl AgentInstallContext {
             permissions: self.permissions,
         })
         .map_err(|error| error.to_string())?;
-        Ok(request)
+        Ok(request.with_remote(self.remote.clone()))
     }
 
     fn print_config(&self, target: &str) -> Result<(), String> {
@@ -2491,6 +2507,8 @@ impl AgentInstallContext {
 
 async fn run_agent_install(arguments: AgentInstallArguments) -> Result<ExitCode, String> {
     let AgentInstallArguments {
+        remote,
+        remote_project_path,
         target,
         location,
         project_path,
@@ -2508,7 +2526,18 @@ async fn run_agent_install(arguments: AgentInstallArguments) -> Result<ExitCode,
     let executable = env::current_exe()
         .map_err(|_| "could not resolve the current CodeVetra executable".to_owned())?;
     let location = AgentInstallLocation::from(location);
+    if remote.is_some() && location != AgentInstallLocation::Local {
+        return Err("--remote requires a project-local registration".to_owned());
+    }
+    let remote = remote
+        .as_deref()
+        .map(|host| {
+            install::RemoteRegistration::new(host, &project_path, remote_project_path.as_deref())
+        })
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let context = AgentInstallContext {
+        remote,
         project_path,
         executable,
         location,
@@ -2535,12 +2564,16 @@ async fn run_agent_install(arguments: AgentInstallArguments) -> Result<ExitCode,
     let reports = context.apply_targets(targets, remove)?;
     print_install_reports(&reports, context.format, remove)?;
 
-    if !remove && context.location == AgentInstallLocation::Local {
+    let local_work = context.remote.is_none()
+        && (reports.is_empty()
+            || reports
+                .iter()
+                .any(|report| !install::is_ssh(report.executable())));
+    if !remove && context.location == AgentInstallLocation::Local && local_work {
         context.initialize_local_project().await?;
-    }
-
-    if !remove && context.location == AgentInstallLocation::Local && hooks {
-        context.install_hooks();
+        if hooks {
+            context.install_hooks();
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2558,15 +2591,7 @@ fn resolve_install_targets(
                 if !target.supports(context.location) {
                     continue;
                 }
-                let request = InstallRequest::new(&InstallRequestInput {
-                    project_root: &context.project_path,
-                    executable: &context.executable,
-                    target,
-                    location: context.location,
-                    command_override: context.command.as_deref(),
-                    permissions: context.permissions,
-                })
-                .map_err(|error| error.to_string())?;
+                let request = context.request(target)?;
                 if request.detected() {
                     detected.push(target);
                 }
@@ -4442,6 +4467,15 @@ fn load_doctor_llm_tier(
     let unavailable = tier
         .embedding
         .then_some(EmbeddingConfigurationState::Unavailable);
+    if tier.tier.disabled_on_host() == Ok(true) {
+        context.checks.push(doctor_pass(
+            format!("llm-{}", tier.label),
+            "Disabled by CODEVETRA_DISABLE_TIERS on this host.",
+        ));
+        return Err(tier
+            .embedding
+            .then_some(EmbeddingConfigurationState::NotConfigured));
+    }
     match load_exact_project_llm_tier(context.project_path, tier.tier) {
         Ok(Some(config)) => return Ok(config),
         Ok(None) => {
