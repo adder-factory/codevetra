@@ -1791,6 +1791,7 @@ struct StatusOptions {
 }
 
 struct IndexedStatusRequest {
+    watcher_service: crate::rocks_cli::service::WatcherRegistration,
     options: StatusOptions,
     source_settings: ProjectSourceSettings,
     summary_policy: SummaryCandidatePolicy,
@@ -1803,6 +1804,7 @@ struct IndexedStatusRequest {
 
 #[derive(Clone, Copy)]
 struct UnindexedStatusRequest<'context> {
+    watcher_service: crate::rocks_cli::service::WatcherRegistration,
     options: StatusOptions,
     source_settings: &'context ProjectSourceSettings,
     auto_sync: &'context AutoSyncStatus,
@@ -2218,11 +2220,36 @@ struct ProjectRuntimeCacheState {
 struct CachedProjectRuntime {
     runtime: Arc<ProjectRuntime>,
     auto_sync: Option<ProjectAutoSync>,
+    #[cfg(unix)]
+    owner: Option<crate::rocks_cli::owner::CachedOwner>,
+}
+
+impl CachedProjectRuntime {
+    fn evictable(&self) -> bool {
+        // The cache and an attached watcher each own one permanent reference.
+        // An admitted client, job or native watcher operation adds its own.
+        if Arc::strong_count(&self.runtime) != 1 + usize::from(self.auto_sync.is_some()) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            self.owner
+                .as_ref()
+                .is_none_or(crate::rocks_cli::owner::CachedOwner::reserve_eviction)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
 }
 
 struct ProjectRuntimeCache {
     path_map: tokio::sync::OnceCell<codevetra_config::ProjectPathMap>,
     state: Mutex<ProjectRuntimeCacheState>,
+    watch_policy: std::sync::OnceLock<crate::watch_policy::WatchPolicy>,
+    #[cfg(unix)]
+    host: std::sync::OnceLock<std::sync::Weak<RocksHandler>>,
     opening: Mutex<()>,
     default_root: PathBuf,
     allowed_roots: Option<Vec<PathBuf>>,
@@ -2254,6 +2281,8 @@ impl ProjectRuntimeCache {
                 CachedProjectRuntime {
                     runtime: default_runtime.clone(),
                     auto_sync: None,
+                    #[cfg(unix)]
+                    owner: None,
                 },
             )]),
             order: VecDeque::from([default_root.clone()]),
@@ -2264,6 +2293,9 @@ impl ProjectRuntimeCache {
         Self {
             path_map: tokio::sync::OnceCell::new(),
             state: Mutex::new(state),
+            watch_policy: std::sync::OnceLock::new(),
+            #[cfg(unix)]
+            host: std::sync::OnceLock::new(),
             opening: Mutex::new(()),
             default_root,
             allowed_roots,
@@ -2328,7 +2360,7 @@ impl ProjectRuntimeCache {
                             && state
                                 .runtimes
                                 .get(*candidate)
-                                .is_some_and(|entry| Arc::strong_count(&entry.runtime) == 1)
+                                .is_some_and(CachedProjectRuntime::evictable)
                     })
                     .cloned()
                     .ok_or(ProjectRouteError::RuntimeUnavailable)?;
@@ -2350,6 +2382,28 @@ impl ProjectRuntimeCache {
         if context.should_stop() {
             return Err(ProjectRouteError::RuntimeUnavailable);
         }
+        let entry = self
+            .open_entry(
+                &root,
+                context,
+                auto_sync_enabled,
+                startup_reconciliation_enabled,
+            )
+            .await?;
+        let runtime = entry.runtime.clone();
+        let mut state = self.state.lock().await;
+        state.runtimes.insert(root.clone(), entry);
+        touch_project_runtime(&mut state, &root);
+        Ok(runtime)
+    }
+
+    async fn open_entry(
+        &self,
+        root: &Path,
+        context: &ToolCallContext,
+        auto_sync_enabled: bool,
+        startup_reconciliation_enabled: bool,
+    ) -> Result<CachedProjectRuntime, ProjectRouteError> {
         // Never drop a native open future. Reconcile its actual result before
         // handling a stop, then close it rather than inserting a late owner.
         let request = codevetra_db::rocks::StorageRequest::new(
@@ -2359,7 +2413,7 @@ impl ProjectRuntimeCache {
                 .min(Duration::from_secs(30)),
         )
         .map_err(|_| ProjectRouteError::RuntimeUnavailable)?;
-        let opening = ProjectRuntime::open_with_request(&root, &request);
+        let opening = ProjectRuntime::open_with_request(root, &request);
         tokio::pin!(opening);
         let opened = tokio::select! {
             biased;
@@ -2378,16 +2432,48 @@ impl ProjectRuntimeCache {
         let auto_sync =
             start_cached_watcher(&runtime, auto_sync_enabled, startup_reconciliation_enabled)
                 .await?;
+        #[cfg(unix)]
+        let owner = if let Some(host) = self.host.get() {
+            let Ok(owner) = rocks::start_secondary_owner(host, &runtime, context).await else {
+                if let Some(sync) = auto_sync {
+                    sync.shutdown().await;
+                }
+                runtime
+                    .shutdown()
+                    .await
+                    .map_err(|_| ProjectRouteError::RuntimeUnavailable)?;
+                return Err(ProjectRouteError::RuntimeUnavailable);
+            };
+            Some(owner)
+        } else {
+            None
+        };
+        Ok(CachedProjectRuntime {
+            runtime,
+            auto_sync,
+            #[cfg(unix)]
+            owner,
+        })
+    }
+
+    #[cfg(unix)]
+    async fn admit_secondary(
+        &self,
+        root: &Path,
+        expected: &std::sync::Weak<ProjectRuntime>,
+    ) -> Option<Arc<ProjectRuntime>> {
         let mut state = self.state.lock().await;
-        state.runtimes.insert(
-            root.clone(),
-            CachedProjectRuntime {
-                runtime: runtime.clone(),
-                auto_sync,
-            },
-        );
-        touch_project_runtime(&mut state, &root);
-        Ok(runtime)
+        if state.closed {
+            return None;
+        }
+        let (path, entry) = state.runtimes.get_key_value(root)?;
+        if !std::sync::Weak::ptr_eq(expected, &Arc::downgrade(&entry.runtime)) {
+            return None;
+        }
+        let runtime = entry.runtime.clone();
+        let path = path.clone();
+        touch_project_runtime(&mut state, &path);
+        Some(runtime)
     }
 
     async fn close_evicted(
@@ -2399,10 +2485,25 @@ impl ProjectRuntimeCache {
                 sync.shutdown().await;
             }
             if entry.runtime.shutdown().await.is_err() {
+                #[cfg(unix)]
+                let released = entry
+                    .owner
+                    .as_ref()
+                    .map(crate::rocks_cli::owner::CachedOwner::cancel_eviction)
+                    .transpose();
                 let mut state = self.state.lock().await;
                 state.order.push_back(path.clone());
                 state.runtimes.insert(path, entry);
+                #[cfg(unix)]
+                released.map_err(|_| ProjectRouteError::RuntimeUnavailable)?;
                 return Err(ProjectRouteError::RuntimeUnavailable);
+            }
+            #[cfg(unix)]
+            if let Some(owner) = entry.owner.take() {
+                owner
+                    .close()
+                    .await
+                    .map_err(|_| ProjectRouteError::RuntimeUnavailable)?;
             }
         }
         Ok(())
@@ -2422,19 +2523,32 @@ impl ProjectRuntimeCache {
         }
     }
 
-    async fn shutdown(&self) -> Result<(), ProjectError> {
-        let _opening = self.opening.lock().await;
-        let runtimes = {
-            let mut state = self.state.lock().await;
-            state.closed = true;
-            state
-                .runtimes
-                .values()
-                .map(|entry| entry.runtime.clone())
-                .collect::<Vec<_>>()
-        };
-        self.stop_watchers().await;
+    async fn shutdown(&self, jobs: &AdminJobs) -> Result<(), ProjectError> {
+        let opening = self.opening.lock().await;
+        let mut state = self.state.lock().await;
+        state.closed = true;
+        let runtimes: Vec<_> = state
+            .runtimes
+            .values()
+            .map(|entry| entry.runtime.clone())
+            .collect();
+        #[cfg(unix)]
+        let owners: Vec<_> = state
+            .runtimes
+            .values_mut()
+            .filter_map(|entry| entry.owner.take())
+            .collect();
+        drop(state);
+        drop(opening);
         let mut failure = None;
+        #[cfg(unix)]
+        for owner in owners {
+            if owner.close().await.is_err() {
+                failure = Some(ProjectError::RetrievalOperationFailed);
+            }
+        }
+        jobs.shutdown().await;
+        self.stop_watchers().await;
         for runtime in runtimes {
             if let Err(error) = runtime.shutdown().await {
                 failure.get_or_insert(error);
@@ -2456,7 +2570,13 @@ impl ProjectRuntimeCache {
             if entry.auto_sync.is_none() {
                 started.push((
                     root.clone(),
-                    ProjectAutoSync::start(entry.runtime.clone(), startup_reconciliation_enabled)?,
+                    ProjectAutoSync::start_with_policy(
+                        entry.runtime.clone(),
+                        startup_reconciliation_enabled,
+                        (root == &self.default_root)
+                            .then(|| self.watch_policy.get().cloned())
+                            .flatten(),
+                    )?,
                 ));
             }
         }
@@ -3023,6 +3143,7 @@ struct AdminJobFailureDetail {
 }
 
 struct ActiveAdminJob {
+    project: Arc<str>,
     view: AdminJobView,
     cancellation: ProjectCancellation,
     _handle: JoinHandle<()>,
@@ -3031,7 +3152,7 @@ struct ActiveAdminJob {
 struct AdminJobState {
     next_id: u64,
     active: Option<ActiveAdminJob>,
-    recent: VecDeque<AdminJobView>,
+    recent: VecDeque<(Arc<str>, AdminJobView)>,
 }
 
 struct AdminJobShared {
@@ -3082,7 +3203,9 @@ struct SessionTrace {
 
 #[derive(Clone)]
 struct AdminJobs {
+    project: Arc<str>,
     shared: Arc<AdminJobShared>,
+    watch_policy: Option<crate::watch_policy::WatchPolicy>,
 }
 
 struct AdminJobRequest<Operation> {
@@ -3092,8 +3215,16 @@ struct AdminJobRequest<Operation> {
 }
 
 impl AdminJobs {
-    fn new() -> Self {
+    fn for_project(&self, project: &str) -> Self {
         Self {
+            project: Arc::from(project),
+            ..self.clone()
+        }
+    }
+
+    fn new(project: &str) -> Self {
+        Self {
+            project: Arc::from(project),
             shared: Arc::new(AdminJobShared {
                 state: Mutex::new(AdminJobState {
                     next_id: 1,
@@ -3101,6 +3232,7 @@ impl AdminJobs {
                     recent: VecDeque::new(),
                 }),
             }),
+            watch_policy: None,
         }
     }
 
@@ -3152,7 +3284,11 @@ impl AdminJobs {
         let native_control = codevetra_db::rocks::StorageRequest::new(ADMIN_JOB_TIMEOUT)
             .map_err(|_| ToolError::internal())?;
         let job_cancellation = cancellation.clone();
+        let watch_policy = self.watch_policy.clone();
         let handle = tokio::spawn(async move {
+            let _work = watch_policy
+                .as_ref()
+                .map(crate::watch_policy::WatchPolicy::working);
             let operation = codevetra_db::NativeDatabase::with_request(
                 native_control.clone(),
                 std::panic::AssertUnwindSafe(operation).catch_unwind(),
@@ -3171,15 +3307,17 @@ impl AdminJobs {
                 state.active = Some(active);
                 return;
             }
-            state
-                .recent
-                .push_back(AdminJobView::finished(job_id, active.view.action, result));
+            state.recent.push_back((
+                active.project,
+                AdminJobView::finished(job_id, active.view.action, result),
+            ));
             while state.recent.len() > ADMIN_RECENT_JOB_LIMIT {
                 state.recent.pop_front();
             }
             drop(state);
         });
         state.active = Some(ActiveAdminJob {
+            project: self.project.clone(),
             view: view.clone(),
             cancellation,
             _handle: handle,
@@ -3190,10 +3328,9 @@ impl AdminJobs {
 
     async fn status(&self, job_id: Option<u64>) -> Result<AdminJobView, ToolError> {
         let state = self.shared.state.lock().await;
-        let active = state
-            .active
-            .as_ref()
-            .filter(|active| job_id.is_none_or(|id| id == active.view.job_id));
+        let active = state.active.as_ref().filter(|active| {
+            active.project == self.project && job_id.is_none_or(|id| id == active.view.job_id)
+        });
         let (mut view, cancellation) = if let Some(active) = active {
             (active.view.clone(), Some(active.cancellation.clone()))
         } else {
@@ -3201,7 +3338,10 @@ impl AdminJobs {
                 .recent
                 .iter()
                 .rev()
-                .find(|view| job_id.is_none_or(|id| id == view.job_id))
+                .find_map(|(project, view)| {
+                    (project == &self.project && job_id.is_none_or(|id| id == view.job_id))
+                        .then_some(view)
+                })
                 .cloned()
                 .ok_or_else(|| {
                     safe_error(
@@ -3224,11 +3364,9 @@ impl AdminJobs {
 
     async fn cancel(&self, job_id: Option<u64>) -> Result<AdminJobView, ToolError> {
         let mut state = self.shared.state.lock().await;
-        if let Some(active) = state
-            .active
-            .as_mut()
-            .filter(|active| job_id.is_none_or(|id| id == active.view.job_id))
-        {
+        if let Some(active) = state.active.as_mut().filter(|active| {
+            active.project == self.project && job_id.is_none_or(|id| id == active.view.job_id)
+        }) {
             active.cancellation.cancel();
             active.view.status = AdminJobStatus::Cancelling;
             return Ok(active.view.clone());
@@ -3237,7 +3375,10 @@ impl AdminJobs {
             .recent
             .iter()
             .rev()
-            .find(|view| job_id.is_none_or(|id| id == view.job_id))
+            .find_map(|(project, view)| {
+                (project == &self.project && job_id.is_none_or(|id| id == view.job_id))
+                    .then_some(view)
+            })
             .cloned()
             .ok_or_else(|| {
                 safe_error(
@@ -4456,10 +4597,11 @@ impl CodeVetraMcpHandler {
         let retrieval = DeterministicRetriever::new(runtime.database().clone());
         let project_cache = Arc::new(ProjectRuntimeCache::new(&runtime));
         Ok(Self {
+            admin_jobs: AdminJobs::new(runtime.root_identity()),
             runtime,
             retrieval,
             definitions: tool_definitions()?,
-            admin_jobs: AdminJobs::new(),
+
             session_trace: Arc::new(SessionTrace {
                 #[cfg(test)]
                 pause: Mutex::new(None),
@@ -4506,10 +4648,11 @@ impl CoreTools<'_> {
 
     fn scoped_to(&self, runtime: Arc<ProjectRuntime>) -> CodeVetraMcpHandler {
         CodeVetraMcpHandler {
+            admin_jobs: self.admin_jobs.for_project(runtime.root_identity()),
             retrieval: DeterministicRetriever::new(runtime.database().clone()),
             runtime,
             definitions: self.definitions.clone(),
-            admin_jobs: self.admin_jobs.clone(),
+
             session_trace: self.session_trace.clone(),
             cursor_cache: self.cursor_cache.clone(),
             project_cache: self.project_cache.clone(),
@@ -12567,6 +12710,7 @@ impl AdminCoreTools<'_> {
         }
         json_result(&json!({
             "capabilities": initial["capabilities"],
+            "watcherService": if skip_project_checks { None } else { Some(crate::rocks_cli::service::observation(self.runtime.project_root_for_host_operations()).await) },
             "project": initial["project"],
             "embedding": initial["embedding"],
             "chat": initial["chat"],
@@ -15923,6 +16067,7 @@ fn status_not_indexed_result(request: UnindexedStatusRequest<'_>) -> Result<Tool
     json_result(&json!({
         "version": env!("CARGO_PKG_VERSION"),
         "storage": "rocksdb",
+        "watcherService": request.watcher_service,
         "databaseStorage": request.database_storage,
         "autoSync": request.auto_sync,
         "project": request.status,
@@ -15979,6 +16124,7 @@ async fn indexed_status_result(
     }
     verify_status_generation(handler, &request).await?;
     json_result(&json!({
+        "watcherService": request.watcher_service,
         "version": env!("CARGO_PKG_VERSION"),
         "storage": "rocksdb",
         "databaseStorage": request.database_storage,
@@ -16386,6 +16532,9 @@ async fn status_attempt(
     let summary_policy =
         project_summary_policy(handler.runtime.project_root_for_host_operations())?;
     let auto_sync = CoreTools(handler).auto_sync_status().await;
+    let watcher_service =
+        crate::rocks_cli::service::observation(handler.runtime.project_root_for_host_operations())
+            .await;
     let (status, database_storage) = tokio::join!(
         handler
             .runtime
@@ -16401,6 +16550,7 @@ async fn status_attempt(
     });
     let Some(project_id) = project_id else {
         return status_not_indexed_result(UnindexedStatusRequest {
+            watcher_service,
             options,
             source_settings: &source_settings,
             auto_sync: &auto_sync,
@@ -16412,6 +16562,7 @@ async fn status_attempt(
     Box::pin(indexed_status_result(
         handler,
         IndexedStatusRequest {
+            watcher_service,
             options,
             source_settings,
             summary_policy,
@@ -18967,7 +19118,7 @@ fn read_definition(mut input: ReadDefinition) -> Result<ToolDefinition, ToolCont
 fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: STATUS_TOOL,
-        description: "Report current-generation native storage health, exact inventory and feature-readiness counts, with optional bounded hotspot and biomarker rollups.",
+        description: "Report native storage health, inventory, feature readiness, watcher registration, idle policy and log path, with optional bounded hotspot and biomarker rollups.",
         schema: json!({
             "topHotspots": {
                 "type": "number",
@@ -25869,8 +26020,7 @@ fn native_capabilities() -> Value {
 }
 impl CodeVetraMcpHandler {
     pub(crate) async fn close_native(&self) -> Result<(), ProjectError> {
-        self.admin_jobs.shutdown().await;
-        self.project_cache.shutdown().await
+        self.project_cache.shutdown(&self.admin_jobs).await
     }
 }
 
@@ -29151,10 +29301,8 @@ pub fn root() -> u32 {
                 .unwrap_or_else(|error| panic!("coverage json: {error}"));
             assert_eq!(coverage["summarizedSymbols"], if base_only { 0 } else { 3 });
         }
-        handler.admin_jobs.shutdown().await;
         handler
-            .project_cache
-            .shutdown()
+            .close_native()
             .await
             .unwrap_or_else(|error| panic!("shutdown: {error}"));
     }
@@ -30362,7 +30510,7 @@ pub fn target(value: u32) -> u32 {
 
     #[tokio::test]
     async fn admin_start_returns_immediately_and_status_tracks_long_operation() {
-        let jobs = AdminJobs::new();
+        let jobs = AdminJobs::new("example");
         let cancellation = ProjectCancellation::new();
         let (release, blocked) = tokio::sync::oneshot::channel::<()>();
         let started = jobs
@@ -30724,7 +30872,7 @@ pub fn target(value: u32) -> u32 {
 
     #[tokio::test]
     async fn admin_cancel_is_nonterminal_until_operation_reconciliation_finishes() {
-        let jobs = AdminJobs::new();
+        let jobs = AdminJobs::new("example");
         let cancellation = ProjectCancellation::new();
         let operation_cancellation = cancellation.clone();
         let started = jobs
@@ -30759,7 +30907,7 @@ pub fn target(value: u32) -> u32 {
 
     #[tokio::test]
     async fn admin_shutdown_retains_cancelling_work_until_actual_completion() {
-        let jobs = AdminJobs::new();
+        let jobs = AdminJobs::new("example");
         let cancellation = ProjectCancellation::new();
         let stopped = cancellation.clone();
         let (release, blocked) = tokio::sync::oneshot::channel::<()>();
@@ -30792,7 +30940,7 @@ pub fn target(value: u32) -> u32 {
 
     #[tokio::test]
     async fn completed_job_remains_queryable_and_cancellable_while_the_next_job_runs() {
-        let jobs = AdminJobs::new();
+        let jobs = AdminJobs::new("example");
         let a = jobs
             .start(AdminJobRequest {
                 action: AdminAction::Index,
@@ -30834,7 +30982,7 @@ pub fn target(value: u32) -> u32 {
 
     #[tokio::test]
     async fn panicked_admin_job_has_a_terminal_failed_report() {
-        let jobs = AdminJobs::new();
+        let jobs = AdminJobs::new("example");
         let job = jobs
             .start(AdminJobRequest {
                 action: AdminAction::Index,

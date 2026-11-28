@@ -158,11 +158,12 @@ already-running host loaded.
 
 ### Keep the graph current
 
-On macOS, start a project service that stays alive when an MCP client
-disconnects:
+On macOS or Linux, start a watcher for the project you are working on.
+It survives MCP disconnects and exits cleanly after 30 minutes without source
+changes or client activity.
 
 ```sh
-codevetra service start --project-path . --format json
+codevetra service start --project-path . --idle-exit 30m
 codevetra service status --project-path . --format json
 ```
 
@@ -171,9 +172,9 @@ Continuous edits are coalesced for at most two seconds, and a periodic source
 check catches missed events. These are scheduling bounds; end-to-end freshness
 also includes extraction, publication, and the query. Check `autoSync` and
 generation freshness instead of assuming every repository updates in a second.
-On Linux, run `codevetra watch --project-path .` under your user service
-manager, or in the foreground. Automatic service registration currently uses
-macOS launchd. On Windows, the serving MCP primary owns the watcher.
+Use `service start` to resume a parked watcher. A new MCP session can also
+open the project and start source catch-up. Managed watcher diagnostics are in
+`.codevetra/logs/watch.log`. On Windows the serving MCP primary owns the watcher.
 
 ### Upgrade
 
@@ -215,13 +216,12 @@ codevetra install --yes --target codex --location local --project-path .
 Restart the host and verify one `codevetra` registration, `codevetra_*` tools,
 a fresh generation, and a real context or find result.
 
-**For subsequent CodeVetra upgrades**, stop the existing owner before applying
-the upgrade. For a macOS native service:
+**For subsequent CodeVetra upgrades**, apply the upgrade to the selected
+project. It repins that project's managed watcher, preserving its idle policy
+and whether it was running.
 
 ```sh
-codevetra service stop --project-path . --format json
 codevetra upgrade --apply --project-path . --json
-codevetra service start --project-path . --format json
 codevetra status . --format json
 ```
 

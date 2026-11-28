@@ -62,6 +62,7 @@ mod mcp_handler;
 mod rocks_cli;
 mod supervised_index;
 mod upgrade;
+mod watch_policy;
 
 use byte_format::format_binary_bytes;
 use graph_export::{DEFAULT_NODE_LIMIT, GraphExportFormat};
@@ -610,8 +611,14 @@ enum Command {
         /// Existing project root owned by this foreground process.
         #[arg(short = 'p', long, default_value = ".")]
         project_path: PathBuf,
+        /// Exit cleanly after this much source and client inactivity (s, m, h).
+        #[arg(long, default_value = "30m")]
+        idle_exit: watch_policy::IdleExit,
+        /// Record watcher lifecycle and failures in .codevetra/logs/watch.log.
+        #[arg(long)]
+        managed_log: bool,
     },
-    /// Manage the project-scoped autosync login service (macOS).
+    /// Manage the project's on-demand watcher with launchd or systemd --user.
     Service(rocks_cli::service::ServiceArguments),
     /// Serve CodeVetra's bounded Model Context Protocol connection over stdio.
     Serve {
@@ -1423,7 +1430,11 @@ async fn run_operator_command(command: Command) -> Result<ExitCode, String> {
 
 async fn run_runtime_operator_command(command: Command) -> Result<ExitCode, String> {
     match command {
-        Command::Watch { project_path } => rocks_cli::watch(&project_path).await,
+        Command::Watch {
+            project_path,
+            idle_exit,
+            managed_log,
+        } => rocks_cli::watch(&project_path, idle_exit, managed_log).await,
         Command::Service(arguments) => rocks_cli::service::run(arguments).await,
         Command::Serve {
             mcp,
@@ -2793,28 +2804,25 @@ async fn run_index(arguments: IndexArguments) -> Result<ExitCode, String> {
     } else {
         IndexSupervision::Direct
     };
-    if rocks_cli::owner::OwnerClient::connect(&project_path)
-        .await?
-        .is_some()
-    {
-        return run_owner_index(
-            IndexArguments {
-                project_path,
-                workers,
-                force,
-                exclude,
-                preserve_current_excludes,
-                supervised,
-                format,
-            },
-            cancellation,
-            &interrupts,
-        )
-        .await;
-    }
     let runtime =
         match supervised_index::start_up(supervision, connect_index_runtime(&project_path)).await {
-            Ok(runtime) => runtime,
+            Ok(IndexTarget::Local(runtime)) => runtime,
+            Ok(IndexTarget::Owner) => {
+                return run_owner_index(
+                    IndexArguments {
+                        project_path,
+                        workers,
+                        force,
+                        exclude,
+                        preserve_current_excludes,
+                        supervised,
+                        format,
+                    },
+                    cancellation,
+                    &interrupts,
+                )
+                .await;
+            }
             Err(error) => return index_startup_failure(error, format),
         };
     let mut options = if preserve_current_excludes {
@@ -2876,14 +2884,25 @@ enum IndexStartupError {
     /// The database settings could not be resolved.
     /// Connecting or applying the append-only schema migrations failed.
     Connect(ProjectError),
+    Transport(String),
 }
 
-async fn connect_index_runtime(
-    project_path: &PathBuf,
-) -> Result<ProjectRuntime, IndexStartupError> {
+enum IndexTarget {
+    Local(Box<ProjectRuntime>),
+    Owner,
+}
+
+async fn connect_index_runtime(project_path: &Path) -> Result<IndexTarget, IndexStartupError> {
     let deadline = tokio::time::Instant::now() + supervised_index::SUPERVISED_STARTUP_ALLOWANCE;
     let mut reported_busy = false;
     loop {
+        if rocks_cli::owner::OwnerClient::connect(project_path)
+            .await
+            .map_err(IndexStartupError::Transport)?
+            .is_some()
+        {
+            return Ok(IndexTarget::Owner);
+        }
         match ProjectRuntime::open(project_path).await {
             Err(ProjectError::IndexLeaseBusy) if tokio::time::Instant::now() < deadline => {
                 if !reported_busy {
@@ -2894,7 +2913,8 @@ async fn connect_index_runtime(
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            result => return result.map_err(IndexStartupError::Connect),
+            Ok(runtime) => return Ok(IndexTarget::Local(Box::new(runtime))),
+            Err(error) => return Err(IndexStartupError::Connect(error)),
         }
     }
 }
@@ -2922,6 +2942,7 @@ fn index_startup_failure(
             Ok(ExitCode::FAILURE)
         }
         IndexStartupError::Connect(error) => Err(error_codes::direct_index_failure_message(&error)),
+        IndexStartupError::Transport(error) => Err(error),
     }
 }
 
@@ -3235,6 +3256,18 @@ fn normalize_status_rollup(raw: Option<&str>) -> Option<f64> {
 }
 
 fn render_status_text(value: &Value) {
+    if let Some(watcher) = value.get("watcherService") {
+        println!(
+            "{}",
+            watcher_summary(
+                watcher["registration"].as_str().unwrap_or("unavailable"),
+                watcher["idleExitSeconds"].as_u64(),
+                watcher["logPath"]
+                    .as_str()
+                    .unwrap_or(watch_policy::LOG_PATH),
+            )
+        );
+    }
     let version = value
         .get("version")
         .and_then(Value::as_str)
@@ -3774,6 +3807,8 @@ impl ReadinessLabel for OverallOnboardingReadinessState {
 #[serde(rename_all = "camelCase")]
 struct DoctorReport {
     ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watcher_service: Option<rocks_cli::service::WatcherRegistration>,
     capabilities_ready: bool,
     project_readiness: ProjectReadiness,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3950,6 +3985,11 @@ async fn build_doctor_report_with_settings(
     });
     Ok(DoctorReport {
         ready: capabilities_ready,
+        watcher_service: if input.skip_project_checks {
+            None
+        } else {
+            Some(rocks_cli::service::observation(&project_path).await)
+        },
         capabilities_ready,
         project_readiness,
         next_actions: doctor_next_actions(
@@ -4740,8 +4780,24 @@ fn doctor_fail(
     check
 }
 
+fn watcher_summary(registration: &str, idle: Option<u64>, log: &str) -> String {
+    let idle = idle.map_or_else(String::new, |s| format!(", idle exit after {s}s"));
+    format!("Watcher registration {registration}{idle}. Managed log: {log}")
+}
+
 fn render_doctor_report(report: &DoctorReport) -> String {
     let mut output = "# CodeVetra v4 doctor\n".to_owned();
+    if let Some(watcher) = &report.watcher_service {
+        let _ = writeln!(
+            output,
+            "{}",
+            watcher_summary(
+                watcher.registration,
+                watcher.idle_exit_seconds,
+                watcher.log_path
+            )
+        );
+    }
     if !report.fixes_applied.is_empty() {
         output.push_str("\nRepairs applied:\n");
         for fix in &report.fixes_applied {
@@ -5086,6 +5142,7 @@ mod tests {
         });
         let report = DoctorReport {
             ready: true,
+            watcher_service: None,
             capabilities_ready: true,
             project_readiness,
             next_actions: doctor_next_actions(project_readiness, false, embedding.as_ref()),
@@ -5109,6 +5166,7 @@ mod tests {
         let report = DoctorReport {
             embedding: None,
             ready: false,
+            watcher_service: None,
             capabilities_ready: false,
             project_readiness: build_project_readiness(ProjectReadinessInput {
                 capabilities_ready: false,
@@ -5155,6 +5213,7 @@ mod tests {
         let report = DoctorReport {
             embedding: None,
             ready: true,
+            watcher_service: None,
             capabilities_ready: true,
             project_readiness,
             next_actions: doctor_next_actions(project_readiness, false, None),

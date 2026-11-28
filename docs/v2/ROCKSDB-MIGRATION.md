@@ -46,12 +46,9 @@ the libraries now compiled into the executable.
 
 ## Native owner upgrades
 
-Stop the existing native owner before reconciliation. A newly installed client
-reuses a running Unix owner, so its own `--version` does not prove that owner
-has upgraded. On macOS, use `codevetra service stop --project-path .` before
-`codevetra upgrade --apply --project-path .`, then `codevetra service start
---project-path .`. On Linux, stop/start `codevetra watch` through its user
-service manager. For a foreground owner, stop it cooperatively and relaunch it
-with the selected executable. Start the new owner before reconnecting clients.
+For an owned macOS or Linux watcher, `codevetra upgrade --apply --project-path .`
+repins its registration and restarts it if running. A foreground or externally
+managed owner needs a cooperative stop and relaunch with the selected
+executable. Reconnect clients after the new owner starts.
 Verify status version, source freshness, and one real query through a fresh MCP
 process; reopen already attached hosts after an owner or executable change.

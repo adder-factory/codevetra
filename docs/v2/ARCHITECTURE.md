@@ -563,7 +563,11 @@ migration preserves legacy PostgreSQL resources and does not import their
 user-authored state; see [migration](ROCKSDB-MIGRATION.md).
 
 Unix owner IPC validates same-user peers, private paths, bounded connections,
-frames, replies, and deadlines. Completed admin job reports are retained in a
+frames, replies, and deadlines. Each lazily routed Unix project binds its own
+listener after acquiring its native lease. Cached listeners share the
+process-wide connection budget and the serving host's authorization ceiling.
+Eviction and shutdown fence new calls and drain each listener.
+Completed admin job reports are retained in a
 bounded history, even while a later job runs. Cancellation/shutdown preserves
 active ownership until work actually completes.
 

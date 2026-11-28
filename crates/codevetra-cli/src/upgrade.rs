@@ -612,23 +612,29 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
     } = installed;
     let project = project_path.to_path_buf();
     let executable = path.clone();
-    let ownership =
+    let remote_only =
         tokio::task::spawn_blocking(move || install::remote_only_project(&project, &executable))
-            .await;
-    let remote_only = matches!(ownership, Ok(Ok(true)));
-    let project_reconciliation = match ownership {
-        Ok(Ok(false)) if project_upgrade_is_configured(project_path, &registrations_before) => {
+            .await
+            .ok()
+            .and_then(Result::ok);
+    let watcher = repin_local_watcher(remote_only, project_path, &path).await;
+    let project_reconciliation = match remote_only {
+        Some(false)
+            if watcher.is_ok()
+                && project_upgrade_is_configured(project_path, &registrations_before) =>
+        {
             Some(reconcile_project(&path, project_path, &installed_version).await)
         }
-        Ok(Ok(_)) => None,
-        Ok(Err(_)) | Err(_) => Some(blocked_project_reconciliation(
+        Some(_) => None,
+        None => Some(blocked_project_reconciliation(
             "Project MCP registrations could not be inspected. Repair the unreadable or invalid host configuration and retry the upgrade.",
             None,
         )),
     };
-    let project_ready = project_reconciliation
-        .as_ref()
-        .is_none_or(ProjectReconciliation::upgrade_completed);
+    let project_ready = watcher.is_ok()
+        && project_reconciliation
+            .as_ref()
+            .is_none_or(ProjectReconciliation::upgrade_completed);
     let registration_repair = if project_ready {
         repair_stale_registrations(&path, project_path).await
     } else {
@@ -638,9 +644,6 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
     let launcher_blocked = launcher_warning.is_some();
     let blocked = launcher_blocked || !project_ready || registration_repair.failed > 0;
     let completed = !blocked;
-    let host_configured = registrations
-        .iter()
-        .any(|registration| registration.codevetra_configured);
     let client_binary_registered = registrations.iter().any(|registration| {
         registration.codevetra_configured && registration.command_state != "remote_ssh"
     });
@@ -649,10 +652,10 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         &registration_repair,
         client_binary_registered,
     );
-    let next_steps = completion_next_steps(CompletionGuidance {
-        hosts: if remote_only {
+    let mut next_steps = completion_next_steps(CompletionGuidance {
+        hosts: if remote_only == Some(true) {
             RegisteredHosts::SshProject
-        } else if host_configured {
+        } else if registrations.iter().any(|host| host.codevetra_configured) {
             RegisteredHosts::Client
         } else {
             RegisteredHosts::None
@@ -663,8 +666,11 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         completed,
         restart_required,
     });
+    if let Err(reason) = watcher {
+        next_steps.push(format!("Watcher registration repair failed ({reason}). Inspect `codevetra service status` for this project, then retry the upgrade."));
+    }
     let status = completion_status(completed, binary_applied);
-    let message = if remote_only && completed {
+    let message = if remote_only == Some(true) && completed {
         format!(
             "CodeVetra {installed_version} is installed on this client. The project uses SSH registrations."
         )
@@ -687,6 +693,19 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         registration_repair: Some(registration_repair),
         project_reconciliation,
         registrations,
+    }
+}
+
+async fn repin_local_watcher(
+    remote_only: Option<bool>,
+    project_path: &Path,
+    executable: &Path,
+) -> Result<(), String> {
+    // SSH-only projects run their watcher on the mirror. An unknown inventory blocks the upgrade.
+    if remote_only == Some(false) {
+        crate::rocks_cli::service::repin(project_path, executable).await
+    } else {
+        Ok(())
     }
 }
 
@@ -2276,6 +2295,19 @@ mod tests {
         assert_eq!(steps.len(), 1);
         assert!(steps[0].contains("no additional reopen is required"));
         assert!(!steps[0].contains("No MCP registration was found"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn ssh_only_project_skips_an_unavailable_local_watcher() -> std::io::Result<()> {
+        let project = tempfile::tempdir()?;
+        let missing_executable = project.path().join("missing-codevetra");
+        let repin =
+            |remote_only| repin_local_watcher(remote_only, project.path(), &missing_executable);
+        assert!(repin(Some(false)).await.is_err());
+        assert_eq!(repin(Some(true)).await, Ok(()));
+        assert_eq!(repin(None).await, Ok(()));
+        Ok(())
     }
 
     #[test]

@@ -268,6 +268,14 @@ project's source filters and queues a project-wide source check, even if the
 notification carries no paths. Repeated notifications share the existing
 single-slot queue, debounce deadline and retry limits.
 
+`watch --idle-exit` and `service install|start --idle-exit` accept a positive
+whole number of seconds or a duration ending in `s`, `m` or `h`. The default
+is `30m` and the range is one second through seven days. A service keeps its
+configured value when restarted or upgraded. Use `service disable` to park it
+immediately. A connected MCP proxy keeps its owner available for that session. Linux user units accept `--requires-mounts-for` with the absolute
+mount point of a required volume. Managed watcher logs rotate at 1 MiB and
+retain one previous file beside `.codevetra/logs/watch.log`.
+
 | Variable | Effect |
 | --- | --- |
 | `CODEVETRA_WATCH_DEBOUNCE_MS` | MCP auto-sync quiet window, 50 through 60,000 ms; an unset, unparsable, or out-of-range value uses the 150 ms default. See [Performance tuning](PERF-TUNING.md#auto-sync-watcher) for the coalescing deadline |

@@ -160,17 +160,21 @@ async fn native_startup_reconciliation_builds_an_unindexed_project() -> TestResu
     let state = Arc::new(AutoSyncState::default());
     state.active.store(true, Ordering::Release);
     let observed: TestResult = {
-        let synchronization = run_auto_sync(AutoSyncTask {
-            runtime: runtime.clone(),
-            events: receiver,
-            cancellation,
-            event_debounce: EventDebounce {
-                quiet_window: DEFAULT_DEBOUNCE,
-                maximum_latency: maximum_debounce_latency(DEFAULT_DEBOUNCE),
+        let synchronization = run_auto_sync(
+            Arc::new(WatchTarget {
+                runtime: runtime.clone(),
+            }),
+            AutoSyncTask {
+                events: receiver,
+                cancellation,
+                event_debounce: EventDebounce {
+                    quiet_window: DEFAULT_DEBOUNCE,
+                    maximum_latency: maximum_debounce_latency(DEFAULT_DEBOUNCE),
+                },
+                state: state.clone(),
+                startup_reconciliation_enabled: true,
             },
-            state: state.clone(),
-            startup_reconciliation_enabled: true,
-        });
+        );
         tokio::pin!(synchronization);
         tokio::select! {
             () = &mut synchronization => Err("startup synchronization ended before publication".into()),
@@ -227,5 +231,57 @@ async fn native_watcher_reports_a_proven_local_replacement_and_its_duration() ->
     );
     watcher.shutdown().await;
     runtime.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_watcher_reconciliation_persists_its_redacted_code() -> TestResult {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    let runtime =
+        RocksProjectRuntime::open(root, &StorageRequest::new(Duration::from_secs(10))?).await?;
+    runtime.shutdown().await?;
+    let state = AutoSyncState {
+        watch_policy: Some(crate::watch_policy::WatchPolicy::new(
+            "30m".parse()?,
+            Some(root.to_owned()),
+        )),
+        ..AutoSyncState::default()
+    };
+    synchronize_if_stale(&runtime, &state).await;
+    let log = std::fs::read_to_string(root.join(crate::watch_policy::LOG_PATH))?;
+    let event: serde_json::Value = serde_json::from_str(&log)?;
+    assert_eq!(event["event"], "sync_failure");
+    assert_eq!(event["code"], "status_failed");
+    assert!(event["atUnixMillis"].is_u64());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn queued_edit_prevents_idle_exit_while_the_consumer_is_busy() -> TestResult {
+    let policy = crate::watch_policy::WatchPolicy::new("1s".parse()?, None);
+    let state = AutoSyncState {
+        watch_policy: Some(policy.clone()),
+        ..AutoSyncState::default()
+    };
+    let (send, mut recv) = mpsc::channel(WATCH_CHANNEL_CAPACITY);
+    queue_source_work(&send, &state);
+    queue_source_work(&send, &state);
+    let mut idle = std::pin::pin!(policy.idle());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), &mut idle)
+            .await
+            .is_err()
+    );
+    let edit = recv.recv().await.ok_or("queued edit missing")?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), &mut idle)
+            .await
+            .is_err()
+    );
+    drop(edit);
+    idle.await?;
     Ok(())
 }

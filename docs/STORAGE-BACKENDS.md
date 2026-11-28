@@ -63,13 +63,12 @@ published generation. A running watcher does not prove freshness: require
 during indexing is reported explicitly and schedules another reconciliation.
 Use `--no-auto-sync` on a host only when intentionally keeping it quiescent.
 
-For autosync across MCP sessions, run `codevetra watch --project-path .` on
-Unix or use `codevetra service start --project-path .` on macOS. The login
-service runs the same native owner and same-user IPC path. It owns one private
-LaunchAgent registration per canonical project, pins the invoking executable,
-restarts unsuccessful exits, and drains work on termination. `service status`
-reports registration, loaded state, and IPC availability independently.
-`service stop` removes only the verified owned login registration.
+For autosync across MCP sessions, use `codevetra service start --project-path .`
+on macOS or Linux. Each canonical project has a private registration and uses
+the same native owner IPC as a foreground watcher. The owner drains work and
+parks after its idle window. `service status` reports registration, loaded
+state, running state and IPC availability. Use `service disable` to park
+immediately and `service uninstall` to remove the registration.
 
 ## Migration and first use
 
