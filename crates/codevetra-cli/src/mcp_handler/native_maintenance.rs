@@ -46,7 +46,7 @@ mod tests {
             &StorageRequest::new(Duration::from_secs(30))?,
         )
         .await?;
-        let jobs = AdminJobs::new();
+        let jobs = AdminJobs::new("example");
         let cancellation = ProjectCancellation::new();
         let control = cancellation.clone();
         let (entered, started) = tokio::sync::oneshot::channel();

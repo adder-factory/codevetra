@@ -1428,3 +1428,45 @@ async fn admin_control_replies_bypass_trace_initialization_and_recording() -> Te
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn active_and_retained_admin_jobs_are_visible_only_to_the_originating_project() -> TestResult
+{
+    use super::super::{
+        AdminAction, AdminJobRequest, AdminJobStatus, AdminJobs, ProjectCancellation, ProjectError,
+        ToolError,
+    };
+    let first = AdminJobs::new("first");
+    let second = first.for_project("second");
+    for (owner, other) in [(&first, &second), (&second, &first)] {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let cancellation = ProjectCancellation::new();
+        let view = owner
+            .start(AdminJobRequest {
+                action: AdminAction::Index,
+                cancellation,
+                operation: async move {
+                    wait.await.map_err(|_| ProjectError::RequestCancelled)?;
+                    Ok::<_, ProjectError>(serde_json::json!({"completed":true}))
+                },
+            })
+            .await?;
+        assert!(other.status(Some(view.job_id)).await.is_err());
+        assert!(other.cancel(Some(view.job_id)).await.is_err());
+        assert_ne!(
+            owner.status(Some(view.job_id)).await?.status,
+            AdminJobStatus::Cancelling
+        );
+        release.send(()).map_err(|()| "job ended early")?;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while owner.status(Some(view.job_id)).await?.status == AdminJobStatus::Running {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, ToolError>(())
+        })
+        .await??;
+        assert!(other.status(Some(view.job_id)).await.is_err());
+        assert!(other.cancel(Some(view.job_id)).await.is_err());
+    }
+    Ok(())
+}

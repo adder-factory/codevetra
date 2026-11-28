@@ -153,19 +153,13 @@ publication still verify source identities and the complete source fences.
 
 ## Persistent autosync and longer workloads
 
-`codevetra watch --project-path .` runs the existing native owner independently
-of MCP stdin on Unix. On macOS, `codevetra service start --project-path .`
-installs that executable as a private project-scoped login service. Additional
-CLI/MCP processes use its existing owner transport. `service status` reports
-registration, launchd state, and owner availability separately; `service stop`
-stops only the owned service and removes its registration. An existing owner
-retains the primary; the login service retries after it exits.
-
-The macOS registration uses launchd's `Interactive` process type because CLI
-and editor response times depend on this Unix-socket service. The default
-process type throttles CPU and I/O, and XPC-based adaptive scheduling cannot
-infer these socket requests. See Apple's
-[launchd process-type contract](https://github.com/apple-oss-distributions/launchd/blob/main/man/launchd.plist.5).
+Headless watchers run independently of MCP stdin. On macOS and Linux
+`service start --project-path . --idle-exit 30m` starts a background watcher
+on demand. Once source and client activity cease for the idle window, it
+finishes admitted work and releases its memory and primary lease. Resume it
+with `service start`. Check `service status` for the manager's running state,
+and `.codevetra/logs/watch.log` for the last idle exit or sync failure.
+The macOS LaunchAgent uses the background process type.
 
 `autoSync.recentFailures` retains the latest 16 redacted failure events even
 after recovery. `failureActive` distinguishes a current retry condition from

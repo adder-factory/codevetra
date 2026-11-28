@@ -84,13 +84,20 @@ handshake for an entire initial index. Other Unix CLI/MCP processes reuse the
 same-user owner IPC service rather than opening another primary. Windows
 currently requires one primary process at a time for a project.
 
-On Unix, `codevetra watch --project-path .` runs the same owner independently of
-MCP stdin. On macOS, `codevetra service start --project-path .` installs it as a
-project-scoped login service pinned to the invoking executable. MCP processes
-become proxies and their disconnect does not stop that owner. `service status`
-reports registration, launchd state, and owner availability independently;
-`service stop` stops and removes only its verified owned registration. An
-already active owner retains the primary while the login service retries.
+A secondary project opened through `projectPath` gets its own same-user Unix
+IPC endpoint for the lifetime of that cached runtime. CLI calls and additional
+MCP hosts connect to the correct project's owner. The serving host's profile,
+write restrictions, request deadlines and concurrent connection limit also
+apply to those endpoints. Poll or cancel an admin job with the same
+`projectPath` used to start it. A connected MCP proxy keeps the corresponding
+watcher or cached project available until the session disconnects.
+
+On macOS and Linux, `codevetra service start --project-path .` runs the
+watcher independently of MCP stdin. It parks after 30 minutes of source and
+client inactivity by default. Use `service start` to resume it or open an MCP
+session to start catch-up. Status reports the running headless idle window in
+`autoSync.idleExitSeconds`. Status and admin doctor expose the saved
+registration in `watcherService`, including the project-relative log path.
 
 Status exposes index attempts, publications, no-ops, errors, backoff, capacity
 suppression, and independent maintenance outcomes. Native capability readiness

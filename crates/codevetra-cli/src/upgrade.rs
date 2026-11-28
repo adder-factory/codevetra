@@ -603,15 +603,17 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         path,
         launcher_warning,
     } = installed;
+    let watcher = crate::rocks_cli::service::repin(project_path, &path).await;
     let project_reconciliation =
-        if project_upgrade_is_configured(project_path, &registrations_before) {
+        if watcher.is_ok() && project_upgrade_is_configured(project_path, &registrations_before) {
             Some(reconcile_project(&path, project_path, &installed_version).await)
         } else {
             None
         };
-    let project_ready = project_reconciliation
-        .as_ref()
-        .is_none_or(ProjectReconciliation::upgrade_completed);
+    let project_ready = watcher.is_ok()
+        && project_reconciliation
+            .as_ref()
+            .is_none_or(ProjectReconciliation::upgrade_completed);
     let registration_repair = if project_ready {
         repair_stale_registrations(&path, project_path).await
     } else {
@@ -626,7 +628,7 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         .any(|registration| registration.codevetra_configured);
     let restart_required =
         host_restart_required(binary_applied, &registration_repair, host_configured);
-    let next_steps = completion_next_steps(CompletionGuidance {
+    let mut next_steps = completion_next_steps(CompletionGuidance {
         launcher_warning: launcher_warning.as_deref(),
         project_reconciliation: project_reconciliation.as_ref(),
         registration_repair: &registration_repair,
@@ -634,6 +636,9 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         host_configured,
         restart_required,
     });
+    if let Err(reason) = watcher {
+        next_steps.push(format!("Watcher registration repair failed ({reason}). Inspect `codevetra service status` for this project, then retry the upgrade."));
+    }
     let status = completion_status(completed, binary_applied);
     let message = completion_message(completed, binary_applied, &installed_version);
     UpgradeReport {

@@ -40,8 +40,10 @@ subcommand help remains the authority for every option and default.
 codevetra index [PROJECT] [--exclude GLOB]...
 codevetra sync-if-dirty [PROJECT] [--quiet] [--max-file-size SIZE]
 codevetra status [PROJECT]
-codevetra watch --project-path [PROJECT]
-codevetra service start|stop|status --project-path [PROJECT]  # macOS login owner
+codevetra watch --project-path [PROJECT] [--idle-exit 30m] [--managed-log]
+codevetra service install|start --project-path [PROJECT] [--idle-exit 30m] [--requires-mounts-for MOUNT]
+codevetra service status|disable|stop|uninstall --project-path [PROJECT]
+codevetra service list [--format json]
 codevetra embedding-status [PROJECT]
 codevetra embed [PROJECT]
 codevetra find <QUERY> --by auto|name|content|env|sql|build|path|reference|bm25|hybrid
@@ -365,10 +367,21 @@ v3 and run `codevetra db migrate --to rocksdb --project-path <PATH>`; legacy
 PostgreSQL user state is preserved separately, not imported into RocksDB.
 
 Read `completed`, `projectReconciliation`, and `restartRequired` separately.
-Stop the existing project owner before upgrading: on macOS use `service stop`,
-then `upgrade --apply`, then `service start`. For manually managed owners, use
-the equivalent cooperative stop/start through their service manager. Verify
-the new owner's status version separately from the client's `--version`.
+On macOS and Linux, `upgrade --apply` repins the selected project's owned
+watcher before verifying its graph. A running managed watcher restarts. An
+idle or disabled watcher keeps its registration and stays parked. Upgrade a
+manually managed owner with a cooperative stop and start through its service
+manager. When the upgrade was launched by v4.0.9 or earlier, run the newly
+installed executable once to migrate an existing watcher registration:
+
+```sh
+~/.codevetra-cli/current/bin/codevetra upgrade --apply --project-path .
+~/.codevetra-cli/current/bin/codevetra service status --project-path . --format json
+```
+
+A migrated watcher reports `watcherService.registration=installed` and
+`watcherService.executableCurrent=true`. Verify the new owner's status version separately
+from the client's `--version`.
 A retryable reconciliation can be resumed with the same command. Reopen the
 host after its executable/pin changes; a no-op later invocation cannot prove
 that an already attached child has restarted.
@@ -543,15 +556,40 @@ than parse human prose.
 
 ### Persistent project owner
 
-`codevetra watch --project-path .` keeps the existing RocksDB owner, watcher,
-and bounded maintenance alive independently of MCP stdin on Unix. SIGINT and
-SIGTERM drain admitted requests, watcher work, and native storage before exit.
-On macOS, `codevetra service start --project-path .` registers the invoking
-executable with launchd at login. `service status` reports private registration,
-loaded state, and IPC availability separately. `service stop` stops only that
-project's verified owned service and removes its login registration. An existing
-owner keeps the primary; launchd retries after it exits. Additional CLI/MCP
-processes retain their own authorization ceilings when using the owner.
+`codevetra watch --project-path . --idle-exit 30m` serves Unix owner IPC and
+synchronizes source independently of MCP stdin. Relevant source events and
+client calls renew the idle timer. An attached MCP proxy keeps its owner
+available until that session disconnects. After the idle window, the watcher drains
+admitted work, releases the primary and exits successfully. If an MCP primary
+already serves the project, `watch` exits successfully on startup. A new MCP
+session starts its own source catch-up when it becomes primary.
+
+| Service command | Effect on this user's project watcher |
+| --- | --- |
+| `service install` | Write the on-demand registration. A parked project stays parked. |
+| `service start` | Install if needed and start or resume the watcher. |
+| `service disable` | Park the watcher and retain its settings. |
+| `service stop`, `service uninstall` | Stop the watcher and remove its verified registration. |
+| `service status` | Show the registration, manager load and running state, and same-user IPC availability. |
+| `service list` | List this user's registered project paths, including parked projects. |
+
+macOS stores its background LaunchAgent definition in
+`~/Library/Application Support/CodeVetra/Watchers`. Only an explicit bootstrap
+loads it. While loaded, launchd retries unsuccessful exits. A clean idle exit
+leaves the watcher parked, including at the next login. Linux uses a systemd user unit in
+`$XDG_CONFIG_HOME/systemd/user`, defaulting to `~/.config/systemd/user`.
+Run the command as the account that owns the project and has a user manager.
+To require a mounted volume, pass its absolute mount point, for example
+`service install --project-path /srv/projects/app --requires-mounts-for /srv/projects`.
+The unit declares `RequiresMountsFor` and checks that the mount point is
+mounted before executing the watcher. [systemd unit directives](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
+
+Both managers use the verified `current/bin/codevetra` launcher for a
+versioned installation. Status and doctor report registration, idle policy,
+pin status and the project-relative `watcherService.logPath`. Managed watcher
+lifecycle events and redacted synchronization failures go to
+`.codevetra/logs/watch.log`. Rotation retains one previous segment named
+`watch.log.1`, with a 1 MiB limit per segment.
 
 ### Cursor navigation
 
