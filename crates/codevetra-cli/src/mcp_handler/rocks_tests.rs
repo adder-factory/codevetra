@@ -1428,3 +1428,143 @@ async fn admin_control_replies_bypass_trace_initialization_and_recording() -> Te
     }
     Ok(())
 }
+
+#[cfg(unix)]
+async fn mapped_checkout() -> Result<(tempfile::TempDir, RocksHandler), Box<dyn Error + Send + Sync>>
+{
+    let mirror = tempfile::tempdir()?;
+    let project = mirror.path().join("app");
+    let server = mirror.path().canonicalize()?;
+    std::fs::create_dir_all(project.join(".codevetra"))?;
+    let client = "/workspace/example";
+    let config = json!({"pathMap":{(server.to_str().ok_or("invalid fixture root")?):client}});
+    std::fs::write(
+        project.join(".codevetra/config.json"),
+        serde_json::to_vec(&config)?,
+    )?;
+    std::fs::create_dir(project.join("src"))?;
+    let source = format!("// {}\npub fn example() {{}}\n", server.display());
+    std::fs::write(project.join("src/lib.rs"), &source)?;
+    std::fs::write(project.join("src/other.rs"), "pub fn another() {}\n")?;
+    let control = StorageRequest::new(Duration::from_secs(30))?;
+    let native = RocksProjectRuntime::open(&project, &control).await?;
+    native
+        .index(codevetra_agent::RocksIndexOptions::default(), &control)
+        .await?;
+    let handler = RocksHandler::new(native, false)?;
+    Ok((mirror, handler))
+}
+
+#[cfg(unix)]
+async fn mapped_tool(
+    handler: &RocksHandler,
+    name: &str,
+    args: Value,
+) -> Result<codevetra_mcp::ToolResult, Box<dyn Error + Send + Sync>> {
+    Ok(handler
+        .call(
+            ToolCall {
+                name: name.to_owned(),
+                arguments: serde_json::from_value(args)?,
+            },
+            ToolCallContext::local(Duration::from_secs(30)),
+        )
+        .await?)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mapped_checkout_routes_clients_and_projects_every_discovery_path() -> TestResult {
+    let (mirror, handler) = mapped_checkout().await?;
+    let server = mirror.path().canonicalize()?;
+    let client = "/workspace/example";
+    let run = |name, args| mapped_tool(&handler, name, args);
+    let discovery = run(
+        "codevetra_host",
+        json!({"mode":"discover","projectPath":"/workspace/example/app","path":client}),
+    )
+    .await?;
+    let structured = discovery
+        .structured_content()
+        .ok_or("missing discovery result")?;
+    assert_eq!(structured["discovery"]["root"], client);
+    assert_eq!(
+        structured["discovery"]["projects"][0]["path"],
+        "/workspace/example/app"
+    );
+    let text: Value = serde_json::from_str(discovery.primary_text().ok_or("missing text")?)?;
+    assert_eq!(text["discovery"], structured["discovery"]);
+    let found = run(
+        "codevetra_find",
+        json!({"by":"path","query":"/workspace/example/app/src/lib.rs"}),
+    )
+    .await?;
+    let evidence = found.structured_content().ok_or("missing file result")?;
+    assert_eq!(evidence["evidence"]["file"]["path"], "src/lib.rs");
+    assert!(
+        run(
+            "codevetra_find",
+            json!({"by":"path","query":"/workspace/example/app/../other.rs"})
+        )
+        .await
+        .is_err()
+    );
+    let files = run(
+        "codevetra_files",
+        json!({"format":"module","dir":"/workspace/example/app/src"}),
+    )
+    .await?;
+    assert!(
+        files
+            .structured_content()
+            .is_some_and(|content| content["evidence"]["directory"] == "src")
+    );
+    let read = run(
+        "codevetra_files",
+        json!({"format":"read","file":"/workspace/example/app/src/lib.rs"}),
+    )
+    .await?;
+    // A mirror path occurring in source code is literal evidence, even when its enclosing file is mapped.
+    assert!(
+        read.primary_text()
+            .is_some_and(|text| text.contains(server.to_string_lossy().as_ref()))
+    );
+    handler.close().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounded_ranges_and_directory_roots_accept_client_paths() -> TestResult {
+    let (_mirror, handler) = mapped_checkout().await?;
+    for (format, key) in [("tree", "dir"), ("module", "dirPath")] {
+        let project_root = mapped_tool(
+            &handler,
+            "codevetra_files",
+            json!({"format": format, (key):"/workspace/example/app"}),
+        )
+        .await?;
+        let omitted = mapped_tool(&handler, "codevetra_files", json!({"format":format})).await?;
+        assert_eq!(
+            project_root.structured_content(),
+            omitted.structured_content()
+        );
+    }
+    let ranges = mapped_tool(
+        &handler,
+        "codevetra_at_range",
+        json!({"ranges":[
+            {"file":"/workspace/example/app/src/lib.rs","startLine":2,"endLine":2},
+            {"file":"src/other.rs","startLine":1,"endLine":1}
+        ]}),
+    )
+    .await?;
+    let evidence = &ranges.structured_content().ok_or("missing range results")?["evidence"];
+    assert_eq!(evidence["rangeCount"], 2);
+    for (index, file) in ["src/lib.rs", "src/other.rs"].into_iter().enumerate() {
+        assert_eq!(evidence["ranges"][index]["file"], file);
+        assert_eq!(evidence["ranges"][index]["indexed"], true);
+    }
+    handler.close().await?;
+    Ok(())
+}

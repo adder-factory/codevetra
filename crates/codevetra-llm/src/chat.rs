@@ -140,6 +140,12 @@ impl ChatSettings {
         ) {
             return Err(invalid(PROJECT_CONFIG_FIELD));
         }
+        if tier
+            .disabled_on_host()
+            .map_err(|_| invalid("CODEVETRA_DISABLE_TIERS"))?
+        {
+            return Ok(None);
+        }
         if let Some(settings) = Self::try_from_env()? {
             return Ok(Some(settings));
         }

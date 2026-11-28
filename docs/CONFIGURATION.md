@@ -30,6 +30,7 @@ Every key is optional. Byte values are plain integers in the file.
 | `languages` | all supported modes | Stable language-mode allowlist; empty means all | [Source policy](#source-and-evidence-policy) |
 | `include` | omitted (all admitted paths) | At most 4,096 globs of at most 4,096 bytes each | [Excluding paths](#excluding-paths) |
 | `exclude` | `[]` plus built-in exclusions | At most 4,096 globs of at most 4,096 bytes each; `!` re-includes | [Excluding paths](#excluding-paths) |
+| `pathMap` | empty | Absolute server checkout prefixes mapped to client prefixes, up to 16 pairs | [Central server](CENTRAL-SERVER.md#map-checkout-paths) |
 | `maxFileSize` | 32 MiB | 1 byte through 32 MiB | [Source policy](#source-and-evidence-policy) |
 | `maxAstDepth` | `256` | 64 through 1024 | [Source policy](#source-and-evidence-policy) |
 | `maxGenerationBytes` | 1 GiB | 1 byte through 8 GiB | [Generation storage](#generation-storage) |
@@ -61,6 +62,7 @@ Every key is optional. Byte values are plain integers in the file.
 | Variable | Default | Accepted values | Details |
 | --- | --- | --- | --- |
 | `CODEVETRA_WATCH_DEBOUNCE_MS` | 150 | 50..60000 ms; an invalid value uses 150 | [Auto-sync and MCP routing](#auto-sync-and-mcp-routing) |
+| `CODEVETRA_DISABLE_TIERS` | Comma-separated host tier exclusions, up to 128 bytes. Applied before provider credentials, endpoint overrides and summarize fallback. See [Central server](CENTRAL-SERVER.md#disable-optional-tiers-on-the-server) |
 | `CODEVETRA_ALLOWED_PROJECTS` | unset (no extra restriction) | OS path list of project directories | [Auto-sync and MCP routing](#auto-sync-and-mcp-routing) |
 | `CODEVETRA_EMBEDDING_ENDPOINT`, `CODEVETRA_EMBEDDING_MODEL` | unset | Set both or neither; base URL or complete `/v1/embeddings` URL; model at most 256 bytes | [Environment overrides](#environment-overrides-for-embeddings-and-chat) |
 | `CODEVETRA_EMBEDDING_API_KEY` | unset | At most 8 KiB | [Environment overrides](#environment-overrides-for-embeddings-and-chat) |
@@ -734,6 +736,11 @@ When `model` is omitted, `anthropic-api` and `claude-bridge` default to
 `https://api.anthropic.com`.
 
 ### Environment overrides for embeddings and chat
+
+The serving owner's `CODEVETRA_DISABLE_TIERS` takes precedence over endpoint/model
+pairs and project tiers. For example, `decision,rerank` skips both providers and
+their credential commands on this host. [Central server](CENTRAL-SERVER.md#disable-optional-tiers-on-the-server)
+
 
 The process environment can supply an OpenAI-compatible embedding or chat
 endpoint without editing the project file. The environment pair is read before

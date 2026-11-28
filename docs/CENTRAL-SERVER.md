@@ -1,0 +1,95 @@
+# Central server
+
+A laptop can run its coding agent against a source mirror on a Linux server. The server
+owns the graph, watchers and optional model clients. The agent starts CodeVetra through
+OpenSSH and exchanges MCP messages on the SSH process's standard input and output.
+
+## Prepare the mirror
+
+1. Install CodeVetra on the server and make `codevetra` available on the SSH account's
+   noninteractive `PATH`. Configure an SSH host alias on the laptop, verify its host key,
+   and verify that `ssh -T -o BatchMode=yes index-server codevetra --version` succeeds.
+2. Use a one-way file sync from the laptop checkout to the mirror, for example from
+   `/work/projects/app` to `/srv/mirror/app`. Include the source and the Git metadata
+   needed by the review tools. Exclude `.codevetra/` and legacy `.cartograph/` state,
+   client MCP registrations and client hooks. Each mirror owns its database, locks
+   and sockets. Keep the server's project configuration in the mirror.
+3. On the server run `codevetra index /srv/mirror/app`, then
+   `codevetra status /srv/mirror/app --format json`. Start
+   `codevetra watch --project-path /srv/mirror/app` under the SSH account for continuous
+   indexing between agent sessions. On Unix, SSH-launched MCP processes reuse that
+   watcher through private same-user IPC.
+
+## Map checkout paths
+
+In the server's `.codevetra/config.json`, map each absolute server prefix to the client's
+corresponding prefix. Use `pwd -P` to get the server's physical checkout path. The suffix names the same files in both checkouts.
+
+```json
+{
+  "pathMap": {
+    "/srv/mirror": "/work/projects"
+  }
+}
+```
+
+With this configuration, a discovery result for `/srv/mirror/app` reports
+`/work/projects/app`. A client can pass `projectPath: "/work/projects/app"` or find
+`/work/projects/app/src/lib.rs` by path. Ordinary graph locations such as `src/lib.rs`
+remain relative to the selected checkout and work on either machine. Server permissions,
+routing allowlists, RocksDB identity and source freshness use the actual server checkout.
+
+The owner loads one mapping for its client namespace, including explicitly routed
+projects. Reopen the owner after changing the map. Up to 16 pairs are accepted.
+Prefixes must be normalized absolute directories up to 4096 UTF-8 bytes, with a
+directory below the filesystem root. Distinct prefixes must be disjoint on component boundaries across
+both namespaces. A pair may map a directory to itself. Whole path translations also have a 4096-byte limit. Use forward slashes
+in configuration, including for drive-qualified Windows client prefixes such as
+`D:/work`. Multiple clients sharing the same mirror share this mapping.
+
+## Register the client
+
+From the laptop checkout run
+
+```sh
+codevetra install --yes --target codex --remote index-server \
+  --project-path /work/projects/app --remote-project-path /srv/mirror/app
+```
+
+The remote selection defaults to project-local installation. The SSH destination can
+also be `user@host`. Configure ports, keys and jump hosts in the client's OpenSSH
+configuration. To preview the entry, add `--print-config codex`. If the laptop has
+the same `pathMap` in its project configuration, omit `--remote-project-path` to
+derive the mirror from the client's canonical checkout. Without a matching prefix,
+the default is the same absolute POSIX path on both hosts.
+
+Reopen the agent and run `codevetra_status` and a file lookup against the mirror.
+A fresh SSH registration performs registration and guidance setup on the client.
+For an SSH-only project, subsequent project-local reinstalls and client upgrades
+keep the SSH selection and skip local index setup. Upgrade the mirror separately,
+then reopen its owner and the client connection. Changing the destination with
+`--remote` preserves ordinary server options such as the MCP profile. To switch
+back to local operation, uninstall the project registration and install it locally.
+Existing independently started watchers and previously installed Git hooks have
+their own lifecycles.
+
+## Disable optional tiers on the server
+
+Set the process environment for the server-side owner. For example, when starting a watcher
+
+```sh
+CODEVETRA_DISABLE_TIERS=decision,rerank codevetra watch --project-path /srv/mirror/app
+```
+
+Set the same variable for noninteractive SSH launches that can become the owner. For a
+service, configure its service environment and reopen the owner to apply the change.
+Disabled tiers skip provider setup and credential resolution. An enabled tier can still
+use its own credentials. The project configuration can be shared across hosts.
+
+The comma-separated names are `embedding` (`embed`), `summarize` (`chat`), `local`,
+`ask`, `classify`, `rerank` (`reranker`) and `decision`. An empty value enables the
+project's normal tier selection. Unknown names, empty list items and settings over
+128 bytes are configuration errors. A disabled tier takes precedence over endpoint/model
+environment settings. A disabled summarize tier cannot supply a fallback.
+
+The optional Ettin 68M reranker has a [Linux image recipe](../sidecars/ettin-rerank/README.md).

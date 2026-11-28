@@ -100,6 +100,7 @@ mod argument_guidance;
 #[cfg(test)]
 mod argument_guidance_tests;
 mod decision_accounting;
+mod mapped_paths;
 mod native_maintenance;
 mod native_reads;
 mod position_tools;
@@ -2220,6 +2221,7 @@ struct CachedProjectRuntime {
 }
 
 struct ProjectRuntimeCache {
+    path_map: tokio::sync::OnceCell<codevetra_config::ProjectPathMap>,
     state: Mutex<ProjectRuntimeCacheState>,
     opening: Mutex<()>,
     default_root: PathBuf,
@@ -2260,11 +2262,30 @@ impl ProjectRuntimeCache {
             closed: false,
         };
         Self {
+            path_map: tokio::sync::OnceCell::new(),
             state: Mutex::new(state),
             opening: Mutex::new(()),
             default_root,
             allowed_roots,
         }
+    }
+
+    /// One client namespace for this connection, including explicitly routed sibling projects.
+    async fn path_map(&self) -> Result<&codevetra_config::ProjectPathMap, ToolError> {
+        self.path_map
+            .get_or_try_init(|| async {
+                let root = self.default_root.clone();
+                tokio::task::spawn_blocking(move || codevetra_config::ProjectPathMap::load(&root))
+                    .await
+                    .map_err(|_| ToolError::internal())?
+                    .map_err(|_| {
+                        safe_error(
+                            ToolErrorCode::InvalidArguments,
+                            "CodeVetra project configuration or pathMap is invalid",
+                        )
+                    })
+            })
+            .await
     }
 
     async fn runtime_for_bounded(
@@ -4103,9 +4124,10 @@ const REQUIRED_LLM_TIERS: [ProjectLlmTier; 1] = [ProjectLlmTier::Embedding];
 fn required_llm_tiers_missing(root: &Path) -> Result<BTreeSet<ProjectLlmTier>, ToolError> {
     let mut missing = BTreeSet::new();
     for tier in REQUIRED_LLM_TIERS {
-        if load_project_llm_tier(root, tier)
-            .map_err(project_llm_error)?
-            .is_none()
+        if !tier.disabled_on_host().map_err(project_llm_error)?
+            && load_project_llm_tier(root, tier)
+                .map_err(project_llm_error)?
+                .is_none()
         {
             missing.insert(tier);
         }
@@ -4568,11 +4590,14 @@ impl CoreTools<'_> {
 
     async fn execute_routed(&self, mut request: DispatchRequest) -> Result<ToolResult, ToolError> {
         self.apply_connection_defaults(&mut request.call);
+        let path_map = self.project_cache.path_map().await?;
         if let Some(project_path) = request.call.arguments.remove("projectPath") {
-            let project_path = project_path.as_str().ok_or_else(invalid_arguments)?;
+            let project_path = path_map
+                .to_server(project_path.as_str().ok_or_else(invalid_arguments)?)
+                .map_err(|_| invalid_arguments())?;
             let runtime = self
                 .project_cache
-                .runtime_for_bounded(project_path, &request.context)
+                .runtime_for_bounded(&project_path, &request.context)
                 .await
                 .map_err(project_route_error)?;
             let scoped = self.scoped_to(runtime);
@@ -4603,6 +4628,11 @@ impl CoreTools<'_> {
         let reuse_cancellation = request.cancellation.clone();
         let trace_name = request.call.name.clone();
         let trace_arguments = sanitize_trace_arguments(&request.call.arguments);
+        mapped_paths::map_arguments(
+            path_map,
+            self.runtime.project_root_for_host_operations(),
+            &mut request.call,
+        )?;
         let started = Instant::now();
         // `dispatch` contains every MCP branch and therefore compiles into a large
         // future. Keep that state machine on the heap so a bounded macro replay
@@ -5981,6 +6011,8 @@ async fn discover_host_projects(
     .with_requested_root(path);
     let report = discover_projects(discovery)
         .await
+        .map_err(host_inspection_error)?
+        .client_paths(handler.project_cache.path_map().await?)
         .map_err(host_inspection_error)?;
     let active_status = handler
         .runtime
@@ -7345,22 +7377,28 @@ struct FileDependencyInput {
 /// Validated scope of one `files` surface request.
 struct FileSurfaceScope<'input> {
     limit: u16,
-    directory_text: Option<&'input str>,
+    directory_text: Option<std::borrow::Cow<'input, str>>,
     directory_path: Option<NormalizedPath>,
 }
 
-fn parse_file_surface_scope(
-    arguments: &Map<String, Value>,
+fn parse_file_surface_scope<'a>(
+    arguments: &'a Map<String, Value>,
     format: FilesFormat,
-) -> Result<FileSurfaceScope<'_>, ToolError> {
+    map: &codevetra_config::ProjectPathMap,
+    root: &Path,
+) -> Result<FileSurfaceScope<'a>, ToolError> {
     reject_file_surface_fields(arguments, format)?;
     let limit = optional_integer(
         arguments,
         "limit",
         NumericBounds::new(1, FILES_DEFAULT_LIMIT, FILES_MAXIMUM_LIMIT),
     )?;
-    let directory_text = file_surface_directory(arguments, format)?;
+    let directory_text = file_surface_directory(arguments, format)?
+        .map(|raw| mapped_paths::mapped_path(map, Some(root), raw))
+        .transpose()?
+        .filter(|path| !path.is_empty());
     let directory_path = directory_text
+        .as_deref()
         .map(NormalizedPath::parse)
         .transpose()
         .map_err(|_| invalid_arguments())?;
@@ -7709,7 +7747,12 @@ impl FilesTools<'_> {
             limit,
             directory_text,
             directory_path,
-        } = parse_file_surface_scope(execution.arguments, format)?;
+        } = parse_file_surface_scope(
+            execution.arguments,
+            format,
+            self.project_cache.path_map().await?,
+            self.runtime.project_root_for_host_operations(),
+        )?;
         if format == FilesFormat::Module && directory_path.is_none() {
             let summaries = self
                 .runtime
@@ -19501,10 +19544,10 @@ fn node_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
 
 fn files_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "dir": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+        "dir": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative directory or mapped absolute client directory."},
         "pattern": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
         "format": {"type": "string", "enum": ["tree", "flat", "grouped", "summary", "symbols", "deps", "module", "read"]},
-        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
         "sourceHandle": {"type":"string","minLength":1,"maxLength":source_reuse::MAX_HANDLE_BYTES,"description":"Recover exact delivered bytes after revalidating generation and source hash. Mutually exclusive with file/range/stale options."},
         "byteOffset": {"type":"integer","minimum":0,"description":"UTF-8 byte offset; use excerpt.endByte for continuation, including very long single lines."},
         "byteLimit": {"type":"integer","minimum":1,"maximum":FILE_SOURCE_MAXIMUM_BYTE_LIMIT},
@@ -19557,7 +19600,7 @@ fn entry_points_definition(
 fn at_range_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
         "diff": {"type": "string", "minLength": 1, "maxLength": REVIEW_MAXIMUM_DIFF_BYTES},
-        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
         "startLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE},
         "endLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE},
         "ranges": {
@@ -19567,7 +19610,7 @@ fn at_range_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, T
             "items": {
                 "type": "object",
                 "properties": {
-                    "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+                    "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
                     "startLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE},
                     "endLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE}
                 },
@@ -19870,7 +19913,7 @@ fn history_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, To
     let schema = json!({
         "mode": {"type": "string", "enum": ["commits", "cochanges", "files", "refresh"]},
         "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
-        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
         "limit": {"type": "integer", "minimum": 1, "maximum": HISTORY_COMMIT_MAXIMUM_LIMIT},
         "minCount": {"type": "integer", "minimum": 1, "maximum": HISTORY_MAXIMUM_MINIMUM_COMMITS},
         "maxCommits": {"type": "integer", "minimum": 1, "maximum": HISTORY_REFRESH_MAXIMUM_COMMITS},
@@ -20691,7 +20734,7 @@ fn object_schema(properties: Value, required: &[&str]) -> Value {
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_PROJECT_PATH_BYTES,
-            "description": "Optional path to another initialized CodeVetra project. The server walks upward to the nearest validated .codevetra state directory or explicit migration alias, uses a bounded LRU runtime cache, and honors CODEVETRA_ALLOWED_PROJECTS when configured."
+            "description": "Optional server directory or mapped client path to another initialized CodeVetra project. The server resolves pathMap before the allowlist check and walks upward to the nearest validated .codevetra state directory or explicit migration alias, uses a bounded LRU runtime cache, and honors CODEVETRA_ALLOWED_PROJECTS when configured."
         })
     });
     argument_guidance::describe_bounds(&mut properties);

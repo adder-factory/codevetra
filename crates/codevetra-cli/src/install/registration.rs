@@ -208,7 +208,7 @@ fn is_repinnable(executable: &str) -> bool {
 }
 
 /// Existing server arguments that CodeVetra does not write, in order.
-fn extra_server_args<'arg>(args: &[&'arg str]) -> Vec<&'arg str> {
+pub(super) fn extra_server_args<'arg>(args: &[&'arg str]) -> Vec<&'arg str> {
     let mut extras = Vec::new();
     let mut arguments = args.iter().copied().peekable();
     while let Some(argument) = arguments.next() {

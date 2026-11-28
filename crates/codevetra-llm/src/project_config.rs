@@ -1,3 +1,6 @@
+mod host_tiers;
+use host_tiers::DisabledTiers;
+
 use codevetra_config::{BoundedU64Field, optional_bounded_u64};
 use std::{collections::BTreeMap, env, path::Path};
 
@@ -376,6 +379,13 @@ impl CliBridgeConfig {
 }
 
 impl ProjectLlmTier {
+    /// Whether this serving process has disabled this tier through `CODEVETRA_DISABLE_TIERS`.
+    /// # Errors
+    /// Returns a redacted configuration error for an invalid host override.
+    pub fn disabled_on_host(self) -> Result<bool, ProjectLlmConfigError> {
+        DisabledTiers::from_env().map(|disabled| disabled.contains(self))
+    }
+
     const fn config_key(self) -> &'static str {
         match self {
             Self::Embedding => "embeddingLlm",
@@ -1291,6 +1301,9 @@ pub fn load_project_llm_credential_environment(
     project_root: &Path,
     tier: ProjectLlmTier,
 ) -> Result<Option<String>, ProjectLlmConfigError> {
+    if tier.disabled_on_host()? {
+        return Ok(None);
+    }
     let Some(value) = read_config_value(project_root)? else {
         return Ok(None);
     };
@@ -1449,6 +1462,10 @@ fn load_project_llm_tier_with_fallback(
     tier: ProjectLlmTier,
     allow_fallback: bool,
 ) -> Result<Option<ProjectLlmTierConfig>, ProjectLlmConfigError> {
+    let disabled = DisabledTiers::from_env()?;
+    if disabled.contains(tier) {
+        return Ok(None);
+    }
     let Some(value) = read_config_value(project_root)? else {
         return Ok(None);
     };
@@ -1467,11 +1484,13 @@ fn load_project_llm_tier_with_fallback(
         if !allow_fallback {
             return None;
         }
-        tier.fallback().and_then(|fallback| {
-            llm.get(fallback.config_key())
-                .filter(|value| !value.is_null())
-                .map(|value| (value, fallback, true))
-        })
+        tier.fallback()
+            .filter(|fallback| !disabled.contains(*fallback))
+            .and_then(|fallback| {
+                llm.get(fallback.config_key())
+                    .filter(|value| !value.is_null())
+                    .map(|value| (value, fallback, true))
+            })
     });
     selected
         .map(|(value, configured_tier, fallback)| {

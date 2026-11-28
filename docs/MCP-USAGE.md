@@ -23,6 +23,8 @@ fallback states remain explicit.
 [Transport contract](#transport-contract) ·
 [Modernization order](#modernization-order)
 
+For MCP over SSH with a server-side mirror, see [Central server](CENTRAL-SERVER.md).
+
 ## Fast path
 
 1. Register the project with `codevetra install --yes --target <HOST>
