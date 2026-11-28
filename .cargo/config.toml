@@ -7,7 +7,7 @@ rustc-wrapper = "sccache"
 test-fast = "nextest run --locked"
 
 [env]
-# Ordinary incremental development stays enabled. sccache 0.19 passes those
+# Ordinary incremental development stays enabled. sccache 0.20 passes those
 # crates through; CI explicitly disables incremental compilation for reuse.
 RUST_TEST_THREADS = "2"
 SCCACHE_CACHE_SIZE = "8G"

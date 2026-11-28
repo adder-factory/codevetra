@@ -37,7 +37,7 @@ abstention instead of presenting stale or incomplete data as certainty.
 
 Version [4.0.9](docs/releases/v4.0.9.md) improves Rust method and test navigation, implementation-trace suggestions,
 and doctor’s embedding coverage report. After upgrading, re-index source once for
-generation contract V36 and restart existing MCP hosts to load the new binary. Rust 1.100.0 and RocksDB 11.12.0 remain pinned.
+generation contract V36 and restart existing MCP hosts to load the new binary. The storage engine remains RocksDB 11.12.0.
 
 ## Start here
 
@@ -446,7 +446,7 @@ jobs and validates the configured cache drive. See
 checks on production admission, storage, source and protocol contracts,
 alongside the Rust and live gates. Unfinished proof experiments remain explicit.
 
-The repository pins Rust 1.100.0 in `rust-toolchain.toml` and uses edition 2024.
+The repository pins Rust 1.100.1 in `rust-toolchain.toml` and uses edition 2024.
 
 ```sh
 git clone https://github.com/adder-factory/codevetra.git

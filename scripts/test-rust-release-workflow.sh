@@ -304,7 +304,7 @@ windows_commands = {
   "Windows state migration coverage" => ["migration", <<~'POWERSHELL'.strip]
     rustup component add llvm-tools-preview
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    cargo install cargo-llvm-cov --version 0.9.1 --locked
+    cargo install cargo-llvm-cov --version 0.9.2 --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     cargo llvm-cov test --locked -p codevetra-config --lcov --output-path target/windows-config.lcov name_migration -- --nocapture
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -610,10 +610,10 @@ for formal_contract in \
     fail "quality job omitted required formal verification: $formal_contract"
 done
 for formal_install_contract in \
-  'rustup toolchain install 1.99.1 --profile minimal' \
+  'rustup toolchain install 1.100.0 --profile minimal' \
   'cargo install --locked kani-verifier --version 0.68.0' \
   'cargo kani setup --use-local-bundle' \
-  'verus-0.2026.11.02.8bf68ee-' \
+  'verus-0.2026.11.22.1ce6a59-' \
   'sha256sum --check --strict'; do
   grep -Fq -- "$formal_install_contract" "$ROOT/scripts/formal/setup.sh" || \
     fail "bounded formal installer omitted required pin/check: $formal_install_contract"

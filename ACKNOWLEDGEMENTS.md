@@ -8,10 +8,9 @@ its own license and terms.
 
 CodeVetra began as a fork of
 [codegraph](https://github.com/colbymchenry/codegraph) by Colby Mchenry, used
-under the MIT License (Copyright (c) 2026 Colby Mchenry). Version 2 is a native
-Rust/PostgreSQL architecture and no longer ships the original TypeScript/Bun
-runtime, but the project's product direction and many code-intelligence
-concepts grew from that foundation.
+under the MIT License (Copyright (c) 2026 Colby Mchenry). Version 2 replaced
+the original TypeScript/Bun runtime with Rust and PostgreSQL. The project's
+product direction and many code-intelligence concepts grew from codegraph.
 
 ## Rust runtime libraries
 
@@ -21,17 +20,18 @@ The native executable uses these principal projects:
 | --- | --- | --- |
 | [Rust](https://www.rust-lang.org/) | MIT OR Apache-2.0 | Language, standard library, and toolchain |
 | [Tokio](https://tokio.rs/) | MIT | Bounded asynchronous runtime, process supervision, deadlines, and cancellation |
-| [SQLx](https://github.com/launchbadge/sqlx) (`sqlx-core`, `sqlx-postgres`) | MIT OR Apache-2.0 | PostgreSQL protocol, pools, transactions, COPY, and typed row decoding |
+| [rust-rocksdb](https://github.com/zaidoon1/rust-rocksdb) | Apache-2.0 | Rust binding for the embedded RocksDB engine |
 | [Serde](https://serde.rs/) / [serde_json](https://github.com/serde-rs/json) | MIT OR Apache-2.0 | Validated JSON protocol and persistence boundaries |
 | [clap](https://github.com/clap-rs/clap) | MIT OR Apache-2.0 | Native CLI parsing and help |
 | [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) | MIT | Incremental concrete syntax parsing |
 | [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | Stable identities, source revisions, and logical generation digests |
 | [reqwest](https://github.com/seanmonstar/reqwest) | MIT OR Apache-2.0 | HTTP client for optional LLM, embedding, and Jev providers and for `codevetra upgrade` release downloads |
-| [rustls](https://github.com/rustls/rustls) | Apache-2.0 OR ISC OR MIT | TLS used by PostgreSQL connections and HTTPS requests |
+| [rustls](https://github.com/rustls/rustls) | Apache-2.0 OR ISC OR MIT | TLS for HTTPS requests |
 | [ring](https://github.com/briansmith/ring) | Apache-2.0 AND ISC | Cryptography provider for rustls |
 | [ignore](https://github.com/BurntSushi/ripgrep/tree/master/crates/ignore) | Unlicense OR MIT | Git-compatible bounded source discovery |
 | [notify](https://github.com/notify-rs/notify) | CC0-1.0 | Native recursive filesystem watching with a bounded polling fallback |
-| [secrecy](https://github.com/iqlusioninc/crates/tree/main/secrecy) | Apache-2.0 OR MIT | Secret-bearing database URL wrappers |
+| [xxhash-rust](https://crates.io/crates/xxhash-rust/0.8.21) | BSL-1.0 | XXH3 content hashing in notify's polling backend |
+| [secrecy](https://github.com/iqlusioninc/crates/tree/main/secrecy) | Apache-2.0 OR MIT | Secret values for model-provider credentials |
 | [toml_edit](https://github.com/toml-rs/toml) | MIT OR Apache-2.0 | Format-preserving Codex MCP configuration updates |
 | [tempfile](https://github.com/Stebalien/tempfile) | MIT OR Apache-2.0 | Private temporary files and atomic configuration persistence |
 | [thiserror](https://github.com/dtolnay/thiserror) | MIT OR Apache-2.0 | Structured, redacted error contracts |
@@ -81,21 +81,18 @@ Max Brunsfeld and Tree-sitter contributors created and maintain the parsing
 runtime; the grammar repositories are maintained by their respective
 communities.
 
-## External database services
+## Historical PostgreSQL dependencies
 
-CodeVetra requires separately installed services and extensions:
+The v2 releases used these projects for storage and search.
 
-- [PostgreSQL](https://www.postgresql.org/) — PostgreSQL License;
+- [SQLx](https://github.com/launchbadge/sqlx) — MIT OR Apache-2.0.
+- [PostgreSQL](https://www.postgresql.org/) — PostgreSQL License.
 - [ParadeDB / `pg_search`](https://github.com/paradedb/paradedb) — AGPL-3.0
-  or commercial terms published by ParadeDB;
+  or commercial terms published by ParadeDB.
 - [pgvector](https://github.com/pgvector/pgvector) — PostgreSQL License.
 
-These projects are not copied into or redistributed with CodeVetra's native
-release archives. `codevetra db start` instructs the user's local Docker daemon
-to pull an upstream, digest-pinned ParadeDB image as a separate service. The
-enforced distribution and supported-use boundary ships in each release archive
-as `share/codevetra/PARADEDB-NOTICE.md`; its source is
-[`docs/v2/LICENSING.md`](https://github.com/adder-factory/codevetra/blob/main/docs/v2/LICENSING.md).
+The v2 archives documented the separately installed database service in
+`share/cartograph/PARADEDB-NOTICE.md`. [v2.1.44 distribution notice](https://github.com/adder-factory/codevetra/blob/v2.1.44/docs/v2/LICENSING.md)
 
 ## Build and quality tools
 
@@ -115,7 +112,7 @@ request so the acknowledgement can be corrected.
 
 ## Native storage cutover
 
-The native backend includes [RocksDB](https://github.com/facebook/rocksdb)
+The native backend includes [RocksDB](https://github.com/meta/rocksdb)
 11.12.0 through [rust-rocksdb](https://github.com/zaidoon1/rust-rocksdb), with
 [LZ4](https://github.com/lz4/lz4) and [Zstandard](https://github.com/facebook/zstd)
 compression. Lossless publication blocks use the MIT-licensed

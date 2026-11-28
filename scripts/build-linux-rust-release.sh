@@ -169,7 +169,7 @@ docker run --rm --init --pull never \
     fi
     python3 scripts/setup-build-tools.py --tools sccache --bin-dir "$CARGO_HOME/bin"
     export PATH="$CARGO_HOME/bin:$PATH"
-    # sccache 0.19 eagerly hashes Rust inputs through an unbounded blocking
+    # sccache 0.19 eagerly hashed Rust inputs through an unbounded blocking
     # pool, exhausting the container PID budget even with Cargo jobs=2.
     # Empty Rust wrappers override Cargo config; explicit CC/CXX wrappers
     # still cache RocksDB/grammar objects. The Cargo target cache retains Rust.

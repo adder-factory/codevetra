@@ -149,6 +149,17 @@ fn rocksdb_pin_tracks_the_actual_native_engine_contract() {
 }
 
 #[test]
+fn native_storage_references_identify_engine_and_binding() {
+    const ARCHITECTURE: &str = include_str!("../../../../docs/v2/ARCHITECTURE.md");
+    let (_, references) = ARCHITECTURE
+        .split_once("Primary upstream references")
+        .unwrap_or_else(|| panic!("architecture is missing its upstream references"));
+    assert!(references.contains("](https://github.com/meta/rocksdb)"));
+    assert!(references.contains("](https://github.com/zaidoon1/rust-rocksdb)"));
+    assert!(!references.contains("github.com/paradedb/paradedb"));
+}
+
+#[test]
 fn release_docs_identify_current_audit_and_historical_benchmarks() {
     const README: &str = include_str!("../../../../README.md");
     const AGENT_INSTALL: &str = include_str!("../../../../docs/AGENT-INSTALL.md");

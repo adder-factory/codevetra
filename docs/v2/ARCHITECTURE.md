@@ -612,11 +612,8 @@ Before it publishes, the tag workflow requires:
 - any existing release for the tag to still be a draft; it refuses to replace
   assets on a published release.
 
-Primary upstream references:
+### Primary upstream references
 
-- [native storage repository and license](https://github.com/paradedb/paradedb)
-- [Create a BM25 index](https://docs.paradedb.com/documentation/indexing/create-index)
-- [Code tokenizer](https://docs.paradedb.com/documentation/tokenizers/source-code)
-- [Relevance boosts](https://docs.paradedb.com/documentation/sorting/boost)
-- [BM25 scoring](https://docs.paradedb.com/documentation/sorting/score)
-- [RocksDB overview](https://github.com/facebook/rocksdb/wiki/RocksDB-Overview)
+- [RocksDB native storage engine](https://github.com/meta/rocksdb)
+- [rust-rocksdb Rust binding](https://github.com/zaidoon1/rust-rocksdb)
+- [RocksDB overview](https://github.com/meta/rocksdb/wiki/RocksDB-Overview)
