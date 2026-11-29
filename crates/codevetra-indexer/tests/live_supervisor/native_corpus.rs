@@ -219,9 +219,10 @@ const CORPUS_FINGERPRINT_DOMAIN: &[u8] = b"cartograph-v2-native-real-corpus-v1";
 const EXPECTED_CORPUS_FINGERPRINT: &str =
     "ab91088c482ed36d31759382283342654ce6958be4e601429b8181da531c5fc1";
 
-// Replaying the frozen V36 wire records under V37 removes nine targetless
-// generic references, eight documented empty catches and two constant SQL
-// sites. File contents, edges, search text and symbol identities stay fixed.
+// V37 removes references to scoped TypeScript type parameters and drops health
+// findings for documented empty catches and constant SQL fragments. The corpus
+// SQL is in JavaScript-family literals. Its relation names and spans stay fixed,
+// and all source items pass canonical validation.
 // V27 adds health-analyzer language and exact operation evidence, corrects nine
 // substring-eval false positives and three caught initializer parses, and detects
 // thirteen previously missed environment-access owners. Independently reconstructed

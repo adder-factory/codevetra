@@ -500,15 +500,161 @@ fn validate_generation_facts_with_version<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
+    validate_generation_with_documents(facts, policy, cancelled, 0, |_, _, _, error, _| Err(error))
+}
+
+/// Validate native source facts and retain bounded diagnostics for invalid
+/// search projections. The location resolver runs only for sampled bad rows.
+/// Identity, relation, cancellation, capacity and durable schema errors stay fatal.
+/// # Errors
+/// Returns the same structural validation errors as the strict ingest boundary.
+pub fn validate_source_generation_facts(
+    facts: GenerationFacts,
+    limits: GenerationValidationLimits,
+    skipped: &mut crate::SkippedIndexItems,
+    mut locate: impl FnMut(&FileInput, &[u64]) -> Result<Vec<u32>, GenerationValidationError>,
+    cancelled: impl FnMut() -> bool,
+) -> Result<(CanonicalGenerationFacts, GenerationValidationReport), GenerationValidationError> {
+    let policy = GenerationValidationPolicy {
+        limits,
+        digest_version: GenerationDigestVersion::CURRENT,
+    };
+    let mut anchors = Vec::new();
+    let result = validate_generation_with_documents(
+        facts,
+        policy,
+        cancelled,
+        usize_to_u64(skipped.retained_bytes()),
+        |files, symbols, document, error, control| {
+            let GenerationValidationError::Storage(StorageError::InvalidInput { field }) = &error
+            else {
+                return Err(error);
+            };
+            let Some((field, value)) = rejected_document_value(document, field) else {
+                return Err(error);
+            };
+            let Some(file) = document
+                .file_id
+                .as_ref()
+                .and_then(|id| files.binary_search_by(|f| f.file_id.cmp(id)).ok())
+                .and_then(|idx| files.get(idx))
+            else {
+                return Err(error);
+            };
+            if file.normalized_path != document.path || file.language != document.language {
+                return Err(error);
+            }
+            let Some(symbol) = document
+                .symbol_id
+                .as_ref()
+                .and_then(|id| symbols.binary_search_by(|s| s.symbol_id.cmp(id)).ok())
+                .and_then(|idx| symbols.get(idx))
+            else {
+                return Err(error);
+            };
+            if symbol.file_id != file.file_id {
+                return Err(error);
+            }
+            let Some(kind) = codevetra_domain::SymbolKind::from_stable_str(&symbol.symbol_kind)
+            else {
+                return Err(error);
+            };
+            if skipped.omit_when_full() {
+                return Ok(());
+            }
+            let retained = skipped.retained_bytes();
+            let path = codevetra_domain::NormalizedPath::parse(&file.normalized_path)
+                .map_err(|_| invalid("normalized_path"))?;
+            let line =
+                codevetra_domain::SourcePosition::new(symbol.start_byte, symbol.start_line, 0)
+                    .map_err(|_| invalid("symbol_line_span"))?;
+            let sample = skipped.items().len();
+            skipped.record(
+                &path,
+                codevetra_domain::SourceSpan::synthetic(line),
+                kind,
+                field,
+                value,
+            );
+            anchors.push((file.file_id.clone(), symbol.start_byte, sample));
+            control.charge(usize_to_u64(
+                skipped.retained_bytes().saturating_sub(retained),
+            ))
+        },
+    )?;
+    // Canonical tables and their budget are finalized before resolving optional
+    // evidence. At most 32 anchors are grouped, then read once per source file.
+    anchors.sort_unstable();
+    let files = result.0.files();
+    let mut group = anchors.as_slice();
+    while let Some((id, _, _)) = group.first() {
+        let count = group.partition_point(|(file, _, _)| file == id);
+        let (current, rest) = group.split_at(count);
+        let file = files
+            .binary_search_by(|file| file.file_id.cmp(id))
+            .ok()
+            .and_then(|idx| files.get(idx))
+            .ok_or_else(|| invalid("document_file_id"))?;
+        let offsets: Vec<_> = current.iter().map(|&(_, byte, _)| byte).collect();
+        let columns = locate(file, &offsets)?;
+        if columns.len() != count {
+            return Err(invalid("diagnostic_source").into());
+        }
+        for ((_, _, sample), column) in current.iter().zip(columns) {
+            skipped.set_column(*sample, column);
+        }
+        group = rest;
+    }
+    Ok(result)
+}
+
+fn rejected_document_value<'a>(
+    document: &'a SearchDocumentInput,
+    field: &str,
+) -> Option<(crate::CanonicalField, &'a str)> {
+    match field {
+        "qualified_name" => Some((
+            crate::CanonicalField::QualifiedName,
+            &document.qualified_name,
+        )),
+        "code" => Some((crate::CanonicalField::Code, &document.code)),
+        "natural_text" => Some((crate::CanonicalField::NaturalText, &document.natural_text)),
+        "metadata" => Some((crate::CanonicalField::Metadata, "")),
+        _ => None,
+    }
+}
+
+fn validate_generation_with_documents<Cancel: FnMut() -> bool>(
+    facts: GenerationFacts,
+    policy: GenerationValidationPolicy,
+    cancelled: Cancel,
+    diagnostic_bytes: u64,
+    mut reject: impl FnMut(
+        &[FileInput],
+        &[SymbolInput],
+        &SearchDocumentInput,
+        GenerationValidationError,
+        &mut ValidationControl<Cancel>,
+    ) -> Result<(), GenerationValidationError>,
+) -> Result<(CanonicalGenerationFacts, GenerationValidationReport), GenerationValidationError> {
     let mut control = ValidationControl::new(policy.limits, cancelled);
     control.admit(&facts)?;
+    control.charge(diagnostic_bytes)?;
+    let files = reduce_files(facts.files, &mut control)?;
+    let symbols = reduce_symbols(facts.symbols, &mut control)?;
+    let edges = reduce_edges(facts.edges, &mut control)?;
+    let references = reduce_references(facts.references, &mut control)?;
+    let numerical_sites = reduce_numerical_sites(facts.numerical_sites, &mut control)?;
+    let documents = reduce_documents_with(facts.documents, &mut control, |doc, error, control| {
+        reject(&files, &symbols, doc, error, control)
+    })?;
     let tables = ValidatedFactTables {
-        files: reduce_files(facts.files, &mut control)?,
-        symbols: reduce_symbols(facts.symbols, &mut control)?,
-        edges: reduce_edges(facts.edges, &mut control)?,
-        references: reduce_references(facts.references, &mut control)?,
-        numerical_sites: reduce_numerical_sites(facts.numerical_sites, &mut control)?,
-        documents: reduce_documents(facts.documents, &mut control)?,
+        files,
+        symbols,
+        edges,
+        references,
+        numerical_sites,
+        documents,
     };
     validate_relations(&tables, &mut control)?;
     control.poll()?;
@@ -814,10 +960,29 @@ fn reduce_documents<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
+    reduce_documents_with(documents, control, |_, error, _| Err(error))
+}
+
+fn reduce_documents_with<Cancel: FnMut() -> bool>(
+    documents: Vec<SearchDocumentInput>,
+    control: &mut ValidationControl<Cancel>,
+    mut reject: impl FnMut(
+        &SearchDocumentInput,
+        GenerationValidationError,
+        &mut ValidationControl<Cancel>,
+    ) -> Result<(), GenerationValidationError>,
+) -> Result<Vec<CanonicalSearchDocument>, GenerationValidationError> {
     let mut by_id = BTreeMap::<String, CanonicalSearchDocument>::new();
     for document in documents {
         control.poll()?;
-        let validated = validate_document(document, control)?;
+        let metadata = match validate_document_fields(&document, control) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                reject(&document, error, control)?;
+                continue;
+            }
+        };
+        let validated = canonical_document(document, metadata);
         control.charge(
             MAP_NODE_ALLOWANCE
                 .saturating_add(usize_to_u64(size_of::<CanonicalSearchDocument>()))
@@ -858,6 +1023,7 @@ where
     Ok(output)
 }
 
+#[cfg(test)]
 fn validate_document<Cancel>(
     document: SearchDocumentInput,
     control: &mut ValidationControl<Cancel>,
@@ -865,6 +1031,14 @@ fn validate_document<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
+    let metadata = validate_document_fields(&document, control)?;
+    Ok(canonical_document(document, metadata))
+}
+
+fn validate_document_fields<Cancel: FnMut() -> bool>(
+    document: &SearchDocumentInput,
+    control: &mut ValidationControl<Cancel>,
+) -> Result<String, GenerationValidationError> {
     validate_project_path(&document.path, "path")?;
     validate_language(&document.language)?;
     validate_optional_text(
@@ -891,7 +1065,14 @@ where
     if metadata_json.len() > MAX_METADATA_BYTES || metadata_json.contains('\0') {
         return Err(invalid("metadata").into());
     }
-    Ok(CanonicalSearchDocument {
+    Ok(metadata_json)
+}
+
+fn canonical_document(
+    document: SearchDocumentInput,
+    metadata_json: String,
+) -> CanonicalSearchDocument {
+    CanonicalSearchDocument {
         document_id: document.document_id,
         file_id: document.file_id,
         symbol_id: document.symbol_id,
@@ -902,7 +1083,7 @@ where
         code: document.code,
         natural_text: document.natural_text,
         metadata_json,
-    })
+    }
 }
 
 fn validate_relations<Cancel>(
@@ -1222,6 +1403,28 @@ fn validate_bounded_text(
         Err(invalid(field))
     } else {
         Ok(())
+    }
+}
+
+impl super::CanonicalField {
+    /// Use the same field bounds as the final, strict generation validator.
+    #[must_use]
+    pub fn rejects(self, value: &str) -> bool {
+        match self {
+            Self::ReferenceName => validate_reference_name(value).is_err(),
+            Self::NormalizedPath => validate_project_path(value, "normalized_path").is_err(),
+            Self::QualifiedName => {
+                validate_bounded_text(value, "qualified_name", MAX_QUALIFIED_NAME_BYTES).is_err()
+            }
+            Self::Signature => {
+                validate_optional_text(value, "signature", MAX_SIGNATURE_BYTES).is_err()
+            }
+            Self::Code => validate_optional_text(value, "code", MAX_CODE_BYTES).is_err(),
+            Self::NaturalText => {
+                validate_optional_text(value, "natural_text", MAX_NATURAL_TEXT_BYTES).is_err()
+            }
+            Self::OwnerSymbolId | Self::Metadata | Self::SqlConcatenation => false,
+        }
     }
 }
 
@@ -1734,6 +1937,87 @@ mod tests {
                 field: "reference_byte_span"
             })
         );
+    }
+
+    #[test]
+    fn invalid_search_projection_keeps_its_symbol_and_the_strict_ingest_check()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let candidate = || GenerationFacts {
+            files: vec![file()],
+            symbols: vec![symbol()],
+            documents: vec![SearchDocumentInput {
+                symbol_id: Some(symbol_id()),
+                natural_text: "sensitive\0text".into(),
+                ..document()
+            }],
+            ..GenerationFacts::default()
+        };
+        let limits = GenerationValidationLimits::new(4 * 1_048_576, 8 * 1_048_576)?;
+        assert!(matches!(
+            validate_generation_facts(candidate(), limits, || false),
+            Err(GenerationValidationError::Storage(
+                StorageError::InvalidInput {
+                    field: "natural_text"
+                }
+            ))
+        ));
+        let mut skipped = crate::SkippedIndexItems::default();
+        let result = validate_source_generation_facts(
+            candidate(),
+            limits,
+            &mut skipped,
+            |file, byte| {
+                assert_eq!(file.normalized_path, "src/lib.rs");
+                assert_eq!(byte, &[0]);
+                Ok(vec![0])
+            },
+            || false,
+        )?;
+        assert_eq!(result.0.symbols().len(), 1);
+        assert_eq!(result.0.documents(), []);
+        assert_eq!(skipped.items()[0].field, crate::CanonicalField::NaturalText);
+        assert_eq!(skipped.items()[0].value, "<redacted>");
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_rejected_documents_locate_once_without_charging_source_bytes_to_reduction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut raw = GenerationFacts {
+            files: vec![FileInput {
+                byte_size: 4 * 1_048_576,
+                ..file()
+            }],
+            symbols: vec![symbol()],
+            ..GenerationFacts::default()
+        };
+        for i in 0..16_u8 {
+            raw.documents.push(SearchDocumentInput {
+                document_id: DocumentId::from_uuid_v8([i; 16]),
+                symbol_id: Some(symbol_id()),
+                natural_text: "bad\0text".into(),
+                ..document()
+            });
+        }
+        let limits = GenerationValidationLimits::new(256 * 1024, 512 * 1024)?;
+        let mut skipped = crate::SkippedIndexItems::default();
+        let mut reads = 0;
+        let (valid, _) = validate_source_generation_facts(
+            raw,
+            limits,
+            &mut skipped,
+            |source, offsets| {
+                reads += 1;
+                assert_eq!(source.byte_size, 4 * 1_048_576);
+                assert_eq!(offsets, &[0; 16]);
+                Ok(vec![0; offsets.len()])
+            },
+            || false,
+        )?;
+        assert_eq!(reads, 1);
+        assert_eq!(valid.symbols().len(), 1);
+        assert_eq!(skipped.count(), 16);
+        Ok(())
     }
 
     #[test]

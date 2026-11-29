@@ -166,6 +166,7 @@ impl GraphPreparation {
             changes: None,
             policy,
             retained_bytes,
+            skipped_items: crate::SkippedIndexItems::default(),
             run_excludes: Vec::new(),
             maximum_file_bytes: None,
         })
@@ -208,6 +209,7 @@ impl GraphPreparation {
             changes: None,
             policy: self.policy,
             retained_bytes,
+            skipped_items: crate::SkippedIndexItems::default(),
             run_excludes: Vec::new(),
             maximum_file_bytes: None,
         }

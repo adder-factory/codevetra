@@ -18,6 +18,7 @@
 pub struct IndexFailure {
     error: ProjectError,
     cleanup_failed: bool,
+    record_failed: bool,
     overlay_rollback_failed: bool,
 }
 
@@ -41,6 +42,17 @@ impl IndexFailure {
     #[must_use]
     pub const fn overlay_rollback_failed(&self) -> bool {
         self.overlay_rollback_failed
+    }
+
+    /// Whether native storage also failed to persist the last-failure receipt.
+    #[must_use]
+    pub const fn record_failed(&self) -> bool {
+        self.record_failed
+    }
+
+    pub(crate) fn with_failed_record(mut self) -> Self {
+        self.record_failed = true;
+        self
     }
 
     /// Keep only the primary failure.
@@ -84,6 +96,7 @@ impl From<ProjectError> for IndexFailure {
     fn from(error: ProjectError) -> Self {
         Self {
             error,
+            record_failed: false,
             cleanup_failed: false,
             overlay_rollback_failed: false,
         }

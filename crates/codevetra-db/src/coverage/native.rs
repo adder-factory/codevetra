@@ -8,7 +8,7 @@ use super::{
 use crate::{
     GraphDirection, NativeDatabase, StorageError,
     native_database::{dataset, now},
-    retrieval::native::{test_path, visit_files, visit_symbols},
+    retrieval::native::{test_path, visit_declarations, visit_files},
     rocks::{GraphSnapshot, ReadBudget, RocksError, StateNamespace, StateTransaction},
 };
 use codevetra_domain::{FileId, NormalizedPath, ProjectId, SymbolId};
@@ -53,7 +53,7 @@ impl NativeDatabase {
             move |graph, budget| {
                 let mut output = Vec::new();
                 let mut bytes = 0_usize;
-                visit_symbols(graph, budget, |symbol, budget| {
+                visit_declarations(graph, budget, |symbol, budget| {
                     if matches!(symbol.symbol_kind.as_str(), "file" | "import" | "parameter") {
                         return Ok(());
                     }
@@ -179,7 +179,7 @@ impl NativeDatabase {
                 let graph = snapshot.graph(budget)?;
                 let tests = test_files(&graph, budget)?;
                 let mut population = 0_u64;
-                visit_symbols(&graph, budget, |symbol, _| {
+                visit_declarations(&graph, budget, |symbol, _| {
                     if !matches!(symbol.symbol_kind.as_str(), "file" | "import" | "parameter") {
                         population += 1;
                     }

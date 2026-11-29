@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use codevetra_domain::{ContentDigest, FileId};
 
+use super::super::{CENTRALITY, DOCUMENT, FILE, NUMERICAL, REFERENCE, SYMBOL};
 use super::super::{CanonicalGenerationFacts, GraphPolicy, Result, RocksError, StorageRequest};
-use super::super::{DOCUMENT, FILE, NUMERICAL, REFERENCE, SYMBOL};
 use super::{Collection, Delta, Row, codec};
 
 type Change = (Collection, RecordKey, Option<Vec<u8>>);
@@ -169,6 +169,7 @@ impl<'a> RowCollector<'a> {
         let tables = [
             (FILE, self.facts.files().len()),
             (SYMBOL, self.facts.symbols().len()),
+            (CENTRALITY, self.facts.symbols().len()),
             (NUMERICAL, self.facts.numerical_sites().len()),
             (DOCUMENT, self.facts.documents().len()),
         ];
@@ -178,7 +179,7 @@ impl<'a> RowCollector<'a> {
                 let row = super::row_at(self.facts, prefix, index)?;
                 let file = match row {
                     Row::File(row) => Some(&row.file_id),
-                    Row::Symbol(row) => Some(&row.file_id),
+                    Row::Symbol(row) | Row::Centrality(row) => Some(&row.file_id),
                     Row::Reference(row) => Some(&row.file_id),
                     Row::Numerical(row) => Some(&row.file_id),
                     Row::Document(row) => row.file_id(),

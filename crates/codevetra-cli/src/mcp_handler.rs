@@ -2981,6 +2981,7 @@ enum AdminJobFailure {
     SourceChangedDuringIndex,
     EmbeddingConfigurationUnavailable,
     EmbeddingUnavailable,
+    NoPublishedGeneration,
     EnrichmentReadFailed,
     EnrichmentWriteFailed,
     EnrichmentDataInvalid,
@@ -3043,6 +3044,8 @@ struct AdminJobView {
     /// publication guard.
     #[serde(skip_serializing_if = "Option::is_none")]
     cleanup_failure: Option<SecondaryFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_record_error: Option<&'static str>,
     /// A `scip-import` job's forced index failed or was cancelled, and
     /// restoring the project's previous SCIP overlay failed as well, so the
     /// requested artifact may still be installed for the next index. Like
@@ -3068,6 +3071,7 @@ impl AdminJobView {
             failure_detail: None,
             file_failure: None,
             cleanup_failure: None,
+            failure_record_error: None,
             overlay_rollback_failure: None,
             progress: None,
             shutdown_deadline_exceeded: None,
@@ -3105,6 +3109,9 @@ impl AdminJobView {
         };
         let secondary = Self {
             cleanup_failure: SecondaryFailure::index_cleanup(&failure),
+            failure_record_error: failure
+                .record_failed()
+                .then_some("index_failure_record_unavailable"),
             overlay_rollback_failure: SecondaryFailure::scip_overlay_rollback(&failure),
             ..running
         };
@@ -3457,6 +3464,7 @@ const fn project_error_class(error: &ProjectError) -> ProjectErrorClass {
         | ProjectError::FileNotFound
         | ProjectError::SourceContextUnavailable => ProjectErrorClass::Lookup,
         ProjectError::EmbeddingConfigurationUnavailable
+        | ProjectError::NoPublishedGeneration
         | ProjectError::EmbeddingOperationFailed
         | ProjectError::HnswCreateSharedMemoryUnavailable => ProjectErrorClass::Embedding,
         ProjectError::EnrichmentReadFailed
@@ -3575,6 +3583,7 @@ const fn admin_job_embedding_failure(error: &ProjectError) -> AdminJobFailure {
             AdminJobFailure::EmbeddingConfigurationUnavailable
         }
         ProjectError::EmbeddingOperationFailed => AdminJobFailure::EmbeddingUnavailable,
+        ProjectError::NoPublishedGeneration => AdminJobFailure::NoPublishedGeneration,
         ProjectError::HnswCreateSharedMemoryUnavailable => {
             AdminJobFailure::HnswCreateSharedMemoryUnavailable
         }
@@ -12733,13 +12742,9 @@ impl AdminCoreTools<'_> {
                 json!({"state": "skipped"}),
             )
         } else {
-            let project = serde_json::to_value(
-                self.runtime
-                    .status()
-                    .await
-                    .map_err(|error| project_error(&error))?,
-            )
-            .map_err(internal_error)?;
+            let project = observe_project_status(&self.runtime, ProjectCancellation::new())
+                .await?
+                .into_json()?;
             let embedding = match self.runtime.embedding_status().await {
                 Ok(report) => json!({"state": "ready", "report": report}),
                 Err(ProjectError::EmbeddingConfigurationUnavailable) => {
@@ -12750,11 +12755,12 @@ impl AdminCoreTools<'_> {
             let chat = match ChatSettings::try_from_project(
                 self.runtime.project_root_for_host_operations(),
                 ProjectLlmTier::Summarize,
-            )
-            .map_err(chat_error)?
-            {
-                Some(settings) => json!({"state": "configured", "model": settings.model()}),
-                None => json!({"state": "not_configured"}),
+            ) {
+                Ok(Some(settings)) => json!({"state": "configured", "model": settings.model()}),
+                Ok(None) => json!({"state": "not_configured"}),
+                Err(_) => {
+                    json!({"state": "unavailable", "reason": "chat_configuration_unavailable"})
+                }
             };
             (project, embedding, chat)
         };
@@ -14443,6 +14449,7 @@ const fn project_query_error_reason(error: &ProjectError) -> &'static str {
         ProjectError::SourceContextUnavailable => "source_context_unavailable",
         ProjectError::EmbeddingConfigurationUnavailable => "embedding_configuration_unavailable",
         ProjectError::EmbeddingOperationFailed => "embedding_operation_failed",
+        ProjectError::NoPublishedGeneration => "no_published_generation",
         ProjectError::HnswCreateSharedMemoryUnavailable => "hnsw_shared_memory_unavailable",
         ProjectError::RetrievalOperationFailed => "retrieval_operation_failed",
         ProjectError::EnrichmentReadFailed => "enrichment_read_failed",
@@ -16511,6 +16518,49 @@ async fn status_tool(
     }
 }
 
+enum ObservedProjectStatus {
+    Verified(Box<ProjectStatus>),
+    SourceUnavailable(Value),
+}
+
+impl ObservedProjectStatus {
+    fn into_json(self) -> Result<Value, ToolError> {
+        match self {
+            Self::Verified(status) => serde_json::to_value(status).map_err(internal_error),
+            Self::SourceUnavailable(snapshot) => Ok(snapshot),
+        }
+    }
+}
+
+async fn observe_project_status(
+    runtime: &ProjectRuntime,
+    cancellation: ProjectCancellation,
+) -> Result<ObservedProjectStatus, ToolError> {
+    match runtime.status_with_cancellation(cancellation.clone()).await {
+        Ok(status) => Ok(ObservedProjectStatus::Verified(Box::new(status))),
+        Err(
+            error @ (ProjectError::ProjectConfiguration(_)
+            | ProjectError::SourceScanFailed
+            | ProjectError::ProjectRootUnavailable
+            | ProjectError::ScipOverlayInvalid),
+        ) => {
+            let snapshot = runtime
+                .database()
+                .project_snapshot_by_root(runtime.root_identity())
+                .await
+                .map_err(|_| project_error(&ProjectError::StatusFailed))?;
+            if cancellation.is_cancelled() {
+                return Err(project_error(&ProjectError::RequestCancelled));
+            }
+            Ok(ObservedProjectStatus::SourceUnavailable(json!({
+                "snapshot":snapshot, "live_source_revision":null, "fresh":false,
+                "freshness_state":"unavailable", "freshness_error":project_error_reason(&error)
+            })))
+        }
+        Err(error) => Err(project_error(&error)),
+    }
+}
+
 async fn status_attempt(
     handler: &CodeVetraMcpHandler,
     arguments: Map<String, Value>,
@@ -16526,22 +16576,33 @@ async fn status_attempt(
         ],
     )?;
     let options = parse_status_options(&arguments)?;
-    let source_settings =
-        load_project_source_settings(handler.runtime.project_root_for_host_operations())
-            .map_err(project_llm_error)?;
-    let summary_policy =
-        project_summary_policy(handler.runtime.project_root_for_host_operations())?;
     let auto_sync = CoreTools(handler).auto_sync_status().await;
     let watcher_service =
         crate::rocks_cli::service::observation(handler.runtime.project_root_for_host_operations())
             .await;
     let (status, database_storage) = tokio::join!(
-        handler
-            .runtime
-            .status_with_cancellation(cancellation.clone()),
+        observe_project_status(&handler.runtime, cancellation.clone()),
         status_database_storage(handler),
     );
-    let status = status.map_err(|error| project_error(&error))?;
+    let status = match status? {
+        ObservedProjectStatus::Verified(status) => *status,
+        ObservedProjectStatus::SourceUnavailable(project) => {
+            return json_result(&json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "storage": "rocksdb",
+                "project": project,
+                "autoSync": auto_sync,
+                "watcherService": watcher_service,
+                "databaseStorage": database_storage,
+                "featureReadiness": {"state": "unavailable"}
+            }));
+        }
+    };
+    let source_settings =
+        load_project_source_settings(handler.runtime.project_root_for_host_operations())
+            .map_err(project_llm_error)?;
+    let summary_policy =
+        project_summary_policy(handler.runtime.project_root_for_host_operations())?;
     let project_id = status.snapshot.as_ref().and_then(|snapshot| {
         snapshot
             .current
@@ -19117,7 +19178,7 @@ fn read_definition(mut input: ReadDefinition) -> Result<ToolDefinition, ToolCont
 fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: STATUS_TOOL,
-        description: "Report native storage health, inventory, feature readiness, watcher registration, idle policy and log path, with optional bounded hotspot and biomarker rollups.",
+        description: "Report native storage health, current-generation inventory, skipped source items, the last failed index attempt, feature readiness, watcher registration, idle policy and log path, with optional bounded hotspot and biomarker rollups.",
         schema: json!({
             "topHotspots": {
                 "type": "number",
@@ -20792,7 +20853,7 @@ fn playbook_tool(arguments: &Map<String, Value>) -> Result<ToolResult, ToolError
 
 fn admin_definition() -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "action": {"type": "string", "enum": [
+        "action": {"type": "string", "description": "Index and sync report skipped source items. Doctor includes the last failed generation. Embed requires a published generation.", "enum": [
             "init", "sync", "biomarkers-refresh", "index",
             "embed-only", "build-similarity-edges",
             "embedding-audit", "embedding-cleanup", "scip-export",
@@ -25780,6 +25841,10 @@ fn project_lookup_error(error: &ProjectError) -> ToolError {
         ProjectError::EmbeddingConfigurationUnavailable => safe_error(
             ToolErrorCode::NotReady,
             "Embedding endpoint and model configuration is unavailable",
+        ),
+        ProjectError::NoPublishedGeneration => safe_error(
+            ToolErrorCode::NotReady,
+            "No published generation is available. Run codevetra index first.",
         ),
         ProjectError::EmbeddingOperationFailed => safe_error(
             ToolErrorCode::Unavailable,

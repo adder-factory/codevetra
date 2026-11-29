@@ -8,7 +8,7 @@ use super::{
 use crate::{
     GraphDirection, NativeDatabase, StorageError,
     artifacts::native::summaries::visit_documents,
-    retrieval::native::{visit_files, visit_symbols},
+    retrieval::native::{visit_declarations, visit_files},
     rocks::{GraphSnapshot, ReadBudget, RocksError},
 };
 use codevetra_domain::{DocumentKind, SymbolId};
@@ -115,7 +115,7 @@ impl Export {
         budget: &mut ReadBudget,
     ) -> Result<(), Error> {
         let mut ids = BTreeMap::<SymbolId, usize>::new();
-        visit_symbols(graph, budget, |symbol, budget| {
+        visit_declarations(graph, budget, |symbol, budget| {
             self.charge(
                 symbol.qualified_name.len()
                     + symbol.signature.len()

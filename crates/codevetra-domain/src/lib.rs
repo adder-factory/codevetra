@@ -370,7 +370,9 @@ pub enum GenerationDigestVersion {
     V35 = 35,
     /// Same-impl Rust receiver edges and generation-owned inline test classification.
     V36 = 36,
-    /// Scoped JavaScript-family health and type parameters, and script-relative shell libraries.
+    /// Scoped JavaScript-family health evidence and TypeScript type parameters, script-relative
+    /// shell libraries, SQL relations across adjacent static literals, and explicit quarantine
+    /// of invalid source items.
     V37 = 37,
 }
 

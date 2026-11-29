@@ -1,4 +1,5 @@
 mod application_boundaries;
+mod canonical_items;
 mod codeigniter_resolution;
 mod codeigniter_resources;
 mod component_imports;
@@ -682,6 +683,7 @@ pub struct NativePipelineReport {
     resolved_references: u64,
     unresolved_references: u64,
     diagnostics: u64,
+    skipped_items: codevetra_db::SkippedIndexItems,
     degraded_files: Vec<NativeDegradedFile>,
     degraded_files_truncated: u64,
     modeled_generation_bytes: u64,
@@ -865,6 +867,12 @@ impl NativePipelineReport {
     #[must_use]
     pub fn degraded_files(&self) -> &[NativeDegradedFile] {
         &self.degraded_files
+    }
+
+    /// Explicit source items omitted from this generation after canonical field validation.
+    #[must_use]
+    pub const fn skipped_items(&self) -> &codevetra_db::SkippedIndexItems {
+        &self.skipped_items
     }
 
     /// Additional degraded paths omitted after the bounded report limit.
@@ -1174,6 +1182,8 @@ pub async fn build_native_generation_with_scip_and_cache(
     };
     let (mut extracted, parse_cache) =
         run_parse_stage(&stages, manifest.entries, parse_cache).await?;
+    let skipped_items = take(&mut extracted.skipped_items);
+    let skipped_before_reduce = skipped_items.count();
     let degraded_files = take(&mut extracted.degraded_files);
     let degraded_files_truncated = extracted.degraded_files_truncated;
     let (facts, resolution) = run_resolve_stage(&stages, extracted).await?;
@@ -1190,7 +1200,8 @@ pub async fn build_native_generation_with_scip_and_cache(
             }
             None => (facts, None, 0, resolution.retained_bytes),
         };
-    let (facts, validation) = run_reduce_stage(&stages, facts, reduction_progress_bytes).await?;
+    let (facts, validation, skipped_items) =
+        run_reduce_stage(&stages, facts, reduction_progress_bytes, skipped_items).await?;
     let modeled_generation_bytes = validation.output_bytes();
     Ok(NativeGeneration {
         report: NativePipelineReport {
@@ -1198,7 +1209,10 @@ pub async fn build_native_generation_with_scip_and_cache(
             numerical_sites: usize_to_u64(facts.numerical_sites().len()),
             resolved_references: resolution.resolved,
             unresolved_references: resolution.unresolved,
-            diagnostics: resolution.diagnostics,
+            diagnostics: resolution
+                .diagnostics
+                .saturating_add(skipped_items.count().saturating_sub(skipped_before_reduce)),
+            skipped_items,
             degraded_files,
             degraded_files_truncated,
             modeled_generation_bytes,
@@ -1343,10 +1357,14 @@ async fn run_read_stage(
 
 async fn run_parse_stage(
     stages: &NativeStageContext<'_>,
-    manifest: Vec<SourceManifestEntry>,
+    mut manifest: Vec<SourceManifestEntry>,
     parse_cache: Option<NativeParseCache>,
 ) -> Result<(NativeFactAccumulator, NativeParseCacheReport), NativePipelineError> {
     let config = stages.config;
+    let initial = ParseStageAccumulator::admit_manifest(
+        &mut manifest,
+        config.limits.retained.max_generation_bytes,
+    )?;
     let deadline = config.stage_deadlines();
     let envelopes = ParseEnvelopeIterator {
         entries: manifest.into_iter(),
@@ -1396,15 +1414,7 @@ async fn run_parse_stage(
                 }
             },
         ),
-        StageFold::new(
-            ParseStageAccumulator::new(config.limits.retained.max_generation_bytes),
-            |state: &mut ParseStageAccumulator,
-             output: StageOutput<FileId, ParsedManifestEntry>| {
-                let (_, parsed) = output.into_parts();
-                state.cache.add(parsed.cache);
-                state.facts.push(parsed.file)
-            },
-        ),
+        StageFold::new(initial, ParseStageAccumulator::collect_parsed_file),
     );
     match stages.runner.execute(execution).await {
         Ok(state) => Ok((state.facts, state.cache)),
@@ -1460,20 +1470,58 @@ struct ParseStageAccumulator {
 }
 
 impl ParseStageAccumulator {
-    const fn new(maximum_bytes: u64) -> Self {
-        Self {
-            facts: NativeFactAccumulator::new(maximum_bytes),
-            cache: NativeParseCacheReport {
-                hits: 0,
-                misses: 0,
-                bypassed: 0,
-                parsed_files: 0,
-                writes: 0,
-                corruptions: 0,
-                read_errors: 0,
-                write_errors: 0,
-            },
+    fn admit_manifest(
+        manifest: &mut Vec<SourceManifestEntry>,
+        maximum_bytes: u64,
+    ) -> Result<Self, NativePipelineError> {
+        let mut facts = NativeFactAccumulator::new(maximum_bytes);
+        let first = codevetra_domain::SourcePosition::new(0, 1, 0).map_err(|_| {
+            NativePipelineError::Incomplete {
+                stage: PipelineStage::Parse,
+            }
+        })?;
+        let rejected_path = |entry: &SourceManifestEntry| {
+            codevetra_db::CanonicalField::NormalizedPath.rejects(entry.path.as_str())
+        };
+        if manifest.iter().any(rejected_path) {
+            let invalid = |_| NativePipelineError::Incomplete {
+                stage: PipelineStage::Read,
+            };
+            let mut observed = codevetra_domain::SourceManifestDigestBuilder::new(manifest.len())
+                .map_err(invalid)?;
+            for entry in manifest.as_slice() {
+                observed
+                    .push(&entry.path, &entry.content_hash)
+                    .map_err(invalid)?;
+            }
+            facts
+                .skipped_items
+                .bind_observed_source_manifest(observed.finish().map_err(invalid)?);
         }
+        manifest.retain(|entry| {
+            if rejected_path(entry) {
+                facts
+                    .skipped_items
+                    .record_path(&entry.path, codevetra_domain::SourceSpan::synthetic(first));
+                return false;
+            }
+            true
+        });
+        facts.retained_bytes = usize_to_u64(facts.skipped_items.retained_bytes());
+        facts.diagnostics = facts.skipped_items.count();
+        Ok(Self {
+            facts,
+            cache: NativeParseCacheReport::default(),
+        })
+    }
+
+    fn collect_parsed_file(
+        &mut self,
+        output: StageOutput<FileId, ParsedManifestEntry>,
+    ) -> Result<(), StageItemFailure> {
+        let (_, parsed) = output.into_parts();
+        self.cache.add(parsed.cache);
+        self.facts.push(parsed.file)
     }
 }
 
@@ -1992,12 +2040,20 @@ fn apply_scip_overlay_work(
     })
 }
 
+type ReducedSourceFacts = (
+    CanonicalGenerationFacts,
+    GenerationValidationReport,
+    codevetra_db::SkippedIndexItems,
+);
+
 async fn run_reduce_stage(
     stages: &NativeStageContext<'_>,
     facts: GenerationFacts,
     progress_bytes: u64,
-) -> Result<(CanonicalGenerationFacts, GenerationValidationReport), NativePipelineError> {
+    skipped: codevetra_db::SkippedIndexItems,
+) -> Result<ReducedSourceFacts, NativePipelineError> {
     let config = stages.config;
+    let root = stages.source_root.clone();
     let deadline = config.stage_deadlines();
     let item_deadline = planned_item_deadline(config.deadlines.item_timeout, deadline.deadline());
     let validation_limits = generation_validation_limits(
@@ -2014,39 +2070,30 @@ async fn run_reduce_stage(
                 item_deadline,
             ),
         ),
-        facts,
+        (facts, skipped),
     )];
     let execution = StageExecution::new(
         StageRunConfig::new(PipelineStage::Reduce, StageCapacity::new(1, 0), deadline),
         StageWorkload::new(
             inputs,
-            move |item: StageWorkItem<u8, GenerationFacts>| async move {
-                let cancellation = item.cancellation();
-                let (_, _, facts) = item.into_parts();
-                block_in_place(move || {
-                    Ok::<_, StageItemFailure>(validate_generation_facts(
-                        facts,
-                        validation_limits,
-                        || cancellation.is_cancelled(),
-                    ))
-                })
+            move |item: StageWorkItem<u8, (GenerationFacts, codevetra_db::SkippedIndexItems)>| {
+                let root = root.clone();
+                async move {
+                    let cancellation = item.cancellation();
+                    let (_, _, (facts, mut skipped)) = item.into_parts();
+                    block_in_place(|| {
+                        let result = codevetra_db::validate_source_generation_facts(facts, validation_limits, &mut skipped,
+                            |file, byte| canonical_items::source_columns(&root, file, byte, &cancellation),
+                            || cancellation.is_cancelled());
+                        Ok::<_, StageItemFailure>(result.map(|(facts, validation)| (facts, validation, skipped)))
+                    })
+                }
             },
         ),
         StageFold::new(
             None,
-            |reduced: &mut Option<
-                Result<
-                    (CanonicalGenerationFacts, GenerationValidationReport),
-                    GenerationValidationError,
-                >,
-            >,
-             output: StageOutput<
-                u8,
-                Result<
-                    (CanonicalGenerationFacts, GenerationValidationReport),
-                    GenerationValidationError,
-                >,
-            >| {
+            |reduced: &mut Option<Result<ReducedSourceFacts, GenerationValidationError>>,
+             output: StageOutput<u8, Result<ReducedSourceFacts, GenerationValidationError>>| {
                 let (_, output) = output.into_parts();
                 *reduced = Some(output);
                 Ok(())
@@ -2317,23 +2364,34 @@ struct NativeFactAccumulator {
     retained_bytes: u64,
     maximum_bytes: u64,
     diagnostics: u64,
+    skipped_items: codevetra_db::SkippedIndexItems,
     degraded_files: Vec<NativeDegradedFile>,
     degraded_files_truncated: u64,
 }
 
 impl NativeFactAccumulator {
-    const fn new(maximum_bytes: u64) -> Self {
+    fn new(maximum_bytes: u64) -> Self {
         Self {
             files: Vec::new(),
             retained_bytes: 0,
             maximum_bytes,
             diagnostics: 0,
+            skipped_items: codevetra_db::SkippedIndexItems::default(),
             degraded_files: Vec::new(),
             degraded_files_truncated: 0,
         }
     }
 
-    fn push(&mut self, extracted: ExtractedFile) -> Result<(), StageItemFailure> {
+    fn push(&mut self, mut extracted: ExtractedFile) -> Result<(), StageItemFailure> {
+        let before = self.skipped_items.count();
+        let retained = self.skipped_items.retained_bytes();
+        canonical_items::quarantine(&mut extracted, &mut self.skipped_items);
+        self.retained_bytes = self
+            .retained_bytes
+            .checked_add(usize_to_u64(
+                self.skipped_items.retained_bytes().saturating_sub(retained),
+            ))
+            .ok_or(StageItemFailure)?;
         record_degraded_file(
             &mut self.degraded_files,
             &mut self.degraded_files_truncated,
@@ -2341,7 +2399,16 @@ impl NativeFactAccumulator {
         )?;
         let diagnostics = self
             .diagnostics
-            .checked_add(usize_to_u64(extracted.diagnostics.len()))
+            .checked_add(self.skipped_items.count().saturating_sub(before))
+            .and_then(|count| {
+                count.checked_add(usize_to_u64(
+                    extracted
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.code != DiagnosticCode::UnprovenSqlConcatenation)
+                        .count(),
+                ))
+            })
             .ok_or(StageItemFailure)?;
         let file = NativeFileFacts::from_extracted(extracted)?;
         self.push_native(file, diagnostics)
@@ -2423,6 +2490,7 @@ fn record_degraded_file(
 
 const fn degraded_file_reason(diagnostic: DiagnosticCode) -> Option<&'static str> {
     match diagnostic {
+        DiagnosticCode::UnprovenSqlConcatenation => Some("unproven_sql_concatenation"),
         DiagnosticCode::InvalidSpan => Some("extraction_invalid_span"),
         DiagnosticCode::ParserStopped => Some("extraction_parser_stopped"),
         DiagnosticCode::NestingLimitExceeded => Some("nesting_limit_exceeded"),
@@ -14409,6 +14477,16 @@ fn reference_input(input: ReferenceFactInput<'_>) -> ReferenceInput {
             unresolved_provenance.to_owned(),
         ),
     };
+    let span_precision = if reference.span.start_byte() == reference.span.end_byte()
+        && reference
+            .resolution_name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(EMBEDDED_SQL_RESOLUTION_PREFIX))
+    {
+        ReferenceSpanPrecision::CoarsePoint
+    } else {
+        ReferenceSpanPrecision::Exact
+    };
     ReferenceInput {
         file_id: file_id.clone(),
         owner_symbol_id: reference.owner.or_else(|| Some(file_symbol_id.clone())),
@@ -14420,7 +14498,7 @@ fn reference_input(input: ReferenceFactInput<'_>) -> ReferenceInput {
         confidence,
         resolution_provenance,
         site_count: 1,
-        span_precision: ReferenceSpanPrecision::Exact,
+        span_precision,
     }
 }
 
@@ -14696,11 +14774,12 @@ use codevetra_db::{
     GenerationValidationReport, MAX_NATIVE_PARSE_CACHE_PAYLOAD_BYTES, NativeParseCacheKey,
     NativeParseCacheKeyInput, NativeParseCacheWrite, NumericalSiteInput, ReferenceInput,
     ReferenceSpanPrecision, SearchDocumentInput, StorageError, SymbolInput, apply_page_rank,
-    apply_sampled_betweenness, validate_generation_facts,
+    apply_sampled_betweenness,
 };
 
 #[cfg(test)]
 mod tests {
+    use codevetra_db::validate_generation_facts;
     mod application_boundaries;
     mod bridge_details;
     mod bridge_digest_proof;
@@ -21627,17 +21706,17 @@ export function secondClone(value: number) {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pipeline_rejects_storage_oversized_names_and_signatures_before_returning() {
+    async fn pipeline_shortens_large_names_and_quarantines_oversized_signatures() {
         // A synthesized name past its bound is shortened rather than fatal, so
         // one ordinary construct cannot cost the whole index (issue #119).
         let long_name = "n".repeat(2_049);
         assert_oversized_name_is_shortened(format!("export function {long_name}(): void {{}}\n"))
             .await;
 
-        // A field with no safe shortening still fails, and now names itself.
+        // Keep the valid declaration when the neighboring signature exceeds storage bounds.
         let long_type = "T".repeat(65_537);
-        assert_storage_boundary_rejection(format!(
-            "export function bounded(value: {long_type}): void {{}}\n"
+        assert_signature_quarantined(format!(
+            "export function retained(): void {{}}\nexport function bounded(value: {long_type}): void {{}}\n"
         ))
         .await;
     }
@@ -21669,7 +21748,7 @@ export function secondClone(value: number) {
         assert!(!report.worker_failed);
     }
 
-    async fn assert_storage_boundary_rejection(source: String) {
+    async fn assert_signature_quarantined(source: String) {
         let directory = tempdir()
             .unwrap_or_else(|error| panic!("could not create storage-boundary fixture: {error}"));
         assert!(fs::write(directory.path().join("oversized.ts"), source).is_ok());
@@ -21678,14 +21757,27 @@ export function secondClone(value: number) {
         let (runner, tasks, cancellation) =
             test_stage_runner(DRIFT_SCOPE_TASKS, TEST_SCOPE_BYTES).await;
         let result = build_native_generation(&runner, source_root, config(SERIAL_WORKERS)).await;
-        let Err(NativePipelineError::Validation { reason }) = result else {
-            panic!("a source past a storage boundary must fail canonical validation");
-        };
-        // Naming the rejected field is what turns a whole-corpus bisection into
-        // a single run (issue #118).
+        let generation = result.unwrap_or_else(|error| panic!("valid neighbor was lost: {error}"));
+        let skipped = generation.report.skipped_items();
+        assert_eq!(skipped.count(), 1);
+        assert_eq!(
+            skipped.items()[0].field,
+            codevetra_db::CanonicalField::Signature
+        );
+        assert_eq!(skipped.items()[0].line, 2);
         assert!(
-            reason.is_some_and(|reason| reason.rejected_field().is_some()),
-            "a rejected bounded field must be named, not reported as a bare stage failure"
+            generation
+                .facts
+                .symbols()
+                .iter()
+                .any(|s| s.qualified_name == "retained")
+        );
+        assert!(
+            generation
+                .facts
+                .symbols()
+                .iter()
+                .all(|s| s.qualified_name != "bounded")
         );
         drop(cancellation);
         let report = tasks

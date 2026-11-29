@@ -60,10 +60,12 @@ pub use history::{
     HistoryReuseQuery,
 };
 pub use ingest::{
-    CanonicalGenerationFacts, CanonicalSearchDocument, EdgeInput, FileInput, GenerationFacts,
-    GenerationMemoryMeasurement, GenerationMemoryModelError, GenerationValidationError,
-    GenerationValidationLimits, GenerationValidationReport, NumericalSiteInput, ReferenceInput,
-    ReferenceSpanPrecision, SearchDocumentInput, SymbolInput, validate_generation_facts,
+    CanonicalField, CanonicalGenerationFacts, CanonicalSearchDocument, EdgeInput, FileInput,
+    GenerationFacts, GenerationMemoryMeasurement, GenerationMemoryModelError,
+    GenerationValidationError, GenerationValidationLimits, GenerationValidationReport,
+    NumericalSiteInput, ReferenceInput, ReferenceSpanPrecision, SearchDocumentInput,
+    SkippedIndexItem, SkippedIndexItems, SymbolInput, validate_generation_facts,
+    validate_source_generation_facts,
 };
 pub use insights::{
     DEFAULT_INSIGHT_TIMEOUT, DeadCodeCandidate, DeadCodeQuery, DependencyCoverageRow,
@@ -98,8 +100,8 @@ pub use parse_cache::{
     NativeParseCacheWrite,
 };
 pub use project::{
-    GenerationCounts, GenerationSourceAdmission, GenerationStorageSummary,
-    ProjectCurrentGeneration, ProjectSnapshot,
+    FailedGeneration, GenerationCounts, GenerationSourceAdmission, GenerationStorageSummary,
+    IndexFailureLocation, ProjectCurrentGeneration, ProjectSnapshot,
 };
 pub use qualified::{
     QualifiedCentralityComparator, QualifiedSymbolHit, QualifiedSymbolPage, QualifiedSymbolQuery,

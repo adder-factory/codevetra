@@ -411,7 +411,7 @@ impl NativeDatabase {
                 let filter = EntryPointFilter { bucket, mcp };
                 let mut symbols = crate::retrieval::native::RankedRows::new(limit, symbol_order);
                 let mut total = 0_u64;
-                visit_symbols(graph, budget, |symbol, budget| {
+                visit_declarations(graph, budget, |symbol, budget| {
                     let file = graph
                         .file(&symbol.file_id, budget)?
                         .ok_or(RocksError::Format)?;
@@ -682,6 +682,18 @@ impl GraphSnapshot<'_, '_> {
             visit,
         )
     }
+}
+
+pub(crate) fn visit_declarations(
+    graph: &GraphSnapshot<'_, '_>,
+    budget: &mut ReadBudget,
+    visit: impl FnMut(SymbolInput, &mut ReadBudget) -> NativeResult<()>,
+) -> NativeResult<()> {
+    visit_pages(
+        budget,
+        |after, budget| graph.declarations(after, SCAN_PAGE_ROWS, budget),
+        visit,
+    )
 }
 
 pub(crate) fn visit_symbols(

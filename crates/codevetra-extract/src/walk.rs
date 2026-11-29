@@ -282,6 +282,7 @@ fn collect_extraction_diagnostics(
         });
     }
     diagnostics.append(&mut builder.embedded.diagnostics);
+    diagnostics.append(&mut builder.sql_diagnostics);
     for _ in &diagnostics {
         builder
             .context
@@ -309,7 +310,9 @@ fn finish_extraction(
     let parse_status = if diagnostics.iter().any(|diagnostic| {
         matches!(
             diagnostic.code,
-            DiagnosticCode::SyntaxError | DiagnosticCode::NestingLimitExceeded
+            DiagnosticCode::SyntaxError
+                | DiagnosticCode::NestingLimitExceeded
+                | DiagnosticCode::UnprovenSqlConcatenation
         )
     }) {
         FileParseStatus::Partial
@@ -465,6 +468,7 @@ struct ExtractionBuilder<'source, 'cancel> {
     /// Whether any synthesized name exceeded its canonical bound and had to be
     /// deterministically shortened for this file.
     shortened_canonical_names: bool,
+    sql_diagnostics: Vec<ExtractionDiagnostic>,
     /// Whether this pass records optional enrichment facts.
     optional_facts: OptionalFactGate,
     /// Per-file lookup state of the polyglot walk.
@@ -1505,6 +1509,7 @@ impl<'source, 'cancel> ExtractionBuilder<'source, 'cancel> {
             current_class_calls: current_class_calls::MethodProofIndex::default(),
             maximum_ast_depth,
             shortened_canonical_names: false,
+            sql_diagnostics: Vec::new(),
             optional_facts: OptionalFactGate::new(OptionalFacts::Recorded),
             polyglot: polyglot::PolyglotIndex::default(),
             rust_macros: rust_macro::LocalExpressionMacros::default(),

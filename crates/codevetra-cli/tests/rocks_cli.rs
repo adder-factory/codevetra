@@ -50,6 +50,202 @@ fn project() -> Result<tempfile::TempDir, Box<dyn Error>> {
 }
 
 #[test]
+fn cold_full_rebuild_reports_changed_version_bytes_for_one_added_function() -> TestResult {
+    use std::fmt::Write as _;
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("functions.py");
+    let mut source = String::new();
+    for n in 0..256 {
+        write!(source, "def worker_{n}(value):\n    return value + {n}\n\n")?;
+    }
+    fs::write(&path, &source)?;
+    let args = ["index", "--workers", "1", "--force", "--format", "json"];
+    json(root.path(), &args)?;
+    source.push_str("def one_more(value):\n    return worker_0(value)\n");
+    fs::write(&path, source)?;
+    let edit = json(root.path(), &args)?;
+    assert_eq!(edit["incremental_files"], 0);
+    let bytes = edit["changed_bytes"]
+        .as_u64()
+        .ok_or("missing version-byte count")?;
+    eprintln!("cold rebuild after one added function: {bytes} encoded version bytes");
+    // The captured V36 publication wrote 157,538 bytes for these identical sources.
+    assert!((1..=32 * 1024).contains(&bytes));
+    let status = json(root.path(), &["status", "--format", "json"])?;
+    assert_eq!(
+        status["project"]["snapshot"]["current"]["changed_bytes"],
+        bytes
+    );
+    assert_eq!(json(root.path(), &args)?["changed_bytes"], 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_storage_paths_keep_valid_files_and_fence_skipped_source_changes() -> TestResult {
+    let root = tempfile::tempdir()?;
+    fs::write(root.path().join("1:sample.py"), "def ignored(): pass\n")?;
+    fs::write(root.path().join("ordinary.py"), "def retained(): pass\n")?;
+    let initial = json(root.path(), &["index", "--format", "json"])?;
+    let skipped = &initial["skipped_items"];
+    assert_eq!(skipped["unindexable_files"], 1);
+    assert_eq!(skipped["items"][0]["path"], "1:sample.py");
+    assert_eq!(skipped["items"][0]["field"], "normalized_path");
+    let status = json(root.path(), &["status", "--format", "json"])?;
+    assert_eq!(status["project"]["fresh"], true);
+    assert_eq!(
+        status["project"]["snapshot"]["current"]["counts"]["files"],
+        1
+    );
+    fs::write(root.path().join("1:sample.py"), "def edited(): pass\n")?;
+    let stale = json(root.path(), &["status", "--format", "json"])?;
+    assert_eq!(stale["project"]["fresh"], false);
+    let next = json(root.path(), &["index", "--format", "json"])?;
+    assert_ne!(next["source_revision"], initial["source_revision"]);
+    assert_eq!(next["skipped_items"]["items"], skipped["items"]);
+    assert_ne!(
+        next["skipped_items"]["observed_source_manifest"],
+        skipped["observed_source_manifest"]
+    );
+    Ok(())
+}
+
+#[test]
+fn persistent_source_policy_failure_keeps_the_last_receipt_visible() -> TestResult {
+    let root = project()?;
+    let initial = json(root.path(), &["index", "--format", "json"])?;
+    fs::write(
+        root.path().join(".codevetra/config.json"),
+        r#"{"maxFileSize":0}"#,
+    )?;
+    let failed = cli(root.path(), &["index", "--format", "json"])?;
+    assert!(!failed.status.success());
+    let status = json(root.path(), &["status", "--format", "json"])?;
+    assert_eq!(status["project"]["freshness_state"], "unavailable");
+    let snapshot = &status["project"]["snapshot"];
+    assert_eq!(
+        snapshot["current"]["generation_id"],
+        initial["generation_id"]
+    );
+    assert!(snapshot["last_failed_generation"]["code"].is_string());
+    let output = Command::new(env!("CARGO_BIN_EXE_codevetra"))
+        .current_dir(root.path())
+        .args(["doctor", "--format", "json"])
+        .env("CODEVETRA_CHAT_ENDPOINT", "invalid-endpoint")
+        .env("CODEVETRA_CHAT_MODEL", "example")
+        .output()?;
+    let doctor: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        doctor["lastFailedGeneration"],
+        snapshot["last_failed_generation"]
+    );
+    assert_eq!(doctor["projectReadiness"]["freshness"], "unavailable");
+    Ok(())
+}
+
+#[test]
+fn a_split_sql_query_publishes_and_an_invalid_reference_keeps_its_location() -> TestResult {
+    let root = tempfile::tempdir()?;
+    fs::write(
+        root.path().join("counts.py"),
+        "def counts(db):\n    return db.sql(\n        \"SELECT n FROM \"\n        \"t AS r\"\n    )\n",
+    )?;
+    let first = json(root.path(), &["index", "--force", "--format", "json"])?;
+    assert_eq!(first["published"], true);
+    assert_eq!(first["skipped_items"]["items"], serde_json::json!([]));
+    fs::write(
+        root.path().join("neighbor.py"),
+        "def f(db):\n    return db.sql('SELECT n FROM \" \" JOIN t')\n",
+    )?;
+    let next = json(root.path(), &["index", "--format", "json"])?;
+    assert_ne!(next["generation_id"], first["generation_id"]);
+    let item = &next["skipped_items"]["items"][0];
+    assert_eq!(item["field"], "reference_name");
+    assert_eq!(item["symbol_kind"], "function");
+    assert_eq!(item["value"], " ");
+    assert_eq!(item["path"], "neighbor.py");
+    assert_eq!(item["line"], 2);
+    assert_eq!(item["column"], 33);
+    Ok(())
+}
+
+#[test]
+fn embed_requires_a_published_generation_before_model_configuration() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let output = cli(root.path(), &["embed", "--format", "json"])?;
+    assert!(!output.status.success());
+    let job: Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(job["failure"], "no_published_generation");
+    Ok(())
+}
+
+#[test]
+fn rejected_symbols_publish_their_valid_neighbors_and_persist_the_skip() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let signature = "T".repeat(65_537);
+    fs::write(
+        root.path().join("fields.ts"),
+        format!(
+            "export function valid(): void {{}}\nexport function bounded(value: {signature}): void {{}}\n"
+        ),
+    )?;
+    let report = json(root.path(), &["index", "--format", "json"])?;
+    assert_eq!(report["published"], true);
+    let skipped = &report["skipped_items"];
+    let items = skipped["items"].as_array().ok_or("missing skipped items")?;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let item = &items[0];
+    assert_eq!(item["path"], "fields.ts");
+    assert_eq!(item["line"], 2);
+    assert_eq!(item["column"], 7);
+    assert_eq!(item["symbol_kind"], "function");
+    assert_eq!(item["field"], "signature");
+    assert!(item["value"].as_str().is_some_and(|s| s.len() <= 80));
+    assert_eq!(skipped["omitted"], 0);
+    assert!(
+        skipped["hint"]
+            .as_str()
+            .is_some_and(|s| s.contains(".codevetraignore"))
+    );
+    let repeated = json(root.path(), &["index", "--format", "json"])?;
+    assert_eq!(&repeated["skipped_items"], skipped);
+    let status = json(root.path(), &["status", "--format", "json"])?;
+    assert_eq!(
+        &status["project"]["snapshot"]["current"]["skipped_items"],
+        skipped
+    );
+    let doctor = json(root.path(), &["doctor", "--format", "json"])?;
+    assert_eq!(&doctor["skippedItems"], skipped);
+    Ok(())
+}
+
+#[test]
+fn invalid_reference_names_are_reported_even_when_their_owner_is_rejected() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let long_type = "T".repeat(65_537);
+    fs::write(
+        root.path().join("fields.ts"),
+        format!(
+            "export function retained(): void {{}}\nexport function bounded(value: {long_type}): void {{\n    db.sql('SELECT n FROM \" \"');\n}}\n"
+        ),
+    )?;
+    let report = json(root.path(), &["index", "--format", "json"])?;
+    assert_eq!(report["published"], true);
+    let skipped = &report["skipped_items"];
+    let items = skipped["items"].as_array().ok_or("missing skipped items")?;
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0]["field"], "signature");
+    assert_eq!(items[0]["line"], 2);
+    assert_eq!(items[1]["field"], "reference_name");
+    assert_eq!(items[1]["line"], 3);
+    assert_eq!(items[1]["column"], 26);
+    assert_eq!(items[1]["symbol_kind"], "function");
+    assert_eq!(items[1]["value"], " ");
+    assert_eq!(skipped["omitted"], 0);
+    Ok(())
+}
+
+#[test]
 fn rocksdb_is_default_and_a_legacy_marker_cannot_select_postgresql() -> TestResult {
     let project = project()?;
     let root = project.path();

@@ -628,6 +628,8 @@ pub enum DiagnosticCode {
     /// publishable. The shortened form keeps a `~` marker and a digest of the
     /// exact original name.
     CanonicalNameTruncated,
+    /// A SQL relation depends on an unqualified macro whose identity is unproven.
+    UnprovenSqlConcatenation,
     /// A defensive AST nesting limit was reached. The file remains in the
     /// generation as recoverably partial while its untrusted subtree is omitted.
     NestingLimitExceeded,

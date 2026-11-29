@@ -22,6 +22,7 @@ mod tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Table {
+    Centrality,
     Files,
     Symbols,
     Edges,
@@ -34,13 +35,14 @@ enum Table {
 }
 
 impl Table {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Files,
         Self::Symbols,
         Self::Edges,
         Self::References,
         Self::Numerical,
         Self::Documents,
+        Self::Centrality,
         Self::Outgoing,
         Self::Incoming,
         Self::Names,
@@ -50,6 +52,7 @@ impl Table {
         match self {
             Self::Files => FILE,
             Self::Symbols => SYMBOL,
+            Self::Centrality => super::CENTRALITY,
             Self::Edges => EDGE,
             Self::References => REFERENCE,
             Self::Numerical => NUMERICAL,
@@ -69,7 +72,10 @@ impl Table {
     }
 
     fn canonical(self) -> bool {
-        !matches!(self, Self::Outgoing | Self::Incoming | Self::Names)
+        !matches!(
+            self,
+            Self::Outgoing | Self::Incoming | Self::Names | Self::Centrality
+        )
     }
 }
 
@@ -114,10 +120,11 @@ impl PackedGraph {
         facts: CanonicalGenerationFacts,
         policy: GraphPolicy,
         request: &StorageRequest,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         request.check()?;
         let info = GraphInfo {
-            format_version: 1,
+            skipped_items: crate::SkippedIndexItems::default(),
+            format_version: 2,
             name_index_version: names::version(&facts, policy),
             content_digest: facts.digest().clone(),
             files: count(facts.files().len())?,
@@ -156,6 +163,12 @@ impl PackedGraph {
                     request,
                     |_, row, _| builder.row(&row.canonical_encode()?, request),
                 )?;
+            } else if kind == Table::Centrality {
+                for row in facts.symbols() {
+                    request.check()?;
+                    let key = codec::key(kind.prefix(), &codec::uuid(row.symbol_id.as_str())?)?;
+                    builder.record(&key, &codec::centrality(row), request)?;
+                }
             } else if kind == Table::Names {
                 if info.name_index_version != 0 {
                     builder.pack_names(&facts, policy, request)?;
@@ -188,7 +201,7 @@ impl PackedGraph {
             return Err(input_limit());
         }
         request.check()?;
-        Ok(graph)
+        Ok(Box::new(graph))
     }
 
     pub(super) fn retained_bytes(&self) -> Result<u64> {
@@ -247,6 +260,7 @@ impl PackedGraph {
             self.info.references,
             self.info.numerical_sites,
             self.info.documents,
+            self.info.symbols,
         ];
         let mut adjacency = 0_u64;
         let descriptors = self

@@ -135,8 +135,12 @@ path/content-digest pairs in deterministic order. The encoding lives in
 source context, indexing, and v1 import. An exact set mismatch fails closed.
 
 Generation freshness additionally requires the current native generation-digest
-contract. V37 records JavaScript-family biomarker precision, scoped TypeScript
-type variables and script-relative shell library bindings. Contract V36 records inline test ownership on symbol rows and proves receiver calls within a root inherent Rust impl. Contract V35 counts coincident numeric syntax wrappers once for literal
+contract. V37 refines JavaScript-family health findings, scopes TypeScript type
+parameters, and resolves script-relative shell library bindings. It also reads
+SQL relation names across adjacent static literals and records diagnostics for
+quarantined source items. Contract V36 records inline test ownership on symbol
+rows and proves receiver calls within a root inherent Rust impl. Contract V35
+counts coincident numeric syntax wrappers once for literal
 bytes and magic-number evidence, while retaining separate source literals even
 when their values are equal. Numeric body roots retain their own evidence;
 nested PowerShell functions and methods keep their numeric and control metrics
@@ -176,7 +180,7 @@ checkout bytes rather than a binary-specific identity.
 
 | Contract | What it fences |
 | --- | --- |
-| V37 | Constant SQL fragments, documented catches, structured logging adapters, contextual HTTP statuses, TypeScript type parameters and script-relative shell libraries |
+| V37 | Constant SQL fragments, documented catches, structured logging adapters, contextual HTTP statuses, scoped TypeScript type parameters, script-relative shell libraries, SQL relation names across adjacent static literals, and quarantine of invalid source items |
 | V36 | Same-impl Rust method calls and inline test ownership on graph symbols |
 | V35 | Unique numeric source spans, retained numeric body roots, and PowerShell callable metric ownership; requires a source rebuild |
 | V34 | Proven qualified standard-macro arguments, macro-use prelude scope, and explicit named Cargo target roots; requires a source rebuild |
@@ -307,11 +311,20 @@ The shortened form keeps a prefix cut on a character boundary, a `~` marker,
 and a digest of the exact original name, so it is deterministic across
 re-extraction and keeps distinct originals distinct.
 
-A bounded field with no safe shortening still fails canonical reduction, and the
-failure now names the exact rejected storage field —
-`canonical_field_rejected(<field>)` — without rendering the name, source,
-project path, database URL, or driver text. Naming the field is what turns a
-whole-corpus bisection into a single run.
+A source declaration or reference whose name or signature still violates the
+canonical bounds is omitted before resolution. The file stays in the manifest
+as partial. The index result carries its project-relative path, one-based line,
+zero-based byte column, symbol kind, field and bounded value preview. Values
+that could contain credentials or source literals are redacted. The published
+manifest retains the report for subsequent status and doctor calls.
+
+Embedded SQL scans Python implicit string concatenation and literal-only
+`std::concat!` and `core::concat!` arguments across literal boundaries. A table following a trailing `FROM` is anchored in the
+literal that contains it. A table name assembled across multiple literals has a
+coarse point anchor at its first source byte. A relation that requires joining
+arguments of an unqualified Rust `concat!` is reported as `sql_concatenation`
+when the macro binding is unproved. An independently complete SQL literal
+retains its own evidence.
 
 </details>
 

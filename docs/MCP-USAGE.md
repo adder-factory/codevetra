@@ -159,6 +159,13 @@ fences. `--no-auto-sync` also disables this periodic maintenance owner.
 
 ### Admin index job failures
 
+Index and sync results include `skipped_items` for the published graph.
+`codevetra_status` exposes the same report at
+`project.snapshot.current.skipped_items` and the last failed attempt at
+`project.snapshot.last_failed_generation`. The admin `doctor` action uses
+the same project snapshot. An `embed` job with no published generation
+returns `no_published_generation` before probing its model.
+
 A failed admin job's terminal status keeps the failure that ended it in
 `failure`. Additive objects sit beside it:
 

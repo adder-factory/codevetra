@@ -563,6 +563,10 @@ impl From<NativePipelineReport> for NativeIndexMetrics {
 /// Terminal result for an index request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IndexReport {
+    /// Omitted source items from this exact generation, also present on no-op reconciliation.
+    pub skipped_items: codevetra_db::SkippedIndexItems,
+    /// Encoded version bytes newly staged by this publication; zero on a no-op.
+    pub changed_bytes: u64,
     /// Complete file-local replacements that reused proven resolution inputs.
     /// Zero identifies a full build or an unchanged reconciliation.
     pub incremental_files: u16,
@@ -1698,6 +1702,9 @@ pub enum ProjectError {
     /// A bounded embedding endpoint, model, or PostgreSQL semantic operation failed.
     #[error("CodeVetra embedding operation failed")]
     EmbeddingOperationFailed,
+    /// Embedding requires a committed source generation.
+    #[error("No published generation is available. Run codevetra index first.")]
+    NoPublishedGeneration,
     /// PostgreSQL could not allocate the shared-memory segment for HNSW creation.
     #[error(
         "CodeVetra HNSW creation could not allocate shared memory; vectors remain resumable after the managed database upgrade"
@@ -1731,6 +1738,10 @@ pub enum ProjectError {
 mod runtime;
 pub use runtime::ProjectRuntime;
 mod index_failure;
+mod index_failure_codes;
+pub use index_failure_codes::{
+    INDEX_CLEANUP_FAILED_CODE, SCHEMA_BUSY_CODE, index_stage_failure_code,
+};
 mod source_runtime;
 mod source_scan;
 

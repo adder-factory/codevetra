@@ -1,13 +1,16 @@
 //! Native project status uses exact manifest counts and the same retained snapshot set.
 
 use super::{
-    GenerationCounts, GenerationSourceAdmission, GenerationStorageSummary,
+    FailedGeneration, GenerationCounts, GenerationSourceAdmission, GenerationStorageSummary,
     ProjectCurrentGeneration, ProjectSnapshot, validate_root_identity,
 };
 use crate::{
     NativeDatabase, StorageError,
     retrieval::native::visit_files,
-    rocks::{GraphInfo, ReadBudget, RevisionState, RocksError, StateTransaction, StoredRevision},
+    rocks::{
+        GraphInfo, ReadBudget, RevisionState, RocksError, StateNamespace, StateTransaction,
+        StoredRevision,
+    },
 };
 use codevetra_domain::ProjectId;
 use std::time::Duration;
@@ -34,6 +37,8 @@ impl NativeDatabase {
                         let snapshot = transaction.graph_snapshot()?;
                         let graph = snapshot.graph(budget)?;
                         Ok::<_, RocksError>(ProjectCurrentGeneration {
+                            skipped_items: graph.info().skipped_items.clone(),
+                            changed_bytes: revision.changed_bytes,
                             generation_id: revision.generation_id,
                             sequence: i64::try_from(revision.sequence).map_err(|_| corrupt())?,
                             source_revision: revision.source_revision.to_string(),
@@ -49,11 +54,48 @@ impl NativeDatabase {
                         })
                     })
                     .transpose()?;
+                let last_failed_generation = transaction
+                    .get(StateNamespace::Metadata, FailedGeneration::KEY, budget)?
+                    .map(|bytes| {
+                        let record: FailedGeneration =
+                            serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
+                        if !record.valid() {
+                            return Err(corrupt());
+                        }
+                        Ok(record)
+                    })
+                    .transpose()?;
                 Ok(Some(ProjectSnapshot {
+                    last_failed_generation,
                     project_id: project,
                     current,
                     generation_storage: summary(transaction, budget)?,
                 }))
+            },
+        )
+        .await
+    }
+
+    /// Retain the last terminal failure independently of graph publication and pruning.
+    /// # Errors
+    /// Returns bounded native state admission, encoding or durability failures.
+    pub async fn record_index_failure(
+        &self,
+        stage: &'static str,
+        code: &'static str,
+        path: Option<codevetra_domain::NormalizedPath>,
+    ) -> Result<(), StorageError> {
+        let record = FailedGeneration::new(stage, code, path);
+        if !record.valid() {
+            return Err(StorageError::InvalidInput {
+                field: "index_failure",
+            });
+        }
+        self.state(
+            crate::rocks::StateAccess::write(None, 16_384, 1),
+            move |transaction, _| {
+                let bytes = serde_json::to_vec(&record).map_err(|_| corrupt())?;
+                transaction.put(StateNamespace::Metadata, FailedGeneration::KEY, bytes)
             },
         )
         .await

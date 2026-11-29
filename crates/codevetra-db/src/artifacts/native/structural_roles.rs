@@ -209,8 +209,11 @@ impl NativeDatabase {
                     .generation_id;
                 let snapshot = transaction.graph_snapshot()?;
                 let graph = snapshot.graph(budget)?;
-                let (rows, next) =
-                    graph.symbols(after.as_ref().map(|cursor| &cursor.after), limit, budget)?;
+                let (rows, next) = graph.declarations(
+                    after.as_ref().map(|cursor| &cursor.after),
+                    limit,
+                    budget,
+                )?;
                 let mut symbols = Vec::new();
                 let mut bytes = 0_usize;
                 for symbol in rows {
