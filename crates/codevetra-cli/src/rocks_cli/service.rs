@@ -88,48 +88,50 @@ impl WatcherRegistration {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn observation(project: &Path) -> WatcherRegistration {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let root = project.to_owned();
-        tokio::task::spawn_blocking(move || {
-            registration::Registration::inspect(&root, None).map(|r| r.report())
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_else(|| WatcherRegistration::state("unavailable"))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = project;
-        WatcherRegistration::state("unsupported")
-    }
+    let root = project.to_owned();
+    tokio::task::spawn_blocking(move || {
+        registration::Registration::inspect(&root, None).map(|r| r.report())
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_else(|| WatcherRegistration::state("unavailable"))
 }
 
+/// Managed watchers exist only on macOS and Linux, so nothing is registered here.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn observation(_project: &Path) -> impl Future<Output = WatcherRegistration> {
+    std::future::ready(WatcherRegistration::state("unsupported"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn repin(
     project: &Path,
     executable: &Path,
 ) -> Result<Option<&'static str>, String> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        managed::repin(project, executable).await
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (project, executable);
-        Ok(None)
-    }
+    managed::repin(project, executable).await
 }
 
+/// Managed watchers exist only on macOS and Linux, so there is nothing to repin.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn repin(
+    _project: &Path,
+    _executable: &Path,
+) -> impl Future<Output = Result<Option<&'static str>, String>> {
+    std::future::ready(Ok(None))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn run(arguments: ServiceArguments) -> Result<ExitCode, String> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        managed::run(arguments.action).await
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = arguments;
-        Err("managed watchers require macOS launchd or Linux systemd --user".to_owned())
-    }
+    managed::run(arguments.action).await
+}
+
+/// Managed watchers exist only on macOS and Linux.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn run(_arguments: ServiceArguments) -> impl Future<Output = Result<ExitCode, String>> {
+    std::future::ready(Err(
+        "managed watchers require macOS launchd or Linux systemd --user".to_owned(),
+    ))
 }

@@ -2231,18 +2231,20 @@ impl CachedProjectRuntime {
     fn evictable(&self) -> bool {
         // The cache and an attached watcher each own one permanent reference.
         // An admitted client, job or native watcher operation adds its own.
-        if Arc::strong_count(&self.runtime) != 1 + usize::from(self.auto_sync.is_some()) {
-            return false;
-        }
+        let unreferenced =
+            Arc::strong_count(&self.runtime) == 1 + usize::from(self.auto_sync.is_some());
+        // Only an unreferenced runtime may reserve its owner for eviction.
         #[cfg(unix)]
         {
-            self.owner
-                .as_ref()
-                .is_none_or(crate::rocks_cli::owner::CachedOwner::reserve_eviction)
+            unreferenced
+                && self
+                    .owner
+                    .as_ref()
+                    .is_none_or(crate::rocks_cli::owner::CachedOwner::reserve_eviction)
         }
         #[cfg(not(unix))]
         {
-            true
+            unreferenced
         }
     }
 }
