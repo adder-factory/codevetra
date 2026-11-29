@@ -38,17 +38,111 @@ impl Backend {
         }
     }
 
-    pub(super) fn directory(self) -> Result<PathBuf, String> {
-        let home = crate::host::host_home().ok_or("service home is unavailable")?;
-        Ok(match self {
-            Self::Launchd => home.join("Library/Application Support/CodeVetra/Watchers"),
-            Self::Systemd => std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| home.join(".config"))
-                .join("systemd/user"),
-        })
+    fn directories(self) -> Result<(PathBuf, Option<PathBuf>), String> {
+        let home = crate::host::host_home();
+        match self {
+            Self::Launchd => {
+                let home = home.ok_or("service home is unavailable")?;
+                Ok((
+                    home.join("Library/Application Support/CodeVetra/Watchers"),
+                    Some(home.join("Library/LaunchAgents")),
+                ))
+            }
+            Self::Systemd => {
+                let config = std::env::var_os("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .or_else(|| home.map(|p| p.join(".config")))
+                    .ok_or("service home is unavailable")?;
+                Ok((config.join("systemd/user"), None))
+            }
+        }
     }
+
+    fn filename(self, label: &str) -> String {
+        let extension = match self {
+            Self::Launchd => "plist",
+            Self::Systemd => "service",
+        };
+        format!("{label}.{extension}")
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RegistrationPresence {
+    Absent,
+    Present,
+    Uninspectable,
+}
+
+fn registration_identity(root: &Path) -> (String, String) {
+    let hash = blake3::hash(root.as_os_str().as_encoded_bytes())
+        .to_hex()
+        .to_string();
+    let label = format!("{PREFIX}{}", &hash[..32]);
+    (hash, label)
+}
+
+fn entry_present(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Probe names without following the final entry. A foreign file or a pending
+/// operation must go through the same strict inspection as an installed watcher.
+fn registration_presence(
+    root: &Path,
+    backend: Backend,
+    directory: &Path,
+    legacy: Option<&Path>,
+) -> RegistrationPresence {
+    let (_, label) = registration_identity(root);
+    let filename = backend.filename(&label);
+    let mut presence = RegistrationPresence::Absent;
+    for dir in std::iter::once(directory).chain(legacy) {
+        let path = dir.join(&filename);
+        let old_name = (backend == Backend::Launchd)
+            .then(|| dir.join(filename.replace(".codevetra.", ".cartograph.")));
+        for candidate in [
+            path.with_extension("removing"),
+            path.with_extension("resume"),
+            path,
+        ]
+        .into_iter()
+        .chain(old_name)
+        {
+            match entry_present(&candidate) {
+                Ok(true) => return RegistrationPresence::Present,
+                Ok(false) => {}
+                Err(_) => presence = RegistrationPresence::Uninspectable,
+            }
+        }
+    }
+    presence
+}
+
+fn service_project_root(project: &Path) -> Result<PathBuf, String> {
+    let root = project
+        .canonicalize()
+        .map_err(|_| "service project is unavailable")?;
+    if !root.is_dir() {
+        return Err("service project must be a directory".to_owned());
+    }
+    Ok(root)
+}
+
+fn reject_cartograph_unit(directory: &Path, label: &str) -> Result<(), String> {
+    let name = Backend::Launchd.filename(&label.replace(".codevetra.", ".cartograph."));
+    if entry_present(&directory.join(name)).map_err(|_| foreign())? {
+        return Err(
+            "legacy Cartograph watcher exists; remove it with its original executable first"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -75,13 +169,22 @@ pub(super) struct Registration {
 }
 
 impl Registration {
+    pub(super) fn repin_presence(root: &Path) -> Result<RegistrationPresence, String> {
+        let root = service_project_root(root)?;
+        let backend = Backend::local();
+        let Ok((directory, legacy)) = backend.directories() else {
+            return Ok(RegistrationPresence::Uninspectable);
+        };
+        Ok(registration_presence(
+            &root,
+            backend,
+            &directory,
+            legacy.as_deref(),
+        ))
+    }
+
     pub(super) fn inspect(root: &Path, executable: Option<&Path>) -> Result<Self, String> {
-        let root = root
-            .canonicalize()
-            .map_err(|_| "service project is unavailable")?;
-        if !root.is_dir() {
-            return Err("service project must be a directory".to_owned());
-        }
+        let root = service_project_root(root)?;
         let executable = match executable {
             Some(path) => path.to_path_buf(),
             None => std::env::current_exe().map_err(|_| "service executable is unavailable")?,
@@ -89,20 +192,12 @@ impl Registration {
         let selected = crate::install::registration_executable(&executable)
             .ok_or("service executable is unavailable")?;
         let backend = Backend::local();
-        let legacy = if backend == Backend::Launchd {
-            Some(
-                crate::host::host_home()
-                    .ok_or("watcher home is unavailable")?
-                    .join("Library/LaunchAgents"),
-            )
-        } else {
-            None
-        };
+        let (directory, legacy) = backend.directories()?;
         Self::locate(
             root,
             PathBuf::from(selected),
             backend,
-            &backend.directory()?,
+            &directory,
             legacy.as_deref(),
         )
     }
@@ -115,18 +210,12 @@ impl Registration {
         legacy: Option<&Path>,
     ) -> Result<Self, String> {
         let current = Self::at(root.clone(), executable.clone(), backend, directory)?;
-        if let Some(legacy) = legacy {
-            let legacy_name = format!(
-                "{}.plist",
-                current.label.replace(".codevetra.", ".cartograph.")
-            );
-            if legacy
-                .join(legacy_name)
-                .try_exists()
-                .map_err(|_| foreign())?
-            {
-                return Err("legacy Cartograph watcher exists; remove it with its original executable first".to_owned());
+        if backend == Backend::Launchd {
+            for dir in std::iter::once(directory).chain(legacy) {
+                reject_cartograph_unit(dir, &current.label)?;
             }
+        }
+        if let Some(legacy) = legacy {
             let mut old = Self::at(root, executable, backend, legacy)?;
             if old.installed() || old.removal_pending() {
                 if current.installed() || current.removal_pending() || !old.legacy {
@@ -147,15 +236,8 @@ impl Registration {
         directory: &Path,
     ) -> Result<Self, String> {
         path_text(&root)?;
-        let hash = blake3::hash(root.as_os_str().as_encoded_bytes())
-            .to_hex()
-            .to_string();
-        let label = format!("{PREFIX}{}", &hash[..32]);
-        let extension = match backend {
-            Backend::Launchd => "plist",
-            Backend::Systemd => "service",
-        };
-        let path = directory.join(format!("{label}.{extension}"));
+        let (hash, label) = registration_identity(&root);
+        let path = physical_unit_directory(directory)?.join(backend.filename(&label));
         let previous = read_owned(&path)?;
         let removing = read_owned(&path.with_extension("removing"))?;
         if previous.is_some() && removing.is_some() {
@@ -303,25 +385,25 @@ impl Registration {
 
     pub(super) fn lock_directory(&self) -> Result<File, String> {
         let parent = self.destination.parent().ok_or_else(foreign)?;
-        check_ancestors(parent)?;
         fs::create_dir_all(parent).map_err(|_| "service directory creation failed")?;
-        let directory = File::from(
-            openat(
-                CWD,
-                parent,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|_| foreign())?,
-        );
-        let metadata = directory.metadata().map_err(|_| foreign())?;
-        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
-            return Err(foreign());
-        }
+        let directory = owned_directory(parent)?.ok_or_else(foreign)?;
         directory
             .try_lock()
             .map_err(|_| "another service registration operation is active")?;
         Ok(directory)
+    }
+
+    pub(super) fn verify_directory_lock(&self, lock: &File) -> Result<(), String> {
+        let locked = lock.metadata().map_err(|_| foreign())?;
+        let parent = self.destination.parent().ok_or_else(foreign)?;
+        let current = owned_directory(parent)?
+            .ok_or_else(foreign)?
+            .metadata()
+            .map_err(|_| foreign())?;
+        if (locked.dev(), locked.ino()) != (current.dev(), current.ino()) {
+            return Err("watcher service directory changed while acquiring its lock".to_owned());
+        }
+        Ok(())
     }
 
     pub(super) fn report(&self) -> WatcherRegistration {
@@ -419,28 +501,12 @@ Nice=5
 
     pub(super) fn install(&mut self) -> Result<(), String> {
         let doc = self.document()?;
-        if self.backend == Backend::Launchd
-            && self
-                .path
-                .with_file_name(format!(
-                    "{}.plist",
-                    self.label.replace(".codevetra.", ".cartograph.")
-                ))
-                .try_exists()
-                .map_err(|_| foreign())?
-        {
-            return Err("legacy Cartograph service exists; remove its owned registration with its original executable first".to_owned());
+        if self.backend == Backend::Launchd {
+            reject_cartograph_unit(self.path.parent().ok_or_else(foreign)?, &self.label)?;
         }
         let parent = self.destination.parent().ok_or_else(foreign)?;
-        check_ancestors(parent)?;
         fs::create_dir_all(parent).map_err(|_| "service directory creation failed")?;
-        let metadata = fs::symlink_metadata(parent).map_err(|_| foreign())?;
-        if !metadata.is_dir()
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-            || metadata.mode() & 0o022 != 0
-        {
-            return Err(foreign());
-        }
+        owned_directory(parent)?.ok_or_else(foreign)?;
         if self.path != self.destination {
             if !self.legacy || read_owned(&self.path)? != self.previous {
                 return Err(foreign());
@@ -508,21 +574,46 @@ fn move_owned(source: &Path, destination: &Path) -> Result<(), String> {
     })
 }
 
-fn check_ancestors(parent: &Path) -> Result<(), String> {
-    for ancestor in parent.ancestors() {
-        match fs::symlink_metadata(ancestor) {
-            Ok(meta) if meta.is_dir() => {}
+/// Resolve existing ancestors once so a stow link changing after inspection
+/// cannot redirect a write. The final unit directory is opened with `NOFOLLOW`.
+fn physical_unit_directory(directory: &Path) -> Result<PathBuf, String> {
+    for parent in directory.ancestors().skip(1) {
+        match parent.canonicalize() {
+            Ok(physical) => {
+                return Ok(physical.join(directory.strip_prefix(parent).map_err(|_| foreign())?));
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            _ => return Err(foreign()),
+            Err(_) => return Err(foreign()),
         }
     }
-    Ok(())
+    Err(foreign())
+}
+
+fn owned_directory(parent: &Path) -> Result<Option<File>, String> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = match openat(CWD, parent, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(foreign()),
+    };
+    let meta = directory.metadata().map_err(|_| foreign())?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+        return Err(foreign());
+    }
+    Ok(Some(directory))
 }
 
 fn read_owned(path: &Path) -> Result<Option<String>, String> {
-    check_ancestors(path.parent().ok_or_else(foreign)?)?;
+    let Some(directory) = owned_directory(path.parent().ok_or_else(foreign)?)? else {
+        return Ok(None);
+    };
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = match openat(CWD, path, flags, Mode::empty()) {
+    let file = match openat(
+        &directory,
+        path.file_name().ok_or_else(foreign)?,
+        flags,
+        Mode::empty(),
+    ) {
         Ok(fd) => File::from(fd),
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(_) => return Err(foreign()),
@@ -609,11 +700,9 @@ fn mount_directives(path: &Path) -> Result<String, String> {
 
 pub(super) fn list() -> Result<Vec<PathBuf>, String> {
     let backend = Backend::local();
-    let mut projects = list_in(backend, &backend.directory()?)?;
-    if backend == Backend::Launchd {
-        let legacy = crate::host::host_home()
-            .ok_or("watcher home is unavailable")?
-            .join("Library/LaunchAgents");
+    let (directory, legacy) = backend.directories()?;
+    let mut projects = list_in(backend, &directory)?;
+    if let Some(legacy) = legacy {
         projects.extend(list_in(backend, &legacy)?);
     }
     projects.sort();
@@ -622,7 +711,9 @@ pub(super) fn list() -> Result<Vec<PathBuf>, String> {
 }
 
 fn list_in(backend: Backend, directory: &Path) -> Result<Vec<PathBuf>, String> {
-    check_ancestors(directory)?;
+    if owned_directory(directory)?.is_none() {
+        return Ok(Vec::new());
+    }
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -690,6 +781,94 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn repin_distinguishes_absent_uninspectable_and_present_watcher_entries() -> TestResult {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let backend = Backend::Systemd;
+        let directory = root.join("units");
+        let probe = || registration_presence(&root, backend, &directory, None);
+        assert!(matches!(probe(), RegistrationPresence::Absent));
+        fs::write(&directory, "not a directory")?;
+        assert!(matches!(probe(), RegistrationPresence::Uninspectable));
+        fs::remove_file(&directory)?;
+        fs::create_dir(&directory)?;
+        let r = Registration::at(root.clone(), "/bin/example".into(), backend, &directory)?;
+        fs::write(r.path.with_extension("removing"), "pending")?;
+        assert!(matches!(probe(), RegistrationPresence::Present));
+        fs::remove_file(r.path.with_extension("removing"))?;
+        std::os::unix::fs::symlink(root.join("missing"), &r.path)?;
+        assert!(matches!(probe(), RegistrationPresence::Present));
+        assert!(
+            Registration::at(root.clone(), "/bin/example".into(), backend, &directory).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn registration_accepts_symlinked_ancestors_and_verifies_the_unit_directory() -> TestResult {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        fs::create_dir_all(root.join("real/user"))?;
+        std::os::unix::fs::symlink(root.join("real"), root.join("systemd"))?;
+        let directory = root.join("systemd/user");
+        let backend = Backend::Systemd;
+        let inspect = || Registration::at(root.clone(), "/bin/example".into(), backend, &directory);
+        let mut registration = inspect()?;
+        let _lock = registration.lock_directory()?;
+        registration.install()?;
+        assert!(inspect()?.installed());
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o777))?;
+        assert!(inspect().is_err());
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+        let linked_unit_directory = root.join("linked-user");
+        std::os::unix::fs::symlink(&directory, &linked_unit_directory)?;
+        assert!(
+            Registration::at(
+                root.clone(),
+                "/bin/example".into(),
+                backend,
+                &linked_unit_directory
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repin_keeps_the_locked_unit_directory_when_an_ancestor_link_moves() -> TestResult {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let original = root.join("original");
+        let replacement = root.join("replacement");
+        for base in [&original, &replacement] {
+            fs::create_dir_all(base.join("user"))?;
+        }
+        let alias = root.join("systemd");
+        std::os::unix::fs::symlink(&original, &alias)?;
+        let mut r = Registration::at(
+            root.clone(),
+            "/bin/example".into(),
+            Backend::Systemd,
+            &alias.join("user"),
+        )?;
+        let lock = r.lock_directory()?;
+        fs::remove_file(&alias)?;
+        std::os::unix::fs::symlink(&replacement, &alias)?;
+        let changed = Registration::at(
+            root.clone(),
+            "/bin/example".into(),
+            Backend::Systemd,
+            &alias.join("user"),
+        )?;
+        assert!(changed.verify_directory_lock(&lock).is_err());
+        r.install()?;
+        let filename = r.path.file_name().ok_or("missing unit name")?;
+        assert!(original.join("user").join(filename).is_file());
+        assert!(!replacement.join("user").join(filename).exists());
+        Ok(())
+    }
 
     #[test]
     fn plist_paths_are_escaped_and_control_characters_rejected() -> TestResult {

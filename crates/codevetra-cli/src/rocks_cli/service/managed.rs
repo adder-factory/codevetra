@@ -44,7 +44,23 @@ pub(super) async fn run(action: Action) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub(super) async fn repin(project: &Path, executable: &Path) -> Result<(), String> {
+pub(super) async fn repin(
+    project: &Path,
+    executable: &Path,
+) -> Result<Option<&'static str>, String> {
+    let root = project.to_owned();
+    match tokio::task::spawn_blocking(move || Registration::repin_presence(&root))
+        .await
+        .map_err(|_| worker())??
+    {
+        registration::RegistrationPresence::Absent => return Ok(None),
+        registration::RegistrationPresence::Uninspectable => {
+            return Ok(Some(
+                "The watcher registration directory could not be inspected. Check `codevetra service status` if a watcher was installed.",
+            ));
+        }
+        registration::RegistrationPresence::Present => {}
+    }
     change(
         project.to_owned(),
         Some(executable.to_owned()),
@@ -52,7 +68,7 @@ pub(super) async fn repin(project: &Path, executable: &Path) -> Result<(), Strin
         None,
     )
     .await
-    .map(|_| ())
+    .map(|_| None)
 }
 
 fn worker() -> String {
@@ -75,6 +91,7 @@ async fn change(
         {
             let guard = r.lock_directory()?;
             r = inspect()?;
+            r.verify_directory_lock(&guard)?;
             Some(guard)
         } else {
             None

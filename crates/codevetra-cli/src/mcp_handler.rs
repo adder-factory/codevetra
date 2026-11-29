@@ -1802,7 +1802,6 @@ struct IndexedStatusRequest {
     database_storage: Value,
 }
 
-#[derive(Clone, Copy)]
 struct UnindexedStatusRequest<'context> {
     watcher_service: crate::rocks_cli::service::WatcherRegistration,
     options: StatusOptions,
@@ -2310,10 +2309,10 @@ impl ProjectRuntimeCache {
                 tokio::task::spawn_blocking(move || codevetra_config::ProjectPathMap::load(&root))
                     .await
                     .map_err(|_| ToolError::internal())?
-                    .map_err(|_| {
+                    .map_err(|error| {
                         safe_error(
                             ToolErrorCode::InvalidArguments,
-                            "CodeVetra project configuration or pathMap is invalid",
+                            format!("Cannot load pathMap: {error}"),
                         )
                     })
             })
@@ -4578,7 +4577,21 @@ pub struct CodeVetraMcpHandler {
     session_trace: Arc<SessionTrace>,
     cursor_cache: Arc<CursorCache>,
     project_cache: Arc<ProjectRuntimeCache>,
+    routing: ProjectRouting,
     defaults: HandlerDefaults,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectRouting {
+    Host,
+    ProjectSocket,
+}
+
+fn project_socket_scope_error() -> ToolError {
+    safe_error(
+        ToolErrorCode::InvalidArguments,
+        "This project socket can only serve its own project",
+    )
 }
 
 /// Connection-level compatibility defaults applied only when a caller omits
@@ -4620,6 +4633,7 @@ impl CodeVetraMcpHandler {
             }),
             cursor_cache: Arc::new(CursorCache::new()),
             project_cache,
+            routing: ProjectRouting::Host,
             defaults: HandlerDefaults {
                 execution: HandlerExecutionDefaults {
                     trace_calls: true,
@@ -4649,6 +4663,20 @@ pub(crate) async fn enable_handler_auto_sync(
 }
 
 impl CoreTools<'_> {
+    async fn watcher_service(&self) -> crate::rocks_cli::service::WatcherRegistration {
+        let root = self.runtime.project_root_for_host_operations();
+        let mut report = crate::rocks_cli::service::observation(root).await;
+        if root == self.project_cache.default_root {
+            report.log_unavailable_reason = self
+                .project_cache
+                .watch_policy
+                .get()
+                .and_then(crate::watch_policy::WatchPolicy::log_unavailable_reason)
+                .map(str::to_owned);
+        }
+        report
+    }
+
     async fn auto_sync_status(&self) -> AutoSyncStatus {
         self.project_cache
             .auto_sync_status(self.runtime.project_root_for_host_operations())
@@ -4665,6 +4693,7 @@ impl CoreTools<'_> {
             session_trace: self.session_trace.clone(),
             cursor_cache: self.cursor_cache.clone(),
             project_cache: self.project_cache.clone(),
+            routing: self.routing,
             defaults: self.defaults,
         }
     }
@@ -4676,6 +4705,27 @@ impl CoreTools<'_> {
     ) -> Result<ToolResult, ToolError> {
         self.execute_with_macro_stack(call, context, Vec::new())
             .await
+    }
+
+    async fn routed_runtime(
+        &self,
+        path: &str,
+        context: &ToolCallContext,
+    ) -> Result<Arc<ProjectRuntime>, ToolError> {
+        if self.routing == ProjectRouting::ProjectSocket {
+            let root = self
+                .project_cache
+                .resolve_project_root(path)
+                .map_err(project_route_error)?;
+            if root != self.runtime.project_root_for_host_operations() {
+                return Err(project_socket_scope_error());
+            }
+            return Ok(self.runtime.clone());
+        }
+        self.project_cache
+            .runtime_for_bounded(path, context)
+            .await
+            .map_err(project_route_error)
     }
 
     async fn execute_with_macro_stack(
@@ -4742,16 +4792,18 @@ impl CoreTools<'_> {
 
     async fn execute_routed(&self, mut request: DispatchRequest) -> Result<ToolResult, ToolError> {
         self.apply_connection_defaults(&mut request.call);
-        let path_map = self.project_cache.path_map().await?;
+        let output = mapped_paths::Output::for_call(&request.call);
+        let empty = codevetra_config::ProjectPathMap::default();
+        let path_map = if mapped_paths::requires_input_map(&mut request.call)? {
+            self.project_cache.path_map().await?
+        } else {
+            &empty
+        };
         if let Some(project_path) = request.call.arguments.remove("projectPath") {
             let project_path = path_map
                 .to_server(project_path.as_str().ok_or_else(invalid_arguments)?)
                 .map_err(|_| invalid_arguments())?;
-            let runtime = self
-                .project_cache
-                .runtime_for_bounded(&project_path, &request.context)
-                .await
-                .map_err(project_route_error)?;
+            let runtime = self.routed_runtime(&project_path, &request.context).await?;
             let scoped = self.scoped_to(runtime);
             return Box::pin(CoreTools(&scoped).execute_with_macro_stack(
                 request.call,
@@ -4790,7 +4842,10 @@ impl CoreTools<'_> {
         // future. Keep that state machine on the heap so a bounded macro replay
         // does not recursively consume a Tokio worker's native stack.
         let context = request.context.clone();
-        let result = Box::pin(self.dispatch(request)).await;
+        let result = match (Box::pin(self.dispatch(request)).await, output) {
+            (Ok(result), Some(output)) => output.present(result, &self.project_cache).await,
+            (result, _) => result,
+        };
         let result = result.and_then(|result| match reuse {
             Some(reuse) => source_reuse::apply(
                 result,
@@ -6163,8 +6218,6 @@ async fn discover_host_projects(
     .with_requested_root(path);
     let report = discover_projects(discovery)
         .await
-        .map_err(host_inspection_error)?
-        .client_paths(handler.project_cache.path_map().await?)
         .map_err(host_inspection_error)?;
     let active_status = handler
         .runtime
@@ -7536,7 +7589,7 @@ struct FileSurfaceScope<'input> {
 fn parse_file_surface_scope<'a>(
     arguments: &'a Map<String, Value>,
     format: FilesFormat,
-    map: &codevetra_config::ProjectPathMap,
+    map: Option<&codevetra_config::ProjectPathMap>,
     root: &Path,
 ) -> Result<FileSurfaceScope<'a>, ToolError> {
     reject_file_surface_fields(arguments, format)?;
@@ -7546,7 +7599,10 @@ fn parse_file_surface_scope<'a>(
         NumericBounds::new(1, FILES_DEFAULT_LIMIT, FILES_MAXIMUM_LIMIT),
     )?;
     let directory_text = file_surface_directory(arguments, format)?
-        .map(|raw| mapped_paths::mapped_path(map, Some(root), raw))
+        .map(|raw| match map {
+            Some(map) => mapped_paths::mapped_path(map, Some(root), raw),
+            None => Ok(std::borrow::Cow::Borrowed(raw)),
+        })
         .transpose()?
         .filter(|path| !path.is_empty());
     let directory_path = directory_text
@@ -7902,7 +7958,7 @@ impl FilesTools<'_> {
         } = parse_file_surface_scope(
             execution.arguments,
             format,
-            self.project_cache.path_map().await?,
+            self.project_cache.path_map.get(),
             self.runtime.project_root_for_host_operations(),
         )?;
         if format == FilesFormat::Module && directory_path.is_none() {
@@ -11406,10 +11462,24 @@ async fn prepare_admin_init(
     arguments: &Map<String, Value>,
     context: &ToolCallContext,
 ) -> Result<PreparedAdminInit, ToolError> {
-    let target_root = prepare_admin_project_root(
-        optional_bounded_text(arguments, "path", MAX_PROJECT_PATH_BYTES)?,
-        handler.runtime.project_root_for_host_operations(),
-    )?;
+    let mut requested = optional_bounded_text(arguments, "path", MAX_PROJECT_PATH_BYTES)?;
+    let root = handler.runtime.project_root_for_host_operations();
+    // Init can create a marker and therefore a new routing root. Check the exact
+    // destination before performing any filesystem or configuration writes.
+    if handler.routing == ProjectRouting::ProjectSocket
+        && let Some(path) = requested.take()
+    {
+        let path = Path::new(path);
+        if !path.is_absolute()
+            || !path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+            || path.canonicalize().ok().as_deref() != Some(root)
+        {
+            return Err(project_socket_scope_error());
+        }
+    }
+    let target_root = prepare_admin_project_root(requested, root)?;
     let maximum_source_bytes = parse_admin_max_file_size(arguments)?;
     if let Some(bytes) = maximum_source_bytes {
         run_mcp_config_io(|| write_project_max_file_size(&target_root.root, bytes))
@@ -11418,9 +11488,8 @@ async fn prepare_admin_init(
     let index_requested = optional_bool(arguments, "index")?.unwrap_or(false);
     let verbose = optional_bool(arguments, "verbose")?.unwrap_or(false);
     let path = target_root.root.to_str().ok_or_else(invalid_arguments)?;
-    let runtime = handler
-        .project_cache
-        .runtime_for_bounded(path, context)
+    let runtime = CoreTools(handler)
+        .routed_runtime(path, context)
         .await
         .map_err(|_| {
             safe_error(
@@ -12719,7 +12788,7 @@ impl AdminCoreTools<'_> {
         }
         json_result(&json!({
             "capabilities": initial["capabilities"],
-            "watcherService": if skip_project_checks { None } else { Some(crate::rocks_cli::service::observation(self.runtime.project_root_for_host_operations()).await) },
+            "watcherService": if skip_project_checks { None } else { Some(CoreTools(self.0).watcher_service().await) },
             "project": initial["project"],
             "embedding": initial["embedding"],
             "chat": initial["chat"],
@@ -14424,6 +14493,7 @@ fn project_error_reason(error: &ProjectError) -> &'static str {
 const fn project_setup_error_reason(error: &ProjectError) -> Option<&'static str> {
     match error {
         ProjectError::ProjectRootUnavailable => Some("project_root_unavailable"),
+        ProjectError::ProjectConfiguration(_) => Some("project_configuration_unavailable"),
         ProjectError::DatabaseUnavailable => Some("database_unavailable"),
         ProjectError::MigrationFailed => Some("migration_failed"),
         ProjectError::SchemaMigrationBlocked { .. } => Some("schema_migration_blocked"),
@@ -16552,8 +16622,15 @@ async fn observe_project_status(
             if cancellation.is_cancelled() {
                 return Err(project_error(&ProjectError::RequestCancelled));
             }
+            let completeness = codevetra_agent::IndexCompleteness::from_skipped_items(
+                snapshot
+                    .as_ref()
+                    .and_then(|s| s.current.as_ref())
+                    .map(|g| &g.skipped_items),
+            );
             Ok(ObservedProjectStatus::SourceUnavailable(json!({
                 "snapshot":snapshot, "live_source_revision":null, "fresh":false,
+                "complete":completeness.complete, "skipped_item_count":completeness.skipped_item_count,
                 "freshness_state":"unavailable", "freshness_error":project_error_reason(&error)
             })))
         }
@@ -16577,9 +16654,7 @@ async fn status_attempt(
     )?;
     let options = parse_status_options(&arguments)?;
     let auto_sync = CoreTools(handler).auto_sync_status().await;
-    let watcher_service =
-        crate::rocks_cli::service::observation(handler.runtime.project_root_for_host_operations())
-            .await;
+    let watcher_service = CoreTools(handler).watcher_service().await;
     let (status, database_storage) = tokio::join!(
         observe_project_status(&handler.runtime, cancellation.clone()),
         status_database_storage(handler),
@@ -19178,7 +19253,7 @@ fn read_definition(mut input: ReadDefinition) -> Result<ToolDefinition, ToolCont
 fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: STATUS_TOOL,
-        description: "Report native storage health, current-generation inventory, skipped source items, the last failed index attempt, feature readiness, watcher registration, idle policy and log path, with optional bounded hotspot and biomarker rollups.",
+        description: "Report native storage health and current-generation inventory. project.fresh compares live source; project.complete requires a published generation with zero skipped items. project.skipped_item_count includes omitted samples; project.snapshot.current.skipped_items contains bounded examples. Includes the last failed index attempt, feature readiness, watcher registration, idle policy and log availability, with optional bounded hotspot and biomarker rollups.",
         schema: json!({
             "topHotspots": {
                 "type": "number",
@@ -19199,7 +19274,23 @@ fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Too
         }),
         required: &[],
         annotations,
-    })
+    })?.with_output_schema(json!({
+        "type": "object", "required": ["project"],
+        "properties": {"project": {
+            "type": "object", "required": ["fresh", "complete", "skipped_item_count", "snapshot"],
+            "properties": {
+                "fresh": {"type": "boolean", "description":"Current source revision and extraction contract match."},
+                "complete": {"type":"boolean", "description":"A current generation exists and contains every admitted canonical item."},
+                "skipped_item_count": {"type":"integer","minimum":0,"description":"Exact total, including samples omitted from the bounded report."},
+                "snapshot": {"type":["object","null"],"properties":{"current":{
+                    "type":["object","null"],"properties":{"skipped_items":{
+                        "type":"object","required":["items","omitted"],
+                        "properties":{"items":{"type":"array","items":{"type":"object"}},"omitted":{"type":"integer","minimum":0}}
+                    }}
+                }}}
+            }
+        }}
+    }))
 }
 
 fn ask_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
@@ -20853,7 +20944,7 @@ fn playbook_tool(arguments: &Map<String, Value>) -> Result<ToolResult, ToolError
 
 fn admin_definition() -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "action": {"type": "string", "description": "Index and sync report skipped source items. Doctor includes the last failed generation. Embed requires a published generation.", "enum": [
+        "action": {"type": "string", "description": "Index and sync report skipped source items. Doctor reports project.fresh, project.complete, skipped_item_count, bounded skipped-item samples and the last failed generation. Embed requires a published generation.", "enum": [
             "init", "sync", "biomarkers-refresh", "index",
             "embed-only", "build-similarity-edges",
             "embedding-audit", "embedding-cleanup", "scip-export",
@@ -27488,6 +27579,13 @@ mod tests {
         assert_eq!(properties["topBiomarkers"]["type"], "number");
         assert_eq!(properties["summaryBreakdown"]["type"], "boolean");
         assert_eq!(properties["verbose"]["type"], "boolean");
+        let project = &definition["outputSchema"]["properties"]["project"];
+        assert_eq!(
+            project["required"],
+            json!(["fresh", "complete", "skipped_item_count", "snapshot"])
+        );
+        assert_eq!(project["properties"]["complete"]["type"], "boolean");
+        assert_eq!(project["properties"]["skipped_item_count"]["minimum"], 0);
     }
 
     #[test]

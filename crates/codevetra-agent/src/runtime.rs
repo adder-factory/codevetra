@@ -140,14 +140,17 @@ impl ProjectRuntime {
         if cancellation.is_cancelled() {
             return Err(ProjectError::RequestCancelled);
         }
-        let fresh = snapshot
+        let current = snapshot
             .as_ref()
-            .and_then(|project| project.current.as_ref())
-            .is_some_and(|current| {
-                current.source_revision == source.live_source_revision.as_str()
-                    && current.digest_version == GenerationDigestVersion::CURRENT
-            });
+            .and_then(|project| project.current.as_ref());
+        let fresh = current.is_some_and(|generation| {
+            generation.source_revision == source.live_source_revision.as_str()
+                && generation.digest_version == GenerationDigestVersion::CURRENT
+        });
         Ok(ProjectStatus {
+            completeness: crate::IndexCompleteness::from_skipped_items(
+                current.map(|generation| &generation.skipped_items),
+            ),
             snapshot,
             live_source_revision: source.live_source_revision,
             fresh,

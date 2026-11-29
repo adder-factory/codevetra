@@ -206,56 +206,70 @@ impl InstallRequest {
     /// Inspect the actual registration. The MCP file is the source of truth
     /// even when this client has no local database or CodeVetra configuration.
     pub(super) fn registered_command(&self) -> Result<Option<String>, InstallError> {
-        let Some(text) = read_optional_config(&self.config_location()?.path)? else {
+        registered_command_at(
+            self.target,
+            self.location,
+            &self.project_root,
+            &self.config_location()?.path,
+        )
+    }
+}
+
+fn registered_command_at(
+    target: InstallTarget,
+    location: super::InstallLocation,
+    project: &Path,
+    path: &Path,
+) -> Result<Option<String>, InstallError> {
+    let Some(text) = read_optional_config(path)? else {
+        return Ok(None);
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    if target == InstallTarget::Codex {
+        let doc = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| InstallError::InvalidConfig)?;
+        let Some(servers) = doc.get("mcp_servers") else {
             return Ok(None);
         };
-        if text.trim().is_empty() {
-            return Ok(None);
-        }
-        if self.target == InstallTarget::Codex {
-            let doc = text
-                .parse::<toml_edit::DocumentMut>()
-                .map_err(|_| InstallError::InvalidConfig)?;
-            let Some(servers) = doc.get("mcp_servers") else {
-                return Ok(None);
-            };
-            let servers = servers.as_table_like().ok_or(InstallError::InvalidConfig)?;
-            let entry = managed_entry(servers.get("codevetra"), servers.get("cartograph"))?;
-            return entry
-                .map(|entry| {
-                    entry
-                        .get("command")
-                        .and_then(toml_edit::Item::as_str)
-                        .map(str::to_owned)
-                        .ok_or(InstallError::InvalidConfig)
-                })
-                .transpose();
-        }
-        let doc = jsonc::parse(&text).ok_or(InstallError::InvalidConfig)?;
-        let mut root = doc.as_object().ok_or(InstallError::InvalidConfig)?;
-        if self.target == InstallTarget::Claude && self.local() {
-            let Some(projects) = root.get("projects") else {
-                return Ok(None);
-            };
-            let projects = projects.as_object().ok_or(InstallError::InvalidConfig)?;
-            let Some(project) = projects.get(path_text(&self.project_root)?) else {
-                return Ok(None);
-            };
-            root = project.as_object().ok_or(InstallError::InvalidConfig)?;
-        }
-        let Some(servers) = root.get(wrapper_key(self.target)) else {
-            return Ok(None);
-        };
-        let servers = servers.as_object().ok_or(InstallError::InvalidConfig)?;
+        let servers = servers.as_table_like().ok_or(InstallError::InvalidConfig)?;
         let entry = managed_entry(servers.get("codevetra"), servers.get("cartograph"))?;
-        entry
+        return entry
             .map(|entry| {
-                json_command(entry)
+                entry
+                    .get("command")
+                    .and_then(toml_edit::Item::as_str)
                     .map(str::to_owned)
                     .ok_or(InstallError::InvalidConfig)
             })
-            .transpose()
+            .transpose();
     }
+    let doc = jsonc::parse(&text).ok_or(InstallError::InvalidConfig)?;
+    let mut root = doc.as_object().ok_or(InstallError::InvalidConfig)?;
+    if target == InstallTarget::Claude && location == super::InstallLocation::Local {
+        let Some(projects) = root.get("projects") else {
+            return Ok(None);
+        };
+        let projects = projects.as_object().ok_or(InstallError::InvalidConfig)?;
+        let Some(project) = projects.get(path_text(project)?) else {
+            return Ok(None);
+        };
+        root = project.as_object().ok_or(InstallError::InvalidConfig)?;
+    }
+    let Some(servers) = root.get(wrapper_key(target)) else {
+        return Ok(None);
+    };
+    let servers = servers.as_object().ok_or(InstallError::InvalidConfig)?;
+    let entry = managed_entry(servers.get("codevetra"), servers.get("cartograph"))?;
+    entry
+        .map(|entry| {
+            json_command(entry)
+                .map(str::to_owned)
+                .ok_or(InstallError::InvalidConfig)
+        })
+        .transpose()
 }
 
 fn managed_entry<'a, T>(
@@ -270,27 +284,33 @@ fn managed_entry<'a, T>(
 
 /// A client with exclusively SSH project registrations has no local graph to reconcile.
 /// Global registrations can serve other checkouts and do not override this project selection.
-pub(crate) fn remote_only_project(project: &Path, executable: &Path) -> Result<bool, InstallError> {
-    let request = InstallRequest::new(&super::InstallRequestInput {
-        project_root: project,
-        executable,
-        target: InstallTarget::Codex,
-        location: super::InstallLocation::Local,
-        command_override: None,
-        permissions: false,
-    })?;
-    only_ssh_registrations(request)
+pub(crate) fn remote_only_project(project: &Path) -> Result<bool, InstallError> {
+    let project = super::canonical_directory(project, InstallError::ProjectRoot)?;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|path| super::canonical_directory(Path::new(&path), InstallError::HostHome))
+        .transpose()?;
+    only_ssh_registrations(&project, home.as_deref())
 }
 
-fn only_ssh_registrations(mut request: InstallRequest) -> Result<bool, InstallError> {
+fn only_ssh_registrations(project: &Path, home: Option<&Path>) -> Result<bool, InstallError> {
     let mut remote = false;
     let mut unavailable = None;
     for target in InstallTarget::ALL
         .into_iter()
         .filter(|target| target.supports(super::InstallLocation::Local))
     {
-        request.target = target;
-        match request.registered_command() {
+        let command = super::local_config_location(target, project, home).and_then(|location| {
+            location.map_or(Ok(None), |location| {
+                registered_command_at(
+                    target,
+                    super::InstallLocation::Local,
+                    project,
+                    &location.path,
+                )
+            })
+        });
+        match command {
             Ok(Some(command)) if is_ssh(&command) => remote = true,
             Ok(Some(_)) => return Ok(false),
             Ok(None) => {}
@@ -303,7 +323,6 @@ fn only_ssh_registrations(mut request: InstallRequest) -> Result<bool, InstallEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::install::{InstallLocation, TestInstallRequest};
     use std::{error::Error, fs};
 
     #[test]
@@ -311,42 +330,26 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let project = tempfile::tempdir()?;
         let home = tempfile::tempdir()?;
-        let executable = std::env::current_exe()?;
-        let new_request = || {
-            InstallRequest::new_for_test(&TestInstallRequest {
-                project_root: project.path(),
-                executable: &executable,
-                home: home.path(),
-                location: InstallLocation::Local,
-                target: InstallTarget::Cursor,
-                command_override: None,
-                permissions: false,
-            })
-        };
+        let inspect = || only_ssh_registrations(project.path(), Some(home.path()));
         fs::create_dir(project.path().join(".cursor"))?;
         fs::write(
             project.path().join(".cursor/mcp.json"),
             r#"{"mcpServers":{"codevetra":{"command":"ssh","args":["example","codevetra","serve","--mcp"]}}}"#,
         )?;
-        assert!(only_ssh_registrations(new_request()?)?);
+        assert!(inspect()?);
+        assert!(only_ssh_registrations(project.path(), None)?);
         fs::write(
             project.path().join("opencode.json"),
             r#"{"mcp":{"codevetra":{"command":["codevetra","serve","--mcp"]}}}"#,
         )?;
-        assert!(!only_ssh_registrations(new_request()?)?);
+        assert!(!inspect()?);
         fs::write(project.path().join("opencode.json"), "{")?;
-        assert!(matches!(
-            only_ssh_registrations(new_request()?),
-            Err(InstallError::InvalidConfig)
-        ));
+        assert!(matches!(inspect(), Err(InstallError::InvalidConfig)));
         fs::write(
             project.path().join("opencode.json"),
             r#"{"mcp":{"codevetra":{"command":42}}}"#,
         )?;
-        assert!(matches!(
-            only_ssh_registrations(new_request()?),
-            Err(InstallError::InvalidConfig)
-        ));
+        assert!(matches!(inspect(), Err(InstallError::InvalidConfig)));
         Ok(())
     }
 

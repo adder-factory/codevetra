@@ -5,7 +5,7 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     OutputFormat,
@@ -65,22 +65,25 @@ struct Configure {
     requires_mounts_for: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WatcherRegistration {
-    pub(crate) registration: &'static str,
+    pub(crate) registration: String,
     pub(crate) idle_exit_seconds: Option<u64>,
     pub(crate) executable_current: Option<bool>,
-    pub(crate) log_path: &'static str,
+    pub(crate) log_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) log_unavailable_reason: Option<String>,
 }
 
 impl WatcherRegistration {
-    pub(super) const fn state(registration: &'static str) -> Self {
+    pub(super) fn state(registration: &'static str) -> Self {
         Self {
-            registration,
+            registration: registration.to_owned(),
             idle_exit_seconds: None,
             executable_current: None,
-            log_path: LOG_PATH,
+            log_path: LOG_PATH.to_owned(),
+            log_unavailable_reason: None,
         }
     }
 }
@@ -104,7 +107,10 @@ pub(crate) async fn observation(project: &Path) -> WatcherRegistration {
     }
 }
 
-pub(crate) async fn repin(project: &Path, executable: &Path) -> Result<(), String> {
+pub(crate) async fn repin(
+    project: &Path,
+    executable: &Path,
+) -> Result<Option<&'static str>, String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         managed::repin(project, executable).await
@@ -112,7 +118,7 @@ pub(crate) async fn repin(project: &Path, executable: &Path) -> Result<(), Strin
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (project, executable);
-        Ok(())
+        Ok(None)
     }
 }
 

@@ -26,6 +26,19 @@ impl RocksHandler {
             .get_or_init(|| Arc::downgrade(self));
     }
     #[cfg(unix)]
+    pub(crate) fn project_socket(self: &Arc<Self>) -> Arc<dyn ToolHandler> {
+        Arc::new(Self {
+            handler: self.socket_scope(self.handler.runtime.clone()),
+        })
+    }
+
+    #[cfg(unix)]
+    fn socket_scope(&self, runtime: Arc<ProjectRuntime>) -> CodeVetraMcpHandler {
+        let mut scoped = super::CoreTools(&self.handler).scoped_to(runtime);
+        scoped.routing = super::ProjectRouting::ProjectSocket;
+        scoped
+    }
+    #[cfg(unix)]
     pub(crate) async fn owned_projects(&self) -> Vec<std::path::PathBuf> {
         self.handler
             .project_cache
@@ -89,10 +102,21 @@ impl RocksHandler {
 
 // Weak references keep an idle IPC endpoint from pinning its own cache entry.
 #[cfg(unix)]
-struct SecondaryHandler {
+struct ProjectSocketHandler {
     host: std::sync::Weak<RocksHandler>,
     runtime: std::sync::Weak<ProjectRuntime>,
     root: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ProjectSocketHandler {
+    fn new(host: std::sync::Weak<RocksHandler>, runtime: &Arc<ProjectRuntime>) -> Self {
+        Self {
+            host,
+            runtime: Arc::downgrade(runtime),
+            root: runtime.project_root_for_host_operations().to_owned(),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -103,18 +127,14 @@ pub(super) async fn start_secondary_owner(
 ) -> Result<crate::rocks_cli::owner::CachedOwner, String> {
     crate::rocks_cli::owner::CachedOwner::start(
         runtime.project_root_for_host_operations(),
-        Arc::new(SecondaryHandler {
-            host: host.clone(),
-            runtime: Arc::downgrade(runtime),
-            root: runtime.project_root_for_host_operations().to_owned(),
-        }),
+        Arc::new(ProjectSocketHandler::new(host.clone(), runtime)),
         context,
     )
     .await
 }
 
 #[cfg(unix)]
-impl ToolHandler for SecondaryHandler {
+impl ToolHandler for ProjectSocketHandler {
     fn tools(&self) -> Vec<ToolDefinition> {
         self.host
             .upgrade()
@@ -142,7 +162,7 @@ impl ToolHandler for SecondaryHandler {
                 .admit_secondary(&self.root, &self.runtime)
                 .await
                 .ok_or_else(unavailable)?;
-            let scoped = super::CoreTools(&host.handler).scoped_to(runtime);
+            let scoped = host.socket_scope(runtime);
             scoped.call(call, context).await
         })
     }

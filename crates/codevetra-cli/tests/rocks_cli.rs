@@ -93,6 +93,7 @@ fn rejected_storage_paths_keep_valid_files_and_fence_skipped_source_changes() ->
     assert_eq!(skipped["items"][0]["field"], "normalized_path");
     let status = json(root.path(), &["status", "--format", "json"])?;
     assert_eq!(status["project"]["fresh"], true);
+    assert_eq!(status["project"]["complete"], false);
     assert_eq!(
         status["project"]["snapshot"]["current"]["counts"]["files"],
         1
@@ -210,12 +211,31 @@ fn rejected_symbols_publish_their_valid_neighbors_and_persist_the_skip() -> Test
     let repeated = json(root.path(), &["index", "--format", "json"])?;
     assert_eq!(&repeated["skipped_items"], skipped);
     let status = json(root.path(), &["status", "--format", "json"])?;
+    assert_eq!(status["project"]["fresh"], true);
+    assert_eq!(status["project"]["complete"], false);
+    assert_eq!(status["project"]["skipped_item_count"], 1);
     assert_eq!(
         &status["project"]["snapshot"]["current"]["skipped_items"],
         skipped
     );
     let doctor = json(root.path(), &["doctor", "--format", "json"])?;
     assert_eq!(&doctor["skippedItems"], skipped);
+    assert_eq!(doctor["fresh"], true);
+    assert_eq!(doctor["complete"], false);
+    assert_eq!(doctor["skippedItemCount"], 1);
+    assert!(doctor["checks"].as_array().is_some_and(|checks| {
+        checks
+            .iter()
+            .any(|check| check["id"] == "project-index" && check["status"] == "warn")
+    }));
+    fs::write(
+        root.path().join("fields.ts"),
+        "export function valid(): void {}\n",
+    )?;
+    json(root.path(), &["index", "--format", "json"])?;
+    let repaired = json(root.path(), &["status", "--format", "json"])?;
+    assert_eq!(repaired["project"]["complete"], true);
+    assert_eq!(repaired["project"]["skipped_item_count"], 0);
     Ok(())
 }
 

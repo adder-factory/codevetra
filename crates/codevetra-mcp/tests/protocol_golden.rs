@@ -1107,6 +1107,17 @@ fn public_configuration_and_schema_boundaries_reject_invalid_contracts() {
         .err(),
         Some(ToolContractError::InvalidInputSchema)
     );
+    let tool = definition(
+        "status",
+        "Read project status",
+        empty_schema(),
+        ToolProfiles::CORE,
+    );
+    assert_eq!(
+        tool.with_output_schema(json!({"type":"object","properties":[]}))
+            .err(),
+        Some(ToolContractError::InvalidOutputSchema)
+    );
     assert_eq!(
         ToolDefinition::new(
             ToolDefinitionInput::new("no_profile", "No advertised profile", empty_schema())

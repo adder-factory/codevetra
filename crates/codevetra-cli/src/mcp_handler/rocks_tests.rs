@@ -1474,6 +1474,109 @@ async fn mapped_tool(
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broken_config_preserves_diagnostics_and_rejects_untranslatable_paths() -> TestResult {
+    let project = tempfile::tempdir()?;
+    let control = StorageRequest::new(Duration::from_secs(30))?;
+    std::fs::write(project.path().join("lib.rs"), "pub fn retained() {}")?;
+    std::fs::write(project.path().join("1:skipped.py"), "def omitted(): pass\n")?;
+    let runtime = RocksProjectRuntime::open(project.path(), &control).await?;
+    runtime
+        .index(codevetra_agent::RocksIndexOptions::default(), &control)
+        .await?;
+    let native = runtime.status(&control).await?;
+    assert!(native.fresh);
+    assert!(!native.completeness.complete);
+    assert_eq!(native.completeness.skipped_item_count, 1);
+    let handler = RocksHandler::new(runtime, false)?;
+    let config = project.path().join(".codevetra/config.json");
+    for (contents, reason, source_available) in [
+        (Some(b"{".to_vec()), "invalid", false),
+        (Some(vec![b' '; 1024 * 1024 + 1]), "too large", false),
+        (None, "unavailable", false),
+        (
+            Some(br#"{"pathMap":{"relative":"/client"}}"#.to_vec()),
+            "invalid",
+            true,
+        ),
+    ] {
+        if let Some(contents) = contents {
+            std::fs::write(&config, contents)?;
+        } else {
+            // A directory cannot be read as a config file, including when tests run as root.
+            std::fs::create_dir(&config)?;
+        }
+        for (tool, args) in [
+            ("codevetra_status", json!({})),
+            ("codevetra_admin", json!({"action":"doctor"})),
+        ] {
+            let result = mapped_tool(&handler, tool, args).await?;
+            let observation = result.structured_content().ok_or("missing diagnostic")?;
+            assert_eq!(observation["pathMapping"]["state"], "unavailable");
+            assert!(
+                observation["pathMapping"]["reason"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(reason))
+            );
+            assert!(observation["project"]["snapshot"]["current"]["generation_id"].is_string());
+            if !source_available {
+                assert_eq!(observation["project"]["freshness_state"], "unavailable");
+            }
+            assert_eq!(observation["project"]["complete"], false);
+            assert_eq!(observation["project"]["skipped_item_count"], 1);
+            assert_eq!(
+                observation["project"]["snapshot"]["current"]["skipped_items"]["items"][0]["path"],
+                "1:skipped.py"
+            );
+        }
+        let failed = handler
+            .call(
+                ToolCall {
+                    name: "codevetra_files".to_owned(),
+                    arguments: serde_json::from_value(
+                        json!({"format":"read","file":"/client/lib.rs"}),
+                    )?,
+                },
+                ToolCallContext::local(Duration::from_secs(30)),
+            )
+            .await;
+        let error = failed.err().ok_or("untranslated path was admitted")?;
+        assert_eq!(error.code(), codevetra_mcp::ToolErrorCode::InvalidArguments);
+        assert!(error.wire_message().contains("pathMap"));
+        assert!(error.wire_message().contains(reason));
+        if source_available {
+            let relative = mapped_tool(
+                &handler,
+                "codevetra_files",
+                json!({"format":"read","file":"lib.rs"}),
+            )
+            .await?;
+            assert!(
+                relative
+                    .primary_text()
+                    .is_some_and(|text| text.contains("retained"))
+            );
+        }
+        if config.is_dir() {
+            std::fs::remove_dir(&config)?;
+        } else {
+            std::fs::remove_file(&config)?;
+        }
+    }
+    std::fs::write(config, "{}")?;
+    let result = mapped_tool(&handler, "codevetra_status", json!({})).await?;
+    assert!(
+        result
+            .structured_content()
+            .ok_or("missing recovered status")?
+            .get("pathMapping")
+            .is_none()
+    );
+    handler.close().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mapped_checkout_routes_clients_and_projects_every_discovery_path() -> TestResult {
     let (mirror, handler) = mapped_checkout().await?;
     let server = mirror.path().canonicalize()?;
@@ -1529,6 +1632,118 @@ async fn mapped_checkout_routes_clients_and_projects_every_discovery_path() -> T
         read.primary_text()
             .is_some_and(|text| text.contains(server.to_string_lossy().as_ref()))
     );
+    handler.close().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mapped_admin_paths_reach_disk_and_return_in_the_client_namespace() -> TestResult {
+    let (mirror, handler) = mapped_checkout().await?;
+    let run = |name, args| mapped_tool(&handler, name, args);
+    let result = run(
+        "codevetra_admin",
+        json!({
+            "action":"llm-apply","preset":"local-llama-cpp","minimal":true,
+            "dir":"/workspace/example/app/models"
+        }),
+    )
+    .await?;
+    let content = result
+        .structured_content()
+        .ok_or("missing applied configuration")?;
+    let model = content["configured"]
+        .as_array()
+        .ok_or("missing tiers")?
+        .iter()
+        .find(|tier| {
+            tier["model"]
+                .as_str()
+                .is_some_and(|model| model.contains("jina-embeddings-v2-base-code.Q4_K_M.gguf"))
+        })
+        .ok_or("missing local model")?;
+    assert!(
+        model["model"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("/workspace/example/app/models/"))
+    );
+    let text: Value = serde_json::from_str(result.primary_text().ok_or("missing text")?)?;
+    assert_eq!(text["configured"], content["configured"]);
+    let server_models = mirror.path().canonicalize()?.join("app/models");
+    assert!(
+        std::fs::read_to_string(mirror.path().join("app/.codevetra/config.json"))?
+            .contains(server_models.to_str().ok_or("fixture path")?)
+    );
+    let error = run(
+        "codevetra_coverage",
+        json!({"mode":"load","reportPath":"/workspace/example/app/missing.info"}),
+    )
+    .await
+    .err()
+    .ok_or("missing report was accepted")?;
+    let error = error
+        .downcast::<codevetra_mcp::ToolError>()
+        .map_err(|_| "expected a tool error")?;
+    assert_eq!(error.code(), codevetra_mcp::ToolErrorCode::NotFound);
+    assert!(
+        !error.wire_message().contains(
+            mirror
+                .path()
+                .canonicalize()?
+                .to_str()
+                .ok_or("fixture path")?
+        )
+    );
+    handler.close().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mapped_coverage_and_scip_use_the_selected_checkout() -> TestResult {
+    let (mirror, handler) = mapped_checkout().await?;
+    let project = mirror.path().join("app");
+    std::fs::write(
+        project.join(".codevetra/fixture.info"),
+        "TN:\nSF:src/lib.rs\nDA:2,1\nend_of_record\n",
+    )?;
+    let coverage = mapped_tool(
+        &handler,
+        "codevetra_coverage",
+        json!({"mode":"load","reportPath":"/workspace/example/app/.codevetra/fixture.info"}),
+    )
+    .await?;
+    let report = &coverage.structured_content().ok_or("missing report")?["evidence"]["report"];
+    assert_eq!(report["lineObservations"], 1);
+    assert!(report["matchedSymbols"].as_u64().is_some_and(|n| n > 0));
+    let started = mapped_tool(
+        &handler,
+        "codevetra_admin",
+        json!({"action":"scip-export","out":"/workspace/example/app/export.scip"}),
+    )
+    .await?;
+    let id = started.structured_content().ok_or("missing job")?["jobId"]
+        .as_u64()
+        .ok_or("missing job id")?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let reply = mapped_tool(
+                &handler,
+                "codevetra_admin",
+                json!({"action":"status","jobId":id}),
+            )
+            .await?;
+            let job = reply.structured_content().ok_or("missing job status")?;
+            if job["status"] != "running" {
+                assert_eq!(job["status"], "succeeded", "{job:?}");
+                assert_eq!(job["report"]["output"], "export.scip");
+                break Ok::<_, Box<dyn Error + Send + Sync>>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert!(std::fs::metadata(project.join("export.scip"))?.len() > 0);
     handler.close().await?;
     Ok(())
 }

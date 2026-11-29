@@ -287,6 +287,8 @@ pub enum ToolContractError {
     InvalidDescription,
     /// The tool input schema is not a JSON object schema.
     InvalidInputSchema,
+    /// The tool output schema is not a JSON object schema.
+    InvalidOutputSchema,
     /// The tool is not assigned to any profile.
     EmptyProfiles,
     /// The requested profile name is invalid.

@@ -39,13 +39,27 @@ With this configuration, a discovery result for `/srv/mirror/app` reports
 remain relative to the selected checkout and work on either machine. Server permissions,
 routing allowlists, RocksDB identity and source freshness use the actual server checkout.
 
+Filesystem arguments such as coverage `reportPath`, admin `dir`, SCIP `in`
+and `out`, and review and file filters accept matching client prefixes.
+Absolute checkout locations in reports use the client prefix in both MCP text
+and structured content. SCIP reports give project-relative artifact names.
+Coverage reports give ingestion counts. Index error locations, review changes
+and file results use project-relative paths. Source excerpts, queries and
+operator-supplied metadata preserve their literal text.
+
 The owner loads one mapping for its client namespace, including explicitly routed
 projects. Reopen the owner after changing the map. Up to 16 pairs are accepted.
 Prefixes must be normalized absolute directories up to 4096 UTF-8 bytes, with a
 directory below the filesystem root. Distinct prefixes must be disjoint on component boundaries across
 both namespaces. A pair may map a directory to itself. Whole path translations also have a 4096-byte limit. Use forward slashes
 in configuration, including for drive-qualified Windows client prefixes such as
-`D:/work`. Multiple clients sharing the same mirror share this mapping.
+`D:/work`. The drive letter matches in either case. Directory components keep
+their configured case. Multiple clients sharing the same mirror share this mapping.
+
+If a running owner cannot load the map, a request that supplies an absolute checkout
+argument returns `invalid_arguments` with the configuration error. Run status
+or admin doctor on the connected project without a path argument to inspect
+`pathMapping.reason` and the stored generation.
 
 ## Register the client
 

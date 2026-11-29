@@ -157,7 +157,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
-    /// Report current counts, freshness, skipped items and the last failed index attempt.
+    /// Report current counts, source freshness, index completeness, skipped items and the last failed index attempt.
     Status {
         /// Existing project root whose state should be inspected.
         #[arg(default_value = ".")]
@@ -3256,6 +3256,9 @@ fn normalize_status_rollup(raw: Option<&str>) -> Option<f64> {
 }
 
 fn render_status_text(value: &Value) {
+    if let Some(reason) = value.pointer("/pathMapping/reason").and_then(Value::as_str) {
+        println!("{reason}");
+    }
     if let Some(watcher) = value.get("watcherService") {
         println!(
             "{}",
@@ -3265,6 +3268,7 @@ fn render_status_text(value: &Value) {
                 watcher["logPath"]
                     .as_str()
                     .unwrap_or(watch_policy::LOG_PATH),
+                watcher["logUnavailableReason"].as_str(),
             )
         );
     }
@@ -3843,6 +3847,12 @@ struct DoctorReport {
 #[serde(rename_all = "camelCase")]
 struct DoctorIndexDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
+    fresh: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_item_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     last_failed_generation: Option<codevetra_db::FailedGeneration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped_items: Option<codevetra_db::SkippedIndexItems>,
@@ -3865,12 +3875,18 @@ impl DoctorIndexDiagnostics {
             .transpose()
             .map_err(decode_error)?;
         Ok(Self {
+            fresh: status["fresh"].as_bool(),
+            complete: status["complete"].as_bool(),
+            skipped_item_count: status["skipped_item_count"].as_u64(),
             last_failed_generation,
             skipped_items,
         })
     }
 
     fn write(&self, output: &mut String) {
+        if let Some(complete) = self.complete {
+            let _ = writeln!(output, "Index complete: {complete}");
+        }
         if let Some(failure) = &self.last_failed_generation {
             let _ = write!(
                 output,
@@ -4060,6 +4076,7 @@ async fn build_doctor_report_with_settings(
     }
     let NativeDoctorObservation {
         index_diagnostics,
+        watcher_service,
         database,
         project_index,
         semantic,
@@ -4087,11 +4104,7 @@ async fn build_doctor_report_with_settings(
     Ok(DoctorReport {
         index_diagnostics,
         ready: capabilities_ready,
-        watcher_service: if input.skip_project_checks {
-            None
-        } else {
-            Some(rocks_cli::service::observation(&project_path).await)
-        },
+        watcher_service,
         capabilities_ready,
         project_readiness,
         next_actions: doctor_next_actions(
@@ -4108,6 +4121,7 @@ async fn build_doctor_report_with_settings(
 
 struct NativeDoctorObservation {
     index_diagnostics: DoctorIndexDiagnostics,
+    watcher_service: Option<rocks_cli::service::WatcherRegistration>,
     embedding: Option<SemanticReadinessReport>,
     database: Option<Value>,
     project_index: ProjectIndexObservation,
@@ -4147,6 +4161,7 @@ async fn probe_native_doctor(
         .unwrap_or(SemanticRetrievalReadinessState::Unavailable);
     }
     let mut embedding = None;
+    let mut watcher_service = None;
     let mut index_diagnostics = DoctorIndexDiagnostics::default();
     let database = match observation {
         Ok(result) if !result.is_error() => {
@@ -4161,6 +4176,19 @@ async fn probe_native_doctor(
                 "RocksDB format, project identity and owned worker access passed.",
             ));
             if !skip_project_checks {
+                if let Some(reason) = value.pointer("/pathMapping/reason").and_then(Value::as_str) {
+                    checks.push(doctor_warn(
+                        "path-map",
+                        reason,
+                        "Check .codevetra/config.json on the project owner.".to_owned(),
+                    ));
+                }
+                if let Some(watcher) = value.get("watcherService").filter(|w| !w.is_null()) {
+                    watcher_service = Some(
+                        serde_json::from_value(watcher.clone())
+                            .map_err(|_| "native watcher observation is malformed".to_owned())?,
+                    );
+                }
                 index_diagnostics = DoctorIndexDiagnostics::from_status(&value["project"])?;
                 (project_index, semantic, embedding) =
                     observe_native_doctor_project(&value, checks)?;
@@ -4177,7 +4205,11 @@ async fn probe_native_doctor(
             None
         }
     };
+    if !skip_project_checks && watcher_service.is_none() {
+        watcher_service = Some(rocks_cli::service::observation(project_path).await);
+    }
     Ok(NativeDoctorObservation {
+        watcher_service,
         index_diagnostics,
         embedding,
         database,
@@ -4211,6 +4243,12 @@ fn observe_native_doctor_project(
     } else if status["freshness_state"] == "unavailable" {
         doctor_warn("project-index", "The published graph is available, but the source scan could not complete.",
             "Inspect the source path and project indexing configuration, then run codevetra status.".to_owned())
+    } else if status["complete"] == false {
+        doctor_warn(
+            "project-index",
+            "The published generation contains skipped source items.",
+            codevetra_db::SkippedIndexItems::HINT.to_owned(),
+        )
     } else if !fresh {
         doctor_warn(
             "project-index",
@@ -4889,9 +4927,16 @@ fn doctor_fail(
     check
 }
 
-fn watcher_summary(registration: &str, idle: Option<u64>, log: &str) -> String {
+fn watcher_summary(
+    registration: &str,
+    idle: Option<u64>,
+    log: &str,
+    reason: Option<&str>,
+) -> String {
     let idle = idle.map_or_else(String::new, |s| format!(", idle exit after {s}s"));
-    format!("Watcher registration {registration}{idle}. Managed log: {log}")
+    let availability =
+        reason.map_or_else(String::new, |reason| format!(" (unavailable: {reason})"));
+    format!("Watcher registration {registration}{idle}. Managed log: {log}{availability}")
 }
 
 fn render_doctor_report(report: &DoctorReport) -> String {
@@ -4901,9 +4946,10 @@ fn render_doctor_report(report: &DoctorReport) -> String {
             output,
             "{}",
             watcher_summary(
-                watcher.registration,
+                &watcher.registration,
                 watcher.idle_exit_seconds,
-                watcher.log_path
+                &watcher.log_path,
+                watcher.log_unavailable_reason.as_deref(),
             )
         );
     }

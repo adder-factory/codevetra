@@ -88,6 +88,121 @@ async fn cli_reuses_secondary_project_lease_and_reopens_after_mcp_exit()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secondary_socket_accepts_its_own_root_and_confines_nested_calls()
+-> Result<(), Box<dyn Error>> {
+    let primary = tempfile::tempdir()?;
+    let secondary = tempfile::tempdir()?;
+    let subdirectory = secondary.path().join("src");
+    std::fs::create_dir(&subdirectory)?;
+    cli(secondary.path(), &["index", "--format", "json"]).await?;
+    let args = &["serve", "--mcp", "--profile", "full", "--no-auto-sync"];
+    let mut host = McpProcess::open(primary.path(), args).await?;
+    let routed = host
+        .call("codevetra_status", json!({"projectPath":secondary.path()}))
+        .await?;
+    let expected = &routed["result"]["structuredContent"]["project"]["snapshot"]["project_id"];
+    assert!(expected.is_string());
+    let mut proxy = McpProcess::open(secondary.path(), args).await?;
+    let mut primary_proxy = McpProcess::open(primary.path(), args).await?;
+    let denied = primary_proxy
+        .call("codevetra_status", json!({"projectPath":secondary.path()}))
+        .await?;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(denied.to_string().contains("project socket"));
+    primary_proxy.close().await?;
+    for path in [secondary.path(), &subdirectory] {
+        let own = proxy
+            .call("codevetra_status", json!({"projectPath":path}))
+            .await?;
+        assert_eq!(
+            &own["result"]["structuredContent"]["project"]["snapshot"]["project_id"],
+            expected
+        );
+    }
+    let other = json!({"projectPath":primary.path()});
+    let denied = proxy.call("codevetra_status", other.clone()).await?;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(denied.to_string().contains("project socket"));
+    let saved = proxy
+        .call(
+            "codevetra_session",
+            json!({
+                "action":"macro_save","name":"routing-check",
+                "steps":[{"tool":"codevetra_status","args":other}]
+            }),
+        )
+        .await?;
+    assert!(saved["result"]["structuredContent"].is_object(), "{saved}");
+    let replay = proxy
+        .call(
+            "codevetra_session",
+            json!({"action":"macro_run","name":"routing-check"}),
+        )
+        .await?;
+    assert_eq!(
+        replay["result"]["structuredContent"]["failedSteps"], 1,
+        "{replay}"
+    );
+    assert!(replay.to_string().contains("project socket"));
+    let new_root = subdirectory.join("new-project");
+    let init = proxy
+        .call("codevetra_admin", json!({"action":"init","path":new_root}))
+        .await?;
+    assert_eq!(init["result"]["isError"], true, "{init}");
+    assert!(!new_root.exists());
+    proxy.close().await?;
+    host.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_watcher_serves_until_idle_when_its_log_is_unavailable()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    cli(root, &["index", "--format", "json"]).await?;
+    std::fs::write(root.join(".codevetra/logs"), "preserve this entry")?;
+    let mut child = command(root, &["watch", "--idle-exit", "3s", "--managed-log"]).spawn()?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !root.join(".codevetra/owner.sock").exists() {
+            if child.try_wait()?.is_some() {
+                return Err("watch exited before serving".into());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    let mut proxy = McpProcess::open(root, &["serve", "--mcp", "--profile", "full"]).await?;
+    let mcp = proxy
+        .call("codevetra_admin", json!({"action":"doctor"}))
+        .await?;
+    let status = cli(root, &["status", "--json"]).await?;
+    let doctor = cli(root, &["doctor", "--format", "json"]).await?;
+    for observation in [&mcp["result"]["structuredContent"], &status, &doctor] {
+        assert_eq!(
+            observation["watcherService"]["logPath"],
+            ".codevetra/logs/watch.log"
+        );
+        assert_eq!(
+            observation["watcherService"]["logUnavailableReason"],
+            "log_write_failed"
+        );
+    }
+    assert_eq!(status["autoSync"]["active"], true);
+    proxy.close().await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(20), child.wait())
+            .await??
+            .success()
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".codevetra/logs"))?,
+        "preserve this entry"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_watcher_logs_idle_exit_and_releases_the_owner() -> Result<(), Box<dyn Error>> {
     let project = tempfile::tempdir()?;
     let root = project.path();

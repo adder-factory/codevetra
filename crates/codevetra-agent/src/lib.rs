@@ -706,6 +706,27 @@ pub enum IssueHistoryIndexStatus {
     },
 }
 
+/// Coverage of the published graph, independent of its live-source freshness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct IndexCompleteness {
+    /// A current generation exists and every canonical item was admitted.
+    pub complete: bool,
+    /// Exact total, including items beyond the diagnostic sample bound.
+    pub skipped_item_count: u64,
+}
+
+impl IndexCompleteness {
+    /// Derive both fields from the skipped items of the same observed generation.
+    #[must_use]
+    pub fn from_skipped_items(skipped: Option<&codevetra_db::SkippedIndexItems>) -> Self {
+        let skipped_item_count = skipped.map_or(0, codevetra_db::SkippedIndexItems::count);
+        Self {
+            complete: skipped.is_some() && skipped_item_count == 0,
+            skipped_item_count,
+        }
+    }
+}
+
 /// Read-only project state with an honest live-source freshness decision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProjectStatus {
@@ -715,6 +736,9 @@ pub struct ProjectStatus {
     pub live_source_revision: ContentDigest,
     /// True only when the durable generation recorded this exact manifest and digest contract.
     pub fresh: bool,
+    /// Coverage of the generation in this snapshot.
+    #[serde(flatten)]
+    pub completeness: IndexCompleteness,
 }
 
 /// Stable checkout identity and complete supported-source revision used by migration tooling.

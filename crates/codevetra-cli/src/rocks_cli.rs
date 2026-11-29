@@ -189,11 +189,11 @@ pub(super) async fn watch(
 ) -> Result<ExitCode, String> {
     let policy =
         crate::watch_policy::WatchPolicy::new(idle, managed_log.then(|| root.to_path_buf()));
-    policy.record("starting", None).await?;
+    policy.record("starting", None).await;
     match run_watch(root, &policy).await {
         Ok(code) => Ok(code),
         Err((phase, error)) => {
-            policy.record("watch_failed", Some(phase)).await?;
+            policy.record("watch_failed", Some(phase)).await;
             Err(error)
         }
     }
@@ -209,10 +209,7 @@ async fn run_watch(
         .map_err(|error| ("owner_probe_failed", error))?
         .is_some()
     {
-        policy
-            .record("owner_already_serving", None)
-            .await
-            .map_err(|error| ("log_failed", error))?;
+        policy.record("owner_already_serving", None).await;
         return Ok(ExitCode::SUCCESS);
     }
     let request = request().map_err(|error| ("request_setup_failed", error))?;

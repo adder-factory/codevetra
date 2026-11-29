@@ -89,36 +89,39 @@ impl WatchPolicy {
         WatchWork(self.changes.clone())
     }
 
-    pub(crate) async fn record(
-        &self,
-        event: &'static str,
-        code: Option<&'static str>,
-    ) -> Result<(), String> {
+    pub(crate) async fn record(&self, event: &'static str, code: Option<&'static str>) {
         let Some(root) = self.log_root.clone() else {
-            return Ok(());
+            return;
         };
         let _writer = self.log_writer.lock().await;
+        if self.changes.borrow().log_failed {
+            return;
+        }
         #[cfg(unix)]
-        let result = tokio::task::spawn_blocking(move || log::append(&root, event, code))
+        let recorded = tokio::task::spawn_blocking(move || log::append(&root, event, code))
             .await
-            .map_err(|_| "watch log worker failed".to_owned())
-            .and_then(|r| r.map_err(|_| "managed watcher log is unavailable".to_owned()));
+            .is_ok_and(|result| result.is_ok());
         #[cfg(not(unix))]
-        let result = {
+        let recorded = {
             let _ = (root, event, code);
-            Err("managed watcher logging requires Unix".to_owned())
+            false
         };
-        if result.is_err() {
+        if !recorded {
             self.changes.send_modify(|s| s.log_failed = true);
         }
-        result
+    }
+
+    pub(crate) fn log_unavailable_reason(&self) -> Option<&'static str> {
+        self.changes
+            .borrow()
+            .log_failed
+            .then_some("log_write_failed")
     }
 
     #[cfg(unix)]
     pub(crate) fn idle_since(&self) -> Option<Instant> {
         let state = self.changes.borrow();
-        (!state.log_failed && state.active == 0 && state.last.elapsed() >= self.idle.0)
-            .then_some(state.last)
+        (state.active == 0 && state.last.elapsed() >= self.idle.0).then_some(state.last)
     }
 
     #[cfg(unix)]
@@ -126,9 +129,6 @@ impl WatchPolicy {
         let mut activity = self.changes.subscribe();
         loop {
             let state = *activity.borrow_and_update();
-            if state.log_failed {
-                return Err("managed watcher log is unavailable".to_owned());
-            }
             tokio::select! {
                 biased;
                 update = activity.changed() => update.map_err(|_| "watch activity closed".to_owned())?,
@@ -159,6 +159,31 @@ mod log;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_log_failure_preserves_active_work_and_the_idle_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempfile::tempdir()?;
+        let log = project.path().join(LOG_PATH);
+        let policy = WatchPolicy::new("5s".parse()?, Some(project.path().to_owned()));
+        policy.record("starting", None).await;
+        assert_eq!(policy.log_unavailable_reason(), None);
+        std::fs::remove_file(&log)?;
+        std::fs::create_dir(&log)?;
+        let work = policy.working();
+        policy.record("ready", None).await;
+        assert_eq!(policy.log_unavailable_reason(), Some("log_write_failed"));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), policy.idle())
+                .await
+                .is_err()
+        );
+        drop(work);
+        assert!(policy.idle_since().is_none());
+        policy.idle().await?;
+        assert!(policy.idle_since().is_some());
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn source_and_client_activity_postpone_idle_until_work_finishes() -> Result<(), String> {
