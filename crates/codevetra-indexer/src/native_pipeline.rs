@@ -21823,7 +21823,7 @@ export function secondClone(value: number) {
                 .iter()
                 .find(|s| s.qualified_name == name)
                 .unwrap_or_else(|| panic!("missing declaration {name}"));
-            assert!(symbol.signature.is_empty());
+            assert_eq!(symbol.signature.as_str(), "");
             let document = generation
                 .facts
                 .documents()

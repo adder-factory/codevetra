@@ -247,7 +247,7 @@ fn visit_arguments(
             "reportPath" => visit(PathArgument::Server, value)?,
             "dir" if call.name == ADMIN_TOOL => visit(PathArgument::Server, value)?,
             "path" if matches!(call.name.as_str(), HOST_TOOL | ADMIN_TOOL) => {
-                visit(PathArgument::Server, value)?
+                visit(PathArgument::Server, value)?;
             }
             "file" if call.name == FILES_TOOL => visit(PathArgument::File, value)?,
             "file" | "path" | "exactPath" | "filePrefix" | "pathFilter" | "excludeFile" => {

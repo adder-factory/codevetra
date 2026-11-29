@@ -16181,7 +16181,9 @@ fn parse_status_options(arguments: &Map<String, Value>) -> Result<StatusOptions,
     })
 }
 
-fn status_not_indexed_result(request: UnindexedStatusRequest<'_>) -> Result<ToolResult, ToolError> {
+fn status_not_indexed_result(
+    request: &UnindexedStatusRequest<'_>,
+) -> Result<ToolResult, ToolError> {
     json_result(&json!({
         "version": env!("CARGO_PKG_VERSION"),
         "storage": "rocksdb",
@@ -16725,7 +16727,7 @@ async fn status_attempt(
             .map(|_| snapshot.project_id.clone())
     });
     let Some(project_id) = project_id else {
-        return status_not_indexed_result(UnindexedStatusRequest {
+        return status_not_indexed_result(&UnindexedStatusRequest {
             watcher_service,
             options,
             source_settings: &source_settings,

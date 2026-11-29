@@ -4229,8 +4229,8 @@ async fn probe_native_doctor(
         watcher_service = Some(rocks_cli::service::observation(project_path).await);
     }
     Ok(NativeDoctorObservation {
-        watcher_service,
         index_diagnostics,
+        watcher_service,
         embedding,
         database,
         project_index,

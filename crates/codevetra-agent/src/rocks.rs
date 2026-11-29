@@ -520,9 +520,8 @@ impl RocksProjectRuntime {
             .indexing
             .try_lock()
             .map_err(|_| RocksError::WriterBusy)?;
-        let result = index::IndexRun::new(self, request)
-            .execute(options, &mut warm)
-            .await;
+        let result =
+            Box::pin(index::IndexRun::new(self, request).execute(options, &mut warm)).await;
         if let Err(primary) = result {
             let error = crate::runtime::classify_native_error(&primary);
             if !matches!(
