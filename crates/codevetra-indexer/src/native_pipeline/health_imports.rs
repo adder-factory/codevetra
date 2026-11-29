@@ -1,10 +1,13 @@
 //! Project evidence for conditional SQL and logging operations.
 use super::{
-    BTreeMap, BTreeSet, DeclarationSyntax, FileId, GenerationFacts, ImportBindingKind,
-    ModuleResolutionRequest, NativeFileFacts, RESOLUTION_MAP_NODE_ALLOWANCE, ReferenceKind,
-    ResolutionIndex, ResolveBudget, StageItemFailure, SymbolId, resolve_module_file,
-    symbol_health_metadata, usize_to_u64,
+    BTreeMap, BTreeSet, DeclarationSyntax, ExtractedImportBinding, FileId, GenerationFacts,
+    ImportBindingKind, ModuleResolutionRequest, NativeFileFacts, RESOLUTION_MAP_NODE_ALLOWANCE,
+    ReferenceInput, ReferenceKind, ResolutionIndex, ResolveBudget, SearchDocumentInput,
+    StageItemFailure, SymbolId, resolve_module_file, symbol_health_metadata, usize_to_u64,
 };
+
+/// Exported JSON-line adapters and whether a cross-file call uses each one.
+type LoggingSinks<'index> = BTreeMap<&'index SymbolId, (&'index FileId, bool)>;
 
 /// A cross-file resolved call establishes the role of an exported JSON-line
 /// adapter. Source-only comparisons keep the original console evidence.
@@ -14,6 +17,19 @@ pub(super) fn confirm_logging_adapters(
     budget: &mut ResolveBudget,
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<(), StageItemFailure> {
+    let mut sinks = logging_adapter_sinks(index, budget, cancelled)?;
+    if sinks.is_empty() {
+        return Ok(());
+    }
+    mark_cross_file_calls(&facts.references, &mut sinks, cancelled)?;
+    confirm_used_adapters(&mut facts.documents, &sinks, cancelled)
+}
+
+fn logging_adapter_sinks<'index>(
+    index: &'index ResolutionIndex,
+    budget: &mut ResolveBudget,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<LoggingSinks<'index>, StageItemFailure> {
     let mut sinks = BTreeMap::new();
     for (file, exports) in &index.exports {
         for export in exports.values().flatten() {
@@ -29,10 +45,15 @@ pub(super) fn confirm_logging_adapters(
             }
         }
     }
-    if sinks.is_empty() {
-        return Ok(());
-    }
-    for reference in &facts.references {
+    Ok(sinks)
+}
+
+fn mark_cross_file_calls(
+    references: &[ReferenceInput],
+    sinks: &mut LoggingSinks<'_>,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<(), StageItemFailure> {
+    for reference in references {
         if cancelled() {
             return Err(StageItemFailure);
         }
@@ -47,7 +68,15 @@ pub(super) fn confirm_logging_adapters(
             *used = true;
         }
     }
-    for document in &mut facts.documents {
+    Ok(())
+}
+
+fn confirm_used_adapters(
+    documents: &mut [SearchDocumentInput],
+    sinks: &LoggingSinks<'_>,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<(), StageItemFailure> {
+    for document in documents {
         if cancelled() {
             return Err(StageItemFailure);
         }
@@ -83,37 +112,7 @@ pub(super) fn refine_sql(
     {
         return Ok(());
     }
-    let mut proven = BTreeSet::new();
-    for binding in &file.import_bindings {
-        if cancelled() {
-            return Err(StageItemFailure);
-        }
-        if binding.kind != ImportBindingKind::Named
-            || !(binding.module_specifier.starts_with("./")
-                || binding.module_specifier.starts_with("../"))
-        {
-            continue;
-        }
-        let request = ModuleResolutionRequest {
-            importing_path: &file.file.normalized_path,
-            specifier: &binding.module_specifier,
-            importing_language: &file.file.language,
-        };
-        if super::javascript_modules::fallback_provenance(&index.modules, request).is_some() {
-            continue;
-        }
-        let module = resolve_module_file(&index.modules, request);
-        let export = module
-            .and_then(|id| index.exports.get(id))
-            .and_then(|exports| exports.get(&binding.imported_name))
-            .and_then(Option::as_ref);
-        if export.is_some_and(|export| {
-            export.declaration_syntax == DeclarationSyntax::JavaScriptConstantString
-        }) {
-            budget.charge(RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<u64>()))?;
-            proven.insert(binding.span.start_byte());
-        }
-    }
+    let proven = proven_sql_imports(index, file, budget, cancelled)?;
     for symbol in &mut file.symbols {
         if cancelled() {
             return Err(StageItemFailure);
@@ -123,4 +122,55 @@ pub(super) fn refine_sql(
         }
     }
     Ok(())
+}
+
+/// Start offsets of the import bindings that prove a constant SQL string.
+fn proven_sql_imports(
+    index: &ResolutionIndex,
+    file: &NativeFileFacts,
+    budget: &mut ResolveBudget,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<BTreeSet<u64>, StageItemFailure> {
+    let mut proven = BTreeSet::new();
+    for binding in &file.import_bindings {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if imports_constant_string(index, file, binding) {
+            budget.charge(RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<u64>()))?;
+            proven.insert(binding.span.start_byte());
+        }
+    }
+    Ok(proven)
+}
+
+/// A named relative import proves a constant only when it resolves without a
+/// fallback to an exported JavaScript constant string.
+fn imports_constant_string(
+    index: &ResolutionIndex,
+    file: &NativeFileFacts,
+    binding: &ExtractedImportBinding,
+) -> bool {
+    if binding.kind != ImportBindingKind::Named
+        || !(binding.module_specifier.starts_with("./")
+            || binding.module_specifier.starts_with("../"))
+    {
+        return false;
+    }
+    let request = ModuleResolutionRequest {
+        importing_path: &file.file.normalized_path,
+        specifier: &binding.module_specifier,
+        importing_language: &file.file.language,
+    };
+    if super::javascript_modules::fallback_provenance(&index.modules, request).is_some() {
+        return false;
+    }
+    let module = resolve_module_file(&index.modules, request);
+    let export = module
+        .and_then(|id| index.exports.get(id))
+        .and_then(|exports| exports.get(&binding.imported_name))
+        .and_then(Option::as_ref);
+    export.is_some_and(|export| {
+        export.declaration_syntax == DeclarationSyntax::JavaScriptConstantString
+    })
 }

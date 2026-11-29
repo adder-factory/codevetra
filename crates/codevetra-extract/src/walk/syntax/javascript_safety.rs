@@ -211,47 +211,13 @@ impl<'tree, 'source> Scope<'tree, 'source> {
         {
             self.pattern(left, node, node)?;
         }
-        let pattern = match node.kind() {
-            "variable_declarator" | "function_declaration" | "class_declaration" => {
-                node.child_by_field_name("name")
-            }
-            "import_specifier" => node
-                .child_by_field_name("alias")
-                .or_else(|| node.child_by_field_name("name")),
-            "namespace_import" => named_children(node).find(|child| child.kind() == "identifier"),
-            "identifier"
-                if node
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == "import_clause") =>
-            {
-                Some(node)
-            }
-            _ => None,
+        let Some(pattern) = declared_pattern(node) else {
+            return Ok(());
         };
-        if let Some(pattern) = pattern {
-            let function_scoped = node.kind() == "variable_declarator"
-                && node
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == "variable_declaration");
-            let mut scope = node.parent();
-            while let Some(parent) = scope {
-                if parent.kind() == "program"
-                    || (function_scoped && is_callable_node(parent.kind()))
-                    || (!function_scoped
-                        && matches!(
-                            parent.kind(),
-                            "statement_block"
-                                | "switch_body"
-                                | "for_statement"
-                                | "for_in_statement"
-                        ))
-                {
-                    return self.pattern(pattern, parent, node);
-                }
-                scope = parent.parent();
-            }
-        }
-        Ok(())
+        let Some(scope) = declaration_scope(node) else {
+            return Ok(());
+        };
+        self.pattern(pattern, scope, node)
     }
 
     fn pattern(
@@ -549,6 +515,54 @@ fn only_expression(node: Node<'_>) -> Option<Node<'_>> {
     let mut children = named_children(node).filter(|child| child.kind() != "comment");
     let value = children.next()?;
     children.next().is_none().then_some(value)
+}
+
+/// The binding pattern a declaration node introduces, if any.
+fn declared_pattern(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "variable_declarator" | "function_declaration" | "class_declaration" => {
+            node.child_by_field_name("name")
+        }
+        "import_specifier" => node
+            .child_by_field_name("alias")
+            .or_else(|| node.child_by_field_name("name")),
+        "namespace_import" => named_children(node).find(|child| child.kind() == "identifier"),
+        "identifier"
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "import_clause") =>
+        {
+            Some(node)
+        }
+        _ => None,
+    }
+}
+
+/// The nearest enclosing scope of a declaration: `var` declarators bind in
+/// their function and other declarations in their block, or else the program.
+fn declaration_scope(node: Node<'_>) -> Option<Node<'_>> {
+    let function_scoped = node.kind() == "variable_declarator"
+        && node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "variable_declaration");
+    let mut scope = node.parent();
+    while let Some(parent) = scope {
+        if declares_in(parent.kind(), function_scoped) {
+            return Some(parent);
+        }
+        scope = parent.parent();
+    }
+    None
+}
+
+fn declares_in(kind: &str, function_scoped: bool) -> bool {
+    kind == "program"
+        || (function_scoped && is_callable_node(kind))
+        || (!function_scoped
+            && matches!(
+                kind,
+                "statement_block" | "switch_body" | "for_statement" | "for_in_statement"
+            ))
 }
 
 fn validate_ancestry(node: Node<'_>) -> Result<(), ExtractError> {

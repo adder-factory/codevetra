@@ -888,51 +888,62 @@ async fn synchronize<Project: SyncProject + ?Sized>(
     state.sync_attempts.fetch_add(1, Ordering::AcqRel);
     let started = Instant::now();
     match runtime.clone().sync_index().await {
-        Ok(report) => {
-            if let Ok(mut profile) = state.last_index_profile.write() {
-                *profile = report.profile;
+        Ok(report) => record_sync_success(state, report, started),
+        Err(failure) => record_sync_failure(runtime, state, revision, &failure).await,
+    }
+}
+
+fn record_sync_success(state: &AutoSyncState, report: runtime::SyncIndexReport, started: Instant) {
+    if let Ok(mut profile) = state.last_index_profile.write() {
+        *profile = report.profile;
+    }
+    state.last_sync_duration_millis.store(
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        Ordering::Release,
+    );
+    state
+        .last_incremental_files
+        .store(u64::from(report.incremental_files), Ordering::Release);
+    state.record_retention_outcome(report.maintenance_failed, unix_millis());
+    if report.published {
+        state.publications.fetch_add(1, Ordering::AcqRel);
+    } else {
+        state.noops.fetch_add(1, Ordering::AcqRel);
+    }
+    state
+        .last_success_unix_millis
+        .store(unix_millis(), Ordering::Release);
+    state.record_index_success();
+}
+
+/// Without a known event revision, a project found fresh after the failure
+/// counts as synchronized; otherwise the failure is kept against its revision.
+async fn record_sync_failure<Project: SyncProject + ?Sized>(
+    runtime: &Arc<Project>,
+    state: &AutoSyncState,
+    revision: Option<ContentDigest>,
+    failure: &IndexFailure,
+) {
+    if let Some(policy) = &state.watch_policy {
+        policy
+            .record("index_failure", Some(project_error_code(failure.error())))
+            .await;
+    }
+    let failed_revision = match revision {
+        Some(revision) => Some(revision),
+        None => match runtime.clone().sync_status().await {
+            Ok(status) if status.fresh => {
+                state.record_index_success();
+                return;
             }
-            state.last_sync_duration_millis.store(
-                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                Ordering::Release,
-            );
-            state
-                .last_incremental_files
-                .store(u64::from(report.incremental_files), Ordering::Release);
-            state.record_retention_outcome(report.maintenance_failed, unix_millis());
-            if report.published {
-                state.publications.fetch_add(1, Ordering::AcqRel);
-            } else {
-                state.noops.fetch_add(1, Ordering::AcqRel);
-            }
-            state
-                .last_success_unix_millis
-                .store(unix_millis(), Ordering::Release);
-            state.record_index_success();
-        }
-        Err(failure) => {
-            if let Some(policy) = &state.watch_policy {
-                policy
-                    .record("index_failure", Some(project_error_code(failure.error())))
-                    .await;
-            }
-            let failed_revision = match revision {
-                Some(revision) => Some(revision),
-                None => match runtime.clone().sync_status().await {
-                    Ok(status) if status.fresh => {
-                        state.record_index_success();
-                        return;
-                    }
-                    Ok(status) => Some(status.live_source_revision),
-                    Err(_) => None,
-                },
-            };
-            if let Some(failed_revision) = failed_revision {
-                state.record_index_failure(failed_revision, &failure, unix_millis());
-            } else {
-                state.record_unknown_failure(&failure, unix_millis());
-            }
-        }
+            Ok(status) => Some(status.live_source_revision),
+            Err(_) => None,
+        },
+    };
+    if let Some(failed_revision) = failed_revision {
+        state.record_index_failure(failed_revision, failure, unix_millis());
+    } else {
+        state.record_unknown_failure(failure, unix_millis());
     }
 }
 

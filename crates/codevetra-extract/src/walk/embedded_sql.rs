@@ -304,48 +304,30 @@ fn scan_literal(
     if tokens.is_empty() || !has_sql_anchor(&tokens, content) {
         return Ok(());
     }
-    let unknown_concat = node.kind() == "token_tree"
-        && node
-            .parent()
-            .and_then(|parent| parent.child_by_field_name("macro"))
-            .is_some_and(|name| builder.context.text(name) == "concat");
-    let anchored_pieces: BTreeSet<_> = if unknown_concat {
+    // For an unexpanded `concat!`, the pieces that carry their own SQL anchor.
+    let anchored_pieces = concat_macro_arguments(builder, node).then(|| {
         tokens
             .iter()
             .filter(|token| sql_anchor(**token, content))
             .map(|token| literal.piece_index(token.source_start))
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
+            .collect::<BTreeSet<_>>()
+    });
     let hits = collect_hits(&tokens, content)?;
     let owner = owner_for_node(builder, node);
     let source_len = builder.context.source().len();
     for hit in hits {
         builder.context.ensure_active()?;
         budget.admit_reference()?;
-        let start = literal.source_byte(hit.start)?;
-        let end = literal
-            .source_byte(hit.end.checked_sub(1).ok_or(ExtractError::InvalidSpan)?)?
-            .checked_add(1)
-            .ok_or(ExtractError::InvalidSpan)?;
-        let span = if end.checked_sub(start) == hit.end.checked_sub(hit.start) {
-            lines.span(SourceByteRange::new(start, end, source_len))?
-        } else {
-            // A name assembled from several source ranges has no single exact token.
-            codevetra_domain::SourceSpan::synthetic(lines.position(start)?)
-        };
-        if unknown_concat {
-            let piece = literal.piece_index(hit.keyword_start);
-            if piece != literal.piece_index(hit.end.saturating_sub(1))
-                || !anchored_pieces.contains(&piece)
-            {
-                builder.sql_diagnostics.push(crate::ExtractionDiagnostic {
-                    code: crate::DiagnosticCode::UnprovenSqlConcatenation,
-                    span: Some(span),
-                });
-                continue;
-            }
+        let span = hit_span(&literal, lines, &hit, source_len)?;
+        if anchored_pieces
+            .as_ref()
+            .is_some_and(|anchored| outside_anchored_piece(&literal, anchored, &hit))
+        {
+            builder.sql_diagnostics.push(crate::ExtractionDiagnostic {
+                code: crate::DiagnosticCode::UnprovenSqlConcatenation,
+                span: Some(span),
+            });
+            continue;
         }
         let resolution_name = resolution_name(builder, hit.operation, &hit.name)?;
         builder.emit_reference(ExtractedReference {
@@ -357,6 +339,48 @@ fn scan_literal(
         })?;
     }
     Ok(())
+}
+
+/// Whether `node` is the token tree of a `concat!` invocation, whose pieces may
+/// come from arguments the scanner cannot see.
+fn concat_macro_arguments(builder: &ExtractionBuilder<'_, '_>, node: Node<'_>) -> bool {
+    node.kind() == "token_tree"
+        && node
+            .parent()
+            .and_then(|parent| parent.child_by_field_name("macro"))
+            .is_some_and(|name| builder.context.text(name) == "concat")
+}
+
+/// The original source span of a hit found in the literal contents.
+fn hit_span(
+    literal: &LiteralSql<'_>,
+    lines: &LineMap,
+    hit: &SqlHit,
+    source_len: usize,
+) -> Result<codevetra_domain::SourceSpan, ExtractError> {
+    let start = literal.source_byte(hit.start)?;
+    let end = literal
+        .source_byte(hit.end.checked_sub(1).ok_or(ExtractError::InvalidSpan)?)?
+        .checked_add(1)
+        .ok_or(ExtractError::InvalidSpan)?;
+    if end.checked_sub(start) == hit.end.checked_sub(hit.start) {
+        return lines.span(SourceByteRange::new(start, end, source_len));
+    }
+    // A name assembled from several source ranges has no single exact token.
+    Ok(codevetra_domain::SourceSpan::synthetic(
+        lines.position(start)?,
+    ))
+}
+
+/// A `concat!` hit is proven only when its keyword and name share one piece that
+/// carries its own SQL anchor.
+fn outside_anchored_piece(
+    literal: &LiteralSql<'_>,
+    anchored: &BTreeSet<usize>,
+    hit: &SqlHit,
+) -> bool {
+    let piece = literal.piece_index(hit.keyword_start);
+    piece != literal.piece_index(hit.end.saturating_sub(1)) || !anchored.contains(&piece)
 }
 
 /// The SQL scanner sees only literal contents. Each offset is translated back

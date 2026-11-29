@@ -13,7 +13,7 @@ use std::{
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, value};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 4096;
@@ -1221,60 +1221,13 @@ fn write_codex_table(
     let servers = document["mcp_servers"]
         .as_table_mut()
         .ok_or(InstallError::InvalidConfig)?;
-    if servers.contains_key("cartograph") {
-        if servers.contains_key("codevetra") {
-            return Err(InstallError::NameConflict);
-        }
-        let legacy = servers
-            .remove("cartograph")
-            .ok_or(InstallError::InvalidConfig)?;
-        servers.insert("codevetra", legacy);
-    }
+    adopt_cartograph_server(servers)?;
     let server_args = request.server_args()?;
     if let Some(existing) = servers
         .get_mut("codevetra")
         .and_then(Item::as_table_like_mut)
     {
-        if request.remote.is_none()
-            && existing
-                .get("command")
-                .and_then(Item::as_str)
-                .is_some_and(is_ssh)
-        {
-            return Ok(());
-        }
-        if request.remote.is_some() {
-            let command = existing
-                .get("command")
-                .and_then(Item::as_str)
-                .ok_or(InstallError::RemoteWrapper)?;
-            let previous = match existing.get("args") {
-                None => Vec::new(),
-                Some(value) => value
-                    .as_array()
-                    .ok_or(InstallError::RemoteWrapper)?
-                    .iter()
-                    .map(toml_edit::Value::as_str)
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or(InstallError::RemoteWrapper)?,
-            };
-            let mut args = server_args;
-            remote::merge_args(command, &previous, &mut args)?;
-            if command != "ssh" || !args.iter().map(String::as_str).eq(previous) {
-                existing.insert("command", value("ssh"));
-                let args: Array = args.into_iter().collect();
-                existing.insert("args", value(args));
-            }
-            return Ok(());
-        }
-        registration::merge_codex_server(
-            existing,
-            &registration::DesiredServer {
-                command: request.command(),
-                args: &server_args,
-            },
-        );
-        return Ok(());
+        return update_codex_server(existing, request, server_args);
     }
     let mut server = Table::new();
     server["command"] = value(request.command());
@@ -1284,6 +1237,80 @@ fn write_codex_table(
     }
     server["args"] = Item::Value(toml_edit::Value::Array(args));
     servers["codevetra"] = Item::Table(server);
+    Ok(())
+}
+
+/// Rename a pre-rename `cartograph` server entry in place. Both names together
+/// are a conflict the operator must resolve.
+fn adopt_cartograph_server(servers: &mut Table) -> Result<(), InstallError> {
+    if !servers.contains_key("cartograph") {
+        return Ok(());
+    }
+    if servers.contains_key("codevetra") {
+        return Err(InstallError::NameConflict);
+    }
+    let legacy = servers
+        .remove("cartograph")
+        .ok_or(InstallError::InvalidConfig)?;
+    servers.insert("codevetra", legacy);
+    Ok(())
+}
+
+/// Update an existing Codex server entry. A local install leaves an SSH wrapper
+/// in place; a remote install rewrites the wrapper's arguments.
+fn update_codex_server(
+    existing: &mut dyn TableLike,
+    request: &InstallRequest,
+    server_args: Vec<String>,
+) -> Result<(), InstallError> {
+    if request.remote.is_none()
+        && existing
+            .get("command")
+            .and_then(Item::as_str)
+            .is_some_and(is_ssh)
+    {
+        return Ok(());
+    }
+    if request.remote.is_some() {
+        return update_remote_codex_server(existing, server_args);
+    }
+    registration::merge_codex_server(
+        existing,
+        &registration::DesiredServer {
+            command: request.command(),
+            args: &server_args,
+        },
+    );
+    Ok(())
+}
+
+/// Merge the desired server arguments into an existing remote SSH wrapper and
+/// write it back only when the command or arguments change.
+fn update_remote_codex_server(
+    existing: &mut dyn TableLike,
+    server_args: Vec<String>,
+) -> Result<(), InstallError> {
+    let command = existing
+        .get("command")
+        .and_then(Item::as_str)
+        .ok_or(InstallError::RemoteWrapper)?;
+    let previous = match existing.get("args") {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .ok_or(InstallError::RemoteWrapper)?
+            .iter()
+            .map(toml_edit::Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .ok_or(InstallError::RemoteWrapper)?,
+    };
+    let mut args = server_args;
+    remote::merge_args(command, &previous, &mut args)?;
+    if command != "ssh" || !args.iter().map(String::as_str).eq(previous) {
+        existing.insert("command", value("ssh"));
+        let args: Array = args.into_iter().collect();
+        existing.insert("args", value(args));
+    }
     Ok(())
 }
 

@@ -725,54 +725,73 @@ fn list_in(backend: Backend, directory: &Path) -> Result<Vec<PathBuf>, String> {
             return Err("service directory exceeds inspection limit".to_owned());
         }
         let path = entry.map_err(|_| foreign())?.path();
-        let extension = if backend == Backend::Launchd {
-            "plist"
-        } else {
-            "service"
-        };
-        if path.extension().and_then(|s| s.to_str()) != Some(extension) {
-            continue;
+        if let Some(root) = listed_project(backend, directory, &path)? {
+            projects.push(root);
         }
-        if !path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(PREFIX))
-        {
-            continue;
-        }
-        let Some(contents) = read_owned(&path)? else {
-            continue;
-        };
-        let (root, executable) = if let Some(settings) = parse_settings(&contents, backend)? {
-            (settings.project, settings.executable)
-        } else if backend == Backend::Launchd {
-            let raw = contents
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix("<key>WorkingDirectory</key><string>")?
-                        .strip_suffix("</string>")
-                })
-                .ok_or_else(foreign)?;
-            (
-                PathBuf::from(
-                    raw.replace("&lt;", "<")
-                        .replace("&gt;", ">")
-                        .replace("&quot;", "\"")
-                        .replace("&apos;", "'")
-                        .replace("&amp;", "&"),
-                ),
-                std::env::current_exe().map_err(|_| foreign())?,
-            )
-        } else {
-            return Err(foreign());
-        };
-        let item = Registration::at(root.clone(), executable, backend, directory)?;
-        if item.path != path || !item.installed() {
-            return Err(foreign());
-        }
-        projects.push(root);
     }
     Ok(projects)
+}
+
+/// The project of one service-directory entry. An entry that lacks this
+/// backend's extension or the CodeVetra prefix, or that no longer exists, is
+/// skipped; one that does not round-trip to its own registration is foreign.
+fn listed_project(
+    backend: Backend,
+    directory: &Path,
+    path: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let extension = if backend == Backend::Launchd {
+        "plist"
+    } else {
+        "service"
+    };
+    if path.extension().and_then(|s| s.to_str()) != Some(extension) {
+        return Ok(None);
+    }
+    if !path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(PREFIX))
+    {
+        return Ok(None);
+    }
+    let Some(contents) = read_owned(path)? else {
+        return Ok(None);
+    };
+    let (root, executable) = if let Some(settings) = parse_settings(&contents, backend)? {
+        (settings.project, settings.executable)
+    } else if backend == Backend::Launchd {
+        launchd_working_directory(&contents)?
+    } else {
+        return Err(foreign());
+    };
+    let item = Registration::at(root.clone(), executable, backend, directory)?;
+    if item.path != path || !item.installed() {
+        return Err(foreign());
+    }
+    Ok(Some(root))
+}
+
+/// A launchd definition without a settings line names its project only as the
+/// XML-escaped working directory; it runs the current executable.
+fn launchd_working_directory(contents: &str) -> Result<(PathBuf, PathBuf), String> {
+    let raw = contents
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("<key>WorkingDirectory</key><string>")?
+                .strip_suffix("</string>")
+        })
+        .ok_or_else(foreign)?;
+    Ok((
+        PathBuf::from(
+            raw.replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&"),
+        ),
+        std::env::current_exe().map_err(|_| foreign())?,
+    ))
 }
 
 #[cfg(test)]

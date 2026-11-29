@@ -92,10 +92,7 @@ impl Output {
         if result.is_error() {
             return Ok(result);
         }
-        let text = result.primary_text().unwrap_or_default();
-        let array_text = text.starts_with('[');
-        let json_text = text.starts_with('{') || array_text;
-        let compact = json_text && !text.starts_with("{\n") && !text.starts_with("[\n");
+        let shape = TextShape::of(result.primary_text().unwrap_or_default());
         let Some(fields) = result.structured_content_mut() else {
             return Ok(result);
         };
@@ -123,25 +120,54 @@ impl Output {
             _ => return Ok(result),
         }
         let fields = std::mem::take(fields);
-        let text = if json_text {
-            if array_text {
-                render_json(&fields["result"], compact)?
-            } else {
-                render_json(&fields, compact)?
-            }
-        } else {
-            match self {
-                Self::Files { low_tokens } => {
-                    super::render_files_markdown(&fields["evidence"], low_tokens)
-                }
-                Self::Biomarkers { low_tokens } => {
-                    super::render_biomarker_markdown(&fields["evidence"], low_tokens)
-                }
-                Self::Verify => super::render_verification_markdown(&Value::Object(fields.clone())),
-                Self::Json | Self::Diagnostic => return Err(ToolError::internal()),
-            }
-        };
+        let text = self.render(shape, &fields)?;
         Ok(ToolResult::text(text).with_structured_content(fields))
+    }
+
+    /// Re-render the projected fields in the shape of the original primary text.
+    fn render(self, shape: TextShape, fields: &Map<String, Value>) -> Result<String, ToolError> {
+        if shape.array {
+            return render_json(&fields["result"], shape.compact);
+        }
+        if shape.json {
+            return render_json(fields, shape.compact);
+        }
+        match self {
+            Self::Files { low_tokens } => Ok(super::render_files_markdown(
+                &fields["evidence"],
+                low_tokens,
+            )),
+            Self::Biomarkers { low_tokens } => Ok(super::render_biomarker_markdown(
+                &fields["evidence"],
+                low_tokens,
+            )),
+            Self::Verify => Ok(super::render_verification_markdown(&Value::Object(
+                fields.clone(),
+            ))),
+            Self::Json | Self::Diagnostic => Err(ToolError::internal()),
+        }
+    }
+}
+
+/// The serialization a tool chose for its primary text: a JSON array renders the
+/// `result` field, a JSON object renders every field, and other text is Markdown.
+#[derive(Clone, Copy)]
+struct TextShape {
+    json: bool,
+    array: bool,
+    compact: bool,
+}
+
+impl TextShape {
+    fn of(text: &str) -> Self {
+        let array = text.starts_with('[');
+        let json = text.starts_with('{') || array;
+        let compact = json && !text.starts_with("{\n") && !text.starts_with("[\n");
+        Self {
+            json,
+            array,
+            compact,
+        }
     }
 }
 
@@ -256,28 +282,41 @@ fn visit_arguments(
             "query" if path_query => visit(PathArgument::Relative, value)?,
             "in" | "out" if scip_action => visit(PathArgument::Relative, value)?,
             "ranges" if call.name == AT_RANGE_TOOL => {
-                if let Some(ranges) = value.as_array_mut() {
-                    if ranges.len() > RANGE_MAXIMUM_INPUTS {
-                        return Err(invalid_arguments());
-                    }
-                    for range in ranges {
-                        if let Some(file) = range.get_mut("file") {
-                            visit(PathArgument::Relative, file)?;
-                        }
-                    }
-                }
+                visit_relative_items(value, RANGE_MAXIMUM_INPUTS, Some("file"), &mut visit)?;
             }
-            "files" => {
-                if let Some(files) = value.as_array_mut() {
-                    if files.len() > usize::from(super::REVIEW_MAXIMUM_FILES) {
-                        return Err(invalid_arguments());
-                    }
-                    for file in files {
-                        visit(PathArgument::Relative, file)?;
-                    }
-                }
-            }
+            "files" => visit_relative_items(
+                value,
+                usize::from(super::REVIEW_MAXIMUM_FILES),
+                None,
+                &mut visit,
+            )?,
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Visit each relative path in a bounded array argument: the item itself, or its
+/// `field` member when present. A non-array value carries no path.
+fn visit_relative_items(
+    value: &mut Value,
+    maximum: usize,
+    field: Option<&str>,
+    visit: &mut impl FnMut(PathArgument, &mut Value) -> Result<(), ToolError>,
+) -> Result<(), ToolError> {
+    let Some(items) = value.as_array_mut() else {
+        return Ok(());
+    };
+    if items.len() > maximum {
+        return Err(invalid_arguments());
+    }
+    for item in items {
+        let path = match field {
+            Some(field) => item.get_mut(field),
+            None => Some(item),
+        };
+        if let Some(path) = path {
+            visit(PathArgument::Relative, path)?;
         }
     }
     Ok(())
@@ -359,6 +398,26 @@ fn socket_path(
     reject_final_link: bool,
     context: &ToolCallContext,
 ) -> Result<PathBuf, ToolError> {
+    let path = root.join(socket_input(raw)?);
+    for prefix in path.ancestors() {
+        super::ensure_request_active(context)?;
+        match prefix.symlink_metadata() {
+            Ok(metadata) => {
+                if reject_final_link && prefix == path && metadata.file_type().is_symlink() {
+                    return Err(invalid_arguments());
+                }
+                return confined_below_existing(root, &path, prefix);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(project_socket_scope_error()),
+        }
+    }
+    Err(project_socket_scope_error())
+}
+
+/// Bound a socket path argument and refuse parent traversal or a client-absolute
+/// form that is not absolute on this server.
+fn socket_input(raw: &str) -> Result<&Path, ToolError> {
     if raw.trim().is_empty() || raw.len() > super::MAX_PROJECT_PATH_BYTES || raw.contains('\0') {
         return Err(invalid_arguments());
     }
@@ -370,34 +429,26 @@ fn socket_path(
     {
         return Err(project_socket_scope_error());
     }
-    let path = root.join(path);
-    for prefix in path.ancestors() {
-        super::ensure_request_active(context)?;
-        match prefix.symlink_metadata() {
-            Ok(metadata) => {
-                if reject_final_link && prefix == path && metadata.file_type().is_symlink() {
-                    return Err(invalid_arguments());
-                }
-                let existing = prefix
-                    .canonicalize()
-                    .map_err(|_| project_socket_scope_error())?;
-                if !existing.starts_with(root) {
-                    return Err(project_socket_scope_error());
-                }
-                let suffix = path
-                    .strip_prefix(prefix)
-                    .map_err(|_| project_socket_scope_error())?;
-                return Ok(if suffix.as_os_str().is_empty() {
-                    existing
-                } else {
-                    existing.join(suffix)
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(project_socket_scope_error()),
-        }
+    Ok(path)
+}
+
+/// Canonicalize the existing `prefix` of `path`, require it inside `root`, and
+/// append the components that do not exist yet.
+fn confined_below_existing(root: &Path, path: &Path, prefix: &Path) -> Result<PathBuf, ToolError> {
+    let existing = prefix
+        .canonicalize()
+        .map_err(|_| project_socket_scope_error())?;
+    if !existing.starts_with(root) {
+        return Err(project_socket_scope_error());
     }
-    Err(project_socket_scope_error())
+    let suffix = path
+        .strip_prefix(prefix)
+        .map_err(|_| project_socket_scope_error())?;
+    Ok(if suffix.as_os_str().is_empty() {
+        existing
+    } else {
+        existing.join(suffix)
+    })
 }
 
 pub(super) fn map_arguments(
@@ -513,55 +564,22 @@ mod tests {
     #[test]
     fn advertised_checkout_arguments_have_input_mapping_rules()
     -> Result<(), Box<dyn std::error::Error>> {
-        // Every free-form string or array in the published schema needs an explicit
-        // disposition. In particular, a new path key fails even if its name is
-        // "destination" or "location". Enums cannot carry an arbitrary checkout.
-        const OPAQUE: &str = "
-            after apiKeyCommand apiKeyEnv args artifactId author baseRef clearParseCacheLanguage
-            command contentHash coverageSource diff edgeKind edgeKinds endpoint exactName exactReference
-            exclude fields filter focusSymbolId hazard head id input items key kind kinds knownSources
-            label language languageFilter languages maxFileSize model modelHint modelId name newName
-            nodeId objective operation pattern precision preset prompt promptTemplate question ref
-            responsePath since source sourceHandle start steps summary symbol symbolId symbols system
-            task text tier to toSymbolId tool trace verdict
-        ";
         let map: ProjectPathMap = serde_json::from_value(json!({"/srv/app":"/client"}))?;
         for tool in super::super::tool_definitions()? {
             let properties = tool.input_schema()["properties"]
                 .as_object()
                 .ok_or("missing properties")?;
             for (key, schema) in properties {
-                if !matches!(schema["type"].as_str(), Some("string" | "array"))
-                    || schema.get("enum").is_some()
-                    || OPAQUE.split_ascii_whitespace().any(|field| key == field)
-                    || (key == "query" && tool.name() != FIND_TOOL)
-                {
+                if carries_no_checkout(tool.name(), key, schema) {
                     continue;
                 }
-                let action = if key == "in" {
-                    "scip-import"
-                } else {
-                    "scip-export"
-                };
-                let mut call = ToolCall {
-                    name: tool.name().to_owned(),
-                    arguments: serde_json::from_value(json!({"by":"path","action":action}))?,
-                };
-                let sample = match key.as_str() {
-                    "ranges" => json!([{"file":"/client/src/lib.rs"}]),
-                    "files" => json!(["/client/src/lib.rs"]),
-                    _ => json!("/client/src/lib.rs"),
-                };
-                call.arguments.insert(key.to_owned(), sample);
+                let mut call = absolute_sample_call(tool.name(), key)?;
                 assert!(
                     input_paths(&mut call)?.absolute,
                     "{}.{key} lacks a mapping rule",
                     tool.name()
                 );
-                // The two deferred consumers have separate routed-root and directory-root tests.
-                if key != "projectPath"
-                    && !(tool.name() == FILES_TOOL && matches!(key.as_str(), "dir" | "dirPath"))
-                {
+                if translated_at_admission(tool.name(), key) {
                     map_arguments(&map, Path::new("/srv/app"), &mut call)?;
                     assert!(
                         !call.arguments[key].to_string().contains("/client/"),
@@ -572,5 +590,49 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Every free-form string or array in the published schema needs an explicit
+    /// disposition. In particular, a new path key fails even if its name is
+    /// "destination" or "location". Enums cannot carry an arbitrary checkout.
+    fn carries_no_checkout(tool: &str, key: &str, schema: &Value) -> bool {
+        const OPAQUE: &str = "
+            after apiKeyCommand apiKeyEnv args artifactId author baseRef clearParseCacheLanguage
+            command contentHash coverageSource diff edgeKind edgeKinds endpoint exactName exactReference
+            exclude fields filter focusSymbolId hazard head id input items key kind kinds knownSources
+            label language languageFilter languages maxFileSize model modelHint modelId name newName
+            nodeId objective operation pattern precision preset prompt promptTemplate question ref
+            responsePath since source sourceHandle start steps summary symbol symbolId symbols system
+            task text tier to toSymbolId tool trace verdict
+        ";
+        !matches!(schema["type"].as_str(), Some("string" | "array"))
+            || schema.get("enum").is_some()
+            || OPAQUE.split_ascii_whitespace().any(|field| key == field)
+            || (key == "query" && tool != FIND_TOOL)
+    }
+
+    /// A call whose only checkout argument is `key`, set to a client-absolute sample.
+    fn absolute_sample_call(tool: &str, key: &str) -> Result<ToolCall, serde_json::Error> {
+        let action = if key == "in" {
+            "scip-import"
+        } else {
+            "scip-export"
+        };
+        let mut call = ToolCall {
+            name: tool.to_owned(),
+            arguments: serde_json::from_value(json!({"by":"path","action":action}))?,
+        };
+        let sample = match key {
+            "ranges" => json!([{"file":"/client/src/lib.rs"}]),
+            "files" => json!(["/client/src/lib.rs"]),
+            _ => json!("/client/src/lib.rs"),
+        };
+        call.arguments.insert(key.to_owned(), sample);
+        Ok(call)
+    }
+
+    /// The two deferred consumers have separate routed-root and directory-root tests.
+    fn translated_at_admission(tool: &str, key: &str) -> bool {
+        key != "projectPath" && !(tool == FILES_TOOL && matches!(key, "dir" | "dirPath"))
     }
 }

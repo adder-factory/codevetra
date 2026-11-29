@@ -81,25 +81,9 @@ async fn change(
     intent: Intent,
     options: Option<Configure>,
 ) -> Result<serde_json::Value, String> {
+    // The directory lock, when taken, is held until the change is reported.
     let (mut registration, _guard) = tokio::task::spawn_blocking(move || {
-        let inspect = || Registration::inspect(&root, executable.as_deref());
-        let mut r = inspect()?;
-        let guard = if intent != Intent::Status
-            && (r.installed()
-                || r.removal_pending()
-                || matches!(intent, Intent::Start | Intent::Install))
-        {
-            let guard = r.lock_directory()?;
-            r = inspect()?;
-            r.verify_directory_lock(&guard)?;
-            Some(guard)
-        } else {
-            None
-        };
-        if let Some(options) = options {
-            r.configure(&options)?;
-        }
-        Ok::<_, String>((r, guard))
+        inspect_for_change(&root, executable.as_deref(), intent, options)
     })
     .await
     .map_err(|_| worker())??;
@@ -117,33 +101,79 @@ async fn change(
     if intent == Intent::Status {
         return Ok(report(&registration, state.ok()).await);
     }
-    let state = state?;
+    registration = apply_intent(registration, &manager, state?, intent).await?;
+    if intent == Intent::Upgrade {
+        return Ok(serde_json::Value::Null);
+    }
+    Ok(report(&registration, manager.inspect(&registration).await.ok()).await)
+}
+
+/// Inspect the registration and, for a change that can touch an owned
+/// definition, lock its directory and inspect again under that lock.
+fn inspect_for_change(
+    root: &Path,
+    executable: Option<&Path>,
+    intent: Intent,
+    options: Option<Configure>,
+) -> Result<(Registration, Option<std::fs::File>), String> {
+    let inspect = || Registration::inspect(root, executable);
+    let mut r = inspect()?;
+    let guard = if intent != Intent::Status
+        && (r.installed()
+            || r.removal_pending()
+            || matches!(intent, Intent::Start | Intent::Install))
+    {
+        let guard = r.lock_directory()?;
+        r = inspect()?;
+        r.verify_directory_lock(&guard)?;
+        Some(guard)
+    } else {
+        None
+    };
+    if let Some(options) = options {
+        r.configure(&options)?;
+    }
+    Ok((r, guard))
+}
+
+/// Carry out the intent against the inspected manager state. A status intent
+/// changes nothing.
+async fn apply_intent(
+    registration: Registration,
+    manager: &Manager,
+    state: State,
+    intent: Intent,
+) -> Result<Registration, String> {
     if state.loaded && !registration.installed() {
         return Err("refusing to change a service without its owned registration".to_owned());
     }
-    registration = match intent {
-        Intent::Status => registration,
+    match intent {
+        Intent::Status => Ok(registration),
         Intent::Remove | Intent::Disable => {
             if !registration.installed() {
                 return Err("no owned watcher registration exists".to_owned());
             }
             if intent == Intent::Disable {
-                disable(registration, &manager, state).await?
+                disable(registration, manager, state).await
             } else {
-                stop(&manager, &registration, state).await?;
-                registration = write(registration, Registration::clear_resume).await?;
-                registration = write(registration, Registration::begin_remove).await?;
-                finish_remove(registration, &manager).await?
+                remove(registration, manager, state).await
             }
         }
         Intent::Install | Intent::Start | Intent::Upgrade => {
-            configure(registration, &manager, state, intent).await?
+            configure(registration, manager, state, intent).await
         }
-    };
-    if intent == Intent::Upgrade {
-        return Ok(serde_json::Value::Null);
     }
-    Ok(report(&registration, manager.inspect(&registration).await.ok()).await)
+}
+
+async fn remove(
+    mut r: Registration,
+    manager: &Manager,
+    state: State,
+) -> Result<Registration, String> {
+    stop(manager, &r, state).await?;
+    r = write(r, Registration::clear_resume).await?;
+    r = write(r, Registration::begin_remove).await?;
+    finish_remove(r, manager).await
 }
 
 async fn report(r: &Registration, state: Option<State>) -> serde_json::Value {

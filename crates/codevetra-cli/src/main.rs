@@ -4163,27 +4163,8 @@ async fn probe_native_doctor(
     let observation =
         generated_cli::run_direct_result("codevetra_admin", project_path.to_path_buf(), arguments)
             .await;
-    let mut project_index = if skip_project_checks {
-        ProjectIndexObservation::not_checked()
-    } else {
-        ProjectIndexObservation::unavailable()
-    };
-    let mut semantic = if skip_project_checks {
-        SemanticRetrievalReadinessState::NotChecked
-    } else {
-        SemanticRetrievalReadinessState::Unavailable
-    };
-    if skip_project_checks {
-        semantic = semantic_readiness_without_probe(
-            EmbeddingConfigurationState::NotChecked,
-            project_index,
-        )
-        .unwrap_or(SemanticRetrievalReadinessState::Unavailable);
-    }
-    let mut embedding = None;
-    let mut watcher_service = None;
-    let mut index_diagnostics = DoctorIndexDiagnostics::default();
-    let database = match observation {
+    let mut native = NativeDoctorObservation::unprobed(skip_project_checks);
+    native.database = match observation {
         Ok(result) if !result.is_error() => {
             let value: Value = serde_json::from_str(
                 result
@@ -4196,22 +4177,7 @@ async fn probe_native_doctor(
                 "RocksDB format, project identity and owned worker access passed.",
             ));
             if !skip_project_checks {
-                if let Some(reason) = value.pointer("/pathMapping/reason").and_then(Value::as_str) {
-                    checks.push(doctor_warn(
-                        "path-map",
-                        reason,
-                        "Check .codevetra/config.json on the project owner.".to_owned(),
-                    ));
-                }
-                if let Some(watcher) = value.get("watcherService").filter(|w| !w.is_null()) {
-                    watcher_service = Some(
-                        serde_json::from_value(watcher.clone())
-                            .map_err(|_| "native watcher observation is malformed".to_owned())?,
-                    );
-                }
-                index_diagnostics = DoctorIndexDiagnostics::from_status(&value["project"])?;
-                (project_index, semantic, embedding) =
-                    observe_native_doctor_project(&value, checks)?;
+                native.observe_project(&value, checks)?;
             }
             Some(value["capabilities"].clone())
         }
@@ -4225,17 +4191,64 @@ async fn probe_native_doctor(
             None
         }
     };
-    if !skip_project_checks && watcher_service.is_none() {
-        watcher_service = Some(rocks_cli::service::observation(project_path).await);
+    if !skip_project_checks && native.watcher_service.is_none() {
+        native.watcher_service = Some(rocks_cli::service::observation(project_path).await);
     }
-    Ok(NativeDoctorObservation {
-        index_diagnostics,
-        watcher_service,
-        embedding,
-        database,
-        project_index,
-        semantic,
-    })
+    Ok(native)
+}
+
+impl NativeDoctorObservation {
+    /// The observation before the native report is read: skipped project checks
+    /// are not checked, and requested ones stay unavailable until observed.
+    fn unprobed(skip_project_checks: bool) -> Self {
+        let (project_index, semantic) = if skip_project_checks {
+            let project_index = ProjectIndexObservation::not_checked();
+            let semantic = semantic_readiness_without_probe(
+                EmbeddingConfigurationState::NotChecked,
+                project_index,
+            )
+            .unwrap_or(SemanticRetrievalReadinessState::Unavailable);
+            (project_index, semantic)
+        } else {
+            (
+                ProjectIndexObservation::unavailable(),
+                SemanticRetrievalReadinessState::Unavailable,
+            )
+        };
+        Self {
+            index_diagnostics: DoctorIndexDiagnostics::default(),
+            watcher_service: None,
+            embedding: None,
+            database: None,
+            project_index,
+            semantic,
+        }
+    }
+
+    /// Record the project-scoped parts of a readable native doctor report.
+    fn observe_project(
+        &mut self,
+        value: &Value,
+        checks: &mut Vec<DoctorCheck>,
+    ) -> Result<(), String> {
+        if let Some(reason) = value.pointer("/pathMapping/reason").and_then(Value::as_str) {
+            checks.push(doctor_warn(
+                "path-map",
+                reason,
+                "Check .codevetra/config.json on the project owner.".to_owned(),
+            ));
+        }
+        if let Some(watcher) = value.get("watcherService").filter(|w| !w.is_null()) {
+            self.watcher_service = Some(
+                serde_json::from_value(watcher.clone())
+                    .map_err(|_| "native watcher observation is malformed".to_owned())?,
+            );
+        }
+        self.index_diagnostics = DoctorIndexDiagnostics::from_status(&value["project"])?;
+        (self.project_index, self.semantic, self.embedding) =
+            observe_native_doctor_project(value, checks)?;
+        Ok(())
+    }
 }
 
 fn observe_native_doctor_project(
