@@ -17,6 +17,9 @@ use super::{
 };
 use codevetra_db::rocks::{RocksError, StorageRequest};
 
+/// Whole-operation budget of one index request: the source scan, every native
+/// stage, graph preparation, publication and source verification. Its expiry
+/// is reported as `index_deadline_exceeded` at the stage the attempt reached.
 const INDEX_TIMEOUT: Duration = Duration::from_secs(300);
 const SOURCE_REBUILD_ATTEMPTS: usize = 3;
 const INDEX_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -425,6 +428,11 @@ pub(super) fn classify_native_error(error: &RocksProjectError) -> ProjectError {
     match error {
         RocksProjectError::Source(error) => error.clone(),
         RocksProjectError::Unrecorded(primary) => classify_native_error(primary),
+        RocksProjectError::IndexStage {
+            stage,
+            bound,
+            error,
+        } => crate::rocks::classify_attributed_failure(*stage, *bound, error),
         RocksProjectError::SourceChanged => ProjectError::SourceChangedDuringIndex,
         RocksProjectError::Storage(error) => native_storage_error(*error),
         RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Storage(error)) => {
@@ -460,8 +468,7 @@ fn index_error(error: RocksProjectError) -> IndexFailure {
     if let RocksProjectError::Unrecorded(primary) = error {
         return index_error(*primary).with_failed_record();
     }
-    let cleanup_failed =
-        matches!(&error,RocksProjectError::Publication(error) if error.cleanup_failure.is_some());
+    let cleanup_failed = publication_cleanup_failed(&error);
     let failure = IndexFailure::from(classify_native_error(&error));
     if cleanup_failed {
         failure.with_failed_cleanup()
@@ -469,6 +476,19 @@ fn index_error(error: RocksProjectError) -> IndexFailure {
         failure
     }
 }
+fn publication_cleanup_failed(error: &RocksProjectError) -> bool {
+    match error {
+        RocksProjectError::Publication(error) => error.cleanup_failure.is_some(),
+        RocksProjectError::IndexStage { error, .. } => publication_cleanup_failed(error),
+        _ => false,
+    }
+}
+
+/// Context-free classification of one native storage error.
+///
+/// A storage error carries no pipeline position, so the stage named here is
+/// only a fallback. Index attempts attribute their failures to the stage they
+/// actually reached before classifying (see `rocks::failure_stage`).
 fn native_storage_error(error: RocksError) -> ProjectError {
     match error {
         RocksError::Cancelled | RocksError::Closed => ProjectError::RequestCancelled,
@@ -523,6 +543,32 @@ impl ProjectRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Attributing a publication failure to its stage must not hide the
+    /// independent cleanup failure that the next attempt has to retry.
+    #[test]
+    fn attributed_publication_failures_keep_their_cleanup_failure() {
+        let primary = RocksProjectError::Publication(codevetra_db::rocks::GraphPublicationError {
+            primary: RocksError::Limit {
+                resource: "read_deadline",
+            },
+            cleanup_failure: Some(RocksError::Closed),
+        });
+        let failure = index_error(RocksProjectError::IndexStage {
+            stage: PipelineStage::Publish,
+            bound: crate::IndexStopBound::StageStorage,
+            error: Box::new(primary),
+        });
+        assert!(failure.cleanup_failed());
+        assert_eq!(
+            failure.error(),
+            &ProjectError::IndexStageFailedWithReason {
+                stage: PipelineStage::Publish,
+                reason: PipelineFailureReason::DeadlineExceeded,
+            }
+        );
+    }
+
     #[test]
     fn native_read_bounds_and_deadlines_keep_their_classification() {
         for resource in ["read_rows", "read_bytes"] {

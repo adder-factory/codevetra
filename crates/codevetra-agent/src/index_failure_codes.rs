@@ -8,6 +8,11 @@ pub const INDEX_CLEANUP_FAILED_CODE: &str = "index_cleanup_failed";
 /// kept from applying for its whole lock-contention budget. Like `lease_busy`,
 /// it is retryable contention: nothing was applied.
 pub const SCHEMA_BUSY_CODE: &str = "schema_busy";
+/// Stable code for an index attempt that outlived its own whole-request
+/// deadline. Unlike `<stage>_deadline_exceeded`, no item or stage horizon was
+/// reached: the failure's stage only records where the operation budget ran
+/// out, so the code is the same whichever stage was running.
+pub const INDEX_DEADLINE_EXCEEDED_CODE: &str = "index_deadline_exceeded";
 /// Stable machine-readable codes one pipeline stage can report.
 struct StageCodes {
     failed: &'static str,
@@ -132,6 +137,7 @@ const fn pipeline_failure_reason_code(
     match reason {
         PipelineFailureReason::DeadlineExceeded => pipeline_deadline_code(stage),
         PipelineFailureReason::ProgressStalled => pipeline_progress_stalled_code(stage),
+        PipelineFailureReason::OperationDeadlineExceeded => INDEX_DEADLINE_EXCEEDED_CODE,
         PipelineFailureReason::NativeReadCapacityExceeded => "native_read_capacity_exceeded",
         _ => pipeline_stage_reason_code(stage, reason),
     }

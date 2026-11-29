@@ -17,7 +17,7 @@ use codevetra_domain::{ContentDigest, GenerationDigestVersion, GenerationId, Nor
 use codevetra_extract::SourceRoot;
 use codevetra_indexer::{
     NativeBuildProgress, NativeGenerationBuild, NativeParseCache, NativePipelineReport,
-    NativeRocksGraphError, build_native_rocks_graph_observed,
+    NativeRocksGraphError, PipelineStage, build_native_rocks_graph_observed,
 };
 use serde::Serialize;
 use tokio::sync::{Mutex, Semaphore};
@@ -37,6 +37,9 @@ mod admission;
 #[cfg(test)]
 mod cache_tests;
 use admission::SourceAdmission;
+mod failure_stage;
+pub use failure_stage::IndexStopBound;
+pub(crate) use failure_stage::classify as classify_attributed_failure;
 mod incremental;
 mod index;
 mod maintenance;
@@ -60,6 +63,19 @@ pub enum RocksProjectError {
     /// Native source-to-canonical build failure.
     #[error(transparent)]
     Native(#[from] NativeRocksGraphError),
+    /// An index attempt stopped on a native bound while it was in `stage`.
+    /// Classification names that stage, and the whole-request deadline when
+    /// that was the bound, instead of a stage the attempt never reached.
+    #[error("{error}")]
+    IndexStage {
+        /// The attempt's build-observer stage, or discovery before the native
+        /// pipeline started.
+        stage: PipelineStage,
+        /// Which bound stopped the attempt.
+        bound: IndexStopBound,
+        /// The unchanged native failure.
+        error: Box<Self>,
+    },
     /// Publication and independent cleanup diagnostics.
     #[error(transparent)]
     Publication(#[from] GraphPublicationError),
@@ -72,6 +88,15 @@ pub enum RocksProjectError {
     /// Invalid or unsupported query contract.
     #[error("RocksDB query arguments are invalid or unsupported")]
     InvalidQuery,
+}
+
+impl RocksProjectError {
+    /// The stable, credential-safe project failure this native error reports,
+    /// as recorded for a failed index attempt.
+    #[must_use]
+    pub fn project_error(&self) -> ProjectError {
+        crate::runtime::classify_native_error(self)
+    }
 }
 
 /// Explicit native index policy. Source exclusions remain in shared project config.
@@ -513,16 +538,24 @@ impl RocksProjectRuntime {
     /// Leaves the prior complete graph visible on build, source, or staging failure.
     async fn index_inner(
         &self,
-        options: RocksIndexOptions,
+        mut options: RocksIndexOptions,
         request: &StorageRequest,
     ) -> Result<RocksIndexReport, RocksProjectError> {
         let mut warm = self
             .indexing
             .try_lock()
             .map_err(|_| RocksError::WriterBusy)?;
+        // The attempt always reports through one observer, so a failure can
+        // name the stage it actually interrupted.
+        let progress = options
+            .progress
+            .get_or_insert_with(NativeBuildProgress::default)
+            .clone();
         let result =
             Box::pin(index::IndexRun::new(self, request).execute(options, &mut warm)).await;
         if let Err(primary) = result {
+            let primary =
+                failure_stage::attribute(primary, progress.status().await.stage(), request);
             let error = crate::runtime::classify_native_error(&primary);
             if !matches!(
                 error,

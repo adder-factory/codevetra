@@ -127,6 +127,8 @@ fn request() -> Result<StorageRequest, RocksProjectError> {
 fn project_error(error: RocksProjectError) -> ProjectError {
     match error {
         RocksProjectError::Source(error) => error,
+        // The index attempt already named the stage and bound it reached.
+        error @ RocksProjectError::IndexStage { .. } => error.project_error(),
         RocksProjectError::SourceChanged => ProjectError::SourceChangedDuringIndex,
         RocksProjectError::Storage(RocksError::WriterBusy) => ProjectError::IndexLeaseBusy,
         RocksProjectError::Storage(RocksError::Cancelled | RocksError::Closed) => {

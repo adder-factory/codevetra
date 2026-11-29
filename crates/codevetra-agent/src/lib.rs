@@ -69,7 +69,7 @@ mod retrieval;
 mod review;
 mod rocks;
 pub use rocks::{
-    RocksIndexOptions, RocksIndexReport, RocksMaintenanceReport, RocksProjectError,
+    IndexStopBound, RocksIndexOptions, RocksIndexReport, RocksMaintenanceReport, RocksProjectError,
     RocksProjectRuntime, RocksQuery, RocksQueryResult, RocksStatus,
 };
 mod scip_interchange;
@@ -1784,7 +1784,8 @@ pub use runtime::ProjectRuntime;
 mod index_failure;
 mod index_failure_codes;
 pub use index_failure_codes::{
-    INDEX_CLEANUP_FAILED_CODE, SCHEMA_BUSY_CODE, index_stage_failure_code,
+    INDEX_CLEANUP_FAILED_CODE, INDEX_DEADLINE_EXCEEDED_CODE, SCHEMA_BUSY_CODE,
+    index_stage_failure_code,
 };
 mod source_runtime;
 mod source_scan;

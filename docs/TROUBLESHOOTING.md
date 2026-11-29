@@ -226,11 +226,27 @@ A running admin job reports stages, completed items/bytes, heartbeat counts,
 elapsed and idle time, and cancellation state without exposing source text.
 
 An item or stage `*_deadline_exceeded` means its finite execution horizon
-elapsed. A progress heartbeat proves liveness, not completed work. A cancelling
+elapsed. A storage bound that expires inside a stage is reported for the stage
+the attempt had reached; before the native pipeline starts that is `discover`.
+A progress heartbeat proves liveness, not completed work. A cancelling
 or wedged native operation remains owned until its actual tasks finish; writer
 admission is not released merely because a grace or shutdown timer expired.
 The previous complete graph remains readable while an unpublished attempt
 reconciles. Inspect independent cleanup diagnostics before another attempt.
+
+## Index reports `index_deadline_exceeded`
+
+**What it means:** One index request has a whole-operation deadline of five
+minutes. It covers the source scan, every native stage, graph preparation,
+publication and source verification. The attempt ran out of that budget; the
+recorded failure's `stage` names where it was running when it did. No item or
+stage horizon of that stage elapsed, so this is not `<stage>_deadline_exceeded`.
+The previous complete generation remains current.
+
+**What to do:** Run the index again. Files parsed before the deadline are kept
+in the parse cache, so a repeated full rebuild spends less time in the parse
+stage. If it keeps failing, exclude machine-generated, vendored or build output
+through `.codevetraignore` or `--exclude`.
 
 ## An LLM credential is missing from doctor's shell
 

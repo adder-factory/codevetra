@@ -3011,6 +3011,7 @@ enum AdminJobFailure {
     ReduceDeadlineExceeded,
     ReduceGenerationCapacityExceeded,
     NativeReadCapacityExceeded,
+    IndexDeadlineExceeded,
     ReduceReferenceNameTooLong,
     ReduceProgressStalled,
     CopyFailed,
@@ -3612,6 +3613,9 @@ const fn admin_job_reason_failure(
     match (stage, reason) {
         (_, PipelineFailureReason::NativeReadCapacityExceeded) => {
             AdminJobFailure::NativeReadCapacityExceeded
+        }
+        (_, PipelineFailureReason::OperationDeadlineExceeded) => {
+            AdminJobFailure::IndexDeadlineExceeded
         }
         (stage, PipelineFailureReason::ProgressStalled) => {
             admin_job_progress_stalled_failure(stage)
@@ -27808,6 +27812,33 @@ mod tests {
         assert!(!detail.next_action.contains("generationStorage=postgres"));
         assert!(detail.next_action.contains("native working limits"));
         assert!(detail.next_action.contains("--exclude"));
+    }
+
+    /// An index request that outlives its whole-operation deadline reports
+    /// the same stage-independent code through admin jobs and the CLI,
+    /// whichever stage it ran out in, never a stage deadline it did not reach.
+    #[test]
+    fn index_operation_deadline_has_matching_cli_and_mcp_job_codes() {
+        for stage in [
+            PipelineStage::Discover,
+            PipelineStage::Parse,
+            PipelineStage::Reduce,
+            PipelineStage::Copy,
+            PipelineStage::Publish,
+        ] {
+            let error = ProjectError::IndexStageFailedWithReason {
+                stage,
+                reason: PipelineFailureReason::OperationDeadlineExceeded,
+            };
+            assert_eq!(
+                admin_job_failure(&error),
+                AdminJobFailure::IndexDeadlineExceeded
+            );
+            let wire = admin_job_wire(Err(error.clone().into()));
+            assert_eq!(wire["status"], "failed");
+            assert_eq!(wire["failure"], "index_deadline_exceeded");
+            assert_eq!(project_error_reason(&error), "index_deadline_exceeded");
+        }
     }
 
     #[test]
