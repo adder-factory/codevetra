@@ -707,22 +707,42 @@ pub enum IssueHistoryIndexStatus {
 }
 
 /// Coverage of the published graph, independent of its live-source freshness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct IndexCompleteness {
-    /// A current generation exists and every canonical item was admitted.
+    /// A current generation represents every admitted source file and canonical item.
     pub complete: bool,
     /// Exact total, including items beyond the diagnostic sample bound.
     pub skipped_item_count: u64,
+    /// Admitted file rows whose parse failed.
+    pub failed_parse_count: u64,
+    /// Admitted file rows whose parse was skipped.
+    pub skipped_parse_count: u64,
+    /// Admitted files whose paths could not be represented, also counted in skipped items.
+    pub unindexable_file_count: u64,
 }
 
 impl IndexCompleteness {
-    /// Derive both fields from the skipped items of the same observed generation.
+    /// Derive coverage from the same snapshot as the published file inventory.
     #[must_use]
-    pub fn from_skipped_items(skipped: Option<&codevetra_db::SkippedIndexItems>) -> Self {
-        let skipped_item_count = skipped.map_or(0, codevetra_db::SkippedIndexItems::count);
+    pub fn from_generation(current: Option<&codevetra_db::ProjectCurrentGeneration>) -> Self {
+        current.map_or_default(|g| Self::published(&g.skipped_items, g.parse_counts))
+    }
+
+    fn published(
+        skipped: &codevetra_db::SkippedIndexItems,
+        parses: codevetra_db::FileParseCounts,
+    ) -> Self {
+        let skipped_item_count = skipped.count();
+        let unindexable_file_count = skipped.unindexable_files();
         Self {
-            complete: skipped.is_some() && skipped_item_count == 0,
+            complete: skipped_item_count == 0
+                && unindexable_file_count == 0
+                && parses.failed == 0
+                && parses.skipped == 0,
             skipped_item_count,
+            failed_parse_count: parses.failed,
+            skipped_parse_count: parses.skipped,
+            unindexable_file_count,
         }
     }
 }

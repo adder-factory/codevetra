@@ -25,6 +25,10 @@ const QUERY_READ_BYTES: usize = 192 * 1_048_576;
 const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const MAXIMUM_OUTPUT_BYTES: usize = 2 * 1_048_576;
 
+pub(super) fn graph_read_budget() -> Result<ReadBudget, RocksError> {
+    ReadBudget::new(QUERY_READ_ROWS, QUERY_READ_BYTES, QUERY_TIMEOUT)
+}
+
 /// Bounded native query, independent of CLI or MCP JSON syntax.
 #[derive(Clone)]
 pub enum RocksQuery {
@@ -116,7 +120,7 @@ impl RocksProjectRuntime {
             .with_request(request)
             .read(
                 Some(current.generation_id),
-                ReadBudget::new(QUERY_READ_ROWS, QUERY_READ_BYTES, QUERY_TIMEOUT)?,
+                graph_read_budget()?,
                 move |snapshot, budget| {
                     let evidence = execute(snapshot, budget, query)?;
                     if serde_json::to_vec(&evidence).map_err(|_| invalid())?.len()

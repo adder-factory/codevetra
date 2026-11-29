@@ -122,18 +122,7 @@ impl PackedGraph {
         request: &StorageRequest,
     ) -> Result<Box<Self>> {
         request.check()?;
-        let info = GraphInfo {
-            skipped_items: crate::SkippedIndexItems::default(),
-            format_version: 2,
-            name_index_version: names::version(&facts, policy),
-            content_digest: facts.digest().clone(),
-            files: count(facts.files().len())?,
-            symbols: count(facts.symbols().len())?,
-            edges: count(facts.edges().len())?,
-            references: count(facts.references().len())?,
-            numerical_sites: count(facts.numerical_sites().len())?,
-            documents: count(facts.documents().len())?,
-        };
+        let info = GraphInfo::from_facts(&facts, policy)?;
         let mut tables = Vec::new();
         tables
             .try_reserve_exact(Table::ALL.len())

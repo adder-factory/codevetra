@@ -2,7 +2,7 @@ mod hermes;
 mod jsonc;
 mod registration;
 mod remote;
-pub(crate) use remote::{RemoteRegistration, is_ssh, remote_only_project};
+pub(crate) use remote::{ProjectRegistrations, RemoteRegistration, is_ssh, project_registrations};
 
 use std::{
     env, fs,

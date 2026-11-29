@@ -371,10 +371,33 @@ impl ToolResult {
         self
     }
 
+    /// Append a text block while preserving the primary result's wire format.
+    #[must_use]
+    pub fn with_additional_text(mut self, text: String) -> Self {
+        self.content.push(TextContent::new(text));
+        self
+    }
+
+    /// Carry secondary text blocks forward when projecting a new primary result.
+    #[must_use]
+    pub fn with_additional_text_from(mut self, previous: &Self) -> Self {
+        self.content
+            .extend(previous.content.iter().skip(1).cloned());
+        self
+    }
+
     /// First text block for bounded macro composition and privacy-aware trace summaries.
     #[must_use]
     pub fn primary_text(&self) -> Option<&str> {
         self.content.first().map(|content| content.text.as_str())
+    }
+
+    /// Secondary messages that accompany the primary Markdown or JSON payload.
+    pub fn additional_text(&self) -> impl Iterator<Item = &str> {
+        self.content
+            .iter()
+            .skip(1)
+            .map(|content| content.text.as_str())
     }
 
     /// Structured result payload for native CLI rendering and bounded macro

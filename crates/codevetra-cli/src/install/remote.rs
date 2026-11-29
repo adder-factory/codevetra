@@ -282,18 +282,25 @@ fn managed_entry<'a, T>(
     Ok(current.or(legacy))
 }
 
-/// A client with exclusively SSH project registrations has no local graph to reconcile.
-/// Global registrations can serve other checkouts and do not override this project selection.
-pub(crate) fn remote_only_project(project: &Path) -> Result<bool, InstallError> {
-    let project = super::canonical_directory(project, InstallError::ProjectRoot)?;
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|path| super::canonical_directory(Path::new(&path), InstallError::HostHome))
-        .transpose()?;
-    only_ssh_registrations(&project, home.as_deref())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectRegistrations {
+    Local,
+    SshOnly,
+    HomeUnavailable { local: bool },
 }
 
-fn only_ssh_registrations(project: &Path, home: Option<&Path>) -> Result<bool, InstallError> {
+/// A client with exclusively SSH project registrations has no local graph to reconcile.
+/// Global registrations can serve other checkouts and do not override this project selection.
+pub(crate) fn project_registrations(project: &Path) -> Result<ProjectRegistrations, InstallError> {
+    let project = super::canonical_directory(project, InstallError::ProjectRoot)?;
+    let home = crate::host::host_home();
+    inspect_project_registrations(&project, home.as_deref())
+}
+
+fn inspect_project_registrations(
+    project: &Path,
+    home: Option<&Path>,
+) -> Result<ProjectRegistrations, InstallError> {
     let mut remote = false;
     let mut unavailable = None;
     for target in InstallTarget::ALL
@@ -312,12 +319,26 @@ fn only_ssh_registrations(project: &Path, home: Option<&Path>) -> Result<bool, I
         });
         match command {
             Ok(Some(command)) if is_ssh(&command) => remote = true,
-            Ok(Some(_)) => return Ok(false),
+            Ok(Some(_)) => {
+                return Ok(if home.is_some() {
+                    ProjectRegistrations::Local
+                } else {
+                    ProjectRegistrations::HomeUnavailable { local: true }
+                });
+            }
             Ok(None) => {}
+            Err(InstallError::HostHome) if home.is_none() => {}
             Err(error) => unavailable = Some(error),
         }
     }
-    unavailable.map_or(Ok(remote), Err)
+    if let Some(error) = unavailable {
+        return Err(error);
+    }
+    Ok(match (home, remote) {
+        (None, _) => ProjectRegistrations::HomeUnavailable { local: false },
+        (Some(_), true) => ProjectRegistrations::SshOnly,
+        (Some(_), false) => ProjectRegistrations::Local,
+    })
 }
 
 #[cfg(test)]
@@ -330,21 +351,32 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let project = tempfile::tempdir()?;
         let home = tempfile::tempdir()?;
-        let inspect = || only_ssh_registrations(project.path(), Some(home.path()));
+        let inspect = || inspect_project_registrations(project.path(), Some(home.path()));
         fs::create_dir(project.path().join(".cursor"))?;
         fs::write(
             project.path().join(".cursor/mcp.json"),
             r#"{"mcpServers":{"codevetra":{"command":"ssh","args":["example","codevetra","serve","--mcp"]}}}"#,
         )?;
-        assert!(inspect()?);
-        assert!(only_ssh_registrations(project.path(), None)?);
+        assert_eq!(inspect()?, ProjectRegistrations::SshOnly);
+        assert_eq!(
+            inspect_project_registrations(project.path(), None)?,
+            ProjectRegistrations::HomeUnavailable { local: false }
+        );
         fs::write(
             project.path().join("opencode.json"),
             r#"{"mcp":{"codevetra":{"command":["codevetra","serve","--mcp"]}}}"#,
         )?;
-        assert!(!inspect()?);
+        assert_eq!(inspect()?, ProjectRegistrations::Local);
+        assert_eq!(
+            inspect_project_registrations(project.path(), None)?,
+            ProjectRegistrations::HomeUnavailable { local: true }
+        );
         fs::write(project.path().join("opencode.json"), "{")?;
         assert!(matches!(inspect(), Err(InstallError::InvalidConfig)));
+        assert!(matches!(
+            inspect_project_registrations(project.path(), None),
+            Err(InstallError::InvalidConfig)
+        ));
         fs::write(
             project.path().join("opencode.json"),
             r#"{"mcp":{"codevetra":{"command":42}}}"#,

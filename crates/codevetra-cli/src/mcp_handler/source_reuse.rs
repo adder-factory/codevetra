@@ -311,7 +311,7 @@ pub(super) fn apply(
     let Projection { counts, reuse, .. } = projection;
     payload["sourceReuse"] = json!({"mode":Value::String(reuse.mode),"handlesOffered":counts.offered,"references":counts.referenced,"newSourceBytes":counts.source_bytes,"reusedSourceBytes":counts.reused_bytes,"ignoredExpiredOrUnknownHandles":reuse.ignored,"retainedServerHistory":0,"handleLifetimeSeconds":LIFETIME_SECONDS,"baselineResultBytes":baseline,"emittedResultBytes":0,"totalResponseBytesSaved":0,"totalResponseBytesAdded":0,"accounting":"JSON serialized MCP ToolResult including text and structured content; excludes transport envelope. References assert client possession, never inspection or safety."});
     for _ in 0..8 {
-        let output = result(&payload)?;
+        let output = result(&payload)?.with_additional_text_from(&original);
         let bytes = serde_json::to_vec(&output)
             .map_err(|_| ToolError::internal())?
             .len();
@@ -426,7 +426,11 @@ mod tests {
     #[test]
     fn source_reuse_is_explicit_exact_and_accounts_for_actual_wire_bytes() -> TestResult {
         let text = "a\\\"😀".repeat(2000);
-        let original = result(&json!({"source":source(&text,"g1",0)}))?;
+        let original = result(&json!({"source":source(&text,"g1",0),
+            "pathMapping":{"state":"unavailable","reason":"fixture"}}))?
+        .with_additional_text(
+            "pathMapping unavailable. Absolute paths use the server namespace.".to_owned(),
+        );
         let offered = apply(
             original.clone(),
             Projection::new(
@@ -435,6 +439,10 @@ mod tests {
                 &ProjectCancellation::new(),
             ),
         )?;
+        assert_eq!(
+            serde_json::to_value(&offered)?["content"][1],
+            serde_json::to_value(&original)?["content"][1]
+        );
         let handle = offered.structured_content().ok_or("payload")?["source"]["sourceHandle"]
             .as_str()
             .ok_or("handle")?

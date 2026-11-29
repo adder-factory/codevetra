@@ -5,6 +5,34 @@ use serde::Serialize;
 
 const MAX_ROOT_IDENTITY_BYTES: usize = 4_096;
 
+/// Admitted file rows without trusted structural facts, by recorded parse outcome.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct FileParseCounts {
+    /// Files for which parsing failed.
+    pub failed: u64,
+    /// Files retained in the inventory but skipped by the parser.
+    pub skipped: u64,
+}
+
+impl FileParseCounts {
+    pub(crate) fn observe(&mut self, status: codevetra_domain::FileParseStatus) {
+        use codevetra_domain::FileParseStatus;
+        match status {
+            FileParseStatus::Failed => self.failed += 1,
+            FileParseStatus::Skipped => self.skipped += 1,
+            FileParseStatus::Parsed | FileParseStatus::Partial => {}
+        }
+    }
+
+    pub(crate) fn from_files(files: &[crate::FileInput]) -> Self {
+        let mut counts = Self::default();
+        for file in files {
+            counts.observe(file.parse_status);
+        }
+        counts
+    }
+}
+
 /// Exact row counts for the atomically published generation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct GenerationCounts {
@@ -60,6 +88,8 @@ impl GenerationStorageSummary {
 /// Durable metadata for one project's visible generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProjectCurrentGeneration {
+    /// Parse omissions from the file rows in this snapshot.
+    pub parse_counts: FileParseCounts,
     /// Omitted canonical source items, read from the same graph snapshot as counts.
     pub skipped_items: crate::SkippedIndexItems,
     /// Encoded changed-version bytes for this publication.
@@ -131,7 +161,7 @@ pub struct FailedGeneration {
     pub code: String,
     /// Project-relative source, when the failure identifies one.
     pub location: Option<IndexFailureLocation>,
-    /// Whether a later publication superseded this failure. Absent for ambiguous legacy order.
+    /// Whether a later publication superseded this failure. Absent when the order is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded: Option<bool>,
 }

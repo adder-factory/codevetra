@@ -94,6 +94,17 @@ async fn secondary_socket_accepts_its_own_root_and_confines_nested_calls()
     let secondary = tempfile::tempdir()?;
     let subdirectory = secondary.path().join("src");
     std::fs::create_dir(&subdirectory)?;
+    std::fs::create_dir(primary.path().join(".codevetra"))?;
+    let primary_root = primary.path().canonicalize()?;
+    let secondary_root = secondary.path().canonicalize()?;
+    let mapping = json!({"pathMap":{
+        (primary_root.to_str().ok_or("primary path")?):"/client/primary",
+        (secondary_root.to_str().ok_or("secondary path")?):"/client/secondary"
+    }});
+    std::fs::write(
+        primary.path().join(".codevetra/config.json"),
+        serde_json::to_vec(&mapping)?,
+    )?;
     cli(secondary.path(), &["index", "--format", "json"]).await?;
     let args = &["serve", "--mcp", "--profile", "full", "--no-auto-sync"];
     let mut host = McpProcess::open(primary.path(), args).await?;
@@ -120,6 +131,7 @@ async fn secondary_socket_accepts_its_own_root_and_confines_nested_calls()
         );
     }
     let other = json!({"projectPath":primary.path()});
+    check_socket_filesystem_arguments(&mut proxy, &subdirectory, primary.path()).await?;
     let denied = proxy.call("codevetra_status", other.clone()).await?;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     assert!(denied.to_string().contains("project socket"));
@@ -152,6 +164,55 @@ async fn secondary_socket_accepts_its_own_root_and_confines_nested_calls()
     assert!(!new_root.exists());
     proxy.close().await?;
     host.close().await
+}
+
+async fn check_socket_filesystem_arguments(
+    proxy: &mut McpProcess,
+    subdirectory: &Path,
+    foreign: &Path,
+) -> Result<(), Box<dyn Error>> {
+    std::fs::write(foreign.join("lib.rs"), "pub fn foreign() {}")?;
+    for (tool, args) in [
+        ("codevetra_host", json!({"mode":"discover","path":foreign})),
+        (
+            "codevetra_files",
+            json!({"format":"read","file":foreign.join("lib.rs")}),
+        ),
+        (
+            "codevetra_host",
+            json!({"mode":"discover","path":"/client/primary"}),
+        ),
+        ("codevetra_files", json!({"format":"flat","dir":foreign})),
+        (
+            "codevetra_admin",
+            json!({"action":"llm-plan","preset":"local-llama-cpp","dir":foreign}),
+        ),
+    ] {
+        let reply = proxy.call(tool, args).await?;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(reply.to_string().contains("project socket"), "{reply}");
+    }
+    for path in [
+        subdirectory.to_str().ok_or("subdirectory path")?,
+        "/client/secondary/src",
+        "src",
+    ] {
+        let own = proxy
+            .call("codevetra_host", json!({"mode":"discover","path":path}))
+            .await?;
+        assert_eq!(
+            own["result"]["structuredContent"]["discovery"]["root"], "/client/secondary/src",
+            "{own}"
+        );
+    }
+    let link = subdirectory.join("outside");
+    std::os::unix::fs::symlink(foreign, &link)?;
+    let denied = proxy
+        .call("codevetra_host", json!({"mode":"discover","path":link}))
+        .await?;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(denied.to_string().contains("project socket"), "{denied}");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

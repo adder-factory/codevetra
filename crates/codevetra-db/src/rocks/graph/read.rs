@@ -98,6 +98,14 @@ impl<'store> RevisionSnapshot<'store> {
         if self.revision().content_digest.as_ref() != Some(&info.content_digest) {
             return Err(codec::corrupt());
         }
+        if info.parse_counts.is_some_and(|counts| {
+            counts
+                .failed
+                .checked_add(counts.skipped)
+                .is_none_or(|total| total > info.files)
+        }) {
+            return Err(codec::corrupt());
+        }
         Ok(GraphSnapshot {
             snapshot: self,
             point_readers: self.point_readers(),
@@ -238,6 +246,21 @@ impl<'view, 'store> GraphSnapshot<'view, 'store> {
     #[must_use]
     pub const fn info(&self) -> &GraphInfo {
         &self.info
+    }
+
+    /// Read exact parse omissions, including for a manifest that predates the counts.
+    /// # Errors
+    /// Legacy file rows must decode within the caller's read budget.
+    pub fn file_parse_counts(&self, budget: &mut ReadBudget) -> Result<crate::FileParseCounts> {
+        if let Some(counts) = self.info.parse_counts {
+            return Ok(counts);
+        }
+        let mut counts = crate::FileParseCounts::default();
+        crate::retrieval::native::visit_files(self, budget, |file, _| {
+            counts.observe(file.parse_status);
+            Ok(())
+        })?;
+        Ok(counts)
     }
 
     /// Read one canonical source-file record.

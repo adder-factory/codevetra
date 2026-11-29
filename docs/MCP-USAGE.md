@@ -91,8 +91,12 @@ IPC endpoint for the lifetime of that cached runtime. CLI calls and additional
 MCP hosts connect to the correct project's owner. The serving host's profile,
 write restrictions, request deadlines and concurrent connection limit also
 apply to those endpoints. Each project socket accepts a `projectPath` only
-when it resolves to its own project, including during macro replay. The
-owning stdio connection can route to other allowed projects. Poll or cancel an admin job with the same
+when it resolves to its own project, including during macro replay.
+Caller-supplied discovery roots, files, directories and report paths on a
+project socket must stay inside its checkout after client path mapping and
+symlink resolution. Relative filesystem arguments use the socket's project
+root. The owning stdio connection can route to other allowed projects.
+Poll or cancel an admin job with the same
 `projectPath` used to start it. A connected MCP proxy keeps the corresponding
 watcher or cached project available until the session disconnects.
 
@@ -106,10 +110,13 @@ A managed watcher that encounters a log write failure continues serving and
 reports `watcherService.logUnavailableReason: "log_write_failed"`.
 
 Status and admin doctor report `project.fresh` for the live source comparison
-and `project.complete` for canonical item coverage. Skipped items produce
-`complete: false` even when the current generation is fresh.
-`project.skipped_item_count` includes all skips. The bounded samples and the
-number omitted from the sample are in `project.snapshot.current.skipped_items`.
+and `project.complete` for coverage of every admitted source file and
+canonical item. Failed or skipped parses, unindexable files, and skipped items
+each make a published graph incomplete, even when it is fresh. The project
+object reports `failed_parse_count`, `skipped_parse_count`,
+`unindexable_file_count`, and `skipped_item_count`. The skipped-item total
+includes unindexable files and items beyond the sample bound.
+`project.snapshot.current.skipped_items` contains the bounded examples.
 With an unreadable or invalid project configuration, a call on the current
 project can still return its stored snapshot and a `pathMapping.reason`.
 
@@ -176,8 +183,9 @@ Index and sync results include `skipped_items` for the published graph.
 `project.snapshot.current.skipped_items` and the last failed attempt at
 `project.snapshot.last_failed_generation`. The admin `doctor` action uses
 the same project snapshot. The failure's `superseded` field reports whether
-a later generation was published. An omitted field means the ordering is
-unknown for an older record. Cancellation, lease contention and abandoned
+a later generation was published. Status omits the field if a recorded sequence
+is ahead of the current pointer or legacy timestamps leave the order unknown.
+Cancellation, lease contention and abandoned
 writer cleanup preserve the recorded failure. An `embed` job with no published
 generation returns `no_published_generation` before probing its model.
 

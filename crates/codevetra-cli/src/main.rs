@@ -3853,6 +3853,12 @@ struct DoctorIndexDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped_item_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    failed_parse_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_parse_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unindexable_file_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     last_failed_generation: Option<codevetra_db::FailedGeneration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped_items: Option<codevetra_db::SkippedIndexItems>,
@@ -3878,6 +3884,9 @@ impl DoctorIndexDiagnostics {
             fresh: status["fresh"].as_bool(),
             complete: status["complete"].as_bool(),
             skipped_item_count: status["skipped_item_count"].as_u64(),
+            failed_parse_count: status["failed_parse_count"].as_u64(),
+            skipped_parse_count: status["skipped_parse_count"].as_u64(),
+            unindexable_file_count: status["unindexable_file_count"].as_u64(),
             last_failed_generation,
             skipped_items,
         })
@@ -3886,6 +3895,17 @@ impl DoctorIndexDiagnostics {
     fn write(&self, output: &mut String) {
         if let Some(complete) = self.complete {
             let _ = writeln!(output, "Index complete: {complete}");
+        }
+        if let (Some(failed), Some(skipped), Some(unindexable)) = (
+            self.failed_parse_count,
+            self.skipped_parse_count,
+            self.unindexable_file_count,
+        ) && (failed > 0 || skipped > 0 || unindexable > 0)
+        {
+            let _ = writeln!(
+                output,
+                "File omissions: {failed} failed parses, {skipped} skipped parses, {unindexable} unindexable files"
+            );
         }
         if let Some(failure) = &self.last_failed_generation {
             let _ = write!(
@@ -4246,8 +4266,8 @@ fn observe_native_doctor_project(
     } else if status["complete"] == false {
         doctor_warn(
             "project-index",
-            "The published generation contains skipped source items.",
-            codevetra_db::SkippedIndexItems::HINT.to_owned(),
+            "The published generation is missing admitted source files or canonical items.",
+            "Inspect parse outcomes and skipped-item locations in codevetra status, correct or exclude the affected source, then run codevetra index.".to_owned(),
         )
     } else if !fresh {
         doctor_warn(

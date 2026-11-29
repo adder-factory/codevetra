@@ -1,16 +1,49 @@
 //! Translate checkout locations at MCP admission and presentation. Graph identities,
 //! source text, queries, macro recipes and arbitrary operator data keep their original bytes.
-use std::{borrow::Cow, path::Path};
+use std::{
+    borrow::Cow,
+    path::{Component, Path, PathBuf},
+};
 
 use codevetra_config::ProjectPathMap;
-use codevetra_mcp::{ToolCall, ToolError, ToolResult};
+use codevetra_mcp::{ToolCall, ToolCallContext, ToolError, ToolResult};
 use serde_json::{Map, Value, json};
 
 use super::{
     ADMIN_TOOL, AT_RANGE_TOOL, BIOMARKERS_TOOL, FILES_TOOL, FIND_TOOL, HOST_TOOL, NAVIGATE_TOOL,
-    NOTE_TOOL, PLAYBOOK_TOOL, ProjectRuntimeCache, RANGE_MAXIMUM_INPUTS, SESSION_TOOL, STATUS_TOOL,
-    VERIFY_TOOL, invalid_arguments,
+    NOTE_TOOL, PLAYBOOK_TOOL, ProjectRouting, ProjectRuntimeCache, RANGE_MAXIMUM_INPUTS,
+    SESSION_TOOL, STATUS_TOOL, VERIFY_TOOL, invalid_arguments, project_socket_scope_error,
 };
+
+#[derive(Clone, serde::Serialize)]
+pub(super) struct PathMappingWarning {
+    state: &'static str,
+    reason: String,
+}
+
+impl PathMappingWarning {
+    fn unavailable(reason: &str) -> Self {
+        Self {
+            state: "unavailable",
+            reason: reason.to_owned(),
+        }
+    }
+
+    pub(super) fn from_result(result: &ToolResult) -> Option<Self> {
+        let mapping = result.structured_content()?.get("pathMapping")?;
+        let reason = mapping.get("reason")?.as_str()?;
+        (mapping.get("state")?.as_str()? == "unavailable"
+            && reason.len() <= ToolError::MAXIMUM_SAFE_MESSAGE_BYTES)
+            .then(|| Self::unavailable(reason))
+    }
+
+    pub(super) fn text(&self) -> String {
+        format!(
+            "pathMapping unavailable. {}. Absolute paths use the server namespace.",
+            self.reason
+        )
+    }
+}
 
 /// The text renderer for the tool's structured evidence. Notes and session
 /// recipes are opaque author data. Nested macro steps project their own result.
@@ -80,11 +113,12 @@ impl Output {
                     return Ok(result);
                 }
             }
-            Err(error) if matches!(self, Self::Diagnostic) => {
-                fields.insert(
-                    "pathMapping".to_owned(),
-                    json!({"state":"unavailable","reason":error.wire_message()}),
-                );
+            Err(error) => {
+                let warning = PathMappingWarning::unavailable(error.wire_message());
+                fields.insert("pathMapping".to_owned(), json!(warning));
+                if !matches!(self, Self::Diagnostic) {
+                    return Ok(result.with_additional_text(warning.text()));
+                }
             }
             _ => return Ok(result),
         }
@@ -157,7 +191,7 @@ fn project_value(
     path: bool,
 ) -> Result<bool, ToolError> {
     match value {
-        Value::String(raw) if path && raw.starts_with('/') => {
+        Value::String(raw) if path && (raw.starts_with('/') || Path::new(raw).is_absolute()) => {
             let Some(map) = map else {
                 return Ok(true);
             };
@@ -184,8 +218,15 @@ fn project_value(
 #[derive(Clone, Copy)]
 enum PathArgument {
     Server,
+    File,
     Relative,
     AtConsumer,
+}
+
+impl PathArgument {
+    fn needs_confinement(self, raw: &str) -> bool {
+        matches!(self, Self::Server) || ProjectPathMap::is_absolute_input(raw)
+    }
 }
 
 fn visit_arguments(
@@ -208,7 +249,7 @@ fn visit_arguments(
             "path" if matches!(call.name.as_str(), HOST_TOOL | ADMIN_TOOL) => {
                 visit(PathArgument::Server, value)?
             }
-            "file" if call.name == FILES_TOOL => visit(PathArgument::Server, value)?,
+            "file" if call.name == FILES_TOOL => visit(PathArgument::File, value)?,
             "file" | "path" | "exactPath" | "filePrefix" | "pathFilter" | "excludeFile" => {
                 visit(PathArgument::Relative, value)?;
             }
@@ -242,15 +283,121 @@ fn visit_arguments(
     Ok(())
 }
 
-pub(super) fn requires_input_map(call: &mut ToolCall) -> Result<bool, ToolError> {
-    let mut absolute = false;
-    visit_arguments(call, |_, value| {
-        absolute |= value
-            .as_str()
-            .is_some_and(ProjectPathMap::is_absolute_input);
+#[derive(Clone, Copy)]
+pub(super) struct InputPaths {
+    pub absolute: bool,
+    check_socket: bool,
+}
+
+pub(super) fn input_paths(call: &mut ToolCall) -> Result<InputPaths, ToolError> {
+    let mut paths = InputPaths {
+        absolute: false,
+        check_socket: false,
+    };
+    visit_arguments(call, |kind, value| {
+        if let Some(raw) = value.as_str() {
+            paths.absolute |= ProjectPathMap::is_absolute_input(raw);
+            paths.check_socket |= kind.needs_confinement(raw);
+        }
         Ok(())
     })?;
-    Ok(absolute)
+    Ok(paths)
+}
+
+pub(super) async fn admit_arguments(
+    paths: InputPaths,
+    map: &ProjectPathMap,
+    root: &Path,
+    routing: ProjectRouting,
+    mut call: ToolCall,
+    context: &ToolCallContext,
+) -> Result<ToolCall, ToolError> {
+    if routing == ProjectRouting::ProjectSocket && paths.check_socket {
+        let root = root.to_owned();
+        let map = map.clone();
+        let context = context.clone();
+        return tokio::task::spawn_blocking(move || {
+            confine_arguments(&map, &root, &mut call, &context)?;
+            Ok(call)
+        })
+        .await
+        .map_err(|_| ToolError::internal())?;
+    }
+    map_arguments(map, root, &mut call)?;
+    Ok(call)
+}
+
+fn confine_arguments(
+    map: &ProjectPathMap,
+    root: &Path,
+    call: &mut ToolCall,
+    context: &ToolCallContext,
+) -> Result<(), ToolError> {
+    let action = call.arguments.get("action").and_then(Value::as_str);
+    let init = call.name == ADMIN_TOOL && action == Some("init");
+    let install_models = call.name == ADMIN_TOOL && action == Some("install-models");
+    visit_arguments(call, |kind, value| {
+        super::ensure_request_active(context)?;
+        if let Some(raw) = value.as_str().filter(|raw| kind.needs_confinement(raw)) {
+            let server = map.to_server(raw).map_err(|_| invalid_arguments())?;
+            let confined = socket_path(root, &server, install_models, context)?;
+            // Preserve init's exact-directory and symlink checks at its consumer.
+            if matches!(kind, PathArgument::Server) && !init {
+                *value = Value::String(confined.to_str().ok_or_else(invalid_arguments)?.to_owned());
+                return Ok(());
+            }
+        }
+        map_argument(map, root, kind, value)
+    })
+}
+
+/// Resolve the existing prefix, including symlinks, before admitting a target
+/// that may be created later. Missing components must descend from that prefix.
+fn socket_path(
+    root: &Path,
+    raw: &str,
+    reject_final_link: bool,
+    context: &ToolCallContext,
+) -> Result<PathBuf, ToolError> {
+    if raw.trim().is_empty() || raw.len() > super::MAX_PROJECT_PATH_BYTES || raw.contains('\0') {
+        return Err(invalid_arguments());
+    }
+    let path = Path::new(raw);
+    if path
+        .components()
+        .any(|component| component == Component::ParentDir)
+        || (ProjectPathMap::is_absolute_input(raw) && !path.is_absolute())
+    {
+        return Err(project_socket_scope_error());
+    }
+    let path = root.join(path);
+    for prefix in path.ancestors() {
+        super::ensure_request_active(context)?;
+        match prefix.symlink_metadata() {
+            Ok(metadata) => {
+                if reject_final_link && prefix == path && metadata.file_type().is_symlink() {
+                    return Err(invalid_arguments());
+                }
+                let existing = prefix
+                    .canonicalize()
+                    .map_err(|_| project_socket_scope_error())?;
+                if !existing.starts_with(root) {
+                    return Err(project_socket_scope_error());
+                }
+                let suffix = path
+                    .strip_prefix(prefix)
+                    .map_err(|_| project_socket_scope_error())?;
+                return Ok(if suffix.as_os_str().is_empty() {
+                    existing
+                } else {
+                    existing.join(suffix)
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(project_socket_scope_error()),
+        }
+    }
+    Err(project_socket_scope_error())
 }
 
 pub(super) fn map_arguments(
@@ -261,11 +408,20 @@ pub(super) fn map_arguments(
     if map.is_empty() {
         return Ok(());
     }
-    visit_arguments(call, |kind, value| match kind {
-        PathArgument::Server => translate(map, None, value),
+    visit_arguments(call, |kind, value| map_argument(map, root, kind, value))
+}
+
+fn map_argument(
+    map: &ProjectPathMap,
+    root: &Path,
+    kind: PathArgument,
+    value: &mut Value,
+) -> Result<(), ToolError> {
+    match kind {
+        PathArgument::Server | PathArgument::File => translate(map, None, value),
         PathArgument::Relative => translate(map, Some(root), value),
         PathArgument::AtConsumer => Ok(()),
-    })
+    }
 }
 
 fn translate(
@@ -306,6 +462,26 @@ pub(super) fn mapped_path<'a>(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_model_destination_rejects_an_in_project_final_symlink()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempfile::tempdir()?;
+        let root = project.path().canonicalize()?;
+        std::fs::create_dir(root.join("actual"))?;
+        std::os::unix::fs::symlink(root.join("actual"), root.join("models"))?;
+        let mut call = ToolCall {
+            name: ADMIN_TOOL.to_owned(),
+            arguments: serde_json::from_value(json!({"action":"install-models","dir":"models"}))?,
+        };
+        let context = codevetra_mcp::ToolCallContext::local(std::time::Duration::from_secs(5));
+        assert!(confine_arguments(&ProjectPathMap::default(), &root, &mut call, &context).is_err());
+        call.arguments.insert("dir".to_owned(), json!("actual"));
+        confine_arguments(&ProjectPathMap::default(), &root, &mut call, &context)?;
+        assert_eq!(call.arguments["dir"], json!(root.join("actual")));
+        Ok(())
+    }
 
     #[test]
     fn map_output_translates_checkout_locations_without_rewriting_evidence()
@@ -378,7 +554,7 @@ mod tests {
                 };
                 call.arguments.insert(key.to_owned(), sample);
                 assert!(
-                    requires_input_map(&mut call)?,
+                    input_paths(&mut call)?.absolute,
                     "{}.{key} lacks a mapping rule",
                     tool.name()
                 );

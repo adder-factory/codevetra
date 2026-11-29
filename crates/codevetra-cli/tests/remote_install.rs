@@ -18,14 +18,9 @@ fn install(project: &Path, home: &Path, args: &[&str]) -> std::io::Result<std::p
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn upgrade_without_a_watcher_completes_with_an_uninspectable_service_directory()
--> Result<(), Box<dyn Error>> {
+fn upgrade_with_isolated_release(project: &Path, bin: &Path) -> std::io::Result<Command> {
     use std::os::unix::fs::PermissionsExt as _;
-    let project = tempfile::tempdir()?;
-    let bin = tempfile::tempdir()?;
-    let home = tempfile::tempdir()?;
-    let git = bin.path().join("git");
+    let git = bin.join("git");
     fs::write(
         &git,
         format!(
@@ -36,12 +31,52 @@ fn upgrade_without_a_watcher_completes_with_an_uninspectable_service_directory()
     fs::set_permissions(&git, fs::Permissions::from_mode(0o700))?;
     let mut upgrade = Command::new(env!("CARGO_BIN_EXE_codevetra"));
     upgrade
-        .current_dir(project.path())
-        .env("PATH", bin.path())
+        .current_dir(project)
+        .env("PATH", bin)
         .env_remove("HOME")
         .env_remove("USERPROFILE")
         .env_remove("XDG_CONFIG_HOME")
         .args(["upgrade", "--apply", "--json"]);
+    Ok(upgrade)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn missing_home_keeps_local_watcher_handling_for_a_visible_ssh_registration()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let bin = tempfile::tempdir()?;
+    fs::create_dir(project.path().join(".cursor"))?;
+    let registration = project.path().join(".cursor/mcp.json");
+    fs::write(
+        &registration,
+        r#"{"mcpServers":{"codevetra":{"command":"ssh","args":["mirror","codevetra","serve","--mcp"]}}}"#,
+    )?;
+    let output = upgrade_with_isolated_release(project.path(), bin.path())?.output()?;
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert!(
+        output.status.success() && report["completed"] == true,
+        "{report}"
+    );
+    let steps = report["nextSteps"].to_string();
+    assert!(
+        steps.contains("HOME") && steps.contains("USERPROFILE"),
+        "{report}"
+    );
+    assert!(steps.contains("watcher registration directory"), "{report}");
+    assert!(!project.path().join(".codevetra/data").exists());
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn upgrade_without_a_watcher_completes_with_an_uninspectable_service_directory()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = tempfile::tempdir()?;
+    let bin = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let mut upgrade = upgrade_with_isolated_release(project.path(), bin.path())?;
     for missing_home in [true, false] {
         if !missing_home {
             // The parent exists as a regular file. This gives ENOTDIR even for root.
