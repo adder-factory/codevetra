@@ -52,6 +52,8 @@ pub struct ToolDefinition {
     description: String,
     input_schema: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
+    output_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     annotations: Option<ToolAnnotations>,
     #[serde(skip)]
     profiles: ToolProfiles,
@@ -109,7 +111,7 @@ impl ToolDefinition {
         if description.is_empty() || description.len() > MAX_TOOL_DESCRIPTION_BYTES {
             return Err(ToolContractError::InvalidDescription);
         }
-        validate_input_schema(&input_schema)?;
+        validate_object_schema(&input_schema, ToolContractError::InvalidInputSchema)?;
         if profiles.is_empty() {
             return Err(ToolContractError::EmptyProfiles);
         }
@@ -118,6 +120,7 @@ impl ToolDefinition {
             title: None,
             description,
             input_schema,
+            output_schema: None,
             annotations: None,
             profiles,
             read_only_carve_out: false,
@@ -144,6 +147,16 @@ impl ToolDefinition {
     pub fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
         self.annotations = Some(annotations);
         self
+    }
+
+    /// Describe the tool's successful structured result.
+    ///
+    /// # Errors
+    /// Returns an error if the supplied contract is not an object schema.
+    pub fn with_output_schema(mut self, schema: Value) -> Result<Self, ToolContractError> {
+        validate_object_schema(&schema, ToolContractError::InvalidOutputSchema)?;
+        self.output_schema = Some(schema);
+        Ok(self)
     }
 
     /// Keep a mixed read/write family visible in read-only mode. The product
@@ -371,6 +384,12 @@ impl ToolResult {
         self.structured_content.as_ref()
     }
 
+    /// Borrow the structured payload for a presentation adapter to project
+    /// before rendering its matching text block.
+    pub fn structured_content_mut(&mut self) -> Option<&mut Map<String, Value>> {
+        self.structured_content.as_mut()
+    }
+
     /// Whether this result is an MCP tool-error envelope.
     #[must_use]
     pub const fn is_error(&self) -> bool {
@@ -402,9 +421,12 @@ fn validate_name(name: &str) -> Result<(), ToolContractError> {
     valid.ok_or(ToolContractError::InvalidName)
 }
 
-fn validate_input_schema(schema: &Value) -> Result<(), ToolContractError> {
+fn validate_object_schema(
+    schema: &Value,
+    invalid: ToolContractError,
+) -> Result<(), ToolContractError> {
     let Some(object) = schema.as_object() else {
-        return Err(ToolContractError::InvalidInputSchema);
+        return Err(invalid);
     };
     let valid_type = object.get("type").and_then(Value::as_str) == Some("object");
     let valid_properties = object.get("properties").is_none_or(Value::is_object);
@@ -414,7 +436,7 @@ fn validate_input_schema(schema: &Value) -> Result<(), ToolContractError> {
             .is_some_and(|items| items.iter().all(Value::is_string))
     });
     let valid = valid_type && valid_properties && valid_required;
-    valid.ok_or(ToolContractError::InvalidInputSchema)
+    valid.ok_or(invalid)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]

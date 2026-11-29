@@ -611,12 +611,10 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         launcher_warning,
     } = installed;
     let project = project_path.to_path_buf();
-    let executable = path.clone();
-    let remote_only =
-        tokio::task::spawn_blocking(move || install::remote_only_project(&project, &executable))
-            .await
-            .ok()
-            .and_then(Result::ok);
+    let remote_only = tokio::task::spawn_blocking(move || install::remote_only_project(&project))
+        .await
+        .ok()
+        .and_then(Result::ok);
     let watcher = repin_local_watcher(remote_only, project_path, &path).await;
     let project_reconciliation = match remote_only {
         Some(false)
@@ -666,8 +664,10 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         completed,
         restart_required,
     });
-    if let Err(reason) = watcher {
-        next_steps.push(format!("Watcher registration repair failed ({reason}). Inspect `codevetra service status` for this project, then retry the upgrade."));
+    match watcher {
+        Ok(Some(warning)) => next_steps.push(warning.to_owned()),
+        Ok(None) => {}
+        Err(reason) => next_steps.push(format!("Watcher registration repair failed ({reason}). Inspect `codevetra service status` for this project, then retry the upgrade.")),
     }
     let status = completion_status(completed, binary_applied);
     let message = if remote_only == Some(true) && completed {
@@ -700,12 +700,12 @@ async fn repin_local_watcher(
     remote_only: Option<bool>,
     project_path: &Path,
     executable: &Path,
-) -> Result<(), String> {
+) -> Result<Option<&'static str>, String> {
     // SSH-only projects run their watcher on the mirror. An unknown inventory blocks the upgrade.
     if remote_only == Some(false) {
         crate::rocks_cli::service::repin(project_path, executable).await
     } else {
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -2302,11 +2302,18 @@ mod tests {
     async fn ssh_only_project_skips_an_unavailable_local_watcher() -> std::io::Result<()> {
         let project = tempfile::tempdir()?;
         let missing_executable = project.path().join("missing-codevetra");
+        let missing_project = project.path().join("missing-project");
         let repin =
-            |remote_only| repin_local_watcher(remote_only, project.path(), &missing_executable);
+            |remote_only| repin_local_watcher(remote_only, &missing_project, &missing_executable);
         assert!(repin(Some(false)).await.is_err());
-        assert_eq!(repin(Some(true)).await, Ok(()));
-        assert_eq!(repin(None).await, Ok(()));
+        assert_eq!(repin(Some(true)).await, Ok(None));
+        assert_eq!(repin(None).await, Ok(None));
+        // No local registration needs a new executable pin for this project.
+        assert!(
+            repin_local_watcher(Some(false), project.path(), &missing_executable)
+                .await
+                .is_ok()
+        );
         Ok(())
     }
 

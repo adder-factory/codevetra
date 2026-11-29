@@ -834,7 +834,7 @@ async fn synchronize_if_stale<Project: SyncProject + ?Sized>(
         Err(_) => {
             state.record_unknown_failure(&ProjectError::StatusFailed.into(), now);
             if let Some(policy) = &state.watch_policy {
-                let _recorded = policy.record("sync_failure", Some("status_failed")).await;
+                policy.record("sync_failure", Some("status_failed")).await;
             }
         }
     }
@@ -912,7 +912,7 @@ async fn synchronize<Project: SyncProject + ?Sized>(
         }
         Err(failure) => {
             if let Some(policy) = &state.watch_policy {
-                let _recorded = policy
+                policy
                     .record("index_failure", Some(project_error_code(failure.error())))
                     .await;
             }

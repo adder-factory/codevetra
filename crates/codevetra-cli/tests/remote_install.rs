@@ -17,6 +17,103 @@ fn install(project: &Path, home: &Path, args: &[&str]) -> std::io::Result<std::p
         .output()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn upgrade_without_a_watcher_completes_with_an_uninspectable_service_directory()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = tempfile::tempdir()?;
+    let bin = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let git = bin.path().join("git");
+    fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\ntest \"$1\" = ls-remote || exit 1\necho 'fixture refs/tags/v{}'\n",
+            env!("CARGO_PKG_VERSION")
+        ),
+    )?;
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700))?;
+    let mut upgrade = Command::new(env!("CARGO_BIN_EXE_codevetra"));
+    upgrade
+        .current_dir(project.path())
+        .env("PATH", bin.path())
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["upgrade", "--apply", "--json"]);
+    for missing_home in [true, false] {
+        if !missing_home {
+            // The parent exists as a regular file. This gives ENOTDIR even for root.
+            fs::write(
+                home.path().join(if cfg!(target_os = "macos") {
+                    "Library"
+                } else {
+                    ".config"
+                }),
+                "keep",
+            )?;
+            upgrade.env("HOME", home.path());
+        }
+        let output = upgrade.output()?;
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        assert!(
+            output.status.success() && report["completed"] == true,
+            "{report}"
+        );
+        assert!(
+            report["nextSteps"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().any(|step| step
+                    .as_str()
+                    .is_some_and(|s| s.contains("watcher registration directory")))),
+            "{report}"
+        );
+    }
+    let clean_home = tempfile::tempdir()?;
+    upgrade.env("HOME", clean_home.path());
+    let output = upgrade.output()?;
+    let clean: Value = serde_json::from_slice(&output.stdout)?;
+    assert!(
+        output.status.success() && clean["completed"] == true,
+        "{clean}"
+    );
+    assert!(
+        !clean["nextSteps"]
+            .to_string()
+            .contains("watcher registration directory")
+    );
+
+    let (relative_dir, extension) = if cfg!(target_os = "macos") {
+        ("Library/Application Support/CodeVetra/Watchers", "plist")
+    } else {
+        (".config/systemd/user", "service")
+    };
+    let unit_dir = clean_home.path().join(relative_dir);
+    fs::create_dir_all(&unit_dir)?;
+    let root = project.path().canonicalize()?;
+    let hash = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
+    let unit = unit_dir.join(format!(
+        "com.adder-factory.codevetra.{}.{extension}",
+        &hash[..32]
+    ));
+    fs::write(&unit, "foreign definition")?;
+    fs::set_permissions(&unit, fs::Permissions::from_mode(0o600))?;
+    let denied = upgrade.output()?;
+    let blocked: Value = serde_json::from_slice(&denied.stdout)?;
+    assert!(
+        !denied.status.success() && blocked["completed"] == false,
+        "{blocked}"
+    );
+    assert!(
+        blocked["nextSteps"]
+            .to_string()
+            .contains("Watcher registration repair failed")
+    );
+    assert_eq!(fs::read_to_string(unit)?, "foreign definition");
+    Ok(())
+}
+
 #[test]
 fn ssh_install_and_reinstall_keep_the_index_and_hooks_on_the_server() -> Result<(), Box<dyn Error>>
 {

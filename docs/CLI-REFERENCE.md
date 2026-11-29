@@ -96,7 +96,12 @@ bounded value preview and original byte length for text fields. Structured
 metadata and source-bearing search text are redacted. A no-op index returns the
 same report. `status --format json` exposes it under
 `project.snapshot.current.skipped_items`, and `doctor --format json` exposes
-`skippedItems`. The source manifest can be fresh while a file has partial facts.
+`skippedItems`. Status reports the exact total in `project.skipped_item_count`.
+Doctor exposes the same total in `skippedItemCount`. A generation that matches
+live source and skipped one canonical item reports `fresh: true` and
+`complete: false`. A published generation with zero skips reports
+`complete: true`, even if the source has since changed. Before the first
+publication both flags are false and the count is zero.
 `unindexable_files`, when present, counts discovered paths the canonical graph
 cannot represent. The accompanying `observed_source_manifest` binds the complete
 ordered path and hash set observed by the builder before it skipped those files.
@@ -403,7 +408,11 @@ PostgreSQL user state is preserved separately, not imported into RocksDB.
 
 Read `completed`, `projectReconciliation`, and `restartRequired` separately.
 On macOS and Linux, `upgrade --apply` repins the selected project's owned
-watcher before verifying its graph. A running managed watcher restarts. An
+watcher before verifying its graph. A project with no registration skips this
+step. If the unit directory cannot be inspected and no registration was found,
+the upgrade includes a warning in `nextSteps` and continues. An existing
+registration must pass the unit directory and file ownership checks.
+A running managed watcher restarts. An
 idle or disabled watcher keeps its registration and stays parked. Upgrade a
 manually managed owner with a cooperative stop and start through its service
 manager. When the upgrade was launched by v4.0.9 or earlier, run the newly
@@ -629,7 +638,10 @@ versioned installation. Status and doctor report registration, idle policy,
 pin status and the project-relative `watcherService.logPath`. Managed watcher
 lifecycle events and redacted synchronization failures go to
 `.codevetra/logs/watch.log`. Rotation retains one previous segment named
-`watch.log.1`, with a 1 MiB limit per segment.
+`watch.log.1`, with a 1 MiB limit per segment. If a write fails, the watcher
+continues serving and parks at its normal idle deadline. While it is running,
+status and doctor report the intended log path and
+`watcherService.logUnavailableReason` of `log_write_failed`.
 
 ### Cursor navigation
 

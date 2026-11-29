@@ -119,10 +119,13 @@ mod tests {
         // Each policy has its own local mutex, as separate watcher launches do.
         for _ in 0..16 {
             let policy = super::super::WatchPolicy::new("5s".parse()?, Some(root.to_owned()));
-            writes.spawn(async move { policy.record("owner_already_serving", None).await });
+            writes.spawn(async move {
+                policy.record("owner_already_serving", None).await;
+                assert_eq!(policy.log_unavailable_reason(), None);
+            });
         }
         while let Some(done) = writes.join_next().await {
-            done??;
+            done?;
         }
         assert_eq!(fs::metadata(dir.join(PREVIOUS))?.len(), SEGMENT_BYTES);
         let current = fs::read_to_string(dir.join(CURRENT))?;

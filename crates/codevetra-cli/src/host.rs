@@ -97,26 +97,6 @@ pub(crate) struct DiscoveryReport {
     stats_scope: &'static str,
 }
 
-impl DiscoveryReport {
-    /// Translate actual checkout fields before producing both MCP text and structured content.
-    pub(crate) fn client_paths(
-        mut self,
-        map: &codevetra_config::ProjectPathMap,
-    ) -> Result<Self, HostInspectionError> {
-        for path in std::iter::once(&mut self.root)
-            .chain(self.projects.iter_mut().map(|project| &mut project.path))
-        {
-            if let std::borrow::Cow::Owned(client) = map
-                .to_client(path)
-                .map_err(|_| HostInspectionError::InvalidOptions)?
-            {
-                *path = client;
-            }
-        }
-        Ok(self)
-    }
-}
-
 pub(crate) struct ProjectDiscoveryRequest<'root> {
     active_root: &'root Path,
     requested_root: Option<&'root str>,

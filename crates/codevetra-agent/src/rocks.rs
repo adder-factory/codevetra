@@ -128,6 +128,9 @@ pub struct RocksStatus {
     pub live_source_revision: ContentDigest,
     /// Current source and extraction contract both match the current revision.
     pub fresh: bool,
+    /// Coverage read with this generation's graph counts.
+    #[serde(flatten)]
+    pub completeness: crate::IndexCompleteness,
 }
 
 /// Native index outcome, preserving maintenance and post-publication freshness.
@@ -476,6 +479,9 @@ impl RocksProjectRuntime {
                 && revision.digest_version == Some(GenerationDigestVersion::CURRENT)
         });
         Ok(RocksStatus {
+            completeness: crate::IndexCompleteness::from_skipped_items(
+                current.as_ref().map(|(_, info)| &info.skipped_items),
+            ),
             storage: "rocksdb",
             engine_version: codevetra_db::rocks::ENGINE_VERSION,
             current: current.as_ref().map(|(revision, _)| revision.clone()),

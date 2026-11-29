@@ -626,9 +626,9 @@ pub(super) async fn watch(
     let mut listener = OwnerListener::bind(root).await?;
     handler.enable_secondary_owners();
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let owner = listener.run(handler.clone(), stopped);
+    let owner = listener.run(handler.project_socket(), stopped);
     policy.touch();
-    policy.record("ready", None).await?;
+    policy.record("ready", None).await;
     if !policy.managed_log() {
         std::io::Write::write_all(
             &mut std::io::stdout().lock(),
@@ -646,7 +646,7 @@ pub(super) async fn watch(
     stop.send_replace(true);
     owner.await?;
     let (event, fences) = reason?;
-    policy.record(event, None).await?;
+    policy.record(event, None).await;
     Ok(fences)
 }
 

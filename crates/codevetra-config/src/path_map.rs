@@ -94,6 +94,13 @@ impl ProjectPathMap {
         valid_absolute(path, false)
     }
 
+    /// Whether input may use an absolute client checkout prefix. Validation
+    /// of normalized components and size still occurs during translation.
+    #[must_use]
+    pub fn is_absolute_input(path: &str) -> bool {
+        path.starts_with('/') || drive_path(path)
+    }
+
     /// Translate a matched client checkout path before server filesystem admission.
     /// # Errors
     /// Rejects malformed matched paths and translations over 4096 bytes.
@@ -158,6 +165,14 @@ fn valid_absolute(path: &str, client: bool) -> bool {
 }
 
 fn suffix_at_boundary<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let (path, prefix) = if drive_path(path) && drive_path(prefix) {
+        if !path.as_bytes()[0].eq_ignore_ascii_case(&prefix.as_bytes()[0]) {
+            return None;
+        }
+        (&path[1..], &prefix[1..])
+    } else {
+        (path, prefix)
+    };
     path.strip_prefix(prefix)
         .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
@@ -184,6 +199,10 @@ mod tests {
         assert_eq!(map.to_client("/work/app")?, "/work/app");
         assert_eq!(map.to_server("/work")?, "/srv/mirror");
         assert_eq!(map.to_server(r"D:\source\app")?, "/srv/second/app");
+        assert_eq!(map.to_server(r"d:\source\app")?, "/srv/second/app");
+        assert_eq!(map.to_server("d:/source/app")?, "/srv/second/app");
+        assert_eq!(map.to_server("d:/sourceful/app")?, "d:/sourceful/app");
+        assert_eq!(map.to_server("d:/SOURCE/app")?, "d:/SOURCE/app");
         assert_eq!(map.to_client("/srv/second/app")?, "D:/source/app");
         for path in [
             "/srv/mirrored/app",
@@ -212,6 +231,7 @@ mod tests {
             json!({"/srv/../tmp":"/work"}),
             json!({"/srv":"/work", "/srv/nested":"/other"}),
             json!({"/one":"/work", "/two":"/work"}),
+            json!({"/one":"D:/work", "/two":"d:/work/nested"}),
             json!({"/srv":"/"}),
             json!({"/srv":"/a\nb"}),
             json!({"/srv":7}),

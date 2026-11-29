@@ -90,7 +90,9 @@ A secondary project opened through `projectPath` gets its own same-user Unix
 IPC endpoint for the lifetime of that cached runtime. CLI calls and additional
 MCP hosts connect to the correct project's owner. The serving host's profile,
 write restrictions, request deadlines and concurrent connection limit also
-apply to those endpoints. Poll or cancel an admin job with the same
+apply to those endpoints. Each project socket accepts a `projectPath` only
+when it resolves to its own project, including during macro replay. The
+owning stdio connection can route to other allowed projects. Poll or cancel an admin job with the same
 `projectPath` used to start it. A connected MCP proxy keeps the corresponding
 watcher or cached project available until the session disconnects.
 
@@ -100,6 +102,16 @@ client inactivity by default. Use `service start` to resume it or open an MCP
 session to start catch-up. Status reports the running headless idle window in
 `autoSync.idleExitSeconds`. Status and admin doctor expose the saved
 registration in `watcherService`, including the project-relative log path.
+A managed watcher that encounters a log write failure continues serving and
+reports `watcherService.logUnavailableReason: "log_write_failed"`.
+
+Status and admin doctor report `project.fresh` for the live source comparison
+and `project.complete` for canonical item coverage. Skipped items produce
+`complete: false` even when the current generation is fresh.
+`project.skipped_item_count` includes all skips. The bounded samples and the
+number omitted from the sample are in `project.snapshot.current.skipped_items`.
+With an unreadable or invalid project configuration, a call on the current
+project can still return its stored snapshot and a `pathMapping.reason`.
 
 Status exposes index attempts, publications, no-ops, errors, backoff, capacity
 suppression, and independent maintenance outcomes. Native capability readiness

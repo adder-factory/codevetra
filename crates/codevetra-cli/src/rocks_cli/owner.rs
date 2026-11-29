@@ -154,7 +154,7 @@ pub(crate) async fn serve(
             let _ = stop.send(true);
             result
         };
-        let (stdio, owner) = tokio::join!(stdio, listener.run(handler, stopped));
+        let (stdio, owner) = tokio::join!(stdio, listener.run(handler.project_socket(), stopped));
         stdio?;
         owner
     }
