@@ -35,9 +35,10 @@ abstention instead of presenting stale or incomplete data as certainty.
 > before indexing or reconnecting hosts. Existing RocksDB state is preserved;
 > PostgreSQL-era v2 projects also need a source rebuild. See [Upgrade](#upgrade).
 
-Version [4.0.9](docs/releases/v4.0.9.md) improves Rust method and test navigation, implementation-trace suggestions,
-and doctor’s embedding coverage report. After upgrading, re-index source once for
-generation contract V36 and restart existing MCP hosts to load the new binary. The storage engine remains RocksDB 11.12.0.
+Version [4.0.10](docs/releases/v4.0.10.md) quarantines invalid source items instead of failing a whole index,
+adds Linux and idle-aware project watchers, a central-server setup and more precise code-health findings, and moves
+to Rust 1.100.1 with every dependency current. After upgrading, re-index source once for
+generation contract V37 and restart existing MCP hosts to load the new binary. The storage engine remains RocksDB 11.12.0.
 
 ## Start here
 
