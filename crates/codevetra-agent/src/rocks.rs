@@ -741,6 +741,68 @@ mod tests {
     use codevetra_db::rocks::{Collection, RecordChange, RecordKey};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_writer_and_failed_revision_cleanup_preserve_index_failure_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("lib.rs"), "pub fn example() {}\n")?;
+        let control = StorageRequest::new(Duration::from_secs(30))?;
+        let runtime = RocksProjectRuntime::open(root.path(), &control).await?;
+        let identity = codevetra_domain::project_root_identity(runtime.identity());
+        let snapshot = || runtime.database.project_snapshot_by_root(&identity);
+        let writer = runtime
+            .store
+            .with_request(&control)
+            .begin_revision(
+                new_generation_id(),
+                ContentDigest::from_bytes([1; 32]),
+                Duration::from_secs(30),
+            )
+            .await?;
+        let busy = runtime
+            .index(RocksIndexOptions::default(), &control)
+            .await
+            .err()
+            .ok_or("index bypassed the held writer lease")?;
+        assert_eq!(
+            crate::runtime::classify_native_error(&busy),
+            ProjectError::IndexLeaseBusy
+        );
+        assert!(
+            snapshot()
+                .await?
+                .ok_or("missing project")?
+                .last_failed_generation
+                .is_none()
+        );
+
+        let path = codevetra_domain::NormalizedPath::parse("lib.rs")?;
+        runtime
+            .database
+            .record_index_failure(
+                "parse",
+                "parse_extraction_output_limit_exceeded",
+                Some(path.clone()),
+            )
+            .await?;
+        let recorded = snapshot()
+            .await?
+            .and_then(|s| s.last_failed_generation)
+            .ok_or("missing failure before first publication")?;
+        assert_eq!(
+            recorded.location.as_ref().map(|location| &location.path),
+            Some(&path)
+        );
+        assert_eq!(recorded.superseded, Some(false));
+        runtime.store.with_request(&control).fail(&writer).await?;
+        assert_eq!(
+            snapshot().await?.and_then(|s| s.last_failed_generation),
+            Some(recorded)
+        );
+        runtime.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unchanged_indexes_resume_partial_retention_without_publishing()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;

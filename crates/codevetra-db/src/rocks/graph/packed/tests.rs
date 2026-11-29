@@ -214,6 +214,46 @@ fn identity(sequence: u8, base: GraphBase) -> GraphRevision {
 }
 
 #[test]
+fn cancelling_a_reserved_publication_leaves_no_index_failure() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let store = ProjectStore::open(
+        root.path(),
+        &ContentDigest::from_bytes([1; 32]),
+        StorePolicy::default(),
+    )?;
+    let control = request()?;
+    let policy = GraphPolicy {
+        maximum_input_bytes: 64 * 1_024,
+        ..GraphPolicy::default()
+    };
+    let input =
+        crate::rocks::GraphPreparation::new(identity(1, GraphBase::Empty), policy, &control)
+            .prepare(canonical()?, 256 * 1_048_576)?;
+    let error = store
+        .publish_graph_reclaiming(input, &control, |_| {
+            control.cancel();
+            Ok(())
+        })
+        .err()
+        .ok_or("cancelled publication committed")?;
+    assert_eq!(error.primary, RocksError::Cancelled);
+    assert_eq!(error.cleanup_failure, None);
+    let last = store.state(
+        &crate::rocks::StateAccess::read_only(None),
+        &mut crate::rocks::ReadBudget::new(4, 16_384, Duration::from_secs(2))?,
+        |transaction, budget| {
+            transaction.get(
+                crate::rocks::StateNamespace::Metadata,
+                crate::FailedGeneration::KEY,
+                budget,
+            )
+        },
+    )?;
+    assert_eq!(last, None);
+    Ok(())
+}
+
+#[test]
 fn corrupted_publication_keeps_current_releases_writer_and_allows_reopen_retry() -> TestResult {
     let root = tempfile::tempdir()?;
     let project = ContentDigest::from_bytes([1; 32]);
@@ -350,8 +390,11 @@ const CRASH_CHECKPOINT_ENV: &str = "CODEVETRA_TEST_PRIVATE_GRAPH_CHECKPOINT";
 const CRASH_DOCUMENT_BYTES: usize = 128 * 1024;
 const CRASH_DOCUMENTS: u8 = 32;
 
-// The child exits directly inside publication, without dropping the DB handle
-// or running destructors. Its status identifies the barrier it actually reached.
+// This exercises process-crash recovery only. process::exit skips Rust destructors
+// while the OS and its page cache stay live. Each exit code identifies its checkpoint.
+// All staging column families use write_wal with the WAL enabled and RocksDB's
+// automatic flushing. Private batches defer sync to the seal, then publication
+// synchronously commits the pointer. Power-loss recovery is outside this test.
 #[test]
 fn process_exit_across_private_batches_recovers_only_complete_graphs() -> TestResult {
     if let Ok(checkpoint) = std::env::var(CRASH_CHECKPOINT_ENV) {

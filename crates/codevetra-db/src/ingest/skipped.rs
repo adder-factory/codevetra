@@ -18,7 +18,7 @@ pub enum CanonicalField {
     NormalizedPath,
     /// Fully qualified declaration identity.
     QualifiedName,
-    /// Literal-free declaration signature.
+    /// Declaration signature. A spelling ineligible for search is always redacted.
     Signature,
     /// A dependent fact refers to a declaration that was skipped.
     OwnerSymbolId,
@@ -319,7 +319,9 @@ impl SkippedIndexItems {
             value: if matches!(
                 field,
                 CanonicalField::Metadata | CanonicalField::Code | CanonicalField::NaturalText
-            ) {
+            ) || (field == CanonicalField::Signature
+                && !codevetra_domain::symbol_signature_is_search_safe(kind, value))
+            {
                 "<redacted>".to_owned()
             } else {
                 preview(value)

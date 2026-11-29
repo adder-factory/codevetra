@@ -12,9 +12,9 @@ fn rejected_symbol(symbol: &ExtractedSymbol) -> Option<(CanonicalField, &str)> {
         return Some((CanonicalField::QualifiedName, &symbol.qualified_name));
     }
     let signature = symbol.signature.as_deref()?;
-    (CanonicalField::Signature.rejects(signature)
-        && symbol_signature_is_search_safe(symbol.kind, signature))
-    .then_some((CanonicalField::Signature, signature))
+    CanonicalField::Signature
+        .rejects(signature)
+        .then_some((CanonicalField::Signature, signature))
 }
 
 pub(super) fn quarantine(file: &mut ExtractedFile, skipped: &mut SkippedIndexItems) {
@@ -48,6 +48,13 @@ pub(super) fn quarantine(file: &mut ExtractedFile, skipped: &mut SkippedIndexIte
     file.symbols.retain(|symbol| {
         if let Some((field, value)) = rejected_symbol(symbol) {
             skipped.record(&file.path, symbol.span, symbol.kind, field, value);
+            // Normalization already omits this signature from the declaration
+            // and search document. Its owner and dependent facts remain valid.
+            if field == CanonicalField::Signature
+                && !symbol_signature_is_search_safe(symbol.kind, value)
+            {
+                return true;
+            }
             removed.insert(symbol.id.clone(), symbol.kind);
             false
         } else {

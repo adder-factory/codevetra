@@ -258,6 +258,7 @@ fn parse_failure_json_names_relative_input_and_preserves_the_current_generation(
         assert_eq!(last["code"], report["error"]["code"]);
         assert_eq!(last["location"]["path"], "src/fatal-output.c");
         assert!(last["time"].is_string());
+        assert_eq!(last["superseded"], false);
         let doctor = json_success(
             project.path(),
             &["doctor", &project_path, "--format", "json"],
@@ -276,10 +277,17 @@ fn parse_failure_json_names_relative_input_and_preserves_the_current_generation(
             &["status", &project_path, "--format", "json"],
         );
         assert_eq!(recovered["project"]["fresh"], true);
+        let mut historical = last.clone();
+        historical["superseded"] = Value::Bool(true);
         assert_eq!(
-            &recovered["project"]["snapshot"]["last_failed_generation"],
-            last
+            recovered["project"]["snapshot"]["last_failed_generation"],
+            historical
         );
+        let doctor = json_success(
+            project.path(),
+            &["doctor", &project_path, "--format", "json"],
+        );
+        assert_eq!(doctor["lastFailedGeneration"], historical);
     }));
 
     if let Err(payload) = outcome {

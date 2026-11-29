@@ -53,6 +53,11 @@ publication upgrades the layout atomically.
 Private graph staging batches append to the WAL. The synchronous seal makes
 all preceding batches durable before the independent synchronous commit moves
 the current pointer. Standalone staging calls retain synchronous acknowledgement.
+All staging column families share WAL-enabled writes and RocksDB's automatic
+WAL flushing. Staging issues no manual WAL or column-family flush. The crash
+regression exits the child process before or after publication and reopens the
+store while the operating system and its page cache are still running. Its
+scope is process-crash recovery.
 `index --format json` reports newly encoded graph-version bytes in
 `changed_bytes`. Status retains the publication's total under
 `project.snapshot.current.changed_bytes`. WAL framing, metadata writes,
