@@ -170,8 +170,13 @@ platform digests and install and verify the exact compiler from
   locked all-target, all-feature dependency trees and both lockfiles contained
   zero SQLite packages. The inheritance and dependency-direction contract
   passed for all 11 workspace members. Repository formatting passed.
-- The focused Rust tests, frozen parity oracle, workspace Clippy and cargo-deny
-  require a guarded build host. The lane's macOS sandbox denied access to the
-  DiskManagement framework during cache-volume validation, before Cargo could
-  start. Native Windows execution and the integrated formal, Sonar, platform
-  and release gates are pending.
+- On the guarded release host, the integrated release tree passed formatting,
+  workspace Clippy with `-D warnings` for all targets and features, rustdoc with
+  `-D warnings`, the complete workspace test suite including the frozen v1
+  parity oracle (2,928 passed), doctests, `cargo deny --all-features check` for
+  the workspace and for `verification/shuttle` (advisories, bans, licenses and
+  sources clean, including the `unmaintained = "all"` scope and both exact
+  license exceptions), the workspace-dependency and release-workflow contracts,
+  and every native live shard of `.github/workflows/v2-rust.yml`, including the
+  frozen 1/2/4/8/16-worker corpus matrix and the index-scaling benchmark. Formal
+  verification, platform builds and native Windows execution run in CI.

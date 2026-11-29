@@ -322,8 +322,9 @@ Embedded SQL scans Python implicit string concatenation and literal-only
 `std::concat!` and `core::concat!` arguments across literal boundaries. A table following a trailing `FROM` is anchored in the
 literal that contains it. A table name assembled across multiple literals has a
 coarse point anchor at its first source byte. A relation that requires joining
-arguments of an unqualified Rust `concat!` is reported as `sql_concatenation`
-when the macro binding is unproved. An independently complete SQL literal
+arguments of an unqualified Rust `concat!` is omitted when the macro binding is
+unproved: extraction reports diagnostic `unproven_sql_concatenation` and the
+generation lists a skipped item with field `sql_concatenation`. An independently complete SQL literal
 retains its own evidence.
 
 </details>

@@ -62,7 +62,7 @@ Every key is optional. Byte values are plain integers in the file.
 | Variable | Default | Accepted values | Details |
 | --- | --- | --- | --- |
 | `CODEVETRA_WATCH_DEBOUNCE_MS` | 150 | 50..60000 ms; an invalid value uses 150 | [Auto-sync and MCP routing](#auto-sync-and-mcp-routing) |
-| `CODEVETRA_DISABLE_TIERS` | Comma-separated host tier exclusions, up to 128 bytes. Applied before provider credentials, endpoint overrides and summarize fallback. See [Central server](CENTRAL-SERVER.md#disable-optional-tiers-on-the-server) |
+| `CODEVETRA_DISABLE_TIERS` | unset | Comma-separated tier names, up to 128 bytes; applied before provider credentials, endpoint overrides and summarize fallback | [Central server](CENTRAL-SERVER.md#disable-optional-tiers-on-the-server) |
 | `CODEVETRA_ALLOWED_PROJECTS` | unset (no extra restriction) | OS path list of project directories | [Auto-sync and MCP routing](#auto-sync-and-mcp-routing) |
 | `CODEVETRA_EMBEDDING_ENDPOINT`, `CODEVETRA_EMBEDDING_MODEL` | unset | Set both or neither; base URL or complete `/v1/embeddings` URL; model at most 256 bytes | [Environment overrides](#environment-overrides-for-embeddings-and-chat) |
 | `CODEVETRA_EMBEDDING_API_KEY` | unset | At most 8 KiB | [Environment overrides](#environment-overrides-for-embeddings-and-chat) |
