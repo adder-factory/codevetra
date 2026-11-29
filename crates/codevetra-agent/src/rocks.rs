@@ -48,6 +48,9 @@ pub use query::{RocksQuery, RocksQueryResult};
 /// Public failures preserve native errors without source, credentials, or paths.
 #[derive(Debug, thiserror::Error)]
 pub enum RocksProjectError {
+    /// The primary error survived a separate failure to write its diagnostic record.
+    #[error("{0}. The last failed generation could not be recorded.")]
+    Unrecorded(Box<Self>),
     /// Shared source discovery or policy failure.
     #[error(transparent)]
     Source(#[from] ProjectError),
@@ -125,6 +128,9 @@ pub struct RocksStatus {
     pub live_source_revision: ContentDigest,
     /// Current source and extraction contract both match the current revision.
     pub fresh: bool,
+    /// Coverage read with this generation's graph counts.
+    #[serde(flatten)]
+    pub completeness: crate::IndexCompleteness,
 }
 
 /// Native index outcome, preserving maintenance and post-publication freshness.
@@ -472,7 +478,26 @@ impl RocksProjectRuntime {
             revision.source_revision == source.digest
                 && revision.digest_version == Some(GenerationDigestVersion::CURRENT)
         });
+        let completeness = if let Some((revision, info)) = &current {
+            let parses = match info.parse_counts {
+                Some(counts) => counts,
+                None => {
+                    self.store
+                        .with_request(request)
+                        .read(
+                            Some(revision.generation_id.clone()),
+                            query::graph_read_budget()?,
+                            |snapshot, budget| snapshot.graph(budget)?.file_parse_counts(budget),
+                        )
+                        .await?
+                }
+            };
+            crate::IndexCompleteness::published(&info.skipped_items, parses)
+        } else {
+            crate::IndexCompleteness::default()
+        };
         Ok(RocksStatus {
+            completeness,
             storage: "rocksdb",
             engine_version: codevetra_db::rocks::ENGINE_VERSION,
             current: current.as_ref().map(|(revision, _)| revision.clone()),
@@ -495,9 +520,40 @@ impl RocksProjectRuntime {
             .indexing
             .try_lock()
             .map_err(|_| RocksError::WriterBusy)?;
-        index::IndexRun::new(self, request)
-            .execute(options, &mut warm)
-            .await
+        let result =
+            Box::pin(index::IndexRun::new(self, request).execute(options, &mut warm)).await;
+        if let Err(primary) = result {
+            let error = crate::runtime::classify_native_error(&primary);
+            if !matches!(
+                error,
+                ProjectError::RequestCancelled | ProjectError::IndexLeaseBusy
+            ) && let Some(code) = crate::index_stage_failure_code(&error)
+            {
+                let (stage, path) = match &error {
+                    ProjectError::IndexStageFileFailed { stage, failure } => {
+                        (stage.as_str(), Some(failure.path().clone()))
+                    }
+                    ProjectError::IndexStageFailed { stage }
+                    | ProjectError::IndexStageFailedWithReason { stage, .. } => {
+                        (stage.as_str(), None)
+                    }
+                    ProjectError::SourceScanFailed => ("discover", None),
+                    ProjectError::SourceChangedDuringIndex => ("verify_source", None),
+                    ProjectError::IndexPublicationFailed => ("publish", None),
+                    _ => ("index", None),
+                };
+                if self
+                    .database
+                    .record_index_failure(stage, code, path)
+                    .await
+                    .is_err()
+                {
+                    return Err(RocksProjectError::Unrecorded(Box::new(primary)));
+                }
+            }
+            return Err(primary);
+        }
+        result
     }
 
     async fn verify_publication(
@@ -616,6 +672,12 @@ impl RocksProjectRuntime {
         // Check the bytes actually parsed, not only pre/post filesystem scans.
         // Sorting the bounded borrowed file set also prevents an ABA edit from
         // publishing facts under an unrelated source revision.
+        if input.skipped_items().unindexable_files() > 0
+            && input.skipped_items().observed_source_manifest()
+                != Some(&source.admitted_source_digest)
+        {
+            return Err(RocksProjectError::SourceChanged);
+        }
         let manifest = tokio::task::block_in_place(|| {
             let mut entries = input
                 .files()
@@ -628,6 +690,24 @@ impl RocksProjectRuntime {
                     ))
                 })
                 .collect::<Result<Vec<_>, ProjectError>>()?;
+            // A path rejected before parsing contributes no graph rows. Its exact
+            // admission-time hash still participates in the full source fence.
+            let skipped = input.skipped_items().unindexable_files();
+            if skipped > 0 {
+                let before = entries.len();
+                entries.extend(
+                    source
+                        .admitted_manifest
+                        .iter()
+                        .filter(|(path, _)| {
+                            codevetra_db::CanonicalField::NormalizedPath.rejects(path.as_str())
+                        })
+                        .cloned(),
+                );
+                if u64::try_from(entries.len() - before).ok() != Some(skipped) {
+                    return Err(ProjectError::SourceChangedDuringIndex);
+                }
+            }
             entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             finish_source_manifest(&entries)
         })?;
@@ -680,6 +760,178 @@ fn new_generation_id() -> GenerationId {
 mod tests {
     use super::*;
     use codevetra_db::rocks::{Collection, RecordChange, RecordKey};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn published_parse_outcomes_explain_index_completeness()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use codevetra_db::{FileInput, GenerationFacts, GenerationValidationLimits};
+        use codevetra_domain::{FileId, FileParseStatus};
+
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("lib.rs"), b"")?;
+        let control = StorageRequest::new(Duration::from_secs(30))?;
+        let native = RocksProjectRuntime::open(root.path(), &control).await?;
+        let runtime = crate::ProjectRuntime::from_native(native.clone());
+        let initial = runtime.status().await?;
+        assert!(!initial.completeness.complete);
+        let mut base = GraphBase::Empty;
+        for (parse_status, complete, failed, skipped) in [
+            (FileParseStatus::Failed, false, 1, 0),
+            (FileParseStatus::Skipped, false, 0, 1),
+            (FileParseStatus::Partial, true, 0, 0),
+            (FileParseStatus::Parsed, true, 0, 0),
+        ] {
+            let facts = GenerationFacts {
+                files: vec![FileInput {
+                    file_id: FileId::from_uuid_v8([1; 16]),
+                    normalized_path: "lib.rs".into(),
+                    language: "rust".into(),
+                    content_hash: ContentDigest::from_bytes(*blake3::hash(b"").as_bytes()),
+                    byte_size: 0,
+                    parse_status,
+                }],
+                ..GenerationFacts::default()
+            };
+            let (facts, _) = codevetra_db::validate_generation_facts(
+                facts,
+                GenerationValidationLimits::new(1_048_576, 4 * 1_048_576)?,
+                || false,
+            )?;
+            let generation_id = new_generation_id();
+            let revision = GraphRevision {
+                generation_id: generation_id.clone(),
+                source_revision: initial.live_source_revision.clone(),
+                base,
+            };
+            let input = GraphPreparation::new(revision, GraphPolicy::default(), &control)
+                .resident(facts)?;
+            native
+                .store
+                .with_request(&control)
+                .publish_graph(input)
+                .await?;
+            base = GraphBase::Current(generation_id);
+
+            let status = runtime.status().await?;
+            assert!(status.fresh);
+            assert_eq!(
+                native.status(&control).await?.completeness,
+                status.completeness
+            );
+            let project = serde_json::to_value(status)?;
+            assert_eq!(project["complete"], complete, "{parse_status:?}");
+            assert_eq!(project["failed_parse_count"], failed);
+            assert_eq!(project["skipped_parse_count"], skipped);
+            assert_eq!(project["unindexable_file_count"], 0);
+            assert_eq!(project["skipped_item_count"], 0);
+        }
+        native.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_preserves_failure_with_a_sequence_ahead_of_the_pointer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use codevetra_db::rocks::{StateAccess, StateNamespace};
+
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("lib.rs"), "pub fn current() {}\n")?;
+        let request = StorageRequest::new(Duration::from_secs(30))?;
+        let native = RocksProjectRuntime::open(root.path(), &request).await?;
+        let indexed = native.index(RocksIndexOptions::default(), &request).await?;
+        let record = serde_json::to_vec(&serde_json::json!({
+            "time":"2026-01-02T00:00:00Z", "stage":"parse", "code":"parse_failed",
+            "location":{"path":"lib.rs"}, "published_sequence":indexed.revision.sequence + 1
+        }))?;
+        native
+            .store
+            .with_request(&request)
+            .state(
+                StateAccess::write(None, 4096, 1),
+                ReadBudget::new(8, 4096, Duration::from_secs(5))?,
+                move |transaction, _| {
+                    transaction.put(StateNamespace::Metadata, b"last_failed_generation", record)
+                },
+            )
+            .await?;
+        let status = crate::ProjectRuntime::from_native(native.clone())
+            .status()
+            .await?;
+        assert!(status.fresh);
+        let snapshot = status.snapshot.ok_or("missing snapshot")?;
+        assert_eq!(
+            snapshot.current.ok_or("missing generation")?.generation_id,
+            indexed.revision.generation_id
+        );
+        let failure = snapshot.last_failed_generation.ok_or("missing failure")?;
+        assert_eq!(failure.code, "parse_failed");
+        assert_eq!(failure.superseded, None);
+        assert!(serde_json::to_value(failure)?.get("superseded").is_none());
+        native.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_writer_and_failed_revision_cleanup_preserve_index_failure_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("lib.rs"), "pub fn example() {}\n")?;
+        let control = StorageRequest::new(Duration::from_secs(30))?;
+        let runtime = RocksProjectRuntime::open(root.path(), &control).await?;
+        let identity = codevetra_domain::project_root_identity(runtime.identity());
+        let snapshot = || runtime.database.project_snapshot_by_root(&identity);
+        let writer = runtime
+            .store
+            .with_request(&control)
+            .begin_revision(
+                new_generation_id(),
+                ContentDigest::from_bytes([1; 32]),
+                Duration::from_secs(30),
+            )
+            .await?;
+        let busy = runtime
+            .index(RocksIndexOptions::default(), &control)
+            .await
+            .err()
+            .ok_or("index bypassed the held writer lease")?;
+        assert_eq!(
+            crate::runtime::classify_native_error(&busy),
+            ProjectError::IndexLeaseBusy
+        );
+        assert!(
+            snapshot()
+                .await?
+                .ok_or("missing project")?
+                .last_failed_generation
+                .is_none()
+        );
+
+        let path = codevetra_domain::NormalizedPath::parse("lib.rs")?;
+        runtime
+            .database
+            .record_index_failure(
+                "parse",
+                "parse_extraction_output_limit_exceeded",
+                Some(path.clone()),
+            )
+            .await?;
+        let recorded = snapshot()
+            .await?
+            .and_then(|s| s.last_failed_generation)
+            .ok_or("missing failure before first publication")?;
+        assert_eq!(
+            recorded.location.as_ref().map(|location| &location.path),
+            Some(&path)
+        );
+        assert_eq!(recorded.superseded, Some(false));
+        runtime.store.with_request(&control).fail(&writer).await?;
+        assert_eq!(
+            snapshot().await?.and_then(|s| s.last_failed_generation),
+            Some(recorded)
+        );
+        runtime.shutdown().await?;
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unchanged_indexes_resume_partial_retention_without_publishing()

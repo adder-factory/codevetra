@@ -37,6 +37,13 @@ const FAMILY_WRITE_BUFFERS: i32 = 3;
 const BLOOM_BITS_PER_KEY: f64 = 10.0;
 
 mod lifecycle;
+/// A private graph batch remains invisible until its synchronous seal and publish.
+#[derive(Clone, Copy)]
+pub(in crate::rocks) enum WalSync {
+    Immediate,
+    AtGraphSeal,
+}
+
 mod writer;
 pub(in crate::rocks) use writer::RevisionSeal;
 mod lookup;
@@ -69,7 +76,8 @@ pub enum RevisionState {
     Current,
     /// A newer revision replaced this complete immutable generation.
     Superseded,
-    /// The operation failed; its fact versions are never visible.
+    /// Incomplete work was terminalized by failure, cancellation or writer cleanup.
+    /// Its fact versions are never visible.
     Failed,
 }
 
@@ -567,9 +575,13 @@ impl ProjectStore {
     }
 
     fn write(&self, batch: &WriteBatch) -> Result<()> {
+        self.write_wal(batch, WalSync::Immediate)
+    }
+
+    fn write_wal(&self, batch: &WriteBatch, sync: WalSync) -> Result<()> {
         self.check_control()?;
         let mut options = WriteOptions::default();
-        options.set_sync(true);
+        options.set_sync(matches!(sync, WalSync::Immediate));
         options.disable_wal(false);
         self.inner
             .database

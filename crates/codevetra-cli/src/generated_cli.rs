@@ -601,6 +601,12 @@ fn add_graph_compatibility_arguments(command: clap::Command) -> clap::Command {
 fn add_admin_compatibility_arguments(command: clap::Command) -> clap::Command {
     command
         .arg(
+            Arg::new(COMPAT_FORMAT)
+                .long("format")
+                .value_parser(["json"])
+                .help("Render the admin report as JSON."),
+        )
+        .arg(
             Arg::new(COMPAT_SECOND_POSITIONAL)
                 .index(2)
                 .value_hint(ValueHint::DirPath)
@@ -1083,7 +1089,9 @@ fn compatibility_render_mode(
         && matches.get_one::<String>(COMPAT_FORMAT).map(String::as_str) == Some("text")
     {
         CliRenderMode::FindText
-    } else if compatibility_flag(matches, COMPAT_JSON) {
+    } else if compatibility_flag(matches, COMPAT_JSON)
+        || (spec.command_name == "admin" && matches.contains_id(COMPAT_FORMAT))
+    {
         CliRenderMode::Json
     } else if compatibility_flag(matches, COMPAT_QUIET)
         && spec.command_name == "admin"
@@ -1466,7 +1474,118 @@ pub(super) async fn run(
     }
 }
 
+/// Translate index and refresh guidance at the CLI boundary, including
+/// responses received through a project's existing primary.
+struct BiomarkerCliHints {
+    project_option: String,
+    report_field: &'static str,
+    pending_path: &'static str,
+    presentation: BiomarkerCliPresentation,
+}
+
+enum BiomarkerCliPresentation {
+    Json,
+    Markdown,
+    Compact,
+}
+
+impl BiomarkerCliHints {
+    fn for_invocation(invocation: &GeneratedToolInvocation) -> Option<Self> {
+        let mode = invocation.arguments.get("mode").and_then(Value::as_str);
+        let (report_field, pending_path) = match (invocation.tool_name.as_str(), mode) {
+            ("codevetra_biomarkers", _) | ("codevetra_review", Some("agent-audit")) => {
+                ("evidence", "")
+            }
+            ("codevetra_review", Some("risk")) => ("evidence", "/lensStatus/findings"),
+            ("codevetra_status", _) => ("featureReadiness", "/biomarkers"),
+            _ => return None,
+        };
+        let presentation = if invocation.tool_name != "codevetra_biomarkers"
+            || invocation.arguments.get("format").and_then(Value::as_str) == Some("json")
+        {
+            BiomarkerCliPresentation::Json
+        } else if invocation
+            .arguments
+            .get("lowTokens")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            BiomarkerCliPresentation::Compact
+        } else {
+            BiomarkerCliPresentation::Markdown
+        };
+        let path = invocation.project_path.to_str()?;
+        let quoted = if cfg!(windows) {
+            format!("'{}'", path.replace('\'', "''"))
+        } else {
+            crate::git_hooks::shell_quote(path)
+        };
+        let separator = if path.starts_with('-') { "=" } else { " " };
+        Some(Self {
+            project_option: format!("--project-path{separator}{quoted}"),
+            report_field,
+            pending_path,
+            presentation,
+        })
+    }
+
+    fn render(&self, result: Result<ToolResult, String>) -> Result<ToolResult, String> {
+        let output = result.map_err(|error| match error.as_str() {
+            mcp_handler::NO_PROJECT_INDEX | mcp_handler::NO_PUBLISHED_INDEX => format!(
+                "CodeVetra has no published project index. Run codevetra admin index {}",
+                self.project_option
+            ),
+            _ => error,
+        })?;
+        let Some(report) = output.structured_content().filter(|report| {
+            report
+                .get(self.report_field)
+                .and_then(|root| root.pointer(self.pending_path))
+                .is_some_and(|record| {
+                    matches!(
+                        record.get("state").and_then(Value::as_str),
+                        Some("not_computed" | "pending")
+                    ) && record.get("nextAction").is_some()
+                })
+        }) else {
+            return Ok(output);
+        };
+        let command = format!(
+            "codevetra admin biomarkers-refresh {} --no-dry-run --confirm",
+            self.project_option
+        );
+        let mut report = report.clone();
+        if let Some(evidence) = report
+            .get_mut(self.report_field)
+            .and_then(|root| root.pointer_mut(self.pending_path))
+            .and_then(Value::as_object_mut)
+        {
+            evidence.insert("nextAction".to_owned(), Value::from(command.as_str()));
+        }
+        let text = match self.presentation {
+            BiomarkerCliPresentation::Json => serde_json::to_string_pretty(&report)
+                .map_err(|_| "could not render biomarker evidence".to_owned())?,
+            BiomarkerCliPresentation::Compact => {
+                format!("# code-health state=not_computed\n{command}")
+            }
+            BiomarkerCliPresentation::Markdown => format!(
+                "Biomarker findings have not been computed for the current generation.\n\n{command}"
+            ),
+        };
+        Ok(ToolResult::text(text).with_structured_content(report))
+    }
+}
+
 async fn execute(invocation: GeneratedToolInvocation) -> Result<ToolResult, String> {
+    let hints = BiomarkerCliHints::for_invocation(&invocation);
+    let result = execute_tool(invocation).await;
+    match hints {
+        Some(hints) => hints.render(result),
+        None => result,
+    }
+}
+
+async fn execute_tool(invocation: GeneratedToolInvocation) -> Result<ToolResult, String> {
     crate::rocks_cli::validate_project_storage(&invocation.project_path).await?;
     if crate::rocks_cli::owner::OwnerClient::connect(&invocation.project_path)
         .await?
@@ -1652,6 +1771,9 @@ fn admin_job_identity(result: &ToolResult) -> Option<(u64, String)> {
 }
 
 fn render_tool_result(result: &ToolResult, mode: CliRenderMode) {
+    for message in result.additional_text() {
+        eprintln!("{message}");
+    }
     if !result.is_error() {
         match mode {
             CliRenderMode::Json if render_structured_json(result) => return,

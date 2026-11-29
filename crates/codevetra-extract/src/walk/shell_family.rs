@@ -524,7 +524,7 @@ fn visit_powershell_using(
                 node,
                 span_node: node,
                 name: module_name,
-                binds_functions: kind == "module",
+                functions: (kind == "module").then_some(ImportBindingKind::Namespace),
             },
         );
     }
@@ -538,7 +538,31 @@ fn visit_shell_source(
     let Some(argument) = shell_command_arguments(node).next() else {
         return super::source_bindings::unknown_source(builder, node);
     };
-    let Some(path) = literal_shell_node(builder, argument) else {
+    let target = literal_shell_node(builder, argument)
+        .filter(|path| {
+            let raw = builder.context.text(argument);
+            // Globs and expansions in an unquoted word cannot prove a library.
+            raw.strip_circumfix('\'', '\'')
+                .is_some_and(|value| value == *path && !value.contains('\''))
+                || raw
+                    .strip_circumfix('"', '"')
+                    .is_some_and(|value| value == *path && !value.contains(['"', '\\']))
+                || (raw == *path
+                    && path
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "._-/".contains(c)))
+        })
+        .map(|path| (path, ImportBindingKind::Namespace))
+        .or_else(|| {
+            matches!(
+                builder.context.snapshot.language(),
+                SourceLanguage::Bash | SourceLanguage::Zsh
+            )
+            .then(|| script_directory_literal(builder.context.text(argument)))
+            .flatten()
+            .map(|path| (path, ImportBindingKind::ShellScriptRelative))
+        });
+    let Some((path, kind)) = target else {
         return super::source_bindings::unknown_source(builder, node);
     };
     let module_name = builder.context.copy_text(path)?;
@@ -548,16 +572,31 @@ fn visit_shell_source(
             node,
             span_node: argument,
             name: module_name,
-            binds_functions: true,
+            functions: Some(kind),
         },
     )
+}
+
+/// Recognize the quoted script-directory idiom without evaluating a command
+/// or trusting a shellcheck hint for a different, dynamic expression.
+fn script_directory_literal(argument: &str) -> Option<&str> {
+    let suffix = argument
+        .strip_prefix(r#""$(dirname "$0")/"#)?
+        .strip_suffix('"')?;
+    (!suffix.starts_with('/')
+        && !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-/ ".contains(&byte))
+        && !super::specifier_safety::specifier_may_carry_credential(suffix))
+    .then_some(suffix)
 }
 
 struct ImportSymbol<'tree> {
     node: Node<'tree>,
     span_node: Node<'tree>,
     name: String,
-    binds_functions: bool,
+    functions: Option<ImportBindingKind>,
 }
 
 fn emit_import(
@@ -582,18 +621,18 @@ fn emit_import(
         visibility: None,
     };
     builder.emit_symbol(pending)?;
-    if input.binds_functions
+    if let Some(kind) = input.functions
         && builder.owners.is_empty()
         && super::source_bindings::top_level(input.node)
     {
         builder.emit_import_binding(ExtractedImportBinding {
-            kind: ImportBindingKind::Namespace,
+            kind,
             module_specifier: input.name.clone(),
             imported_name: "*".to_owned(),
             local_name: "*".to_owned(),
             span: super::syntax::span_for(input.span_node)?,
         })?;
-    } else if input.binds_functions {
+    } else if input.functions.is_some() {
         super::source_bindings::unknown_source(builder, input.node)?;
     }
     references::push_reference(
@@ -625,7 +664,7 @@ fn visit_powershell_dot_source(
             node,
             span_node: node,
             name,
-            binds_functions: true,
+            functions: Some(ImportBindingKind::Namespace),
         },
     )
 }

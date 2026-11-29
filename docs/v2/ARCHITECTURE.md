@@ -3,7 +3,7 @@
 [Documentation home](../README.md) · [Project overview](../../README.md) ·
 [Native extraction](EXTRACTION.md) · [Language matrix](../SUPPORT-MATRIX.md)
 
-Last release audit: 2026-11-18 (`v4.0.9`).
+Last release audit: 2026-11-29 (`v4.0.10`).
 
 CodeVetra v4 is a native Rust code-intelligence server for AI coding agents.
 Each project owns an embedded RocksDB 11.12.0 store. Rust implements
@@ -222,7 +222,7 @@ not prove. It never stores the source expression or literal. Static heuristic
 evidence is not relabeled as a runtime observation or formal proof;
 `codevetra_numerical`, status, and numerical review report observation and
 formal adapters as `not_configured`. Generations recorded under an older digest
-contract (anything before the current V36) remain explicitly stale until an
+contract (anything before the current V37) remain explicitly stale until an
 ordinary index republishes them; for generations older than V7, which predate
 numerical sites, that republication is also what publishes numerical evidence.
 
@@ -563,7 +563,11 @@ migration preserves legacy PostgreSQL resources and does not import their
 user-authored state; see [migration](ROCKSDB-MIGRATION.md).
 
 Unix owner IPC validates same-user peers, private paths, bounded connections,
-frames, replies, and deadlines. Completed admin job reports are retained in a
+frames, replies, and deadlines. Each lazily routed Unix project binds its own
+listener after acquiring its native lease. Cached listeners share the
+process-wide connection budget and the serving host's authorization ceiling.
+Eviction and shutdown fence new calls and drain each listener.
+Completed admin job reports are retained in a
 bounded history, even while a later job runs. Cancellation/shutdown preserves
 active ownership until work actually completes.
 
@@ -612,11 +616,8 @@ Before it publishes, the tag workflow requires:
 - any existing release for the tag to still be a draft; it refuses to replace
   assets on a published release.
 
-Primary upstream references:
+### Primary upstream references
 
-- [native storage repository and license](https://github.com/paradedb/paradedb)
-- [Create a BM25 index](https://docs.paradedb.com/documentation/indexing/create-index)
-- [Code tokenizer](https://docs.paradedb.com/documentation/tokenizers/source-code)
-- [Relevance boosts](https://docs.paradedb.com/documentation/sorting/boost)
-- [BM25 scoring](https://docs.paradedb.com/documentation/sorting/score)
-- [RocksDB overview](https://github.com/facebook/rocksdb/wiki/RocksDB-Overview)
+- [RocksDB native storage engine](https://github.com/meta/rocksdb)
+- [rust-rocksdb Rust binding](https://github.com/zaidoon1/rust-rocksdb)
+- [RocksDB overview](https://github.com/meta/rocksdb/wiki/RocksDB-Overview)

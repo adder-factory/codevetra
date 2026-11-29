@@ -563,6 +563,10 @@ impl From<NativePipelineReport> for NativeIndexMetrics {
 /// Terminal result for an index request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IndexReport {
+    /// Omitted source items from this exact generation, also present on no-op reconciliation.
+    pub skipped_items: codevetra_db::SkippedIndexItems,
+    /// Encoded version bytes newly staged by this publication; zero on a no-op.
+    pub changed_bytes: u64,
     /// Complete file-local replacements that reused proven resolution inputs.
     /// Zero identifies a full build or an unchanged reconciliation.
     pub incremental_files: u16,
@@ -702,6 +706,47 @@ pub enum IssueHistoryIndexStatus {
     },
 }
 
+/// Coverage of the published graph, independent of its live-source freshness.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct IndexCompleteness {
+    /// A current generation represents every admitted source file and canonical item.
+    pub complete: bool,
+    /// Exact total, including items beyond the diagnostic sample bound.
+    pub skipped_item_count: u64,
+    /// Admitted file rows whose parse failed.
+    pub failed_parse_count: u64,
+    /// Admitted file rows whose parse was skipped.
+    pub skipped_parse_count: u64,
+    /// Admitted files whose paths could not be represented, also counted in skipped items.
+    pub unindexable_file_count: u64,
+}
+
+impl IndexCompleteness {
+    /// Derive coverage from the same snapshot as the published file inventory.
+    #[must_use]
+    pub fn from_generation(current: Option<&codevetra_db::ProjectCurrentGeneration>) -> Self {
+        current.map_or_default(|g| Self::published(&g.skipped_items, g.parse_counts))
+    }
+
+    fn published(
+        skipped: &codevetra_db::SkippedIndexItems,
+        parses: codevetra_db::FileParseCounts,
+    ) -> Self {
+        let skipped_item_count = skipped.count();
+        let unindexable_file_count = skipped.unindexable_files();
+        Self {
+            complete: skipped_item_count == 0
+                && unindexable_file_count == 0
+                && parses.failed == 0
+                && parses.skipped == 0,
+            skipped_item_count,
+            failed_parse_count: parses.failed,
+            skipped_parse_count: parses.skipped,
+            unindexable_file_count,
+        }
+    }
+}
+
 /// Read-only project state with an honest live-source freshness decision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProjectStatus {
@@ -711,6 +756,9 @@ pub struct ProjectStatus {
     pub live_source_revision: ContentDigest,
     /// True only when the durable generation recorded this exact manifest and digest contract.
     pub fresh: bool,
+    /// Coverage of the generation in this snapshot.
+    #[serde(flatten)]
+    pub completeness: IndexCompleteness,
 }
 
 /// Stable checkout identity and complete supported-source revision used by migration tooling.
@@ -1698,6 +1746,9 @@ pub enum ProjectError {
     /// A bounded embedding endpoint, model, or PostgreSQL semantic operation failed.
     #[error("CodeVetra embedding operation failed")]
     EmbeddingOperationFailed,
+    /// Embedding requires a committed source generation.
+    #[error("No published generation is available. Run codevetra index first.")]
+    NoPublishedGeneration,
     /// PostgreSQL could not allocate the shared-memory segment for HNSW creation.
     #[error(
         "CodeVetra HNSW creation could not allocate shared memory; vectors remain resumable after the managed database upgrade"
@@ -1731,6 +1782,10 @@ pub enum ProjectError {
 mod runtime;
 pub use runtime::ProjectRuntime;
 mod index_failure;
+mod index_failure_codes;
+pub use index_failure_codes::{
+    INDEX_CLEANUP_FAILED_CODE, SCHEMA_BUSY_CODE, index_stage_failure_code,
+};
 mod source_runtime;
 mod source_scan;
 

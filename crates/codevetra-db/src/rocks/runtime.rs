@@ -625,7 +625,12 @@ impl RequestedProject<'_> {
             .run(request, JobCapacity::write(bytes), move |control| {
                 let mut registration = registration;
                 let result = project.run(&control, |store| {
-                    store.stage_controlled(&writer, &changes, Some(&control))
+                    store.stage_controlled(
+                        &writer,
+                        &changes,
+                        Some(&control),
+                        super::engine::WalSync::Immediate,
+                    )
                 });
                 registration.complete(result.is_ok());
                 result

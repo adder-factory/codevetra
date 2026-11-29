@@ -13,6 +13,24 @@ static EMPTY: LazyLock<SymbolHealthMetrics> = LazyLock::new(SymbolHealthMetrics:
 pub struct SymbolHealth(Option<Box<SymbolHealthMetrics>>);
 
 impl SymbolHealth {
+    /// Refine the single console site of a syntax-proven, imported logging adapter.
+    pub fn confirm_logging_adapter(&mut self) {
+        if let Some(metrics) = self.0.as_mut()
+            && metrics.debug_logs == 1
+        {
+            metrics.debug_logs = 0;
+            metrics.operation_sites.remove_debug_logs();
+        }
+    }
+    /// Remove SQL operations whose named imports all resolve to constant
+    /// strings in the published project, and discard the consumed proof.
+    pub fn resolve_sql_imports(&mut self, proven: &std::collections::BTreeSet<u64>) {
+        if let Some(metrics) = self.0.as_mut() {
+            let removed = metrics.operation_sites.resolve_sql_imports(proven);
+            metrics.sql_string_concatenation =
+                metrics.sql_string_concatenation.saturating_sub(removed);
+        }
+    }
     /// Owned heap bytes for the metric record and its sparse operation sites.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {

@@ -28,7 +28,7 @@ impl ProjectStore {
         writer: &RevisionWriter,
         changes: &[RecordChange],
     ) -> Result<StoredRevision> {
-        self.stage_controlled(writer, changes, None)
+        self.stage_controlled(writer, changes, None, super::WalSync::Immediate)
     }
 
     pub(in crate::rocks) fn stage_controlled(
@@ -36,6 +36,7 @@ impl ProjectStore {
         writer: &RevisionWriter,
         changes: &[RecordChange],
         control: Option<&crate::rocks::StorageRequest>,
+        sync: super::WalSync,
     ) -> Result<StoredRevision> {
         if let Some(control) = control {
             control.check()?;
@@ -76,7 +77,7 @@ impl ProjectStore {
             control.check()?;
         }
         if !batch.is_empty() {
-            self.write(&batch)?;
+            self.write_wal(&batch, sync)?;
         }
         self.revision(writer.identity.sequence)
     }

@@ -219,8 +219,12 @@ const CORPUS_FINGERPRINT_DOMAIN: &[u8] = b"cartograph-v2-native-real-corpus-v1";
 const EXPECTED_CORPUS_FINGERPRINT: &str =
     "ab91088c482ed36d31759382283342654ce6958be4e601429b8181da531c5fc1";
 
-// V36 changes only the hash domain for this non-Rust corpus; independent wire
-// encoding reproduces V35 before deriving V36. Corpus bytes and facts are unchanged.
+// V37 removes references to scoped TypeScript type parameters (twelve rows: nine
+// type_of references and three returns references to a function's own generic
+// parameter, at candidate-search.ts:273, subgraph.ts:174 and name-matcher.ts:952)
+// and drops health findings for documented empty catches and constant SQL
+// fragments. The corpus SQL is in JavaScript-family literals. Its relation names
+// and spans stay fixed, and all source items pass canonical validation.
 // V27 adds health-analyzer language and exact operation evidence, corrects nine
 // substring-eval false positives and three caught initializer parses, and detects
 // thirteen previously missed environment-access owners. Independently reconstructed
@@ -230,7 +234,7 @@ const EXPECTED_CORPUS_FINGERPRINT: &str =
 // targets, declarations, documents, source bytes and BM25 identities stay fixed.
 // Independent wire encoding reproduces the old V25 digest before deriving V26.
 const EXPECTED_LOGICAL_DIGEST: &str =
-    "358fe0325af8c5c2596c4700a4e888d52c826fe5592e9e814ac54c78db16a55a";
+    "e7cc75ad2f8efa88b0ac1dbdbddb452bf174b8b783aa33dc38202f5a820ab88a";
 
 // Native scoring uses k1=1.2, b=.75 and name/code/natural weights 4/1/2.
 // Independently checked corpus statistics: N=6362, weighted tokens=348835,
@@ -262,7 +266,7 @@ const EXPECTED_SYMBOLS: i64 = 6_362;
 
 const EXPECTED_EDGES: i64 = 11_250;
 
-const EXPECTED_REFERENCES: i64 = 21_320;
+const EXPECTED_REFERENCES: i64 = 21_308;
 
 const EXPECTED_NUMERICAL_SITES: i64 = 0;
 
@@ -287,21 +291,19 @@ const EXPECTED_SOURCE_BYTES: u64 = 1_052_564;
 
 const EXPECTED_RESOLVED_REFERENCES: u64 = 7_918;
 
-const EXPECTED_UNRESOLVED_REFERENCES: u64 = 13_414;
+const EXPECTED_UNRESOLVED_REFERENCES: u64 = 13_402;
 
-// Derived allocation pins include spare capacity retained by geometrically
-// grown canonical metadata buffers. Corpus bytes and logical facts are fixed.
-const EXPECTED_MODELED_GENERATION_BYTES: u64 = 25_638_779;
+// Nine removed 176-byte reference slots and their 873 owned string bytes.
+// The two shorter canonical metadata strings keep their original capacity.
+const EXPECTED_MODELED_GENERATION_BYTES: u64 = 25_635_419;
 
-// The unchanged corpus has 6,328 populated records and 6,348 vector slots.
-// Relative to the pre-widening inline layout, sparse health reduces each native
-// record from 512 to 432 bytes and owns 152 metric bytes per populated record.
-// Preserving both existing conservative header charges gives the exact delta:
-// -(6,328 + 6,348) * 80 + 6,328 * 152 = -52,224 bytes.
-const EXPECTED_RESOLVE_HIGH_WATER_BYTES: u64 = 127_459_995;
+// V37 removes 617 modeled resolver bytes per reference. The 28 remaining
+// sparse operation records and two retired site arrays yield a net 304 bytes.
+const EXPECTED_RESOLVE_HIGH_WATER_BYTES: u64 = 127_449_019;
 
-// +1,512,078 bytes independently derived from JSON map/string/site allocations.
-const EXPECTED_VALIDATION_HIGH_WATER_BYTES: u64 = 154_904_433;
+// The raw operation JSON saves 4,282 bytes, plus 352 bytes of sorted-entry
+// workspace. Raw and canonical reference vectors and map keys save 8,442.
+const EXPECTED_VALIDATION_HIGH_WATER_BYTES: u64 = 154_888_459;
 
 const CORPUS_QUERY: &str = "detectSecretsHandling";
 

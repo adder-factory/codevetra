@@ -214,6 +214,46 @@ fn identity(sequence: u8, base: GraphBase) -> GraphRevision {
 }
 
 #[test]
+fn cancelling_a_reserved_publication_leaves_no_index_failure() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let store = ProjectStore::open(
+        root.path(),
+        &ContentDigest::from_bytes([1; 32]),
+        StorePolicy::default(),
+    )?;
+    let control = request()?;
+    let policy = GraphPolicy {
+        maximum_input_bytes: 64 * 1_024,
+        ..GraphPolicy::default()
+    };
+    let input =
+        crate::rocks::GraphPreparation::new(identity(1, GraphBase::Empty), policy, &control)
+            .prepare(canonical()?, 256 * 1_048_576)?;
+    let error = store
+        .publish_graph_reclaiming(input, &control, |_| {
+            control.cancel();
+            Ok(())
+        })
+        .err()
+        .ok_or("cancelled publication committed")?;
+    assert_eq!(error.primary, RocksError::Cancelled);
+    assert_eq!(error.cleanup_failure, None);
+    let last = store.state(
+        &crate::rocks::StateAccess::read_only(None),
+        &mut crate::rocks::ReadBudget::new(4, 16_384, Duration::from_secs(2))?,
+        |transaction, budget| {
+            transaction.get(
+                crate::rocks::StateNamespace::Metadata,
+                crate::FailedGeneration::KEY,
+                budget,
+            )
+        },
+    )?;
+    assert_eq!(last, None);
+    Ok(())
+}
+
+#[test]
 fn corrupted_publication_keeps_current_releases_writer_and_allows_reopen_retry() -> TestResult {
     let root = tempfile::tempdir()?;
     let project = ContentDigest::from_bytes([1; 32]);
@@ -238,6 +278,7 @@ fn corrupted_publication_keeps_current_releases_writer_and_allows_reopen_retry()
         payload: GraphPayload::Packed(packed),
         changes: None,
         policy: GraphPolicy::default(),
+        skipped_items: crate::SkippedIndexItems::default(),
         run_excludes: Vec::new(),
         maximum_file_bytes: None,
     };
@@ -343,4 +384,134 @@ fn preparation_peak_and_final_source_admission_stay_bounded() -> TestResult {
         Err(RocksError::Limit { .. })
     ));
     Ok(())
+}
+
+const CRASH_CHECKPOINT_ENV: &str = "CODEVETRA_TEST_PRIVATE_GRAPH_CHECKPOINT";
+const CRASH_DOCUMENT_BYTES: usize = 128 * 1024;
+const CRASH_DOCUMENTS: u8 = 32;
+
+// This exercises process-crash recovery only. process::exit skips Rust destructors
+// while the OS and its page cache stay live. Each exit code identifies its checkpoint.
+// All staging column families use write_wal with the WAL enabled and RocksDB's
+// automatic flushing. Private batches defer sync to the seal, then publication
+// synchronously commits the pointer. Power-loss recovery is outside this test.
+#[test]
+fn process_exit_across_private_batches_recovers_only_complete_graphs() -> TestResult {
+    if let Ok(checkpoint) = std::env::var(CRASH_CHECKPOINT_ENV) {
+        return exit_at_graph_checkpoint(&checkpoint);
+    }
+    let root = tempfile::tempdir()?;
+    let project = ContentDigest::from_bytes([1; 32]);
+    let store = ProjectStore::open(root.path(), &project, StorePolicy::default())?;
+    let first = identity(1, GraphBase::Empty);
+    let baseline = first.generation_id.clone();
+    store.publish_graph(
+        crate::rocks::GraphPreparation::new(first, GraphPolicy::default(), &request()?)
+            .resident(canonical()?)?,
+        &request()?,
+    )?;
+    drop(store);
+    let (_, module) = module_path!()
+        .split_once("::")
+        .ok_or("missing test module")?;
+    let name =
+        format!("{module}::process_exit_across_private_batches_recovers_only_complete_graphs");
+    for (checkpoint, expected_exit) in [("staged", 73), ("published", 74)] {
+        let exit = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &name])
+            .env(CRASH_CHECKPOINT_ENV, checkpoint)
+            .current_dir(root.path())
+            .status()?;
+        assert_eq!(exit.code(), Some(expected_exit));
+        let reopened = ProjectStore::open(root.path(), &project, StorePolicy::default())?;
+        let snapshot = reopened.current_snapshot(None)?;
+        let mut budget =
+            crate::rocks::ReadBudget::new(1000, 16 * 1_048_576, Duration::from_secs(30))?;
+        let graph = snapshot.graph(&mut budget)?;
+        let mut documents = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (page, next) = graph.documents(cursor.as_ref(), 64, &mut budget)?;
+            documents.extend(page);
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if checkpoint == "staged" {
+            assert_eq!(snapshot.revision().generation_id, baseline);
+            assert_eq!(documents, canonical()?.documents());
+        } else {
+            assert_eq!(
+                snapshot.revision().generation_id,
+                GenerationId::from_uuid_v8([3; 16])
+            );
+            assert_eq!(documents.len(), usize::from(CRASH_DOCUMENTS));
+            for (index, row) in documents.iter().enumerate() {
+                assert_eq!(row.code().len(), CRASH_DOCUMENT_BYTES);
+                assert_eq!(row.qualified_name(), format!("item_{index}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn exit_at_graph_checkpoint(checkpoint: &str) -> TestResult {
+    let store = ProjectStore::open(
+        &std::env::current_dir()?,
+        &ContentDigest::from_bytes([1; 32]),
+        StorePolicy::default(),
+    )?;
+    let mut raw = GenerationFacts::default();
+    let code = format!("x{}", " ".repeat(CRASH_DOCUMENT_BYTES - 1));
+    for i in 0..CRASH_DOCUMENTS {
+        raw.documents.push(SearchDocumentInput {
+            document_id: DocumentId::from_uuid_v8([i; 16]),
+            file_id: None,
+            symbol_id: None,
+            path: "src/lib.rs".into(),
+            language: "rust".into(),
+            kind: DocumentKind::Symbol,
+            qualified_name: format!("item_{i}"),
+            code: code.clone(),
+            natural_text: String::new(),
+            metadata: serde_json::json!({}),
+        });
+    }
+    let facts = validate_generation_facts(
+        raw,
+        GenerationValidationLimits::new(16 * 1_048_576, 64 * 1_048_576)?,
+        || false,
+    )?
+    .0;
+    let policy = GraphPolicy {
+        maximum_batch_bytes: 1_048_576,
+        ..GraphPolicy::default()
+    };
+    let packed = PackedGraph::build(facts, policy, &request()?)?;
+    let input = GraphPublicationInput {
+        identity: identity(
+            if checkpoint == "staged" { 2 } else { 3 },
+            GraphBase::Current(GenerationId::from_uuid_v8([1; 16])),
+        ),
+        retained_bytes: packed.retained_bytes()?,
+        payload: GraphPayload::Packed(packed),
+        changes: None,
+        policy,
+        skipped_items: crate::SkippedIndexItems::default(),
+        run_excludes: Vec::new(),
+        maximum_file_bytes: None,
+    };
+    let mut tables = Table::ALL.into_iter();
+    store.publish_graph_reclaiming(input, &request()?, |_| {
+        // Four MiB of document payloads have passed the one MiB staging limit.
+        if tables.next() == Some(Table::Documents) && checkpoint == "staged" {
+            std::process::exit(73);
+        }
+        Ok(())
+    })?;
+    if checkpoint == "published" {
+        std::process::exit(74);
+    }
+    Err("graph checkpoint was never reached".into())
 }

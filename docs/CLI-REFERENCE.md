@@ -3,7 +3,7 @@
 [Documentation home](README.md) · [Project overview](../README.md) ·
 [MCP usage](MCP-USAGE.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Last release audit: 2026-11-18 (`v4.0.9`).
+Last release audit: 2026-11-29 (`v4.0.10`).
 
 The installed executable is `codevetra`. Run `codevetra <command> --help` for
 the exact bounds in the installed version. Bounded maintenance and its
@@ -40,8 +40,10 @@ subcommand help remains the authority for every option and default.
 codevetra index [PROJECT] [--exclude GLOB]...
 codevetra sync-if-dirty [PROJECT] [--quiet] [--max-file-size SIZE]
 codevetra status [PROJECT]
-codevetra watch --project-path [PROJECT]
-codevetra service start|stop|status --project-path [PROJECT]  # macOS login owner
+codevetra watch --project-path [PROJECT] [--idle-exit 30m] [--managed-log]
+codevetra service install|start --project-path [PROJECT] [--idle-exit 30m] [--requires-mounts-for MOUNT]
+codevetra service status|disable|stop|uninstall --project-path [PROJECT]
+codevetra service list [--format json]
 codevetra embedding-status [PROJECT]
 codevetra embed [PROJECT]
 codevetra find <QUERY> --by auto|name|content|env|sql|build|path|reference|bm25|hybrid
@@ -62,7 +64,7 @@ codevetra affected --symbol-id <SYMBOL_ID> [--depth 5] [--max-nodes 200]
 codevetra show <SYMBOL_ID>
 codevetra review --ref <GIT_REF>
 codevetra doctor [PROJECT]
-codevetra admin biomarkers-refresh [--no-dry-run --confirm]
+codevetra admin biomarkers-refresh [--project-path <path>] [--no-dry-run --confirm] [--format json]
   [--database-query-timeout-ms 240000]
 codevetra admin scip-export [--out index.scip] [--maximum-rows 5000000]
 codevetra admin scip-import [--in index.scip] [--maximum-rows 10000000]
@@ -84,6 +86,56 @@ name JSON payload modifier and is still passed unchanged to the retrieval tool.
 
 ### Index failure reporting
 
+A successful index lists omitted canonical source items in `skipped_items`.
+Rejecting a declaration produces one entry and removes its dependent references
+and numerical sites. A reference with an independently invalid name gets its own entry.
+When an oversized signature is already ineligible for search, the declaration
+and its search document survive with the signature omitted. The signature
+entry gives its byte length and a redacted value. Rejecting a search document
+retains its symbol and marks its otherwise parsed file `partial`, including
+when the diagnostic sample is full. File details and the native file search
+document report the same final `parse_status`.
+The report includes up to 32 locations, the exact omitted example count, and
+a recovery hint. Each example carries the normalized project-relative path,
+one-based line, zero-based byte column, declaration kind, rejected field,
+bounded value preview and original byte length for text fields. Structured
+metadata and source-bearing search text are redacted. A no-op index returns the
+same report. `status --format json` exposes it under
+`project.snapshot.current.skipped_items`, and `doctor --format json` exposes
+`skippedItems`. Status reports `project.complete: true` only when the published
+graph represents every admitted source file and canonical item. The exact
+counts in `project` are `skipped_item_count`, `failed_parse_count`,
+`skipped_parse_count`, and `unindexable_file_count`. The last count is a
+subset of skipped items. Doctor exposes these as `skippedItemCount`,
+`failedParseCount`, `skippedParseCount`, and `unindexableFileCount`.
+A failed parse can leave the generation fresh and incomplete with zero skipped
+items. A partial parse that retains structural evidence and skips no canonical
+items can be complete. Before the first publication both flags are false and
+all four counts are zero.
+`unindexable_files`, when present, counts discovered paths the canonical graph
+cannot represent. The accompanying `observed_source_manifest` binds the complete
+ordered path and hash set observed by the builder before it skipped those files.
+
+After a failed index, `project.snapshot.last_failed_generation` in status and
+`lastFailedGeneration` in doctor retain the time, stage, code and available
+source location, including failures before storage could reserve a revision.
+Cancellation, writer contention and abandoned-writer cleanup leave this history
+untouched. A failed storage revision can still count toward retention.
+`superseded` is true when the current generation was published after the
+recorded failure. An equal pointer sequence, including zero before the first
+publication, reports false. If the sequence captured with the failure is
+ahead of the current pointer, status retains the failure and omits
+`superseded` because the order is unknown. For older records, status and doctor compare the
+failure and publication timestamps and omit `superseded` when the publication
+time is missing or the two instants coincide.
+An older `publication_interrupted` entry identifies a terminalized revision.
+Its specific cause is unknown.
+The previous publication keeps its own identity and skipped-item report.
+If live-source verification fails, the durable snapshot remains available and
+status reports `freshness_state: "unavailable"`.
+Before the first publication, `embed` reports `no_published_generation` and
+does not contact the model endpoint.
+
 A non-recoverable file-local index failure keeps the previous generation visible
 and reports one exact normalized project-relative path plus an allowlisted
 reason. Text escapes control characters in the path. `index --format json` exits
@@ -96,6 +148,7 @@ nonzero and writes a structured `error` object to stderr:
 | `stage` | The index stage of the failure |
 | `previous_generation_visible` | Read from the native current-revision pointer after the failure: `true` when a published generation is still current, `false` when the project has none (for example, before its first successful index), and `null` when that bounded lookup itself failed |
 | `file_failure.path`, `file_failure.reason`, `file_failure.description` | The project-relative path, allowlisted reason, and description of a non-recoverable file-local failure |
+| `failure_record_error` | Optional secondary error if native storage could not retain the failure diagnostic |
 | `cleanup_failure` | Optional secondary failure; see [Cleanup failures](#cleanup-failures) |
 
 The object never renders the absolute checkout root, source text, literal
@@ -311,6 +364,16 @@ The 19 concrete host target IDs are:
 - `uninstall` takes no `--yes` flag; without `--target` it removes entries for
   every known target.
 
+### SSH project registration
+
+`codevetra install --remote <ssh-host>` selects SSH stdio and defaults to
+`--location local`. Use `--remote-project-path <absolute-server-path>` for a
+mirror at another location, or configure `pathMap` in the client project. The
+client registers `ssh` with noninteractive, no-PTY options and the remote
+`codevetra serve --mcp --project-path` command. SSH project installs skip local
+index and hook setup. `--remote` and `--command` are mutually exclusive.
+[Central server](CENTRAL-SERVER.md)
+
 ### What install and uninstall change
 
 - Install/uninstall preserves unrelated entries and pins the absolute native
@@ -321,7 +384,7 @@ The 19 concrete host target IDs are:
 - With `--location local`, installation modifies only project-local agent
   configuration. Each project uses its own native storage owner.
 
-- A local install then indexes the project through its native storage owner
+- A local install using the native executable then indexes the project through its native storage owner
   and installs Git hooks unless
   `--no-hooks`. If that index fails or is interrupted, install exits nonzero
   before installing hooks, in either output format; with `--format json` the
@@ -365,10 +428,25 @@ v3 and run `codevetra db migrate --to rocksdb --project-path <PATH>`; legacy
 PostgreSQL user state is preserved separately, not imported into RocksDB.
 
 Read `completed`, `projectReconciliation`, and `restartRequired` separately.
-Stop the existing project owner before upgrading: on macOS use `service stop`,
-then `upgrade --apply`, then `service start`. For manually managed owners, use
-the equivalent cooperative stop/start through their service manager. Verify
-the new owner's status version separately from the client's `--version`.
+On macOS and Linux, `upgrade --apply` repins the selected project's owned
+watcher before verifying its graph. A project with no registration skips this
+step. If the unit directory cannot be inspected and no registration was found,
+the upgrade includes a warning in `nextSteps` and continues. An existing
+registration must pass the unit directory and file ownership checks.
+A running managed watcher restarts. An
+idle or disabled watcher keeps its registration and stays parked. Upgrade a
+manually managed owner with a cooperative stop and start through its service
+manager. When the upgrade was launched by v4.0.9 or earlier, run the newly
+installed executable once to migrate an existing watcher registration:
+
+```sh
+~/.codevetra-cli/current/bin/codevetra upgrade --apply --project-path .
+~/.codevetra-cli/current/bin/codevetra service status --project-path . --format json
+```
+
+A migrated watcher reports `watcherService.registration=installed` and
+`watcherService.executableCurrent=true`. Verify the new owner's status version separately
+from the client's `--version`.
 A retryable reconciliation can be resumed with the same command. Reopen the
 host after its executable/pin changes; a no-op later invocation cannot prove
 that an already attached child has restarted.
@@ -420,6 +498,11 @@ replaces it.
 | --- | --- |
 | `featureReadiness.biomarkers` `state: pending`, `reason: not_computed` | Before the first computation. `codevetra biomarkers` returns the same typed state without mutation, and requested status rollups return `biomarkers: []` plus `biomarkerRollupState: not_computed` instead of failing |
 | `state: unavailable` with `reason: timeout` or `reason: database_error` | Remains reserved for a storage read that genuinely failed |
+
+When a CLI biomarker query needs an index or a refresh, its hint includes a
+shell-quoted `--project-path` for the selected project. The `admin` command
+accepts `--format json`. The same project-qualified refresh command appears
+in pending biomarker details from `status`, `review risk` and `review agent-audit`.
 
 `codevetra admin biomarkers-refresh` is dry-run-first. Execute mode requires
 `--no-dry-run --confirm` and accepts a native operation deadline through
@@ -543,15 +626,43 @@ than parse human prose.
 
 ### Persistent project owner
 
-`codevetra watch --project-path .` keeps the existing RocksDB owner, watcher,
-and bounded maintenance alive independently of MCP stdin on Unix. SIGINT and
-SIGTERM drain admitted requests, watcher work, and native storage before exit.
-On macOS, `codevetra service start --project-path .` registers the invoking
-executable with launchd at login. `service status` reports private registration,
-loaded state, and IPC availability separately. `service stop` stops only that
-project's verified owned service and removes its login registration. An existing
-owner keeps the primary; launchd retries after it exits. Additional CLI/MCP
-processes retain their own authorization ceilings when using the owner.
+`codevetra watch --project-path . --idle-exit 30m` serves Unix owner IPC and
+synchronizes source independently of MCP stdin. Relevant source events and
+client calls renew the idle timer. An attached MCP proxy keeps its owner
+available until that session disconnects. After the idle window, the watcher drains
+admitted work, releases the primary and exits successfully. If an MCP primary
+already serves the project, `watch` exits successfully on startup. A new MCP
+session starts its own source catch-up when it becomes primary.
+
+| Service command | Effect on this user's project watcher |
+| --- | --- |
+| `service install` | Write the on-demand registration. A parked project stays parked. |
+| `service start` | Install if needed and start or resume the watcher. |
+| `service disable` | Park the watcher and retain its settings. |
+| `service stop`, `service uninstall` | Stop the watcher and remove its verified registration. |
+| `service status` | Show the registration, manager load and running state, and same-user IPC availability. |
+| `service list` | List this user's registered project paths, including parked projects. |
+
+macOS stores its background LaunchAgent definition in
+`~/Library/Application Support/CodeVetra/Watchers`. Only an explicit bootstrap
+loads it. While loaded, launchd retries unsuccessful exits. A clean idle exit
+leaves the watcher parked, including at the next login. Linux uses a systemd user unit in
+`$XDG_CONFIG_HOME/systemd/user`, defaulting to `~/.config/systemd/user`.
+Run the command as the account that owns the project and has a user manager.
+To require a mounted volume, pass its absolute mount point, for example
+`service install --project-path /srv/projects/app --requires-mounts-for /srv/projects`.
+The unit declares `RequiresMountsFor` and checks that the mount point is
+mounted before executing the watcher. [systemd unit directives](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
+
+Both managers use the verified `current/bin/codevetra` launcher for a
+versioned installation. Status and doctor report registration, idle policy,
+pin status and the project-relative `watcherService.logPath`. Managed watcher
+lifecycle events and redacted synchronization failures go to
+`.codevetra/logs/watch.log`. Rotation retains one previous segment named
+`watch.log.1`, with a 1 MiB limit per segment. If a write fails, the watcher
+continues serving and parks at its normal idle deadline. While it is running,
+status and doctor report the intended log path and
+`watcherService.logUnavailableReason` of `log_write_failed`.
 
 ### Cursor navigation
 

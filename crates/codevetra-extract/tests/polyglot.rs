@@ -1369,6 +1369,204 @@ export function temporaryProbe(value: unknown) {
 }
 
 #[test]
+fn constant_sql_fragments_leave_only_runtime_operands_reported() {
+    let file = extract(
+        "query.ts",
+        r#"
+const FILTER = "id = ?1";
+const NESTED = "(" + FILTER + ")";
+let mutable = "id = ?1";
+export function fixed(db, id) {
+  db.prepare(`SELECT * FROM orders WHERE ${FILTER}`).bind(id);
+  db.prepare("SELECT * FROM orders WHERE " + NESTED).bind(id);
+  db.prepare(`DELETE FROM orders WHERE ${`(${FILTER})`}`).bind(id);
+}
+export function runtime(db, FILTER) {
+  db.prepare(`SELECT * FROM orders WHERE ${FILTER}`);
+  db.prepare("SELECT * FROM orders WHERE " + mutable);
+  db.prepare("SELECT * FROM orders WHERE " + NESTED + readFilter());
+}
+export const shadowed = (FILTER: string) => `SELECT * FROM orders WHERE ${FILTER}`;
+export function mixed(db, input) {
+  try { work(); } catch (FILTER) { db.prepare('SELECT * FROM orders WHERE ' + FILTER); }
+  db.prepare('SELECT * FROM orders WHERE ' + NESTED + input.value);
+}
+"#,
+    );
+    assert_eq!(symbol(&file, "runtime").health.sql_string_concatenation, 3);
+    assert_eq!(symbol(&file, "shadowed").health.sql_string_concatenation, 1);
+    assert_eq!(symbol(&file, "mixed").health.sql_string_concatenation, 2);
+    assert_eq!(symbol(&file, "fixed").health.sql_string_concatenation, 0);
+}
+
+#[test]
+fn cached_sql_proofs_preserve_the_runtime_site_beyond_the_sample_limit() {
+    let repeated = "db.prepare(`SELECT * FROM orders WHERE ${fixed}`);\n".repeat(24);
+    let source = format!(
+        "import {{fixed}} from './fragments';\nexport function query(db, input) {{\ndb.prepare(`SELECT * FROM orders WHERE ${{input}}`);\n{repeated}}}"
+    );
+    let file = extract("query.ts", &source);
+    let encoded = serde_json::to_vec(&symbol(&file, "query").health)
+        .unwrap_or_else(|error| panic!("encode cached health: {error}"));
+    let mut cached: codevetra_extract::SymbolHealth = serde_json::from_slice(&encoded)
+        .unwrap_or_else(|error| panic!("decode cached health: {error}"));
+    let binding = file
+        .import_bindings
+        .iter()
+        .find(|binding| binding.local_name == "fixed")
+        .unwrap_or_else(|| panic!("missing named import"));
+    assert_eq!(cached.sql_string_concatenation, 25);
+    cached.resolve_sql_imports(&std::collections::BTreeSet::from([binding
+        .span
+        .start_byte()]));
+    assert_eq!(cached.sql_string_concatenation, 1);
+    let sites = cached.operation_sites.as_slice();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].span.start_line(), 3);
+}
+
+#[test]
+fn documented_catches_exempt_only_explanatory_comment_bodies() {
+    let file = extract(
+        "cache.ts",
+        r"
+function documented() {
+  try { work(); } catch { // A later request retries the cache write.
+  }
+  try { work(); } catch { /* Cleanup may already be complete. */ }
+}
+function silent() {
+  try { work(); } catch {}
+  try { work(); } catch { /* ... */ }
+  try { work(); } catch { //
+  }
+  try { work(); } catch { /* cleanup */ return; }
+}
+",
+    );
+    assert_eq!(symbol(&file, "silent").health.empty_catches, 4);
+    assert_eq!(symbol(&file, "documented").health.empty_catches, 0);
+}
+
+#[test]
+fn structured_log_sinks_distinguish_serialized_events_from_debug_probes() {
+    let file = extract(
+        "telemetry.ts",
+        r"
+export function log(event: LogEvent) { console.log(JSON.stringify(event)); }
+export const writeLog = (event: LogEvent) => console.log(JSON.stringify(event));
+export class Logger { info(event: LogEvent) { console.log(JSON.stringify(event)); } }
+export function emitLog(event: LogEvent) { console.log('event', JSON.stringify(event)); }
+export function probe(event: LogEvent) {
+  logger.info(event);
+  logger.debug(event);
+  console.log('here', event);
+  console.debug(JSON.stringify(event));
+}
+function serialize(event: LogEvent) { console.log(JSON.stringify(event)); }
+",
+    );
+    assert_eq!(symbol(&file, "probe").health.debug_logs, 2);
+    assert_eq!(symbol(&file, "serialize").health.debug_logs, 1);
+    for name in ["log", "writeLog"] {
+        assert_eq!(
+            symbol(&file, name).declaration_syntax,
+            codevetra_extract::DeclarationSyntax::JavaScriptLogAdapter
+        );
+        assert_eq!(
+            symbol(&file, name).health.debug_logs,
+            1,
+            "project import evidence is still pending"
+        );
+    }
+    assert_eq!(symbol(&file, "Logger::info").health.debug_logs, 0);
+    assert_eq!(symbol(&file, "emitLog").health.debug_logs, 1);
+}
+
+#[test]
+fn http_status_literals_are_exempt_only_in_status_positions() {
+    let file = extract(
+        "routes.ts",
+        r"
+import type { ServerResponse } from 'node:http';
+import type { Context as RouteContext } from 'hono';
+interface Context { text(body: string, repeatCount: number): string; }
+function page(status: number, message: string) { return new Response(message, {status}); }
+export function respond(c, response) {
+  page(404, 'missing');
+  c.redirect('/next', 303);
+  response.status(410);
+  response.statusCode = 202;
+  c.json({error: 'denied'}, 403);
+  if (401 === response.status || response.statusCode >= 503) {
+    return new Response(null, {status: 429});
+  }
+}
+export function score(c, response, input, page) {
+  page(404, 'ordinary callback');
+  c.redirect(303, 999);
+  response.status(999);
+  return (response.status + 401) * 404;
+}
+export function ordinary() {
+  const c = {text(body, count) { return body.repeat(count); }};
+  const response = {status(rows) { return rows; }, writeHead(size) { return size; }};
+  response.status(404);
+  response.writeHead(418);
+  c.text('x', 401);
+}
+export function typed(c: Counter, output: ServerResponse) {
+  c.text('x', 404);
+  output.writeHead(201);
+}
+export function namesake(c: Context, route: RouteContext) {
+  c.text('x', 404);
+  route.text('denied', 403);
+}
+",
+    );
+    assert_eq!(symbol(&file, "score").health.magic_numbers, 6);
+    assert_eq!(symbol(&file, "respond").health.magic_numbers, 0);
+    assert_eq!(symbol(&file, "ordinary").health.magic_numbers, 3);
+    assert_eq!(symbol(&file, "typed").health.magic_numbers, 1);
+    assert_eq!(symbol(&file, "namesake").health.magic_numbers, 1);
+}
+
+#[test]
+fn type_parameters_bind_only_inside_their_declared_type_scopes() {
+    let file = extract(
+        "wire.d.ts",
+        r"
+type OnlyOwn<T> = T | T[];
+type OnlyBuiltins = Map<string, number> | Set<boolean>;
+type OnlyInfer<X> = X extends Box<infer A> ? A : A;
+type Nested<X> = X extends (X extends Box<infer Y> ? Y : never) ? Y : Y;
+type Wrap<T> = { [K in keyof T as K]: Wrap<T[K]> } | K | Missing;
+type KeyDomain = { [K in K]: K };
+interface Handle<T> { target: T; }
+declare function take<T>(value: T): T;
+",
+    );
+    let refs = |owner: &str, name: &str| {
+        let owner = &symbol(&file, owner).id;
+        file.references
+            .iter()
+            .filter(|r| r.owner.as_ref() == Some(owner) && r.name == name)
+            .count()
+    };
+    assert_eq!(refs("OnlyInfer", "Box"), 1);
+    assert_eq!(refs("Wrap", "Missing"), 1);
+    assert_eq!(refs("OnlyOwn", "T"), 0);
+    assert_eq!(refs("OnlyInfer", "X"), 0);
+    assert_eq!(refs("OnlyInfer", "A"), 1);
+    assert_eq!(refs("Nested", "Y"), 2);
+    assert_eq!(refs("KeyDomain", "K"), 1);
+    assert_eq!(refs("Wrap", "K"), 1);
+    assert_eq!(refs("Wrap", "T"), 0);
+    assert!(!file.references.iter().any(|r| r.name == "T"));
+}
+
+#[test]
 fn symbol_health_uses_catch_statements_instead_of_erasing_literal_braces() {
     let file = extract(
         "src/fallbacks.ts",

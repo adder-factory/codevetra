@@ -52,6 +52,8 @@ const MAXIMUM_REPEATED_AUTOMATIC_FAILURES: u8 = 5;
 /// Live filesystem watcher plus periodic missed-event reconciliation for one project runtime.
 pub(crate) struct ProjectAutoSync {
     watcher: AutoSyncWatcher,
+    // Exactly one strong project reference belongs to this watcher, including while idle.
+    _project: Arc<WatchTarget>,
     cancellation: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
     state: Arc<AutoSyncState>,
@@ -62,10 +64,21 @@ impl ProjectAutoSync {
         runtime: Arc<Project>,
         startup_reconciliation_enabled: bool,
     ) -> Result<Self, AutoSyncError> {
+        Self::start_with_policy(runtime, startup_reconciliation_enabled, None)
+    }
+
+    pub(crate) fn start_with_policy<Project: SyncProject + 'static>(
+        runtime: Arc<Project>,
+        startup_reconciliation_enabled: bool,
+        watch_policy: Option<crate::watch_policy::WatchPolicy>,
+    ) -> Result<Self, AutoSyncError> {
         let root = runtime.sync_root().to_path_buf();
         let (events, receiver) = mpsc::channel(WATCH_CHANNEL_CAPACITY);
         let (cancellation, cancellation_receiver) = watch::channel(false);
-        let state = Arc::new(AutoSyncState::default());
+        let state = Arc::new(AutoSyncState {
+            watch_policy,
+            ..AutoSyncState::default()
+        });
         let filter = Arc::new(RwLock::new(
             ProjectWatchFilter::load(&root).map_err(|_| AutoSyncError::InvalidProjectPolicy)?,
         ));
@@ -78,19 +91,23 @@ impl ProjectAutoSync {
         })?;
         let task_state = state.clone();
         let debounce = debounce_from_env();
-        let task = tokio::spawn(run_auto_sync(AutoSyncTask {
-            runtime,
-            events: receiver,
-            cancellation: cancellation_receiver,
-            event_debounce: EventDebounce {
-                quiet_window: debounce,
-                maximum_latency: maximum_debounce_latency(debounce),
+        let project = Arc::new(WatchTarget { runtime });
+        let task = tokio::spawn(run_auto_sync(
+            project.clone(),
+            AutoSyncTask {
+                events: receiver,
+                cancellation: cancellation_receiver,
+                event_debounce: EventDebounce {
+                    quiet_window: debounce,
+                    maximum_latency: maximum_debounce_latency(debounce),
+                },
+                state: task_state,
+                startup_reconciliation_enabled,
             },
-            state: task_state,
-            startup_reconciliation_enabled,
-        }));
+        ));
         Ok(Self {
             watcher,
+            _project: project,
             cancellation,
             task: Mutex::new(Some(task)),
             state,
@@ -111,6 +128,11 @@ impl ProjectAutoSync {
         let capacity_failure_active = failure.capacity_failure_attempts > 0;
         AutoSyncStatus {
             active: self.state.active.load(Ordering::Acquire),
+            idle_exit_seconds: self
+                .state
+                .watch_policy
+                .as_ref()
+                .map(crate::watch_policy::WatchPolicy::idle_seconds),
             backend: self.watcher.backend(),
             events: self.state.events.load(Ordering::Acquire),
             reconciliations: self.state.reconciliations.load(Ordering::Acquire),
@@ -163,7 +185,9 @@ impl ProjectAutoSync {
         if let Some(handle) = task.as_mut() {
             // Native request work remains in its project operation owner until
             // runtime shutdown drains it. Reap this watcher task explicitly.
-            handle.abort();
+            if self.state.watch_policy.is_none() {
+                handle.abort();
+            }
             let _ = handle.await;
         }
         *task = None;
@@ -182,6 +206,7 @@ impl Drop for ProjectAutoSync {
 
 #[derive(Default)]
 struct AutoSyncState {
+    watch_policy: Option<crate::watch_policy::WatchPolicy>,
     active: AtomicBool,
     events: AtomicU64,
     reconciliations: AtomicU64,
@@ -473,6 +498,8 @@ fn retry_allowed(status: AutoSyncFailureStatus, now: u64) -> bool {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AutoSyncStatus {
     pub active: bool,
+    /// Effective idle window of a headless watcher. MCP session owners follow host lifetime.
+    pub idle_exit_seconds: Option<u64>,
     pub backend: &'static str,
     pub events: u64,
     pub reconciliations: u64,
@@ -558,7 +585,7 @@ enum AutoSyncWatcher {
 #[derive(Clone)]
 struct WatcherContext {
     root: PathBuf,
-    events: mpsc::Sender<()>,
+    events: mpsc::Sender<Option<crate::watch_policy::WatchWork>>,
     state: Arc<AutoSyncState>,
     filter: Arc<RwLock<ProjectWatchFilter>>,
 }
@@ -608,7 +635,7 @@ fn watcher_handler(context: WatcherContext) -> impl FnMut(notify::Result<Event>)
     } = context;
     move |result| match result {
         Ok(event) if event_relevant(&root, &event, &filter) => {
-            if event_changes_config(&root, &event) {
+            if event.need_rescan() || event_changes_config(&root, &event) {
                 match ProjectWatchFilter::load(&root) {
                     Ok(reloaded) => match filter.write() {
                         Ok(mut current) => *current = reloaded,
@@ -622,19 +649,35 @@ fn watcher_handler(context: WatcherContext) -> impl FnMut(notify::Result<Event>)
                 }
             }
             state.events.fetch_add(1, Ordering::AcqRel);
-            let _ = events.try_send(());
+            queue_source_work(&events, &state);
         }
         Ok(_) => {}
         Err(_) => {
             state.errors.fetch_add(1, Ordering::AcqRel);
-            let _ = events.try_send(());
+            queue_source_work(&events, &state);
         }
     }
 }
 
-struct AutoSyncTask {
+fn queue_source_work(
+    events: &mpsc::Sender<Option<crate::watch_policy::WatchWork>>,
+    state: &AutoSyncState,
+) {
+    // The consumer may be inside reconciliation. Admission covers the queued
+    // interval, debounce, and the subsequent sync even when events coalesce.
+    let work = state
+        .watch_policy
+        .as_ref()
+        .map(crate::watch_policy::WatchPolicy::working);
+    let _coalesced = events.try_send(work);
+}
+
+struct WatchTarget {
     runtime: Arc<dyn SyncProject>,
-    events: mpsc::Receiver<()>,
+}
+
+struct AutoSyncTask {
+    events: mpsc::Receiver<Option<crate::watch_policy::WatchWork>>,
     cancellation: watch::Receiver<bool>,
     event_debounce: EventDebounce,
     state: Arc<AutoSyncState>,
@@ -647,18 +690,23 @@ struct EventDebounce {
     maximum_latency: Duration,
 }
 
-async fn run_auto_sync(input: AutoSyncTask) {
+async fn run_auto_sync(project: Arc<WatchTarget>, input: AutoSyncTask) {
     let state = input.state.clone();
     // Both futures belong to this single supervised task. Completing or
     // cancelling either drops the other; no maintenance work is detached.
     let maintenance = input.state.clone().run_retention(
-        input.runtime.clone(),
+        &project.runtime,
         input.cancellation.clone(),
         input.startup_reconciliation_enabled,
     );
-    tokio::select! {
-        () = run_watch_sync(input) => {},
-        () = maintenance => {},
+    if state.watch_policy.is_some() {
+        // A parked watcher finishes both admitted operations before releasing storage.
+        tokio::join!(run_watch_sync(&project.runtime, input), maintenance);
+    } else {
+        tokio::select! {
+            () = run_watch_sync(&project.runtime, input) => {},
+            () = maintenance => {},
+        }
     }
     state.active.store(false, Ordering::Release);
 }
@@ -666,7 +714,7 @@ async fn run_auto_sync(input: AutoSyncTask) {
 impl AutoSyncState {
     async fn run_retention(
         self: Arc<Self>,
-        runtime: Arc<dyn SyncProject>,
+        runtime: &Arc<dyn SyncProject>,
         mut cancellation: watch::Receiver<bool>,
         startup_reconciliation_enabled: bool,
     ) {
@@ -701,9 +749,8 @@ impl AutoSyncState {
     }
 }
 
-async fn run_watch_sync(input: AutoSyncTask) {
+async fn run_watch_sync(runtime: &Arc<dyn SyncProject>, input: AutoSyncTask) {
     let AutoSyncTask {
-        runtime,
         mut events,
         mut cancellation,
         event_debounce,
@@ -716,6 +763,11 @@ async fn run_watch_sync(input: AutoSyncTask) {
     let startup_reconciliation = tokio::time::sleep(STARTUP_RECONCILIATION_DELAY);
     tokio::pin!(startup_reconciliation);
     let mut startup_reconciliation_pending = startup_reconciliation_enabled;
+    let mut startup_work = state
+        .watch_policy
+        .as_ref()
+        .filter(|_| startup_reconciliation_enabled)
+        .map(crate::watch_policy::WatchPolicy::working);
     loop {
         let retry_at = state.failure_status().next_retry_at;
         let retry_delay = retry_at.map_or(RECONCILIATION_INTERVAL, |deadline| {
@@ -729,24 +781,26 @@ async fn run_watch_sync(input: AutoSyncTask) {
                 }
             }
             event = events.recv() => {
-                if event.is_none() || debounce_events(
+                let Some(_pending_edit) = event else { break };
+                if debounce_events(
                     &mut events,
                     &mut cancellation,
                     event_debounce,
                 ).await {
                     break;
                 }
-                synchronize_after_event(&runtime, &state).await;
+                synchronize_after_event(runtime, &state).await;
             }
             () = &mut startup_reconciliation, if startup_reconciliation_pending => {
                 startup_reconciliation_pending = false;
-                reconcile(&runtime, &state).await;
+                reconcile(runtime, &state).await;
+                drop(startup_work.take());
             }
             () = tokio::time::sleep(retry_delay), if retry_at.is_some() => {
-                reconcile(&runtime, &state).await;
+                reconcile(runtime, &state).await;
             }
             _ = reconciliation.tick() => {
-                reconcile(&runtime, &state).await;
+                reconcile(runtime, &state).await;
             }
         }
     }
@@ -779,6 +833,9 @@ async fn synchronize_if_stale<Project: SyncProject + ?Sized>(
         }
         Err(_) => {
             state.record_unknown_failure(&ProjectError::StatusFailed.into(), now);
+            if let Some(policy) = &state.watch_policy {
+                policy.record("sync_failure", Some("status_failed")).await;
+            }
         }
     }
 }
@@ -794,8 +851,8 @@ async fn synchronize_after_event<Project: SyncProject + ?Sized>(
     }
 }
 
-async fn debounce_events(
-    events: &mut mpsc::Receiver<()>,
+async fn debounce_events<T>(
+    events: &mut mpsc::Receiver<T>,
     cancellation: &mut watch::Receiver<bool>,
     window: EventDebounce,
 ) -> bool {
@@ -831,46 +888,62 @@ async fn synchronize<Project: SyncProject + ?Sized>(
     state.sync_attempts.fetch_add(1, Ordering::AcqRel);
     let started = Instant::now();
     match runtime.clone().sync_index().await {
-        Ok(report) => {
-            if let Ok(mut profile) = state.last_index_profile.write() {
-                *profile = report.profile;
+        Ok(report) => record_sync_success(state, report, started),
+        Err(failure) => record_sync_failure(runtime, state, revision, &failure).await,
+    }
+}
+
+fn record_sync_success(state: &AutoSyncState, report: runtime::SyncIndexReport, started: Instant) {
+    if let Ok(mut profile) = state.last_index_profile.write() {
+        *profile = report.profile;
+    }
+    state.last_sync_duration_millis.store(
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        Ordering::Release,
+    );
+    state
+        .last_incremental_files
+        .store(u64::from(report.incremental_files), Ordering::Release);
+    state.record_retention_outcome(report.maintenance_failed, unix_millis());
+    if report.published {
+        state.publications.fetch_add(1, Ordering::AcqRel);
+    } else {
+        state.noops.fetch_add(1, Ordering::AcqRel);
+    }
+    state
+        .last_success_unix_millis
+        .store(unix_millis(), Ordering::Release);
+    state.record_index_success();
+}
+
+/// Without a known event revision, a project found fresh after the failure
+/// counts as synchronized; otherwise the failure is kept against its revision.
+async fn record_sync_failure<Project: SyncProject + ?Sized>(
+    runtime: &Arc<Project>,
+    state: &AutoSyncState,
+    revision: Option<ContentDigest>,
+    failure: &IndexFailure,
+) {
+    if let Some(policy) = &state.watch_policy {
+        policy
+            .record("index_failure", Some(project_error_code(failure.error())))
+            .await;
+    }
+    let failed_revision = match revision {
+        Some(revision) => Some(revision),
+        None => match runtime.clone().sync_status().await {
+            Ok(status) if status.fresh => {
+                state.record_index_success();
+                return;
             }
-            state.last_sync_duration_millis.store(
-                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                Ordering::Release,
-            );
-            state
-                .last_incremental_files
-                .store(u64::from(report.incremental_files), Ordering::Release);
-            state.record_retention_outcome(report.maintenance_failed, unix_millis());
-            if report.published {
-                state.publications.fetch_add(1, Ordering::AcqRel);
-            } else {
-                state.noops.fetch_add(1, Ordering::AcqRel);
-            }
-            state
-                .last_success_unix_millis
-                .store(unix_millis(), Ordering::Release);
-            state.record_index_success();
-        }
-        Err(failure) => {
-            let failed_revision = match revision {
-                Some(revision) => Some(revision),
-                None => match runtime.clone().sync_status().await {
-                    Ok(status) if status.fresh => {
-                        state.record_index_success();
-                        return;
-                    }
-                    Ok(status) => Some(status.live_source_revision),
-                    Err(_) => None,
-                },
-            };
-            if let Some(failed_revision) = failed_revision {
-                state.record_index_failure(failed_revision, &failure, unix_millis());
-            } else {
-                state.record_unknown_failure(&failure, unix_millis());
-            }
-        }
+            Ok(status) => Some(status.live_source_revision),
+            Err(_) => None,
+        },
+    };
+    if let Some(failed_revision) = failed_revision {
+        state.record_index_failure(failed_revision, failure, unix_millis());
+    } else {
+        state.record_unknown_failure(failure, unix_millis());
     }
 }
 
@@ -897,6 +970,10 @@ const fn project_error_code(error: &ProjectError) -> &'static str {
 }
 
 fn event_relevant(root: &Path, event: &Event, filter: &RwLock<ProjectWatchFilter>) -> bool {
+    // After an overflow the backend may have lost every path, including the config.
+    if event.need_rescan() {
+        return true;
+    }
     if matches!(event.kind, EventKind::Access(_)) {
         return false;
     }
@@ -991,6 +1068,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pathless_rescans_reload_watch_policy_and_coalesce_into_one_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::watch_policy::{IdleExit, WatchPolicy};
+
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let source = Path::new("src/lib.rs");
+        let filter = Arc::new(RwLock::new(ProjectWatchFilter::load(root)?));
+        let (events, mut requests) = mpsc::channel(WATCH_CHANNEL_CAPACITY);
+        let mut dispatch = watcher_handler(WatcherContext {
+            root: root.to_path_buf(),
+            events,
+            state: Arc::new(AutoSyncState {
+                watch_policy: Some(WatchPolicy::new(IdleExit::default(), None)),
+                ..AutoSyncState::default()
+            }),
+            filter: Arc::clone(&filter),
+        });
+        assert!(relevant_relative_path(source, &filter));
+        std::fs::create_dir(root.join(".codevetra"))?;
+        std::fs::write(root.join(CONFIG_RELATIVE_PATH), r#"{"exclude":["src/**"]}"#)?;
+
+        dispatch(Ok(Event::new(EventKind::Other)));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(relevant_relative_path(source, &filter));
+        for _ in 0..2 {
+            dispatch(Ok(
+                Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+            ));
+        }
+        assert!(
+            matches!(requests.try_recv(), Ok(Some(_))),
+            "a headless rescan must queue a watch activity guard"
+        );
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(!relevant_relative_path(source, &filter));
+        Ok(())
+    }
+
+    #[test]
     fn event_filter_ignores_reads_internal_churn_and_default_excludes() {
         let fixture = tempfile::tempdir()
             .unwrap_or_else(|error| panic!("watch filter tempdir failed: {error}"));
@@ -1004,9 +1127,11 @@ mod tests {
             paths: vec![root.join(relative)],
             attrs: notify::event::EventAttributes::new(),
         };
-        assert!(!event_relevant(
+        let read = event(EventKind::Access(AccessKind::Any), "src/lib.rs");
+        assert!(!event_relevant(&root, &read, &filter));
+        assert!(event_relevant(
             &root,
-            &event(EventKind::Access(AccessKind::Any), "src/lib.rs"),
+            &read.set_flag(notify::event::Flag::Rescan),
             &filter,
         ));
         assert!(!event_relevant(

@@ -23,6 +23,7 @@ guides below own the detailed operational and implementation contracts.
 | Upgrade an existing installation | [Upgrade an existing installation](AGENT-INSTALL.md#upgrade-an-existing-installation) |
 | Look up a command or JSON behavior | [CLI reference](CLI-REFERENCE.md) |
 | Connect or debug an MCP host | [MCP usage](MCP-USAGE.md) |
+| Keep indexing and optional models on a shared server | [Central server](CENTRAL-SERVER.md) |
 | Translate between a CLI command and an MCP tool | [CLI/MCP alignment](cli-mcp-alignment.md) |
 | Check language, extension, or framework support | [Language support matrix](SUPPORT-MATRIX.md) |
 | Configure source policy, limits, retrieval, or models | [Configuration](CONFIGURATION.md) |

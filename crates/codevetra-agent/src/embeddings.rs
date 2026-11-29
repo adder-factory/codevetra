@@ -223,9 +223,13 @@ impl ProjectRuntime {
         options: EmbeddingOptions,
         cancellation: ProjectCancellation,
     ) -> Result<EmbeddingSweepReport, ProjectError> {
+        let project_id = self.embedding_project(&cancellation).await?;
         let client = configured_client(self.project_root_for_host_operations())?;
-        self.embed_current_with_client(EmbeddingClientRequest::new(client, options, cancellation))
-            .await
+        self.embed_project(
+            EmbeddingClientRequest::new(client, options, cancellation),
+            project_id,
+        )
+        .await
     }
 
     /// Run a sweep with an explicitly constructed, already validated endpoint client.
@@ -238,7 +242,34 @@ impl ProjectRuntime {
         &self,
         input: EmbeddingClientRequest,
     ) -> Result<EmbeddingSweepReport, ProjectError> {
-        let sweep = self.start_embedding_sweep(input).await?;
+        let project_id = self.embedding_project(&input.cancellation).await?;
+        self.embed_project(input, project_id).await
+    }
+
+    async fn embedding_project(
+        &self,
+        cancellation: &ProjectCancellation,
+    ) -> Result<ProjectId, ProjectError> {
+        let published = native_embedding_call(cancellation, async {
+            self.database()
+                .root_has_current_generation(self.root_identity(), SEMANTIC_STATEMENT_TIMEOUT)
+                .await
+                .map_err(|_| ProjectError::StatusFailed)
+        })
+        .await?;
+        if published {
+            Ok(self.database().project_id().clone())
+        } else {
+            Err(ProjectError::NoPublishedGeneration)
+        }
+    }
+
+    async fn embed_project(
+        &self,
+        input: EmbeddingClientRequest,
+        project_id: ProjectId,
+    ) -> Result<EmbeddingSweepReport, ProjectError> {
+        let sweep = self.start_embedding_sweep(input, project_id).await?;
         let (generation_id, progress) = self.sweep_pending_embeddings(&sweep).await?;
         let readiness = self.finish_embedding_sweep(&sweep).await?;
         Ok(EmbeddingSweepReport {
@@ -261,6 +292,7 @@ impl ProjectRuntime {
     async fn start_embedding_sweep(
         &self,
         input: EmbeddingClientRequest,
+        project_id: ProjectId,
     ) -> Result<ActiveEmbeddingSweep, ProjectError> {
         let EmbeddingClientRequest {
             client,
@@ -271,7 +303,6 @@ impl ProjectRuntime {
         if cancellation.is_cancelled() {
             return Err(ProjectError::RequestCancelled);
         }
-        let project_id = self.current_project_id(&cancellation).await?;
         let registered = native_embedding_call(&cancellation, async {
             self.database()
                 .register_embedding_model(registration, SEMANTIC_STATEMENT_TIMEOUT)

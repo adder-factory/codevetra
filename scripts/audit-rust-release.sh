@@ -62,7 +62,7 @@ if grep -Eq '(sqlx|tokio-postgres|postgres-protocol) v[0-9]' <<<"$DEPENDENCY_TRE
   echo "Native release dependency graph contains a PostgreSQL runtime" >&2
   exit 1
 fi
-grep -Eq 'rust-rocksdb v0\.54\.0' <<<"$DEPENDENCY_TREE"
+grep -Eq 'rust-rocksdb v0\.54\.1([[:space:]]|$)' <<<"$DEPENDENCY_TREE"
 if grep -Eq 'aws-lc-(rs|sys) v[0-9]' <<<"$DEPENDENCY_TREE"; then
   echo "CodeVetra release dependency graph contains the duplicate AWS-LC Rustls provider" >&2
   exit 1

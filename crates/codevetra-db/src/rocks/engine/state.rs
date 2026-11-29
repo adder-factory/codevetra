@@ -128,11 +128,18 @@ impl<'store> StateTransaction<'store> {
     /// # Errors
     /// Returns storage or malformed-metadata errors.
     pub fn current(&self) -> Result<Option<super::StoredRevision>> {
+        self.current_sequence()?
+            .map(|sequence| super::snapshot_revision(&self.snapshot, &self.store.meta()?, sequence))
+            .transpose()
+    }
+
+    /// Read the publication pointer without loading the revision it names.
+    pub(crate) fn current_sequence(&self) -> Result<Option<u64>> {
         let meta = self.store.meta()?;
         self.snapshot
             .get_cf(&meta, super::CURRENT_KEY)
             .map_err(|_| operation("state_current"))?
-            .map(|bytes| super::snapshot_revision(&self.snapshot, &meta, decode_sequence(&bytes)?))
+            .map(|bytes| decode_sequence(&bytes))
             .transpose()
     }
 
@@ -399,7 +406,7 @@ fn require_key(key: &[u8]) -> Result<()> {
     }
 }
 
-fn key_bytes(namespace: StateNamespace, key: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn key_bytes(namespace: StateNamespace, key: &[u8]) -> Result<Vec<u8>> {
     if key.len() > KEY_BYTES {
         return Err(RocksError::Limit {
             resource: "state_key_bytes",

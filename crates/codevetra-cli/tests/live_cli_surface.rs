@@ -12,6 +12,66 @@ use std::{
 use serde_json::Value;
 
 #[test]
+fn biomarker_hints_and_admin_format_target_the_selected_project() {
+    let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir failed: {error}"));
+    let cwd = temp.path();
+    let project = "example repo";
+    let root = cwd.join(project);
+    std::fs::create_dir(&root).unwrap_or_else(|error| panic!("fixture directory: {error}"));
+    std::fs::write(
+        root.join("example.ts"),
+        "export function answer() { return 42; }",
+    )
+    .unwrap_or_else(|error| panic!("fixture source: {error}"));
+    let args = ["biomarkers", "--project-path", project, "--format", "json"];
+    let missing = failure(cwd, &args);
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        error.contains("codevetra admin index --project-path 'example repo'"),
+        "{error}"
+    );
+    assert!(!error.contains("codevetra_admin"));
+    json_success(cwd, &["index", project, "--format", "json"]);
+    let pending = json_success(cwd, &args);
+    let refresh =
+        "codevetra admin biomarkers-refresh --project-path 'example repo' --no-dry-run --confirm";
+    assert_eq!(pending["evidence"]["nextAction"], refresh);
+    let status = json_success(cwd, &["status", "-p", project, "--verbose", "--json"]);
+    assert_eq!(
+        status["featureReadiness"]["biomarkers"]["nextAction"],
+        refresh
+    );
+    for (mode, pointer) in [
+        ("risk", "/evidence/lensStatus/findings/nextAction"),
+        ("agent-audit", "/evidence/nextAction"),
+    ] {
+        let review = json_success(cwd, &["review", "--mode", mode, "-p", project]);
+        assert_eq!(
+            review.pointer(pointer).and_then(Value::as_str),
+            Some(refresh),
+            "{mode}"
+        );
+    }
+    let markdown = success(cwd, &["biomarkers", "-p", project, "--format", "markdown"]);
+    assert!(String::from_utf8_lossy(&markdown.stdout).contains(refresh));
+    json_success(
+        cwd,
+        &[
+            "admin",
+            "biomarkers-refresh",
+            "-p",
+            project,
+            "--no-dry-run",
+            "--confirm",
+            "--format",
+            "json",
+        ],
+    );
+    let refreshed = json_success(cwd, &args);
+    assert!(refreshed["evidence"].get("nextAction").is_none());
+}
+
+#[test]
 fn mcp_budget_reports_effective_read_only_profile_and_write_gate() {
     let project = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir failed: {error}"));
     for (profile, writes) in [("full", true), ("coding", true), ("read-only", false)] {
@@ -193,7 +253,41 @@ fn parse_failure_json_names_relative_input_and_preserves_the_current_generation(
             status["project"]["snapshot"]["current"]["generation_id"],
             initial_generation
         );
+        let last = &status["project"]["snapshot"]["last_failed_generation"];
+        assert_eq!(last["stage"], "parse");
+        assert_eq!(last["code"], report["error"]["code"]);
+        assert_eq!(last["location"]["path"], "src/fatal-output.c");
+        assert!(last["time"].is_string());
+        assert_eq!(last["superseded"], false);
+        let doctor = json_success(
+            project.path(),
+            &["doctor", &project_path, "--format", "json"],
+        );
+        assert_eq!(&doctor["lastFailedGeneration"], last);
         assert_eq!(status["project"]["fresh"], false);
+        std::fs::remove_file(project.path().join("src/fatal-output.c"))
+            .unwrap_or_else(|error| panic!("could not repair the fixture: {error}"));
+        let repaired = json_success(
+            project.path(),
+            &["index", &project_path, "--force", "--format", "json"],
+        );
+        assert_ne!(repaired["generation_id"], initial_generation);
+        let recovered = json_success(
+            project.path(),
+            &["status", &project_path, "--format", "json"],
+        );
+        assert_eq!(recovered["project"]["fresh"], true);
+        let mut historical = last.clone();
+        historical["superseded"] = Value::Bool(true);
+        assert_eq!(
+            recovered["project"]["snapshot"]["last_failed_generation"],
+            historical
+        );
+        let doctor = json_success(
+            project.path(),
+            &["doctor", &project_path, "--format", "json"],
+        );
+        assert_eq!(doctor["lastFailedGeneration"], historical);
     }));
 
     if let Err(payload) = outcome {

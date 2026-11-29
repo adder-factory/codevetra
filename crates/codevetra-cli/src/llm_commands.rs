@@ -635,6 +635,9 @@ pub(super) async fn doctor_fix_missing_tiers(project: &Path) -> Result<Vec<Strin
     let required = [ProjectLlmTier::Embedding];
     let mut missing = Vec::new();
     for tier in required {
+        if tier.disabled_on_host().map_err(|error| error.to_string())? {
+            continue;
+        }
         match load_exact_project_llm_tier(project, tier) {
             Ok(Some(_)) => {}
             Ok(None) => missing.push(tier),

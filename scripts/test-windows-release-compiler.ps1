@@ -155,24 +155,53 @@ pub fn value() -> &'static str { "response-file-complete" }
   $EncodedFlags = ConvertTo-Json -InputObject $Flags.ToArray() -Compress
   $Config = "[build]`njobs = 2`nrustc-wrapper = 'sccache'`nrustc-workspace-wrapper = 'sccache'`nrustflags = $EncodedFlags`n"
   [System.IO.File]::WriteAllText((Join-Path $Directory '.cargo/config.toml'), $Config, $Utf8)
+  return $Flags.ToArray()
 }
 
-function Assert-WrappedCompilerOverflow {
+function Assert-NativeCompilerOverflow {
+  param([Parameter(Mandatory = $true)][string[]]$CompilerFlags)
+
+  # Send the same oversized flags directly to CreateProcessW, without a response file.
+  $Start = [System.Diagnostics.ProcessStartInfo]::new()
+  $Start.FileName = (Get-Command rustc -CommandType Application).Source
+  $Start.UseShellExecute = $false
+  $Start.Arguments = '--version ' + ($CompilerFlags -join ' ')
+  try {
+    $Compiler = [System.Diagnostics.Process]::Start($Start)
+  } catch {
+    $Failure = $_.Exception.GetBaseException()
+    if ($Failure -is [System.ComponentModel.Win32Exception] -and $Failure.NativeErrorCode -eq 206) {
+      return
+    }
+    throw
+  }
+  try {
+    $Compiler.WaitForExit()
+  } finally {
+    $Compiler.Dispose()
+  }
+  throw 'Windows accepted a raw compiler command line longer than 32,767 characters'
+}
+
+function Assert-CompilerProbeOutput {
+  $Output = & (Join-Path $env:CARGO_TARGET_DIR 'release/release_argument_probe.exe')
+  if ($LASTEXITCODE -ne 0 -or $Output -cne 'response-file-complete') {
+    throw 'compiler argument probe did not execute with the final flag intact'
+  }
+}
+
+function Test-WrappedCompilerArguments {
   param([Parameter(Mandatory = $true)][string]$Directory)
 
   foreach ($Name in @('RUSTC_WORKSPACE_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER')) {
     if (Test-Path -LiteralPath "Env:$Name") { Remove-Item -LiteralPath "Env:$Name" }
   }
   $Log = Join-Path $Directory 'wrapped-compiler.log'
-  # This negative control inspects the exact native failure below. Keep the
-  # preference local so a caller's native-command error policy is restored.
-  $PSNativeCommandUseErrorActionPreference = $false
   & cargo --config "build.rustc-workspace-wrapper=''" build --offline --locked --release *> $Log
-  $WrappedExitCode = $LASTEXITCODE
-  if ($WrappedExitCode -eq 0 -or (Get-Item -LiteralPath $Log).Length -gt 2MB -or
-      -not [System.IO.File]::ReadAllText($Log).Contains('os error 206')) {
-    throw 'the pinned compiler-cache negative control did not reproduce Windows command-line overflow'
+  if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $Log).Length -gt 2MB) {
+    throw 'the pinned compiler cache failed the Windows response-file probe'
   }
+  Assert-CompilerProbeOutput
   foreach ($Name in $WrapperNames) {
     [Environment]::SetEnvironmentVariable($Name, 'sccache')
   }
@@ -185,22 +214,22 @@ function Test-ReleaseCompilerArguments {
     $SavedEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name)
   }
   try {
-    New-ReleaseCompilerProbe -Directory $Directory
+    $CompilerFlags = @(New-ReleaseCompilerProbe -Directory $Directory)
     foreach ($Name in $WrapperNames) {
       [Environment]::SetEnvironmentVariable($Name, 'sccache')
     }
     $env:RUSTFLAGS = $null
     $env:CARGO_ENCODED_RUSTFLAGS = $null
-    $env:CARGO_TARGET_DIR = Join-Path $Directory 'target'
-    $env:CARGO_BUILD_BUILD_DIR = $env:CARGO_TARGET_DIR
     Push-Location $Directory
     try {
-      Assert-WrappedCompilerOverflow -Directory $Directory
+      Assert-NativeCompilerOverflow -CompilerFlags $CompilerFlags
+      $env:CARGO_TARGET_DIR = Join-Path $Directory 'wrapped-target'
+      $env:CARGO_BUILD_BUILD_DIR = $env:CARGO_TARGET_DIR
+      Test-WrappedCompilerArguments -Directory $Directory
+      $env:CARGO_TARGET_DIR = Join-Path $Directory 'target'
+      $env:CARGO_BUILD_BUILD_DIR = $env:CARGO_TARGET_DIR
       Invoke-WindowsReleaseCargo -CargoArguments @('build', '--offline', '--locked', '--release')
-      $Output = & (Join-Path $env:CARGO_TARGET_DIR 'release/release_argument_probe.exe')
-      if ($LASTEXITCODE -ne 0 -or $Output -cne 'response-file-complete') {
-        throw 'release compiler argument probe did not execute successfully'
-      }
+      Assert-CompilerProbeOutput
     } finally {
       Pop-Location
     }

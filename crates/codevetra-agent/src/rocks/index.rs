@@ -89,7 +89,9 @@ impl<'a> IndexRun<'a> {
             )
             .await?;
         let counts = input.info()?;
-        let retained_facts = input.shared_facts();
+        let retained_facts = (counts.skipped_items.count() == 0)
+            .then(|| input.shared_facts())
+            .flatten();
         if incremental_files > 0 {
             progress.publishing_incremental().await?;
         } else {

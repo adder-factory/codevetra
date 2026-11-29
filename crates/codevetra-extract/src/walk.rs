@@ -282,6 +282,7 @@ fn collect_extraction_diagnostics(
         });
     }
     diagnostics.append(&mut builder.embedded.diagnostics);
+    diagnostics.append(&mut builder.sql_diagnostics);
     for _ in &diagnostics {
         builder
             .context
@@ -309,7 +310,9 @@ fn finish_extraction(
     let parse_status = if diagnostics.iter().any(|diagnostic| {
         matches!(
             diagnostic.code,
-            DiagnosticCode::SyntaxError | DiagnosticCode::NestingLimitExceeded
+            DiagnosticCode::SyntaxError
+                | DiagnosticCode::NestingLimitExceeded
+                | DiagnosticCode::UnprovenSqlConcatenation
         )
     }) {
         FileParseStatus::Partial
@@ -465,6 +468,7 @@ struct ExtractionBuilder<'source, 'cancel> {
     /// Whether any synthesized name exceeded its canonical bound and had to be
     /// deterministically shortened for this file.
     shortened_canonical_names: bool,
+    sql_diagnostics: Vec<ExtractionDiagnostic>,
     /// Whether this pass records optional enrichment facts.
     optional_facts: OptionalFactGate,
     /// Per-file lookup state of the polyglot walk.
@@ -1505,6 +1509,7 @@ impl<'source, 'cancel> ExtractionBuilder<'source, 'cancel> {
             current_class_calls: current_class_calls::MethodProofIndex::default(),
             maximum_ast_depth,
             shortened_canonical_names: false,
+            sql_diagnostics: Vec::new(),
             optional_facts: OptionalFactGate::new(OptionalFacts::Recorded),
             polyglot: polyglot::PolyglotIndex::default(),
             rust_macros: rust_macro::LocalExpressionMacros::default(),
@@ -1633,6 +1638,17 @@ impl<'source, 'cancel> ExtractionBuilder<'source, 'cancel> {
         qualified_name: String,
     ) -> Result<ExtractedSymbol, ExtractError> {
         screen_signature(&mut pending);
+        if pending.body_node.is_some()
+            && matches!(
+                self.context.snapshot.language(),
+                SourceLanguage::JavaScript
+                    | SourceLanguage::Jsx
+                    | SourceLanguage::TypeScript
+                    | SourceLanguage::Tsx
+            )
+        {
+            javascript_scopes::prepare_health_scopes(self, pending.structural_node)?;
+        }
         let span = span_for(pending.span_node)?;
         let docstring = self.context.jsdoc(pending.doc_anchor)?;
         let body_search = match pending.body_node {
@@ -1650,6 +1666,7 @@ impl<'source, 'cancel> ExtractionBuilder<'source, 'cancel> {
                 language: self.context.snapshot.language(),
                 async_symbol: pending.async_symbol,
                 source: self.context.source,
+                scopes: self.javascript.scopes.index.as_ref(),
             },
             self.context.cancelled,
         )?;
@@ -1683,6 +1700,9 @@ impl<'source, 'cancel> ExtractionBuilder<'source, 'cancel> {
         let top_level = self.owners.len() <= self.embedded.module_scope_owners;
         let explicit_export = top_level && self.explicit_exports.contains(&pending.name);
         let explicit_default = top_level && self.explicit_default_exports.contains(&pending.name);
+        let exported = pending.export.exported || explicit_export || explicit_default;
+        let declaration_syntax =
+            self.health_declaration_syntax(&pending, top_level && exported, &health)?;
         Ok(ExtractedSymbol {
             id: id.clone(),
             kind: pending.kind,
@@ -1703,27 +1723,58 @@ impl<'source, 'cancel> ExtractionBuilder<'source, 'cancel> {
                 )?,
             },
             export: SymbolExportFlags::new(
-                pending.export.exported || explicit_export || explicit_default,
+                exported,
                 pending.export.default_export || explicit_default,
             ),
             execution: SymbolExecutionFlags {
                 async_symbol: pending.async_symbol,
                 static_member: pending.static_member,
             },
-            declaration_syntax: if self.context.snapshot.language() == SourceLanguage::Dart {
-                dart_family::declaration_syntax((pending.span_node, pending.kind))
-            } else if polyglot::crate_visible(self, pending.span_node) {
-                crate::DeclarationSyntax::RustCrateVisible
-            } else {
-                jvm_type_lookup::declaration_syntax((
-                    self.context.snapshot.language(),
-                    pending.structural_node,
-                ))
-            },
+            declaration_syntax,
             visibility: pending.visibility,
             structural_digest,
             clone_shape_digest,
             clone_token_profile: clone_token_profile.map(Box::new),
+        })
+    }
+
+    fn health_declaration_syntax(
+        &mut self,
+        pending: &PendingSymbol<'_>,
+        exported: bool,
+        health: &crate::SymbolHealthMetrics,
+    ) -> Result<crate::DeclarationSyntax, ExtractError> {
+        let language = self.context.snapshot.language();
+        if exported {
+            let decl = pending.structural_node;
+            let scopes = self.javascript.scopes.index.as_ref();
+            if syntax::constant_export(
+                decl,
+                self.context.source,
+                language,
+                scopes,
+                self.context.cancelled,
+            )? {
+                return Ok(crate::DeclarationSyntax::JavaScriptConstantString);
+            }
+            if health.debug_logs == 1
+                && syntax::exported_sink(
+                    decl,
+                    self.context.source,
+                    language,
+                    scopes,
+                    self.context.cancelled,
+                )?
+            {
+                return Ok(crate::DeclarationSyntax::JavaScriptLogAdapter);
+            }
+        }
+        Ok(if language == SourceLanguage::Dart {
+            dart_family::declaration_syntax((pending.span_node, pending.kind))
+        } else if polyglot::crate_visible(self, pending.span_node) {
+            crate::DeclarationSyntax::RustCrateVisible
+        } else {
+            jvm_type_lookup::declaration_syntax((language, pending.structural_node))
         })
     }
 

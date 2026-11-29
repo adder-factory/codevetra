@@ -2,6 +2,7 @@
 
 mod name_migration;
 mod numeric;
+mod path_map;
 mod project;
 mod storage;
 #[cfg(windows)]
@@ -16,6 +17,7 @@ pub use name_migration::{
     prepare_project_state, project_state_directory,
 };
 pub use numeric::{BoundedU64Field, optional_bounded_u64};
+pub use path_map::ProjectPathMap;
 
 pub use project::{
     ProjectConfigError, ProjectConfigSnapshot, ProjectGenerationStorage, ProjectSourceSettings,

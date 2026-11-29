@@ -23,7 +23,9 @@ use crate::host::{
     DiagnosticLocation, HostScope, InstallTargetDetection, ServerArgumentState,
     detect_install_targets, detect_install_targets_in, host_home,
 };
-use crate::install::{self, InstallLocation, InstallRequest, InstallRequestInput, InstallTarget};
+use crate::install::{
+    self, InstallLocation, InstallRequest, InstallRequestInput, InstallTarget, ProjectRegistrations,
+};
 use index_child::{
     ChildStop, DEFAULT_INDEX_CHILD_POLICY, IndexChildOutcome, IndexChildPolicy, IndexChildReport,
     IndexChildTimeout,
@@ -231,13 +233,20 @@ struct CompletionInput<'project> {
     registrations_before: Vec<InstallTargetDetection>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegisteredHosts {
+    None,
+    Client,
+    SshProject,
+}
+
 #[derive(Clone, Copy)]
 struct CompletionGuidance<'report> {
+    hosts: RegisteredHosts,
     launcher_warning: Option<&'report str>,
     project_reconciliation: Option<&'report ProjectReconciliation>,
     registration_repair: &'report RegistrationRepair,
     completed: bool,
-    host_configured: bool,
     restart_required: bool,
 }
 
@@ -603,15 +612,30 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         path,
         launcher_warning,
     } = installed;
-    let project_reconciliation =
-        if project_upgrade_is_configured(project_path, &registrations_before) {
+    let project = project_path.to_path_buf();
+    let inventory = tokio::task::spawn_blocking(move || install::project_registrations(&project))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let remote_only = inventory == Some(ProjectRegistrations::SshOnly);
+    let watcher = repin_local_watcher(inventory, project_path, &path).await;
+    let project_reconciliation = match inventory {
+        Some(scope)
+            if watcher.is_ok()
+                && project_upgrade_is_configured(scope, project_path, &registrations_before) =>
+        {
             Some(reconcile_project(&path, project_path, &installed_version).await)
-        } else {
-            None
-        };
-    let project_ready = project_reconciliation
-        .as_ref()
-        .is_none_or(ProjectReconciliation::upgrade_completed);
+        }
+        Some(_) => None,
+        None => Some(blocked_project_reconciliation(
+            "Project MCP registrations could not be inspected. Repair the unreadable or invalid host configuration and retry the upgrade.",
+            None,
+        )),
+    };
+    let project_ready = watcher.is_ok()
+        && project_reconciliation
+            .as_ref()
+            .is_none_or(ProjectReconciliation::upgrade_completed);
     let registration_repair = if project_ready {
         repair_stale_registrations(&path, project_path).await
     } else {
@@ -621,21 +645,37 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
     let launcher_blocked = launcher_warning.is_some();
     let blocked = launcher_blocked || !project_ready || registration_repair.failed > 0;
     let completed = !blocked;
-    let host_configured = registrations
-        .iter()
-        .any(|registration| registration.codevetra_configured);
-    let restart_required =
-        host_restart_required(binary_applied, &registration_repair, host_configured);
-    let next_steps = completion_next_steps(CompletionGuidance {
+    let client_binary_registered = registrations.iter().any(|registration| {
+        registration.codevetra_configured && registration.command_state != "remote_ssh"
+    });
+    let restart_required = host_restart_required(
+        binary_applied,
+        &registration_repair,
+        client_binary_registered,
+    );
+    let mut next_steps = completion_next_steps(CompletionGuidance {
+        hosts: if remote_only {
+            RegisteredHosts::SshProject
+        } else if registrations.iter().any(|host| host.codevetra_configured) {
+            RegisteredHosts::Client
+        } else {
+            RegisteredHosts::None
+        },
         launcher_warning: launcher_warning.as_deref(),
         project_reconciliation: project_reconciliation.as_ref(),
         registration_repair: &registration_repair,
         completed,
-        host_configured,
         restart_required,
     });
+    add_watcher_steps(&mut next_steps, inventory, watcher);
     let status = completion_status(completed, binary_applied);
-    let message = completion_message(completed, binary_applied, &installed_version);
+    let message = if remote_only && completed {
+        format!(
+            "CodeVetra {installed_version} is installed on this client. The project uses SSH registrations."
+        )
+    } else {
+        completion_message(completed, binary_applied, &installed_version)
+    };
     UpgradeReport {
         status,
         current_version: running_version,
@@ -652,6 +692,39 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         registration_repair: Some(registration_repair),
         project_reconciliation,
         registrations,
+    }
+}
+
+async fn repin_local_watcher(
+    inventory: Option<ProjectRegistrations>,
+    project_path: &Path,
+    executable: &Path,
+) -> Result<Option<&'static str>, String> {
+    if matches!(
+        inventory,
+        Some(ProjectRegistrations::Local | ProjectRegistrations::HomeUnavailable { .. })
+    ) {
+        crate::rocks_cli::service::repin(project_path, executable).await
+    } else {
+        Ok(None)
+    }
+}
+
+fn add_watcher_steps(
+    steps: &mut Vec<String>,
+    inventory: Option<ProjectRegistrations>,
+    watcher: Result<Option<&str>, String>,
+) {
+    if matches!(
+        inventory,
+        Some(ProjectRegistrations::HomeUnavailable { .. })
+    ) {
+        steps.push("Home-scoped MCP registrations could not be inspected. CodeVetra checked for a local watcher. Set HOME or USERPROFILE to the host home directory and retry the upgrade.".to_owned());
+    }
+    match watcher {
+        Ok(Some(warning)) => steps.push(warning.to_owned()),
+        Ok(None) => {}
+        Err(reason) => steps.push(format!("Watcher registration repair failed ({reason}). Inspect `codevetra service status` for this project, then retry the upgrade.")),
     }
 }
 
@@ -689,7 +762,9 @@ fn completion_next_steps(input: CompletionGuidance<'_>) -> Vec<String> {
             "After reopening, verify the attached version, `tools/list`, `codevetra_status`, and one real query."
                 .to_owned(),
         ]);
-    } else if input.completed && input.host_configured {
+    } else if input.completed && input.hosts == RegisteredHosts::SshProject {
+        next_steps.push("The client retained its SSH project registration.".to_owned());
+    } else if input.completed && input.hosts == RegisteredHosts::Client {
         next_steps.push(
             "Configured MCP registrations already use the current launcher, and this invocation made no host-loaded change; no additional reopen is required. This does not prove the version of a process attached before an earlier upgrade."
                 .to_owned(),
@@ -697,6 +772,12 @@ fn completion_next_steps(input: CompletionGuidance<'_>) -> Vec<String> {
     } else if input.completed {
         next_steps.push(
             "No MCP registration was found for this project; install one when an agent host should attach."
+                .to_owned(),
+        );
+    }
+    if input.hosts == RegisteredHosts::SshProject {
+        next_steps.push(
+            "Run codevetra upgrade --apply on the mirror to upgrade the serving binary and graph."
                 .to_owned(),
         );
     }
@@ -730,13 +811,22 @@ fn completion_message(completed: bool, binary_applied: bool, installed_version: 
 }
 
 fn project_upgrade_is_configured(
+    scope: ProjectRegistrations,
     project_path: &Path,
     registrations: &[InstallTargetDetection],
 ) -> bool {
-    project_path.join(".codevetra").exists()
-        || registrations
-            .iter()
-            .any(|registration| registration.codevetra_configured)
+    match scope {
+        ProjectRegistrations::SshOnly => false,
+        ProjectRegistrations::HomeUnavailable { local } => {
+            local || project_path.join(".codevetra").exists()
+        }
+        ProjectRegistrations::Local => {
+            project_path.join(".codevetra").exists()
+                || registrations
+                    .iter()
+                    .any(|registration| registration.codevetra_configured)
+        }
+    }
 }
 
 fn add_project_reconciliation_steps(
@@ -2223,16 +2313,45 @@ mod tests {
     #[test]
     fn idempotent_registered_upgrade_does_not_request_another_reopen() {
         let steps = completion_next_steps(CompletionGuidance {
+            hosts: RegisteredHosts::Client,
             launcher_warning: None,
             project_reconciliation: None,
             registration_repair: &RegistrationRepair::default(),
             completed: true,
-            host_configured: true,
             restart_required: false,
         });
         assert_eq!(steps.len(), 1);
         assert!(steps[0].contains("no additional reopen is required"));
         assert!(!steps[0].contains("No MCP registration was found"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn ssh_only_project_skips_an_unavailable_local_watcher() -> std::io::Result<()> {
+        let project = tempfile::tempdir()?;
+        let missing_executable = project.path().join("missing-codevetra");
+        let missing_project = project.path().join("missing-project");
+        let repin =
+            |remote_only| repin_local_watcher(remote_only, &missing_project, &missing_executable);
+        assert!(repin(Some(ProjectRegistrations::Local)).await.is_err());
+        assert!(
+            repin(Some(ProjectRegistrations::HomeUnavailable { local: false }))
+                .await
+                .is_err()
+        );
+        assert_eq!(repin(Some(ProjectRegistrations::SshOnly)).await, Ok(None));
+        assert_eq!(repin(None).await, Ok(None));
+        // No local registration needs a new executable pin for this project.
+        assert!(
+            repin_local_watcher(
+                Some(ProjectRegistrations::Local),
+                project.path(),
+                &missing_executable
+            )
+            .await
+            .is_ok()
+        );
+        Ok(())
     }
 
     #[test]

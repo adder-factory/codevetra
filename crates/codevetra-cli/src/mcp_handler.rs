@@ -100,6 +100,7 @@ mod argument_guidance;
 #[cfg(test)]
 mod argument_guidance_tests;
 mod decision_accounting;
+mod mapped_paths;
 mod native_maintenance;
 mod native_reads;
 mod position_tools;
@@ -577,6 +578,8 @@ struct MacroStepExecution {
     duration_ms: u64,
     output: String,
     output_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_mapping: Option<mapped_paths::PathMappingWarning>,
 }
 
 #[derive(Serialize)]
@@ -586,6 +589,8 @@ struct MacroRunReport {
     steps: Vec<MacroStepExecution>,
     successful_steps: usize,
     failed_steps: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_mapping: Option<mapped_paths::PathMappingWarning>,
 }
 
 #[derive(Serialize)]
@@ -1790,6 +1795,7 @@ struct StatusOptions {
 }
 
 struct IndexedStatusRequest {
+    watcher_service: crate::rocks_cli::service::WatcherRegistration,
     options: StatusOptions,
     source_settings: ProjectSourceSettings,
     summary_policy: SummaryCandidatePolicy,
@@ -1800,8 +1806,8 @@ struct IndexedStatusRequest {
     database_storage: Value,
 }
 
-#[derive(Clone, Copy)]
 struct UnindexedStatusRequest<'context> {
+    watcher_service: crate::rocks_cli::service::WatcherRegistration,
     options: StatusOptions,
     source_settings: &'context ProjectSourceSettings,
     auto_sync: &'context AutoSyncStatus,
@@ -2217,10 +2223,38 @@ struct ProjectRuntimeCacheState {
 struct CachedProjectRuntime {
     runtime: Arc<ProjectRuntime>,
     auto_sync: Option<ProjectAutoSync>,
+    #[cfg(unix)]
+    owner: Option<crate::rocks_cli::owner::CachedOwner>,
+}
+
+impl CachedProjectRuntime {
+    fn evictable(&self) -> bool {
+        // The cache and an attached watcher each own one permanent reference.
+        // An admitted client, job or native watcher operation adds its own.
+        let unreferenced =
+            Arc::strong_count(&self.runtime) == 1 + usize::from(self.auto_sync.is_some());
+        // Only an unreferenced runtime may reserve its owner for eviction.
+        #[cfg(unix)]
+        {
+            unreferenced
+                && self
+                    .owner
+                    .as_ref()
+                    .is_none_or(crate::rocks_cli::owner::CachedOwner::reserve_eviction)
+        }
+        #[cfg(not(unix))]
+        {
+            unreferenced
+        }
+    }
 }
 
 struct ProjectRuntimeCache {
+    path_map: tokio::sync::OnceCell<codevetra_config::ProjectPathMap>,
     state: Mutex<ProjectRuntimeCacheState>,
+    watch_policy: std::sync::OnceLock<crate::watch_policy::WatchPolicy>,
+    #[cfg(unix)]
+    host: std::sync::OnceLock<std::sync::Weak<RocksHandler>>,
     opening: Mutex<()>,
     default_root: PathBuf,
     allowed_roots: Option<Vec<PathBuf>>,
@@ -2252,6 +2286,8 @@ impl ProjectRuntimeCache {
                 CachedProjectRuntime {
                     runtime: default_runtime.clone(),
                     auto_sync: None,
+                    #[cfg(unix)]
+                    owner: None,
                 },
             )]),
             order: VecDeque::from([default_root.clone()]),
@@ -2260,11 +2296,33 @@ impl ProjectRuntimeCache {
             closed: false,
         };
         Self {
+            path_map: tokio::sync::OnceCell::new(),
             state: Mutex::new(state),
+            watch_policy: std::sync::OnceLock::new(),
+            #[cfg(unix)]
+            host: std::sync::OnceLock::new(),
             opening: Mutex::new(()),
             default_root,
             allowed_roots,
         }
+    }
+
+    /// One client namespace for this connection, including explicitly routed sibling projects.
+    async fn path_map(&self) -> Result<&codevetra_config::ProjectPathMap, ToolError> {
+        self.path_map
+            .get_or_try_init(|| async {
+                let root = self.default_root.clone();
+                tokio::task::spawn_blocking(move || codevetra_config::ProjectPathMap::load(&root))
+                    .await
+                    .map_err(|_| ToolError::internal())?
+                    .map_err(|error| {
+                        safe_error(
+                            ToolErrorCode::InvalidArguments,
+                            format!("Cannot load pathMap: {error}"),
+                        )
+                    })
+            })
+            .await
     }
 
     async fn runtime_for_bounded(
@@ -2307,7 +2365,7 @@ impl ProjectRuntimeCache {
                             && state
                                 .runtimes
                                 .get(*candidate)
-                                .is_some_and(|entry| Arc::strong_count(&entry.runtime) == 1)
+                                .is_some_and(CachedProjectRuntime::evictable)
                     })
                     .cloned()
                     .ok_or(ProjectRouteError::RuntimeUnavailable)?;
@@ -2329,6 +2387,28 @@ impl ProjectRuntimeCache {
         if context.should_stop() {
             return Err(ProjectRouteError::RuntimeUnavailable);
         }
+        let entry = self
+            .open_entry(
+                &root,
+                context,
+                auto_sync_enabled,
+                startup_reconciliation_enabled,
+            )
+            .await?;
+        let runtime = entry.runtime.clone();
+        let mut state = self.state.lock().await;
+        state.runtimes.insert(root.clone(), entry);
+        touch_project_runtime(&mut state, &root);
+        Ok(runtime)
+    }
+
+    async fn open_entry(
+        &self,
+        root: &Path,
+        context: &ToolCallContext,
+        auto_sync_enabled: bool,
+        startup_reconciliation_enabled: bool,
+    ) -> Result<CachedProjectRuntime, ProjectRouteError> {
         // Never drop a native open future. Reconcile its actual result before
         // handling a stop, then close it rather than inserting a late owner.
         let request = codevetra_db::rocks::StorageRequest::new(
@@ -2338,7 +2418,7 @@ impl ProjectRuntimeCache {
                 .min(Duration::from_secs(30)),
         )
         .map_err(|_| ProjectRouteError::RuntimeUnavailable)?;
-        let opening = ProjectRuntime::open_with_request(&root, &request);
+        let opening = ProjectRuntime::open_with_request(root, &request);
         tokio::pin!(opening);
         let opened = tokio::select! {
             biased;
@@ -2357,16 +2437,48 @@ impl ProjectRuntimeCache {
         let auto_sync =
             start_cached_watcher(&runtime, auto_sync_enabled, startup_reconciliation_enabled)
                 .await?;
+        #[cfg(unix)]
+        let owner = if let Some(host) = self.host.get() {
+            let Ok(owner) = rocks::start_secondary_owner(host, &runtime, context).await else {
+                if let Some(sync) = auto_sync {
+                    sync.shutdown().await;
+                }
+                runtime
+                    .shutdown()
+                    .await
+                    .map_err(|_| ProjectRouteError::RuntimeUnavailable)?;
+                return Err(ProjectRouteError::RuntimeUnavailable);
+            };
+            Some(owner)
+        } else {
+            None
+        };
+        Ok(CachedProjectRuntime {
+            runtime,
+            auto_sync,
+            #[cfg(unix)]
+            owner,
+        })
+    }
+
+    #[cfg(unix)]
+    async fn admit_secondary(
+        &self,
+        root: &Path,
+        expected: &std::sync::Weak<ProjectRuntime>,
+    ) -> Option<Arc<ProjectRuntime>> {
         let mut state = self.state.lock().await;
-        state.runtimes.insert(
-            root.clone(),
-            CachedProjectRuntime {
-                runtime: runtime.clone(),
-                auto_sync,
-            },
-        );
-        touch_project_runtime(&mut state, &root);
-        Ok(runtime)
+        if state.closed {
+            return None;
+        }
+        let (path, entry) = state.runtimes.get_key_value(root)?;
+        if !std::sync::Weak::ptr_eq(expected, &Arc::downgrade(&entry.runtime)) {
+            return None;
+        }
+        let runtime = entry.runtime.clone();
+        let path = path.clone();
+        touch_project_runtime(&mut state, &path);
+        Some(runtime)
     }
 
     async fn close_evicted(
@@ -2378,10 +2490,25 @@ impl ProjectRuntimeCache {
                 sync.shutdown().await;
             }
             if entry.runtime.shutdown().await.is_err() {
+                #[cfg(unix)]
+                let released = entry
+                    .owner
+                    .as_ref()
+                    .map(crate::rocks_cli::owner::CachedOwner::cancel_eviction)
+                    .transpose();
                 let mut state = self.state.lock().await;
                 state.order.push_back(path.clone());
                 state.runtimes.insert(path, entry);
+                #[cfg(unix)]
+                released.map_err(|_| ProjectRouteError::RuntimeUnavailable)?;
                 return Err(ProjectRouteError::RuntimeUnavailable);
+            }
+            #[cfg(unix)]
+            if let Some(owner) = entry.owner.take() {
+                owner
+                    .close()
+                    .await
+                    .map_err(|_| ProjectRouteError::RuntimeUnavailable)?;
             }
         }
         Ok(())
@@ -2401,19 +2528,32 @@ impl ProjectRuntimeCache {
         }
     }
 
-    async fn shutdown(&self) -> Result<(), ProjectError> {
-        let _opening = self.opening.lock().await;
-        let runtimes = {
-            let mut state = self.state.lock().await;
-            state.closed = true;
-            state
-                .runtimes
-                .values()
-                .map(|entry| entry.runtime.clone())
-                .collect::<Vec<_>>()
-        };
-        self.stop_watchers().await;
+    async fn shutdown(&self, jobs: &AdminJobs) -> Result<(), ProjectError> {
+        let opening = self.opening.lock().await;
+        let mut state = self.state.lock().await;
+        state.closed = true;
+        let runtimes: Vec<_> = state
+            .runtimes
+            .values()
+            .map(|entry| entry.runtime.clone())
+            .collect();
+        #[cfg(unix)]
+        let owners: Vec<_> = state
+            .runtimes
+            .values_mut()
+            .filter_map(|entry| entry.owner.take())
+            .collect();
+        drop(state);
+        drop(opening);
         let mut failure = None;
+        #[cfg(unix)]
+        for owner in owners {
+            if owner.close().await.is_err() {
+                failure = Some(ProjectError::RetrievalOperationFailed);
+            }
+        }
+        jobs.shutdown().await;
+        self.stop_watchers().await;
         for runtime in runtimes {
             if let Err(error) = runtime.shutdown().await {
                 failure.get_or_insert(error);
@@ -2435,7 +2575,13 @@ impl ProjectRuntimeCache {
             if entry.auto_sync.is_none() {
                 started.push((
                     root.clone(),
-                    ProjectAutoSync::start(entry.runtime.clone(), startup_reconciliation_enabled)?,
+                    ProjectAutoSync::start_with_policy(
+                        entry.runtime.clone(),
+                        startup_reconciliation_enabled,
+                        (root == &self.default_root)
+                            .then(|| self.watch_policy.get().cloned())
+                            .flatten(),
+                    )?,
                 ));
             }
         }
@@ -2840,6 +2986,7 @@ enum AdminJobFailure {
     SourceChangedDuringIndex,
     EmbeddingConfigurationUnavailable,
     EmbeddingUnavailable,
+    NoPublishedGeneration,
     EnrichmentReadFailed,
     EnrichmentWriteFailed,
     EnrichmentDataInvalid,
@@ -2902,6 +3049,8 @@ struct AdminJobView {
     /// publication guard.
     #[serde(skip_serializing_if = "Option::is_none")]
     cleanup_failure: Option<SecondaryFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_record_error: Option<&'static str>,
     /// A `scip-import` job's forced index failed or was cancelled, and
     /// restoring the project's previous SCIP overlay failed as well, so the
     /// requested artifact may still be installed for the next index. Like
@@ -2927,6 +3076,7 @@ impl AdminJobView {
             failure_detail: None,
             file_failure: None,
             cleanup_failure: None,
+            failure_record_error: None,
             overlay_rollback_failure: None,
             progress: None,
             shutdown_deadline_exceeded: None,
@@ -2964,6 +3114,9 @@ impl AdminJobView {
         };
         let secondary = Self {
             cleanup_failure: SecondaryFailure::index_cleanup(&failure),
+            failure_record_error: failure
+                .record_failed()
+                .then_some("index_failure_record_unavailable"),
             overlay_rollback_failure: SecondaryFailure::scip_overlay_rollback(&failure),
             ..running
         };
@@ -3002,6 +3155,7 @@ struct AdminJobFailureDetail {
 }
 
 struct ActiveAdminJob {
+    project: Arc<str>,
     view: AdminJobView,
     cancellation: ProjectCancellation,
     _handle: JoinHandle<()>,
@@ -3010,7 +3164,7 @@ struct ActiveAdminJob {
 struct AdminJobState {
     next_id: u64,
     active: Option<ActiveAdminJob>,
-    recent: VecDeque<AdminJobView>,
+    recent: VecDeque<(Arc<str>, AdminJobView)>,
 }
 
 struct AdminJobShared {
@@ -3061,7 +3215,9 @@ struct SessionTrace {
 
 #[derive(Clone)]
 struct AdminJobs {
+    project: Arc<str>,
     shared: Arc<AdminJobShared>,
+    watch_policy: Option<crate::watch_policy::WatchPolicy>,
 }
 
 struct AdminJobRequest<Operation> {
@@ -3071,8 +3227,16 @@ struct AdminJobRequest<Operation> {
 }
 
 impl AdminJobs {
-    fn new() -> Self {
+    fn for_project(&self, project: &str) -> Self {
         Self {
+            project: Arc::from(project),
+            ..self.clone()
+        }
+    }
+
+    fn new(project: &str) -> Self {
+        Self {
+            project: Arc::from(project),
             shared: Arc::new(AdminJobShared {
                 state: Mutex::new(AdminJobState {
                     next_id: 1,
@@ -3080,6 +3244,7 @@ impl AdminJobs {
                     recent: VecDeque::new(),
                 }),
             }),
+            watch_policy: None,
         }
     }
 
@@ -3131,7 +3296,11 @@ impl AdminJobs {
         let native_control = codevetra_db::rocks::StorageRequest::new(ADMIN_JOB_TIMEOUT)
             .map_err(|_| ToolError::internal())?;
         let job_cancellation = cancellation.clone();
+        let watch_policy = self.watch_policy.clone();
         let handle = tokio::spawn(async move {
+            let _work = watch_policy
+                .as_ref()
+                .map(crate::watch_policy::WatchPolicy::working);
             let operation = codevetra_db::NativeDatabase::with_request(
                 native_control.clone(),
                 std::panic::AssertUnwindSafe(operation).catch_unwind(),
@@ -3150,15 +3319,17 @@ impl AdminJobs {
                 state.active = Some(active);
                 return;
             }
-            state
-                .recent
-                .push_back(AdminJobView::finished(job_id, active.view.action, result));
+            state.recent.push_back((
+                active.project,
+                AdminJobView::finished(job_id, active.view.action, result),
+            ));
             while state.recent.len() > ADMIN_RECENT_JOB_LIMIT {
                 state.recent.pop_front();
             }
             drop(state);
         });
         state.active = Some(ActiveAdminJob {
+            project: self.project.clone(),
             view: view.clone(),
             cancellation,
             _handle: handle,
@@ -3169,10 +3340,9 @@ impl AdminJobs {
 
     async fn status(&self, job_id: Option<u64>) -> Result<AdminJobView, ToolError> {
         let state = self.shared.state.lock().await;
-        let active = state
-            .active
-            .as_ref()
-            .filter(|active| job_id.is_none_or(|id| id == active.view.job_id));
+        let active = state.active.as_ref().filter(|active| {
+            active.project == self.project && job_id.is_none_or(|id| id == active.view.job_id)
+        });
         let (mut view, cancellation) = if let Some(active) = active {
             (active.view.clone(), Some(active.cancellation.clone()))
         } else {
@@ -3180,7 +3350,10 @@ impl AdminJobs {
                 .recent
                 .iter()
                 .rev()
-                .find(|view| job_id.is_none_or(|id| id == view.job_id))
+                .find_map(|(project, view)| {
+                    (project == &self.project && job_id.is_none_or(|id| id == view.job_id))
+                        .then_some(view)
+                })
                 .cloned()
                 .ok_or_else(|| {
                     safe_error(
@@ -3203,11 +3376,9 @@ impl AdminJobs {
 
     async fn cancel(&self, job_id: Option<u64>) -> Result<AdminJobView, ToolError> {
         let mut state = self.shared.state.lock().await;
-        if let Some(active) = state
-            .active
-            .as_mut()
-            .filter(|active| job_id.is_none_or(|id| id == active.view.job_id))
-        {
+        if let Some(active) = state.active.as_mut().filter(|active| {
+            active.project == self.project && job_id.is_none_or(|id| id == active.view.job_id)
+        }) {
             active.cancellation.cancel();
             active.view.status = AdminJobStatus::Cancelling;
             return Ok(active.view.clone());
@@ -3216,7 +3387,10 @@ impl AdminJobs {
             .recent
             .iter()
             .rev()
-            .find(|view| job_id.is_none_or(|id| id == view.job_id))
+            .find_map(|(project, view)| {
+                (project == &self.project && job_id.is_none_or(|id| id == view.job_id))
+                    .then_some(view)
+            })
             .cloned()
             .ok_or_else(|| {
                 safe_error(
@@ -3295,6 +3469,7 @@ const fn project_error_class(error: &ProjectError) -> ProjectErrorClass {
         | ProjectError::FileNotFound
         | ProjectError::SourceContextUnavailable => ProjectErrorClass::Lookup,
         ProjectError::EmbeddingConfigurationUnavailable
+        | ProjectError::NoPublishedGeneration
         | ProjectError::EmbeddingOperationFailed
         | ProjectError::HnswCreateSharedMemoryUnavailable => ProjectErrorClass::Embedding,
         ProjectError::EnrichmentReadFailed
@@ -3413,6 +3588,7 @@ const fn admin_job_embedding_failure(error: &ProjectError) -> AdminJobFailure {
             AdminJobFailure::EmbeddingConfigurationUnavailable
         }
         ProjectError::EmbeddingOperationFailed => AdminJobFailure::EmbeddingUnavailable,
+        ProjectError::NoPublishedGeneration => AdminJobFailure::NoPublishedGeneration,
         ProjectError::HnswCreateSharedMemoryUnavailable => {
             AdminJobFailure::HnswCreateSharedMemoryUnavailable
         }
@@ -4103,9 +4279,10 @@ const REQUIRED_LLM_TIERS: [ProjectLlmTier; 1] = [ProjectLlmTier::Embedding];
 fn required_llm_tiers_missing(root: &Path) -> Result<BTreeSet<ProjectLlmTier>, ToolError> {
     let mut missing = BTreeSet::new();
     for tier in REQUIRED_LLM_TIERS {
-        if load_project_llm_tier(root, tier)
-            .map_err(project_llm_error)?
-            .is_none()
+        if !tier.disabled_on_host().map_err(project_llm_error)?
+            && load_project_llm_tier(root, tier)
+                .map_err(project_llm_error)?
+                .is_none()
         {
             missing.insert(tier);
         }
@@ -4406,7 +4583,31 @@ pub struct CodeVetraMcpHandler {
     session_trace: Arc<SessionTrace>,
     cursor_cache: Arc<CursorCache>,
     project_cache: Arc<ProjectRuntimeCache>,
+    routing: ProjectRouting,
     defaults: HandlerDefaults,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectRouting {
+    Host,
+    ProjectSocket,
+}
+
+fn project_socket_scope_error() -> ToolError {
+    safe_error(
+        ToolErrorCode::InvalidArguments,
+        "This project socket can only serve its own project",
+    )
+}
+
+fn ensure_request_active(context: &ToolCallContext) -> Result<(), ToolError> {
+    if context.should_stop() {
+        return Err(safe_error(
+            ToolErrorCode::Unavailable,
+            "CodeVetra request was cancelled before execution",
+        ));
+    }
+    Ok(())
 }
 
 /// Connection-level compatibility defaults applied only when a caller omits
@@ -4434,10 +4635,11 @@ impl CodeVetraMcpHandler {
         let retrieval = DeterministicRetriever::new(runtime.database().clone());
         let project_cache = Arc::new(ProjectRuntimeCache::new(&runtime));
         Ok(Self {
+            admin_jobs: AdminJobs::new(runtime.root_identity()),
             runtime,
             retrieval,
             definitions: tool_definitions()?,
-            admin_jobs: AdminJobs::new(),
+
             session_trace: Arc::new(SessionTrace {
                 #[cfg(test)]
                 pause: Mutex::new(None),
@@ -4447,6 +4649,7 @@ impl CodeVetraMcpHandler {
             }),
             cursor_cache: Arc::new(CursorCache::new()),
             project_cache,
+            routing: ProjectRouting::Host,
             defaults: HandlerDefaults {
                 execution: HandlerExecutionDefaults {
                     trace_calls: true,
@@ -4476,6 +4679,20 @@ pub(crate) async fn enable_handler_auto_sync(
 }
 
 impl CoreTools<'_> {
+    async fn watcher_service(&self) -> crate::rocks_cli::service::WatcherRegistration {
+        let root = self.runtime.project_root_for_host_operations();
+        let mut report = crate::rocks_cli::service::observation(root).await;
+        if root == self.project_cache.default_root {
+            report.log_unavailable_reason = self
+                .project_cache
+                .watch_policy
+                .get()
+                .and_then(crate::watch_policy::WatchPolicy::log_unavailable_reason)
+                .map(str::to_owned);
+        }
+        report
+    }
+
     async fn auto_sync_status(&self) -> AutoSyncStatus {
         self.project_cache
             .auto_sync_status(self.runtime.project_root_for_host_operations())
@@ -4484,13 +4701,15 @@ impl CoreTools<'_> {
 
     fn scoped_to(&self, runtime: Arc<ProjectRuntime>) -> CodeVetraMcpHandler {
         CodeVetraMcpHandler {
+            admin_jobs: self.admin_jobs.for_project(runtime.root_identity()),
             retrieval: DeterministicRetriever::new(runtime.database().clone()),
             runtime,
             definitions: self.definitions.clone(),
-            admin_jobs: self.admin_jobs.clone(),
+
             session_trace: self.session_trace.clone(),
             cursor_cache: self.cursor_cache.clone(),
             project_cache: self.project_cache.clone(),
+            routing: self.routing,
             defaults: self.defaults,
         }
     }
@@ -4502,6 +4721,27 @@ impl CoreTools<'_> {
     ) -> Result<ToolResult, ToolError> {
         self.execute_with_macro_stack(call, context, Vec::new())
             .await
+    }
+
+    async fn routed_runtime(
+        &self,
+        path: &str,
+        context: &ToolCallContext,
+    ) -> Result<Arc<ProjectRuntime>, ToolError> {
+        if self.routing == ProjectRouting::ProjectSocket {
+            let root = self
+                .project_cache
+                .resolve_project_root(path)
+                .map_err(project_route_error)?;
+            if root != self.runtime.project_root_for_host_operations() {
+                return Err(project_socket_scope_error());
+            }
+            return Ok(self.runtime.clone());
+        }
+        self.project_cache
+            .runtime_for_bounded(path, context)
+            .await
+            .map_err(project_route_error)
     }
 
     async fn execute_with_macro_stack(
@@ -4518,12 +4758,7 @@ impl CoreTools<'_> {
                 "tool is outside this host's authorization ceiling",
             ));
         }
-        if context.should_stop() {
-            return Err(safe_error(
-                ToolErrorCode::Unavailable,
-                "CodeVetra request was cancelled before execution",
-            ));
-        }
+        ensure_request_active(&context)?;
         if self.defaults.execution.read_only && !read_only_call_allowed(&self.definitions, &call) {
             return Err(safe_error(
                 ToolErrorCode::Unavailable,
@@ -4568,13 +4803,19 @@ impl CoreTools<'_> {
 
     async fn execute_routed(&self, mut request: DispatchRequest) -> Result<ToolResult, ToolError> {
         self.apply_connection_defaults(&mut request.call);
+        let output = mapped_paths::Output::for_call(&request.call);
+        let empty = codevetra_config::ProjectPathMap::default();
+        let paths = mapped_paths::input_paths(&mut request.call)?;
+        let path_map = if paths.absolute {
+            self.project_cache.path_map().await?
+        } else {
+            &empty
+        };
         if let Some(project_path) = request.call.arguments.remove("projectPath") {
-            let project_path = project_path.as_str().ok_or_else(invalid_arguments)?;
-            let runtime = self
-                .project_cache
-                .runtime_for_bounded(project_path, &request.context)
-                .await
-                .map_err(project_route_error)?;
+            let project_path = path_map
+                .to_server(project_path.as_str().ok_or_else(invalid_arguments)?)
+                .map_err(|_| invalid_arguments())?;
+            let runtime = self.routed_runtime(&project_path, &request.context).await?;
             let scoped = self.scoped_to(runtime);
             return Box::pin(CoreTools(&scoped).execute_with_macro_stack(
                 request.call,
@@ -4593,22 +4834,30 @@ impl CoreTools<'_> {
         } else {
             None
         };
-        if request.context.should_stop() {
-            return Err(safe_error(
-                ToolErrorCode::Unavailable,
-                "CodeVetra request was cancelled before execution",
-            ));
-        }
+        ensure_request_active(&request.context)?;
         let reuse = source_reuse::take(&request.call.name, &mut request.call.arguments)?;
         let reuse_cancellation = request.cancellation.clone();
         let trace_name = request.call.name.clone();
         let trace_arguments = sanitize_trace_arguments(&request.call.arguments);
+        request.call = mapped_paths::admit_arguments(
+            paths,
+            path_map,
+            self.runtime.project_root_for_host_operations(),
+            self.routing,
+            request.call,
+            &request.context,
+        )
+        .await?;
+        ensure_request_active(&request.context)?;
         let started = Instant::now();
         // `dispatch` contains every MCP branch and therefore compiles into a large
         // future. Keep that state machine on the heap so a bounded macro replay
         // does not recursively consume a Tokio worker's native stack.
         let context = request.context.clone();
-        let result = Box::pin(self.dispatch(request)).await;
+        let result = match (Box::pin(self.dispatch(request)).await, output) {
+            (Ok(result), Some(output)) => output.present(result, &self.project_cache).await,
+            (result, _) => result,
+        };
         let result = result.and_then(|result| match reuse {
             Some(reuse) => source_reuse::apply(
                 result,
@@ -5979,6 +6228,11 @@ async fn discover_host_projects(
         cancellation.clone(),
     )
     .with_requested_root(path);
+    let discovery = if handler.routing == ProjectRouting::ProjectSocket {
+        discovery.confined_to_active_root()
+    } else {
+        discovery
+    };
     let report = discover_projects(discovery)
         .await
         .map_err(host_inspection_error)?;
@@ -7345,22 +7599,31 @@ struct FileDependencyInput {
 /// Validated scope of one `files` surface request.
 struct FileSurfaceScope<'input> {
     limit: u16,
-    directory_text: Option<&'input str>,
+    directory_text: Option<std::borrow::Cow<'input, str>>,
     directory_path: Option<NormalizedPath>,
 }
 
-fn parse_file_surface_scope(
-    arguments: &Map<String, Value>,
+fn parse_file_surface_scope<'a>(
+    arguments: &'a Map<String, Value>,
     format: FilesFormat,
-) -> Result<FileSurfaceScope<'_>, ToolError> {
+    map: Option<&codevetra_config::ProjectPathMap>,
+    root: &Path,
+) -> Result<FileSurfaceScope<'a>, ToolError> {
     reject_file_surface_fields(arguments, format)?;
     let limit = optional_integer(
         arguments,
         "limit",
         NumericBounds::new(1, FILES_DEFAULT_LIMIT, FILES_MAXIMUM_LIMIT),
     )?;
-    let directory_text = file_surface_directory(arguments, format)?;
+    let directory_text = file_surface_directory(arguments, format)?
+        .map(|raw| match map {
+            Some(map) => mapped_paths::mapped_path(map, Some(root), raw),
+            None => Ok(std::borrow::Cow::Borrowed(raw)),
+        })
+        .transpose()?
+        .filter(|path| !path.is_empty());
     let directory_path = directory_text
+        .as_deref()
         .map(NormalizedPath::parse)
         .transpose()
         .map_err(|_| invalid_arguments())?;
@@ -7709,7 +7972,12 @@ impl FilesTools<'_> {
             limit,
             directory_text,
             directory_path,
-        } = parse_file_surface_scope(execution.arguments, format)?;
+        } = parse_file_surface_scope(
+            execution.arguments,
+            format,
+            self.project_cache.path_map.get(),
+            self.runtime.project_root_for_host_operations(),
+        )?;
         if format == FilesFormat::Module && directory_path.is_none() {
             let summaries = self
                 .runtime
@@ -10153,8 +10421,23 @@ impl SessionTools<'_> {
         ))
         .await;
         let duration_ms = u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (success, output) = macro_step_output(result);
-        let (output, output_truncated) = bounded_utf8_text(&output, MACRO_STEP_OUTPUT_BYTES);
+        let path_mapping = result
+            .as_ref()
+            .ok()
+            .and_then(mapped_paths::PathMappingWarning::from_result);
+        let (success, primary) = macro_step_output(&result);
+        let (output, output_truncated) = if let Some(warning) = &path_mapping {
+            let mut output = warning.text();
+            output.push('\n');
+            let (preview, truncated) = bounded_utf8_text(
+                primary,
+                MACRO_STEP_OUTPUT_BYTES.saturating_sub(output.len()),
+            );
+            output.push_str(&preview);
+            (output, truncated)
+        } else {
+            bounded_utf8_text(primary, MACRO_STEP_OUTPUT_BYTES)
+        };
         Ok(MacroStepExecution {
             step: run.index.saturating_add(1),
             tool: run.step.tool().to_owned(),
@@ -10163,6 +10446,7 @@ impl SessionTools<'_> {
             duration_ms,
             output,
             output_truncated,
+            path_mapping,
         })
     }
 
@@ -10227,11 +10511,21 @@ impl SessionTools<'_> {
             .await
             .map_err(internal_error)?;
         let failed_steps = executions.len().saturating_sub(successful_steps);
-        json_result(&MacroRunReport {
+        let path_mapping = executions.iter().find_map(|step| step.path_mapping.clone());
+        let message = path_mapping
+            .as_ref()
+            .map(mapped_paths::PathMappingWarning::text);
+        let result = json_result(&MacroRunReport {
             name: name.to_owned(),
             steps: executions,
             successful_steps,
             failed_steps,
+            path_mapping,
+        })?;
+        Ok(if let Some(message) = message {
+            result.with_additional_text(message)
+        } else {
+            result
         })
     }
 
@@ -11211,10 +11505,24 @@ async fn prepare_admin_init(
     arguments: &Map<String, Value>,
     context: &ToolCallContext,
 ) -> Result<PreparedAdminInit, ToolError> {
-    let target_root = prepare_admin_project_root(
-        optional_bounded_text(arguments, "path", MAX_PROJECT_PATH_BYTES)?,
-        handler.runtime.project_root_for_host_operations(),
-    )?;
+    let mut requested = optional_bounded_text(arguments, "path", MAX_PROJECT_PATH_BYTES)?;
+    let root = handler.runtime.project_root_for_host_operations();
+    // Init can create a marker and therefore a new routing root. Check the exact
+    // destination before performing any filesystem or configuration writes.
+    if handler.routing == ProjectRouting::ProjectSocket
+        && let Some(path) = requested.take()
+    {
+        let path = Path::new(path);
+        if !path.is_absolute()
+            || !path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+            || path.canonicalize().ok().as_deref() != Some(root)
+        {
+            return Err(project_socket_scope_error());
+        }
+    }
+    let target_root = prepare_admin_project_root(requested, root)?;
     let maximum_source_bytes = parse_admin_max_file_size(arguments)?;
     if let Some(bytes) = maximum_source_bytes {
         run_mcp_config_io(|| write_project_max_file_size(&target_root.root, bytes))
@@ -11223,9 +11531,8 @@ async fn prepare_admin_init(
     let index_requested = optional_bool(arguments, "index")?.unwrap_or(false);
     let verbose = optional_bool(arguments, "verbose")?.unwrap_or(false);
     let path = target_root.root.to_str().ok_or_else(invalid_arguments)?;
-    let runtime = handler
-        .project_cache
-        .runtime_for_bounded(path, context)
+    let runtime = CoreTools(handler)
+        .routed_runtime(path, context)
         .await
         .map_err(|_| {
             safe_error(
@@ -12524,6 +12831,7 @@ impl AdminCoreTools<'_> {
         }
         json_result(&json!({
             "capabilities": initial["capabilities"],
+            "watcherService": if skip_project_checks { None } else { Some(CoreTools(self.0).watcher_service().await) },
             "project": initial["project"],
             "embedding": initial["embedding"],
             "chat": initial["chat"],
@@ -12546,13 +12854,9 @@ impl AdminCoreTools<'_> {
                 json!({"state": "skipped"}),
             )
         } else {
-            let project = serde_json::to_value(
-                self.runtime
-                    .status()
-                    .await
-                    .map_err(|error| project_error(&error))?,
-            )
-            .map_err(internal_error)?;
+            let project = observe_project_status(&self.runtime, ProjectCancellation::new())
+                .await?
+                .into_json()?;
             let embedding = match self.runtime.embedding_status().await {
                 Ok(report) => json!({"state": "ready", "report": report}),
                 Err(ProjectError::EmbeddingConfigurationUnavailable) => {
@@ -12563,11 +12867,12 @@ impl AdminCoreTools<'_> {
             let chat = match ChatSettings::try_from_project(
                 self.runtime.project_root_for_host_operations(),
                 ProjectLlmTier::Summarize,
-            )
-            .map_err(chat_error)?
-            {
-                Some(settings) => json!({"state": "configured", "model": settings.model()}),
-                None => json!({"state": "not_configured"}),
+            ) {
+                Ok(Some(settings)) => json!({"state": "configured", "model": settings.model()}),
+                Ok(None) => json!({"state": "not_configured"}),
+                Err(_) => {
+                    json!({"state": "unavailable", "reason": "chat_configuration_unavailable"})
+                }
             };
             (project, embedding, chat)
         };
@@ -14231,6 +14536,7 @@ fn project_error_reason(error: &ProjectError) -> &'static str {
 const fn project_setup_error_reason(error: &ProjectError) -> Option<&'static str> {
     match error {
         ProjectError::ProjectRootUnavailable => Some("project_root_unavailable"),
+        ProjectError::ProjectConfiguration(_) => Some("project_configuration_unavailable"),
         ProjectError::DatabaseUnavailable => Some("database_unavailable"),
         ProjectError::MigrationFailed => Some("migration_failed"),
         ProjectError::SchemaMigrationBlocked { .. } => Some("schema_migration_blocked"),
@@ -14256,6 +14562,7 @@ const fn project_query_error_reason(error: &ProjectError) -> &'static str {
         ProjectError::SourceContextUnavailable => "source_context_unavailable",
         ProjectError::EmbeddingConfigurationUnavailable => "embedding_configuration_unavailable",
         ProjectError::EmbeddingOperationFailed => "embedding_operation_failed",
+        ProjectError::NoPublishedGeneration => "no_published_generation",
         ProjectError::HnswCreateSharedMemoryUnavailable => "hnsw_shared_memory_unavailable",
         ProjectError::RetrievalOperationFailed => "retrieval_operation_failed",
         ProjectError::EnrichmentReadFailed => "enrichment_read_failed",
@@ -15876,10 +16183,13 @@ fn parse_status_options(arguments: &Map<String, Value>) -> Result<StatusOptions,
     })
 }
 
-fn status_not_indexed_result(request: UnindexedStatusRequest<'_>) -> Result<ToolResult, ToolError> {
+fn status_not_indexed_result(
+    request: &UnindexedStatusRequest<'_>,
+) -> Result<ToolResult, ToolError> {
     json_result(&json!({
         "version": env!("CARGO_PKG_VERSION"),
         "storage": "rocksdb",
+        "watcherService": request.watcher_service,
         "databaseStorage": request.database_storage,
         "autoSync": request.auto_sync,
         "project": request.status,
@@ -15936,6 +16246,7 @@ async fn indexed_status_result(
     }
     verify_status_generation(handler, &request).await?;
     json_result(&json!({
+        "watcherService": request.watcher_service,
         "version": env!("CARGO_PKG_VERSION"),
         "storage": "rocksdb",
         "databaseStorage": request.database_storage,
@@ -16322,6 +16633,55 @@ async fn status_tool(
     }
 }
 
+enum ObservedProjectStatus {
+    Verified(Box<ProjectStatus>),
+    SourceUnavailable(Value),
+}
+
+impl ObservedProjectStatus {
+    fn into_json(self) -> Result<Value, ToolError> {
+        match self {
+            Self::Verified(status) => serde_json::to_value(status).map_err(internal_error),
+            Self::SourceUnavailable(snapshot) => Ok(snapshot),
+        }
+    }
+}
+
+async fn observe_project_status(
+    runtime: &ProjectRuntime,
+    cancellation: ProjectCancellation,
+) -> Result<ObservedProjectStatus, ToolError> {
+    match runtime.status_with_cancellation(cancellation.clone()).await {
+        Ok(status) => Ok(ObservedProjectStatus::Verified(Box::new(status))),
+        Err(
+            error @ (ProjectError::ProjectConfiguration(_)
+            | ProjectError::SourceScanFailed
+            | ProjectError::ProjectRootUnavailable
+            | ProjectError::ScipOverlayInvalid),
+        ) => {
+            let snapshot = runtime
+                .database()
+                .project_snapshot_by_root(runtime.root_identity())
+                .await
+                .map_err(|_| project_error(&ProjectError::StatusFailed))?;
+            if cancellation.is_cancelled() {
+                return Err(project_error(&ProjectError::RequestCancelled));
+            }
+            let completeness = codevetra_agent::IndexCompleteness::from_generation(
+                snapshot.as_ref().and_then(|s| s.current.as_ref()),
+            );
+            Ok(ObservedProjectStatus::SourceUnavailable(json!({
+                "snapshot":snapshot, "live_source_revision":null, "fresh":false,
+                "complete":completeness.complete, "skipped_item_count":completeness.skipped_item_count,
+                "failed_parse_count":completeness.failed_parse_count, "skipped_parse_count":completeness.skipped_parse_count,
+                "unindexable_file_count":completeness.unindexable_file_count,
+                "freshness_state":"unavailable", "freshness_error":project_error_reason(&error)
+            })))
+        }
+        Err(error) => Err(project_error(&error)),
+    }
+}
+
 async fn status_attempt(
     handler: &CodeVetraMcpHandler,
     arguments: Map<String, Value>,
@@ -16337,19 +16697,31 @@ async fn status_attempt(
         ],
     )?;
     let options = parse_status_options(&arguments)?;
+    let auto_sync = CoreTools(handler).auto_sync_status().await;
+    let watcher_service = CoreTools(handler).watcher_service().await;
+    let (status, database_storage) = tokio::join!(
+        observe_project_status(&handler.runtime, cancellation.clone()),
+        status_database_storage(handler),
+    );
+    let status = match status? {
+        ObservedProjectStatus::Verified(status) => *status,
+        ObservedProjectStatus::SourceUnavailable(project) => {
+            return json_result(&json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "storage": "rocksdb",
+                "project": project,
+                "autoSync": auto_sync,
+                "watcherService": watcher_service,
+                "databaseStorage": database_storage,
+                "featureReadiness": {"state": "unavailable"}
+            }));
+        }
+    };
     let source_settings =
         load_project_source_settings(handler.runtime.project_root_for_host_operations())
             .map_err(project_llm_error)?;
     let summary_policy =
         project_summary_policy(handler.runtime.project_root_for_host_operations())?;
-    let auto_sync = CoreTools(handler).auto_sync_status().await;
-    let (status, database_storage) = tokio::join!(
-        handler
-            .runtime
-            .status_with_cancellation(cancellation.clone()),
-        status_database_storage(handler),
-    );
-    let status = status.map_err(|error| project_error(&error))?;
     let project_id = status.snapshot.as_ref().and_then(|snapshot| {
         snapshot
             .current
@@ -16357,7 +16729,8 @@ async fn status_attempt(
             .map(|_| snapshot.project_id.clone())
     });
     let Some(project_id) = project_id else {
-        return status_not_indexed_result(UnindexedStatusRequest {
+        return status_not_indexed_result(&UnindexedStatusRequest {
+            watcher_service,
             options,
             source_settings: &source_settings,
             auto_sync: &auto_sync,
@@ -16369,6 +16742,7 @@ async fn status_attempt(
     Box::pin(indexed_status_result(
         handler,
         IndexedStatusRequest {
+            watcher_service,
             options,
             source_settings,
             summary_policy,
@@ -18734,6 +19108,11 @@ async fn current_project(
     Ok((project_id, freshness))
 }
 
+pub(super) const NO_PROJECT_INDEX: &str =
+    "CodeVetra has no project index; call codevetra_admin with action index";
+pub(super) const NO_PUBLISHED_INDEX: &str =
+    "CodeVetra has no published project index; call codevetra_admin with action index";
+
 async fn current_project_generation(
     handler: &CodeVetraMcpHandler,
     cancellation: ProjectCancellation,
@@ -18744,17 +19123,11 @@ async fn current_project_generation(
         .await
         .map_err(|error| project_error(&error))?;
     let Some(snapshot) = status.snapshot else {
-        return Err(safe_error(
-            ToolErrorCode::NotReady,
-            "CodeVetra has no project index; call codevetra_admin with action index",
-        ));
+        return Err(safe_error(ToolErrorCode::NotReady, NO_PROJECT_INDEX));
     };
-    let current = snapshot.current.ok_or_else(|| {
-        safe_error(
-            ToolErrorCode::NotReady,
-            "CodeVetra has no published project index; call codevetra_admin with action index",
-        )
-    })?;
+    let current = snapshot
+        .current
+        .ok_or_else(|| safe_error(ToolErrorCode::NotReady, NO_PUBLISHED_INDEX))?;
     Ok((
         snapshot.project_id,
         current.generation_id,
@@ -18924,7 +19297,7 @@ fn read_definition(mut input: ReadDefinition) -> Result<ToolDefinition, ToolCont
 fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: STATUS_TOOL,
-        description: "Report current-generation native storage health, exact inventory and feature-readiness counts, with optional bounded hotspot and biomarker rollups.",
+        description: "Report native storage health and current-generation inventory. project.fresh compares live source. project.complete requires a published generation representing every admitted source file and canonical item. Counts report skipped items, failed and skipped parses, and unindexable files. project.snapshot.current.skipped_items contains bounded examples. Includes the last failed index attempt, feature readiness, watcher registration, idle policy and log availability, with optional bounded hotspot and biomarker rollups.",
         schema: json!({
             "topHotspots": {
                 "type": "number",
@@ -18945,7 +19318,26 @@ fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Too
         }),
         required: &[],
         annotations,
-    })
+    })?.with_output_schema(json!({
+        "type": "object", "required": ["project"],
+        "properties": {"project": {
+            "type": "object", "required": ["fresh", "complete", "skipped_item_count", "failed_parse_count", "skipped_parse_count", "unindexable_file_count", "snapshot"],
+            "properties": {
+                "fresh": {"type": "boolean", "description":"Current source revision and extraction contract match."},
+                "complete": {"type":"boolean", "description":"A current generation exists and represents every admitted source file and canonical item."},
+                "skipped_item_count": {"type":"integer","minimum":0,"description":"Exact total, including samples omitted from the bounded report."},
+                "failed_parse_count": {"type":"integer","minimum":0,"description":"Admitted file rows whose parse failed."},
+                "skipped_parse_count": {"type":"integer","minimum":0,"description":"Admitted file rows whose parse was skipped."},
+                "unindexable_file_count": {"type":"integer","minimum":0,"description":"Admitted files whose paths could not be represented. Included in skipped_item_count."},
+                "snapshot": {"type":["object","null"],"properties":{"current":{
+                    "type":["object","null"],"properties":{"skipped_items":{
+                        "type":"object","required":["items","omitted"],
+                        "properties":{"items":{"type":"array","items":{"type":"object"}},"omitted":{"type":"integer","minimum":0}}
+                    }}
+                }}}
+            }
+        }}
+    }))
 }
 
 fn ask_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
@@ -19501,10 +19893,10 @@ fn node_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
 
 fn files_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "dir": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+        "dir": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative directory or mapped absolute client directory."},
         "pattern": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
         "format": {"type": "string", "enum": ["tree", "flat", "grouped", "summary", "symbols", "deps", "module", "read"]},
-        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
         "sourceHandle": {"type":"string","minLength":1,"maxLength":source_reuse::MAX_HANDLE_BYTES,"description":"Recover exact delivered bytes after revalidating generation and source hash. Mutually exclusive with file/range/stale options."},
         "byteOffset": {"type":"integer","minimum":0,"description":"UTF-8 byte offset; use excerpt.endByte for continuation, including very long single lines."},
         "byteLimit": {"type":"integer","minimum":1,"maximum":FILE_SOURCE_MAXIMUM_BYTE_LIMIT},
@@ -19557,7 +19949,7 @@ fn entry_points_definition(
 fn at_range_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
         "diff": {"type": "string", "minLength": 1, "maxLength": REVIEW_MAXIMUM_DIFF_BYTES},
-        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
         "startLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE},
         "endLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE},
         "ranges": {
@@ -19567,7 +19959,7 @@ fn at_range_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, T
             "items": {
                 "type": "object",
                 "properties": {
-                    "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+                    "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
                     "startLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE},
                     "endLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE}
                 },
@@ -19870,7 +20262,7 @@ fn history_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, To
     let schema = json!({
         "mode": {"type": "string", "enum": ["commits", "cochanges", "files", "refresh"]},
         "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
-        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
         "limit": {"type": "integer", "minimum": 1, "maximum": HISTORY_COMMIT_MAXIMUM_LIMIT},
         "minCount": {"type": "integer", "minimum": 1, "maximum": HISTORY_MAXIMUM_MINIMUM_COMMITS},
         "maxCommits": {"type": "integer", "minimum": 1, "maximum": HISTORY_REFRESH_MAXIMUM_COMMITS},
@@ -20162,16 +20554,13 @@ fn session_not_found_error() -> ToolError {
     safe_error(ToolErrorCode::NotFound, "Session was not found")
 }
 
-fn macro_step_output(result: Result<ToolResult, ToolError>) -> (bool, String) {
+fn macro_step_output(result: &Result<ToolResult, ToolError>) -> (bool, &str) {
     match result {
         Ok(result) => (
             !result.is_error(),
-            result
-                .primary_text()
-                .unwrap_or("(no text content)")
-                .to_owned(),
+            result.primary_text().unwrap_or("(no text content)"),
         ),
-        Err(error) => (false, error.wire_message().to_owned()),
+        Err(error) => (false, error.wire_message()),
     }
 }
 
@@ -20599,7 +20988,7 @@ fn playbook_tool(arguments: &Map<String, Value>) -> Result<ToolResult, ToolError
 
 fn admin_definition() -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "action": {"type": "string", "enum": [
+        "action": {"type": "string", "description": "Index and sync report skipped source items. Doctor reports project.fresh, project.complete, counts of skipped items, failed and skipped parses and unindexable files, bounded skipped-item samples and the last failed generation. Embed requires a published generation.", "enum": [
             "init", "sync", "biomarkers-refresh", "index",
             "embed-only", "build-similarity-edges",
             "embedding-audit", "embedding-cleanup", "scip-export",
@@ -20691,7 +21080,7 @@ fn object_schema(properties: Value, required: &[&str]) -> Value {
             "type": "string",
             "minLength": 1,
             "maxLength": MAX_PROJECT_PATH_BYTES,
-            "description": "Optional path to another initialized CodeVetra project. The server walks upward to the nearest validated .codevetra state directory or explicit migration alias, uses a bounded LRU runtime cache, and honors CODEVETRA_ALLOWED_PROJECTS when configured."
+            "description": "Optional server directory or mapped client path to another initialized CodeVetra project. The server resolves pathMap before the allowlist check and walks upward to the nearest validated .codevetra state directory or explicit migration alias, uses a bounded LRU runtime cache, and honors CODEVETRA_ALLOWED_PROJECTS when configured."
         })
     });
     argument_guidance::describe_bounds(&mut properties);
@@ -25588,6 +25977,10 @@ fn project_lookup_error(error: &ProjectError) -> ToolError {
             ToolErrorCode::NotReady,
             "Embedding endpoint and model configuration is unavailable",
         ),
+        ProjectError::NoPublishedGeneration => safe_error(
+            ToolErrorCode::NotReady,
+            "No published generation is available. Run codevetra index first.",
+        ),
         ProjectError::EmbeddingOperationFailed => safe_error(
             ToolErrorCode::Unavailable,
             "CodeVetra semantic embedding operation is unavailable",
@@ -25758,6 +26151,7 @@ fn project_route_error(error: ProjectRouteError) -> ToolError {
 fn host_inspection_error(error: HostInspectionError) -> ToolError {
     match error {
         HostInspectionError::InvalidOptions => invalid_arguments(),
+        HostInspectionError::OutsideProject => project_socket_scope_error(),
         HostInspectionError::RootUnavailable => safe_error(
             ToolErrorCode::NotFound,
             "Host discovery root is unavailable",
@@ -25826,8 +26220,7 @@ fn native_capabilities() -> Value {
 }
 impl CodeVetraMcpHandler {
     pub(crate) async fn close_native(&self) -> Result<(), ProjectError> {
-        self.admin_jobs.shutdown().await;
-        self.project_cache.shutdown().await
+        self.project_cache.shutdown(&self.admin_jobs).await
     }
 }
 
@@ -27231,6 +27624,29 @@ mod tests {
         assert_eq!(properties["topBiomarkers"]["type"], "number");
         assert_eq!(properties["summaryBreakdown"]["type"], "boolean");
         assert_eq!(properties["verbose"]["type"], "boolean");
+        let project = &definition["outputSchema"]["properties"]["project"];
+        assert_eq!(
+            project["required"],
+            json!([
+                "fresh",
+                "complete",
+                "skipped_item_count",
+                "failed_parse_count",
+                "skipped_parse_count",
+                "unindexable_file_count",
+                "snapshot"
+            ])
+        );
+        assert_eq!(project["properties"]["complete"]["type"], "boolean");
+        assert_eq!(project["properties"]["skipped_item_count"]["minimum"], 0);
+        for count in [
+            "failed_parse_count",
+            "skipped_parse_count",
+            "unindexable_file_count",
+        ] {
+            assert_eq!(project["properties"][count]["type"], "integer");
+            assert_eq!(project["properties"][count]["minimum"], 0);
+        }
     }
 
     #[test]
@@ -29108,10 +29524,8 @@ pub fn root() -> u32 {
                 .unwrap_or_else(|error| panic!("coverage json: {error}"));
             assert_eq!(coverage["summarizedSymbols"], if base_only { 0 } else { 3 });
         }
-        handler.admin_jobs.shutdown().await;
         handler
-            .project_cache
-            .shutdown()
+            .close_native()
             .await
             .unwrap_or_else(|error| panic!("shutdown: {error}"));
     }
@@ -30319,7 +30733,7 @@ pub fn target(value: u32) -> u32 {
 
     #[tokio::test]
     async fn admin_start_returns_immediately_and_status_tracks_long_operation() {
-        let jobs = AdminJobs::new();
+        let jobs = AdminJobs::new("example");
         let cancellation = ProjectCancellation::new();
         let (release, blocked) = tokio::sync::oneshot::channel::<()>();
         let started = jobs
@@ -30681,7 +31095,7 @@ pub fn target(value: u32) -> u32 {
 
     #[tokio::test]
     async fn admin_cancel_is_nonterminal_until_operation_reconciliation_finishes() {
-        let jobs = AdminJobs::new();
+        let jobs = AdminJobs::new("example");
         let cancellation = ProjectCancellation::new();
         let operation_cancellation = cancellation.clone();
         let started = jobs
@@ -30716,7 +31130,7 @@ pub fn target(value: u32) -> u32 {
 
     #[tokio::test]
     async fn admin_shutdown_retains_cancelling_work_until_actual_completion() {
-        let jobs = AdminJobs::new();
+        let jobs = AdminJobs::new("example");
         let cancellation = ProjectCancellation::new();
         let stopped = cancellation.clone();
         let (release, blocked) = tokio::sync::oneshot::channel::<()>();
@@ -30749,7 +31163,7 @@ pub fn target(value: u32) -> u32 {
 
     #[tokio::test]
     async fn completed_job_remains_queryable_and_cancellable_while_the_next_job_runs() {
-        let jobs = AdminJobs::new();
+        let jobs = AdminJobs::new("example");
         let a = jobs
             .start(AdminJobRequest {
                 action: AdminAction::Index,
@@ -30791,7 +31205,7 @@ pub fn target(value: u32) -> u32 {
 
     #[tokio::test]
     async fn panicked_admin_job_has_a_terminal_failed_report() {
-        let jobs = AdminJobs::new();
+        let jobs = AdminJobs::new("example");
         let job = jobs
             .start(AdminJobRequest {
                 action: AdminAction::Index,

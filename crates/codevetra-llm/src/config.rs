@@ -88,6 +88,13 @@ impl EmbeddingSettings {
     /// Returns an error for non-Unicode/partial endpoint-model configuration,
     /// invalid model/key text, or malformed/out-of-range numeric limits.
     pub fn try_from_env() -> Result<Option<Self>, EmbeddingError> {
+        if ProjectLlmTier::Embedding.disabled_on_host().map_err(|_| {
+            EmbeddingError::InvalidConfiguration {
+                field: "CODEVETRA_DISABLE_TIERS",
+            }
+        })? {
+            return Ok(None);
+        }
         let endpoint = optional_env(EMBEDDING_ENDPOINT_ENV)?;
         let model = optional_env(EMBEDDING_MODEL_ENV)?;
         match (endpoint, model) {

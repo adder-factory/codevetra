@@ -10,6 +10,47 @@ pub(crate) struct RocksHandler {
     handler: CodeVetraMcpHandler,
 }
 impl RocksHandler {
+    pub(crate) fn with_watch_policy(mut self, policy: crate::watch_policy::WatchPolicy) -> Self {
+        self.handler.admin_jobs.watch_policy = Some(policy.clone());
+        self.handler
+            .project_cache
+            .watch_policy
+            .get_or_init(|| policy);
+        self
+    }
+    #[cfg(unix)]
+    pub(crate) fn enable_secondary_owners(self: &Arc<Self>) {
+        self.handler
+            .project_cache
+            .host
+            .get_or_init(|| Arc::downgrade(self));
+    }
+    #[cfg(unix)]
+    pub(crate) fn project_socket(self: &Arc<Self>) -> Arc<dyn ToolHandler> {
+        Arc::new(Self {
+            handler: self.socket_scope(self.handler.runtime.clone()),
+        })
+    }
+
+    #[cfg(unix)]
+    fn socket_scope(&self, runtime: Arc<ProjectRuntime>) -> CodeVetraMcpHandler {
+        let mut scoped = super::CoreTools(&self.handler).scoped_to(runtime);
+        scoped.routing = super::ProjectRouting::ProjectSocket;
+        scoped
+    }
+    #[cfg(unix)]
+    pub(crate) async fn owned_projects(&self) -> Vec<std::path::PathBuf> {
+        self.handler
+            .project_cache
+            .state
+            .lock()
+            .await
+            .runtimes
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn new(
         runtime: Arc<RocksProjectRuntime>,
         read_only: bool,
@@ -46,14 +87,84 @@ impl RocksHandler {
         self
     }
     pub(crate) async fn with_synchronization(self, startup: bool) -> Result<Self, String> {
-        super::enable_handler_auto_sync(&self.handler, startup)
-            .await
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = super::enable_handler_auto_sync(&self.handler, startup).await {
+            self.close().await.map_err(|_| {
+                "watcher setup failed and the native owner could not drain".to_owned()
+            })?;
+            return Err(error.to_string());
+        }
         Ok(self)
     }
     pub(crate) async fn close(&self) -> Result<(), ProjectError> {
-        self.handler.admin_jobs.shutdown().await;
-        self.handler.project_cache.shutdown().await
+        self.handler.close_native().await
+    }
+}
+
+// Weak references keep an idle IPC endpoint from pinning its own cache entry.
+#[cfg(unix)]
+struct ProjectSocketHandler {
+    host: std::sync::Weak<RocksHandler>,
+    runtime: std::sync::Weak<ProjectRuntime>,
+    root: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ProjectSocketHandler {
+    fn new(host: std::sync::Weak<RocksHandler>, runtime: &Arc<ProjectRuntime>) -> Self {
+        Self {
+            host,
+            runtime: Arc::downgrade(runtime),
+            root: runtime.project_root_for_host_operations().to_owned(),
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) async fn start_secondary_owner(
+    host: &std::sync::Weak<RocksHandler>,
+    runtime: &Arc<ProjectRuntime>,
+    context: &ToolCallContext,
+) -> Result<crate::rocks_cli::owner::CachedOwner, String> {
+    crate::rocks_cli::owner::CachedOwner::start(
+        runtime.project_root_for_host_operations(),
+        Arc::new(ProjectSocketHandler::new(host.clone(), runtime)),
+        context,
+    )
+    .await
+}
+
+#[cfg(unix)]
+impl ToolHandler for ProjectSocketHandler {
+    fn tools(&self) -> Vec<ToolDefinition> {
+        self.host
+            .upgrade()
+            .map_or_else(Vec::new, |host| host.tools())
+    }
+
+    fn call(&self, call: ToolCall, context: ToolCallContext) -> BoxToolFuture<'_> {
+        Box::pin(async move {
+            let unavailable = || {
+                super::safe_error(
+                    super::ToolErrorCode::Unavailable,
+                    "project owner is closing",
+                )
+            };
+            let host = self.host.upgrade().ok_or_else(unavailable)?;
+            let _work = host
+                .handler
+                .project_cache
+                .watch_policy
+                .get()
+                .map(crate::watch_policy::WatchPolicy::working);
+            let runtime = host
+                .handler
+                .project_cache
+                .admit_secondary(&self.root, &self.runtime)
+                .await
+                .ok_or_else(unavailable)?;
+            let scoped = host.socket_scope(runtime);
+            scoped.call(call, context).await
+        })
     }
 }
 impl ToolHandler for RocksHandler {
@@ -77,6 +188,12 @@ impl ToolHandler for RocksHandler {
                     "tool is outside this host's authorization ceiling",
                 ));
             }
+            let _work = self
+                .handler
+                .project_cache
+                .watch_policy
+                .get()
+                .map(crate::watch_policy::WatchPolicy::working);
             self.handler.call(call, context).await
         })
     }

@@ -90,6 +90,182 @@ fn shell_calls_bind_only_literal_source_edges_and_abstain_on_ambiguous_functions
 }
 
 #[test]
+fn only_imported_json_logging_adapters_clear_console_evidence() {
+    let facts = generation(&[
+        (
+            "events.ts",
+            r"
+export function emit(event) { console.log(JSON.stringify(event)); }
+export function probe(event) { console.log('probe', event); }
+export function unused(event) { console.log(JSON.stringify(event)); }",
+        ),
+        (
+            "job.ts",
+            "import {emit, probe} from './events'; export function run(event) { emit(event); probe(event); }",
+        ),
+    ]);
+    for (name, expected) in [("emit", 0), ("probe", 1), ("unused", 1)] {
+        let doc = facts
+            .documents()
+            .iter()
+            .find(|doc| doc.qualified_name() == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let metadata: serde_json::Value = serde_json::from_str(doc.metadata_json())
+            .unwrap_or_else(|error| panic!("invalid health metadata: {error}"));
+        assert_eq!(metadata["health"]["debug_logs"], expected, "{name}");
+        assert_eq!(
+            metadata["health"]["operation_sites"].is_null(),
+            expected == 0,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn sql_fragment_imports_require_an_exact_immutable_export() {
+    let files = [
+        (
+            "lib.ts",
+            "export const filter = 'id = ?'; export let mutable = 'id = ?';",
+        ),
+        (
+            "query.ts",
+            r"
+import {filter as part, mutable} from './lib';
+import {unknown} from './missing';
+export function query(db, input) {
+    db.prepare(`SELECT * FROM orders WHERE ${part}`);
+    db.prepare('SELECT * FROM orders WHERE ' + part + input);
+    db.prepare('SELECT * FROM orders WHERE ' + mutable);
+    db.prepare('SELECT * FROM orders WHERE ' + unknown);
+}",
+        ),
+    ];
+    let facts = generation(&files);
+    let doc = facts
+        .documents()
+        .iter()
+        .find(|doc| doc.qualified_name() == "query")
+        .unwrap_or_else(|| panic!("missing query document"));
+    let metadata: serde_json::Value = serde_json::from_str(doc.metadata_json())
+        .unwrap_or_else(|error| panic!("invalid health metadata: {error}"));
+    assert_eq!(metadata["health"]["sql_string_concatenation"], 3);
+    assert_eq!(
+        metadata["health"]["operation_sites"]
+            .as_array()
+            .map(Vec::len),
+        Some(3)
+    );
+}
+
+#[test]
+fn shell_script_relative_source_binds_only_the_exact_literal_library() {
+    let library = "helper() { :; }\n";
+    for command in [".", "source"] {
+        let source = format!(
+            "# shellcheck source=lib/steps.sh\n{command} \"$(dirname \"$0\")/lib/steps.sh\"\nuse_it() {{ helper; missing; }}\n"
+        );
+        let facts = generation(&[
+            ("scripts/run.sh", &source),
+            ("scripts/lib/steps.sh", library),
+            ("lib/steps.sh", library),
+        ]);
+        assert_call(
+            &facts,
+            ("scripts/run.sh", "scripts/lib/steps.sh"),
+            "native-shell-source",
+        );
+        assert!(
+            call(&facts, "scripts/run.sh", "missing")
+                .target_symbol_id
+                .is_none()
+        );
+    }
+    for path in [
+        r#""$(dirname "$0")/$selected""#,
+        r#""$(choose)/lib/steps.sh""#,
+        r#""$(dirname "$0")/lib/steps.sh""#,
+    ] {
+        let source =
+            format!("# shellcheck source=lib/steps.sh\n. {path}\nuse_it() {{ helper; }}\n");
+        let facts = generation(&[("scripts/run.sh", &source), ("lib/steps.sh", library)]);
+        assert!(
+            call(&facts, "scripts/run.sh", "helper")
+                .target_symbol_id
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn sourced_library_cannot_treat_the_entry_script_name_as_its_own() {
+    let facts = generation(&[
+        ("run.sh", ". ./sub/tools.sh\n"),
+        (
+            "sub/tools.sh",
+            ". \"$(dirname \"$0\")/lib.sh\"\nuse_it() { helper; }\n",
+        ),
+        ("lib.sh", "helper() { :; }\n"),
+        ("sub/lib.sh", "helper() { :; }\n"),
+    ]);
+    assert!(
+        call(&facts, "sub/tools.sh", "helper")
+            .target_symbol_id
+            .is_none()
+    );
+}
+
+#[test]
+fn shadowed_dirname_keeps_a_shell_library_unresolved() {
+    let facts = generation(&[
+        (
+            "run.sh",
+            "dirname() { printf elsewhere; }\n. \"$(dirname \"$0\")/lib.sh\"\nuse_it() { helper; }\n",
+        ),
+        ("lib.sh", "helper() { :; }\n"),
+    ]);
+    assert!(call(&facts, "run.sh", "helper").target_symbol_id.is_none());
+    let indirect = generation(&[
+        (
+            "run.sh",
+            ". ./setup.sh\n. \"$(dirname \"$0\")/lib.sh\"\nuse_it() { helper; }\n",
+        ),
+        ("setup.sh", ". ./custom.sh\n"),
+        ("custom.sh", "dirname() { printf elsewhere; }\n"),
+        ("lib.sh", "helper() { :; }\n"),
+    ]);
+    assert!(
+        call(&indirect, "run.sh", "helper")
+            .target_symbol_id
+            .is_none()
+    );
+}
+
+#[test]
+fn tentative_cross_language_imports_keep_sql_and_console_findings() {
+    let facts = generation(&[
+        (
+            "lib.ts",
+            "export const fixed = 'id = ?'; export function emit(event) { console.log(JSON.stringify(event)); }",
+        ),
+        (
+            "run.js",
+            "import {fixed, emit} from './lib'; export function run(db, event) { emit(event); db.prepare('SELECT * FROM orders WHERE ' + fixed); }",
+        ),
+    ]);
+    for (name, metric) in [("emit", "debug_logs"), ("run", "sql_string_concatenation")] {
+        let doc = facts
+            .documents()
+            .iter()
+            .find(|doc| doc.qualified_name() == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let meta: serde_json::Value = serde_json::from_str(doc.metadata_json())
+            .unwrap_or_else(|error| panic!("health: {error}"));
+        assert_eq!(meta["health"][metric], 1, "{name}");
+    }
+}
+
+#[test]
 fn powershell_using_module_binds_functions_through_the_exact_relative_path() {
     let facts = generation(&[
         (

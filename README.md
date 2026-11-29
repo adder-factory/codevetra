@@ -35,9 +35,10 @@ abstention instead of presenting stale or incomplete data as certainty.
 > before indexing or reconnecting hosts. Existing RocksDB state is preserved;
 > PostgreSQL-era v2 projects also need a source rebuild. See [Upgrade](#upgrade).
 
-Version [4.0.9](docs/releases/v4.0.9.md) improves Rust method and test navigation, implementation-trace suggestions,
-and doctor’s embedding coverage report. After upgrading, re-index source once for
-generation contract V36 and restart existing MCP hosts to load the new binary. Rust 1.100.0 and RocksDB 11.12.0 remain pinned.
+Version [4.0.10](docs/releases/v4.0.10.md) quarantines invalid source items instead of failing a whole index,
+adds Linux and idle-aware project watchers, a central-server setup and more precise code-health findings, and moves
+to Rust 1.100.1 with every dependency current. After upgrading, re-index source once for
+generation contract V37 and restart existing MCP hosts to load the new binary. The storage engine remains RocksDB 11.12.0.
 
 ## Start here
 
@@ -158,11 +159,12 @@ already-running host loaded.
 
 ### Keep the graph current
 
-On macOS, start a project service that stays alive when an MCP client
-disconnects:
+On macOS or Linux, start a watcher for the project you are working on.
+It survives MCP disconnects and exits cleanly after 30 minutes without source
+changes or client activity.
 
 ```sh
-codevetra service start --project-path . --format json
+codevetra service start --project-path . --idle-exit 30m
 codevetra service status --project-path . --format json
 ```
 
@@ -171,9 +173,9 @@ Continuous edits are coalesced for at most two seconds, and a periodic source
 check catches missed events. These are scheduling bounds; end-to-end freshness
 also includes extraction, publication, and the query. Check `autoSync` and
 generation freshness instead of assuming every repository updates in a second.
-On Linux, run `codevetra watch --project-path .` under your user service
-manager, or in the foreground. Automatic service registration currently uses
-macOS launchd. On Windows, the serving MCP primary owns the watcher.
+Use `service start` to resume a parked watcher. A new MCP session can also
+open the project and start source catch-up. Managed watcher diagnostics are in
+`.codevetra/logs/watch.log`. On Windows the serving MCP primary owns the watcher.
 
 ### Upgrade
 
@@ -215,13 +217,12 @@ codevetra install --yes --target codex --location local --project-path .
 Restart the host and verify one `codevetra` registration, `codevetra_*` tools,
 a fresh generation, and a real context or find result.
 
-**For subsequent CodeVetra upgrades**, stop the existing owner before applying
-the upgrade. For a macOS native service:
+**For subsequent CodeVetra upgrades**, apply the upgrade to the selected
+project. It repins that project's managed watcher, preserving its idle policy
+and whether it was running.
 
 ```sh
-codevetra service stop --project-path . --format json
 codevetra upgrade --apply --project-path . --json
-codevetra service start --project-path . --format json
 codevetra status . --format json
 ```
 
@@ -446,7 +447,7 @@ jobs and validates the configured cache drive. See
 checks on production admission, storage, source and protocol contracts,
 alongside the Rust and live gates. Unfinished proof experiments remain explicit.
 
-The repository pins Rust 1.100.0 in `rust-toolchain.toml` and uses edition 2024.
+The repository pins Rust 1.100.1 in `rust-toolchain.toml` and uses edition 2024.
 
 ```sh
 git clone https://github.com/adder-factory/codevetra.git

@@ -3,7 +3,7 @@
 [Documentation home](README.md) · [Project overview](../README.md) ·
 [CLI reference](CLI-REFERENCE.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Last release audit: 2026-11-18 (`v4.0.9`).
+Last release audit: 2026-11-29 (`v4.0.10`).
 
 CodeVetra v2 exposes a compact native stdio MCP server. Its core returns
 bounded, generation-scoped evidence and never makes the database a source of
@@ -22,6 +22,8 @@ fallback states remain explicit.
 [Reliable agent loop](#reliable-agent-loop) ·
 [Transport contract](#transport-contract) ·
 [Modernization order](#modernization-order)
+
+For MCP over SSH with a server-side mirror, see [Central server](CENTRAL-SERVER.md).
 
 ## Fast path
 
@@ -84,13 +86,39 @@ handshake for an entire initial index. Other Unix CLI/MCP processes reuse the
 same-user owner IPC service rather than opening another primary. Windows
 currently requires one primary process at a time for a project.
 
-On Unix, `codevetra watch --project-path .` runs the same owner independently of
-MCP stdin. On macOS, `codevetra service start --project-path .` installs it as a
-project-scoped login service pinned to the invoking executable. MCP processes
-become proxies and their disconnect does not stop that owner. `service status`
-reports registration, launchd state, and owner availability independently;
-`service stop` stops and removes only its verified owned registration. An
-already active owner retains the primary while the login service retries.
+A secondary project opened through `projectPath` gets its own same-user Unix
+IPC endpoint for the lifetime of that cached runtime. CLI calls and additional
+MCP hosts connect to the correct project's owner. The serving host's profile,
+write restrictions, request deadlines and concurrent connection limit also
+apply to those endpoints. Each project socket accepts a `projectPath` only
+when it resolves to its own project, including during macro replay.
+Caller-supplied discovery roots, files, directories and report paths on a
+project socket must stay inside its checkout after client path mapping and
+symlink resolution. Relative filesystem arguments use the socket's project
+root. The owning stdio connection can route to other allowed projects.
+Poll or cancel an admin job with the same
+`projectPath` used to start it. A connected MCP proxy keeps the corresponding
+watcher or cached project available until the session disconnects.
+
+On macOS and Linux, `codevetra service start --project-path .` runs the
+watcher independently of MCP stdin. It parks after 30 minutes of source and
+client inactivity by default. Use `service start` to resume it or open an MCP
+session to start catch-up. Status reports the running headless idle window in
+`autoSync.idleExitSeconds`. Status and admin doctor expose the saved
+registration in `watcherService`, including the project-relative log path.
+A managed watcher that encounters a log write failure continues serving and
+reports `watcherService.logUnavailableReason: "log_write_failed"`.
+
+Status and admin doctor report `project.fresh` for the live source comparison
+and `project.complete` for coverage of every admitted source file and
+canonical item. Failed or skipped parses, unindexable files, and skipped items
+each make a published graph incomplete, even when it is fresh. The project
+object reports `failed_parse_count`, `skipped_parse_count`,
+`unindexable_file_count`, and `skipped_item_count`. The skipped-item total
+includes unindexable files and items beyond the sample bound.
+`project.snapshot.current.skipped_items` contains the bounded examples.
+With an unreadable or invalid project configuration, a call on the current
+project can still return its stored snapshot and a `pathMapping.reason`.
 
 Status exposes index attempts, publications, no-ops, errors, backoff, capacity
 suppression, and independent maintenance outcomes. Native capability readiness
@@ -149,6 +177,17 @@ fences. `--no-auto-sync` also disables this periodic maintenance owner.
 | `--no-auto-sync` | Disables both native watching and periodic reconciliation for an operator-controlled recovery host while leaving explicit MCP/CLI operations available |
 
 ### Admin index job failures
+
+Index and sync results include `skipped_items` for the published graph.
+`codevetra_status` exposes the same report at
+`project.snapshot.current.skipped_items` and the last failed attempt at
+`project.snapshot.last_failed_generation`. The admin `doctor` action uses
+the same project snapshot. The failure's `superseded` field reports whether
+a later generation was published. Status omits the field if a recorded sequence
+is ahead of the current pointer or legacy timestamps leave the order unknown.
+Cancellation, lease contention and abandoned
+writer cleanup preserve the recorded failure. An `embed` job with no published
+generation returns `no_published_generation` before probing its model.
 
 A failed admin job's terminal status keeps the failure that ended it in
 `failure`. Additive objects sit beside it:

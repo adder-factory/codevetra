@@ -43,6 +43,26 @@ async APIs do not enable Linux io_uring or RocksDB native AsyncIO.
 
 ## Graph publication and freshness
 
+Typed graph format 2 stores each symbol's PageRank and sampled betweenness in
+a separate eight-byte versioned record. A full rebuild compares declaration
+contents and scores independently. Reads join both records under one immutable
+revision. Structural inventory and coverage scans read declarations directly
+under their original row budgets. Format 1 snapshots retain their inline scores. The next full
+publication upgrades the layout atomically.
+
+Private graph staging batches append to the WAL. The synchronous seal makes
+all preceding batches durable before the independent synchronous commit moves
+the current pointer. Standalone staging calls retain synchronous acknowledgement.
+All staging column families share WAL-enabled writes and RocksDB's automatic
+WAL flushing. Staging issues no manual WAL or column-family flush. The crash
+regression exits the child process before or after publication and reopens the
+store while the operating system and its page cache are still running. Its
+scope is process-crash recovery.
+`index --format json` reports newly encoded graph-version bytes in
+`changed_bytes`. Status retains the publication's total under
+`project.snapshot.current.changed_bytes`. WAL framing, metadata writes,
+compression and compaction affect physical device writes separately.
+
 Canonical extraction, identities, and generation digests remain deterministic.
 Revisions store only changed records; packed adjacency blocks support bounded
 graph traversal. Generation-scoped name postings seek directly to simple or
@@ -63,13 +83,12 @@ published generation. A running watcher does not prove freshness: require
 during indexing is reported explicitly and schedules another reconciliation.
 Use `--no-auto-sync` on a host only when intentionally keeping it quiescent.
 
-For autosync across MCP sessions, run `codevetra watch --project-path .` on
-Unix or use `codevetra service start --project-path .` on macOS. The login
-service runs the same native owner and same-user IPC path. It owns one private
-LaunchAgent registration per canonical project, pins the invoking executable,
-restarts unsuccessful exits, and drains work on termination. `service status`
-reports registration, loaded state, and IPC availability independently.
-`service stop` removes only the verified owned login registration.
+For autosync across MCP sessions, use `codevetra service start --project-path .`
+on macOS or Linux. Each canonical project has a private registration and uses
+the same native owner IPC as a foreground watcher. The owner drains work and
+parks after its idle window. `service status` reports registration, loaded
+state, running state and IPC availability. Use `service disable` to park
+immediately and `service uninstall` to remove the registration.
 
 ## Migration and first use
 

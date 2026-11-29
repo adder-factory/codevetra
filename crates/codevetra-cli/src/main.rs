@@ -62,6 +62,7 @@ mod mcp_handler;
 mod rocks_cli;
 mod supervised_index;
 mod upgrade;
+mod watch_policy;
 
 use byte_format::format_binary_bytes;
 use graph_export::{DEFAULT_NODE_LIMIT, GraphExportFormat};
@@ -123,7 +124,7 @@ enum Command {
         #[command(subcommand)]
         command: backend::BackendCommand,
     },
-    /// Build and atomically publish a complete native source generation.
+    /// Atomically publish a native source generation and report skipped canonical items.
     #[command(alias = "quickstart")]
     Index {
         /// Existing project root to index.
@@ -156,7 +157,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
-    /// Report current generation counts and live-source freshness.
+    /// Report current counts, source freshness, index completeness, skipped items and the last failed index attempt.
     Status {
         /// Existing project root whose state should be inspected.
         #[arg(default_value = ".")]
@@ -183,7 +184,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
-    /// Embed missing current-generation documents through the configured endpoint.
+    /// Embed missing documents in a published generation through the configured endpoint.
     Embed {
         /// Existing indexed project whose search documents should be embedded.
         #[arg(default_value = ".")]
@@ -559,7 +560,8 @@ enum Command {
         #[arg(short = 't', long)]
         target: Option<String>,
         /// Install globally for all projects or privately in this project.
-        #[arg(short = 'l', long, value_enum, default_value_t = InstallLocation::Global)]
+        #[arg(short = 'l', long, value_enum, default_value_t = InstallLocation::Global,
+              default_value_if("remote", clap::builder::ArgPredicate::IsPresent, Some("local")))]
         location: InstallLocation,
         /// Existing project root to expose through the MCP server.
         #[arg(long, default_value = ".")]
@@ -573,6 +575,12 @@ enum Command {
         /// Skip managed Git hooks for project-local installation.
         #[arg(long)]
         no_hooks: bool,
+        /// Register this project's MCP over SSH, using a host alias or user@host (implies local).
+        #[arg(long, value_name = "SSH_HOST", conflicts_with = "command")]
+        remote: Option<String>,
+        /// Absolute POSIX checkout on the SSH server. Defaults to the `pathMap` translation of this checkout.
+        #[arg(long, value_name = "PATH", requires = "remote")]
+        remote_project_path: Option<String>,
         /// Command or absolute executable path written into host configuration.
         #[arg(long)]
         command: Option<String>,
@@ -603,8 +611,14 @@ enum Command {
         /// Existing project root owned by this foreground process.
         #[arg(short = 'p', long, default_value = ".")]
         project_path: PathBuf,
+        /// Exit cleanly after this much source and client inactivity (s, m, h).
+        #[arg(long, default_value = "30m")]
+        idle_exit: watch_policy::IdleExit,
+        /// Record watcher lifecycle and failures in .codevetra/logs/watch.log.
+        #[arg(long)]
+        managed_log: bool,
     },
-    /// Manage the project-scoped autosync login service (macOS).
+    /// Manage the project's on-demand watcher with launchd or systemd --user.
     Service(rocks_cli::service::ServiceArguments),
     /// Serve CodeVetra's bounded Model Context Protocol connection over stdio.
     Serve {
@@ -929,6 +943,8 @@ struct IndexArguments {
 }
 
 struct AgentInstallArguments {
+    remote: Option<String>,
+    remote_project_path: Option<String>,
     target: Option<String>,
     location: InstallLocation,
     project_path: PathBuf,
@@ -1354,6 +1370,8 @@ async fn run_operator_command(command: Command) -> Result<ExitCode, String> {
             llm_commands::run(llm_commands::LlmCommand::Install(arguments)).await
         }
         Command::Install {
+            remote,
+            remote_project_path,
             target,
             location,
             project_path,
@@ -1365,6 +1383,8 @@ async fn run_operator_command(command: Command) -> Result<ExitCode, String> {
             format,
         } => {
             run_agent_install(AgentInstallArguments {
+                remote,
+                remote_project_path,
                 target,
                 location,
                 project_path,
@@ -1387,6 +1407,8 @@ async fn run_operator_command(command: Command) -> Result<ExitCode, String> {
             format,
         } => {
             run_agent_install(AgentInstallArguments {
+                remote: None,
+                remote_project_path: None,
                 target,
                 location,
                 project_path,
@@ -1408,7 +1430,11 @@ async fn run_operator_command(command: Command) -> Result<ExitCode, String> {
 
 async fn run_runtime_operator_command(command: Command) -> Result<ExitCode, String> {
     match command {
-        Command::Watch { project_path } => rocks_cli::watch(&project_path).await,
+        Command::Watch {
+            project_path,
+            idle_exit,
+            managed_log,
+        } => rocks_cli::watch(&project_path, idle_exit, managed_log).await,
         Command::Service(arguments) => rocks_cli::service::run(arguments).await,
         Command::Serve {
             mcp,
@@ -2403,6 +2429,7 @@ fn print_review_report(report: &ReviewReport, format: OutputFormat) -> Result<()
 }
 
 struct AgentInstallContext {
+    remote: Option<install::RemoteRegistration>,
     project_path: PathBuf,
     executable: PathBuf,
     location: AgentInstallLocation,
@@ -2422,7 +2449,7 @@ impl AgentInstallContext {
             permissions: self.permissions,
         })
         .map_err(|error| error.to_string())?;
-        Ok(request)
+        Ok(request.with_remote(self.remote.clone()))
     }
 
     fn print_config(&self, target: &str) -> Result<(), String> {
@@ -2491,6 +2518,8 @@ impl AgentInstallContext {
 
 async fn run_agent_install(arguments: AgentInstallArguments) -> Result<ExitCode, String> {
     let AgentInstallArguments {
+        remote,
+        remote_project_path,
         target,
         location,
         project_path,
@@ -2508,7 +2537,18 @@ async fn run_agent_install(arguments: AgentInstallArguments) -> Result<ExitCode,
     let executable = env::current_exe()
         .map_err(|_| "could not resolve the current CodeVetra executable".to_owned())?;
     let location = AgentInstallLocation::from(location);
+    if remote.is_some() && location != AgentInstallLocation::Local {
+        return Err("--remote requires a project-local registration".to_owned());
+    }
+    let remote = remote
+        .as_deref()
+        .map(|host| {
+            install::RemoteRegistration::new(host, &project_path, remote_project_path.as_deref())
+        })
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let context = AgentInstallContext {
+        remote,
         project_path,
         executable,
         location,
@@ -2535,12 +2575,16 @@ async fn run_agent_install(arguments: AgentInstallArguments) -> Result<ExitCode,
     let reports = context.apply_targets(targets, remove)?;
     print_install_reports(&reports, context.format, remove)?;
 
-    if !remove && context.location == AgentInstallLocation::Local {
+    let local_work = context.remote.is_none()
+        && (reports.is_empty()
+            || reports
+                .iter()
+                .any(|report| !install::is_ssh(report.executable())));
+    if !remove && context.location == AgentInstallLocation::Local && local_work {
         context.initialize_local_project().await?;
-    }
-
-    if !remove && context.location == AgentInstallLocation::Local && hooks {
-        context.install_hooks();
+        if hooks {
+            context.install_hooks();
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2558,15 +2602,7 @@ fn resolve_install_targets(
                 if !target.supports(context.location) {
                     continue;
                 }
-                let request = InstallRequest::new(&InstallRequestInput {
-                    project_root: &context.project_path,
-                    executable: &context.executable,
-                    target,
-                    location: context.location,
-                    command_override: context.command.as_deref(),
-                    permissions: context.permissions,
-                })
-                .map_err(|error| error.to_string())?;
+                let request = context.request(target)?;
                 if request.detected() {
                     detected.push(target);
                 }
@@ -2768,28 +2804,25 @@ async fn run_index(arguments: IndexArguments) -> Result<ExitCode, String> {
     } else {
         IndexSupervision::Direct
     };
-    if rocks_cli::owner::OwnerClient::connect(&project_path)
-        .await?
-        .is_some()
-    {
-        return run_owner_index(
-            IndexArguments {
-                project_path,
-                workers,
-                force,
-                exclude,
-                preserve_current_excludes,
-                supervised,
-                format,
-            },
-            cancellation,
-            &interrupts,
-        )
-        .await;
-    }
     let runtime =
         match supervised_index::start_up(supervision, connect_index_runtime(&project_path)).await {
-            Ok(runtime) => runtime,
+            Ok(IndexTarget::Local(runtime)) => runtime,
+            Ok(IndexTarget::Owner) => {
+                return run_owner_index(
+                    IndexArguments {
+                        project_path,
+                        workers,
+                        force,
+                        exclude,
+                        preserve_current_excludes,
+                        supervised,
+                        format,
+                    },
+                    cancellation,
+                    &interrupts,
+                )
+                .await;
+            }
             Err(error) => return index_startup_failure(error, format),
         };
     let mut options = if preserve_current_excludes {
@@ -2851,14 +2884,25 @@ enum IndexStartupError {
     /// The database settings could not be resolved.
     /// Connecting or applying the append-only schema migrations failed.
     Connect(ProjectError),
+    Transport(String),
 }
 
-async fn connect_index_runtime(
-    project_path: &PathBuf,
-) -> Result<ProjectRuntime, IndexStartupError> {
+enum IndexTarget {
+    Local(Box<ProjectRuntime>),
+    Owner,
+}
+
+async fn connect_index_runtime(project_path: &Path) -> Result<IndexTarget, IndexStartupError> {
     let deadline = tokio::time::Instant::now() + supervised_index::SUPERVISED_STARTUP_ALLOWANCE;
     let mut reported_busy = false;
     loop {
+        if rocks_cli::owner::OwnerClient::connect(project_path)
+            .await
+            .map_err(IndexStartupError::Transport)?
+            .is_some()
+        {
+            return Ok(IndexTarget::Owner);
+        }
         match ProjectRuntime::open(project_path).await {
             Err(ProjectError::IndexLeaseBusy) if tokio::time::Instant::now() < deadline => {
                 if !reported_busy {
@@ -2869,7 +2913,8 @@ async fn connect_index_runtime(
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            result => return result.map_err(IndexStartupError::Connect),
+            Ok(runtime) => return Ok(IndexTarget::Local(Box::new(runtime))),
+            Err(error) => return Err(IndexStartupError::Connect(error)),
         }
     }
 }
@@ -2897,6 +2942,7 @@ fn index_startup_failure(
             Ok(ExitCode::FAILURE)
         }
         IndexStartupError::Connect(error) => Err(error_codes::direct_index_failure_message(&error)),
+        IndexStartupError::Transport(error) => Err(error),
     }
 }
 
@@ -3210,6 +3256,22 @@ fn normalize_status_rollup(raw: Option<&str>) -> Option<f64> {
 }
 
 fn render_status_text(value: &Value) {
+    if let Some(reason) = value.pointer("/pathMapping/reason").and_then(Value::as_str) {
+        println!("{reason}");
+    }
+    if let Some(watcher) = value.get("watcherService") {
+        println!(
+            "{}",
+            watcher_summary(
+                watcher["registration"].as_str().unwrap_or("unavailable"),
+                watcher["idleExitSeconds"].as_u64(),
+                watcher["logPath"]
+                    .as_str()
+                    .unwrap_or(watch_policy::LOG_PATH),
+                watcher["logUnavailableReason"].as_str(),
+            )
+        );
+    }
     let version = value
         .get("version")
         .and_then(Value::as_str)
@@ -3219,6 +3281,14 @@ fn render_status_text(value: &Value) {
         .and_then(Value::as_str)
         .unwrap_or("unknown");
     println!("CodeVetra {version} — {storage}");
+    match DoctorIndexDiagnostics::from_status(&value["project"]) {
+        Ok(diagnostics) => {
+            let mut detail = String::new();
+            diagnostics.write(&mut detail);
+            print!("{detail}");
+        }
+        Err(error) => println!("{error}"),
+    }
     render_database_storage(value);
     let current = value
         .pointer("/project/snapshot/current")
@@ -3236,6 +3306,12 @@ fn render_status_text(value: &Value) {
             counts.get("symbols").and_then(Value::as_u64).unwrap_or(0),
             counts.get("edges").and_then(Value::as_u64).unwrap_or(0),
             if value
+                .pointer("/project/freshness_state")
+                .and_then(Value::as_str)
+                == Some("unavailable")
+            {
+                "unavailable"
+            } else if value
                 .pointer("/project/fresh")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
@@ -3428,6 +3504,9 @@ fn print_index_report(report: &IndexReport, format: OutputFormat) -> Result<(), 
                     "already current"
                 }
             );
+            let mut detail = String::new();
+            write_skipped_items(&mut detail, &report.skipped_items);
+            print!("{detail}");
             println!("Workers: {}", report.workers);
             println!("Source revision: {}", report.source_revision);
             println!("Logical digest: {}", report.content_digest);
@@ -3748,7 +3827,11 @@ impl ReadinessLabel for OverallOnboardingReadinessState {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DoctorReport {
+    #[serde(flatten)]
+    index_diagnostics: DoctorIndexDiagnostics,
     ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watcher_service: Option<rocks_cli::service::WatcherRegistration>,
     capabilities_ready: bool,
     project_readiness: ProjectReadiness,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3758,6 +3841,119 @@ struct DoctorReport {
     checks: Vec<DoctorCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     database: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DoctorIndexDiagnostics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fresh: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_item_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_parse_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_parse_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unindexable_file_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_failed_generation: Option<codevetra_db::FailedGeneration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_items: Option<codevetra_db::SkippedIndexItems>,
+}
+
+impl DoctorIndexDiagnostics {
+    fn from_status(status: &Value) -> Result<Self, String> {
+        let decode_error = |_| "native index diagnostics are malformed".to_owned();
+        let last_failed_generation = status
+            .pointer("/snapshot/last_failed_generation")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(decode_error)?;
+        let skipped_items = status
+            .pointer("/snapshot/current/skipped_items")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(decode_error)?;
+        Ok(Self {
+            fresh: status["fresh"].as_bool(),
+            complete: status["complete"].as_bool(),
+            skipped_item_count: status["skipped_item_count"].as_u64(),
+            failed_parse_count: status["failed_parse_count"].as_u64(),
+            skipped_parse_count: status["skipped_parse_count"].as_u64(),
+            unindexable_file_count: status["unindexable_file_count"].as_u64(),
+            last_failed_generation,
+            skipped_items,
+        })
+    }
+
+    fn write(&self, output: &mut String) {
+        if let Some(complete) = self.complete {
+            let _ = writeln!(output, "Index complete: {complete}");
+        }
+        if let (Some(failed), Some(skipped), Some(unindexable)) = (
+            self.failed_parse_count,
+            self.skipped_parse_count,
+            self.unindexable_file_count,
+        ) && (failed > 0 || skipped > 0 || unindexable > 0)
+        {
+            let _ = writeln!(
+                output,
+                "File omissions: {failed} failed parses, {skipped} skipped parses, {unindexable} unindexable files"
+            );
+        }
+        if let Some(failure) = &self.last_failed_generation {
+            let _ = write!(
+                output,
+                "Last failed generation at {} during {} ({})",
+                failure.time, failure.stage, failure.code
+            );
+            if let Some(location) = &failure.location {
+                let _ = write!(output, " in {}", location.path.as_str().escape_debug());
+            }
+            match failure.superseded {
+                Some(true) => output.push_str(" (superseded by a later publication)"),
+                Some(false) => output.push_str(" (no later publication)"),
+                None => output.push_str(" (publication order unknown)"),
+            }
+            output.push('\n');
+        }
+        if let Some(skipped) = &self.skipped_items {
+            write_skipped_items(output, skipped);
+        }
+    }
+}
+
+fn write_skipped_items(output: &mut String, skipped: &codevetra_db::SkippedIndexItems) {
+    if skipped.count() == 0 {
+        return;
+    }
+    let _ = writeln!(
+        output,
+        "Skipped {} canonical items ({} shown)",
+        skipped.count(),
+        skipped.items().len()
+    );
+    for item in skipped.items() {
+        let _ = writeln!(
+            output,
+            "  {}:{}:{} {} {} = {:?}",
+            item.path.as_str().escape_debug(),
+            item.line,
+            item.column,
+            item.symbol_kind.as_str(),
+            item.field.as_str(),
+            item.value
+        );
+    }
+    output.push_str(
+        "Correct the field or exclude its path in .codevetraignore, then run codevetra index.\n",
+    );
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -3899,6 +4095,8 @@ async fn build_doctor_report_with_settings(
         }
     }
     let NativeDoctorObservation {
+        index_diagnostics,
+        watcher_service,
         database,
         project_index,
         semantic,
@@ -3924,7 +4122,9 @@ async fn build_doctor_report_with_settings(
         live_transport: HostVerificationReadinessState::NotChecked,
     });
     Ok(DoctorReport {
+        index_diagnostics,
         ready: capabilities_ready,
+        watcher_service,
         capabilities_ready,
         project_readiness,
         next_actions: doctor_next_actions(
@@ -3940,6 +4140,8 @@ async fn build_doctor_report_with_settings(
 }
 
 struct NativeDoctorObservation {
+    index_diagnostics: DoctorIndexDiagnostics,
+    watcher_service: Option<rocks_cli::service::WatcherRegistration>,
     embedding: Option<SemanticReadinessReport>,
     database: Option<Value>,
     project_index: ProjectIndexObservation,
@@ -3961,25 +4163,8 @@ async fn probe_native_doctor(
     let observation =
         generated_cli::run_direct_result("codevetra_admin", project_path.to_path_buf(), arguments)
             .await;
-    let mut project_index = if skip_project_checks {
-        ProjectIndexObservation::not_checked()
-    } else {
-        ProjectIndexObservation::unavailable()
-    };
-    let mut semantic = if skip_project_checks {
-        SemanticRetrievalReadinessState::NotChecked
-    } else {
-        SemanticRetrievalReadinessState::Unavailable
-    };
-    if skip_project_checks {
-        semantic = semantic_readiness_without_probe(
-            EmbeddingConfigurationState::NotChecked,
-            project_index,
-        )
-        .unwrap_or(SemanticRetrievalReadinessState::Unavailable);
-    }
-    let mut embedding = None;
-    let database = match observation {
+    let mut native = NativeDoctorObservation::unprobed(skip_project_checks);
+    native.database = match observation {
         Ok(result) if !result.is_error() => {
             let value: Value = serde_json::from_str(
                 result
@@ -3992,8 +4177,7 @@ async fn probe_native_doctor(
                 "RocksDB format, project identity and owned worker access passed.",
             ));
             if !skip_project_checks {
-                (project_index, semantic, embedding) =
-                    observe_native_doctor_project(&value, checks)?;
+                native.observe_project(&value, checks)?;
             }
             Some(value["capabilities"].clone())
         }
@@ -4007,12 +4191,64 @@ async fn probe_native_doctor(
             None
         }
     };
-    Ok(NativeDoctorObservation {
-        embedding,
-        database,
-        project_index,
-        semantic,
-    })
+    if !skip_project_checks && native.watcher_service.is_none() {
+        native.watcher_service = Some(rocks_cli::service::observation(project_path).await);
+    }
+    Ok(native)
+}
+
+impl NativeDoctorObservation {
+    /// The observation before the native report is read: skipped project checks
+    /// are not checked, and requested ones stay unavailable until observed.
+    fn unprobed(skip_project_checks: bool) -> Self {
+        let (project_index, semantic) = if skip_project_checks {
+            let project_index = ProjectIndexObservation::not_checked();
+            let semantic = semantic_readiness_without_probe(
+                EmbeddingConfigurationState::NotChecked,
+                project_index,
+            )
+            .unwrap_or(SemanticRetrievalReadinessState::Unavailable);
+            (project_index, semantic)
+        } else {
+            (
+                ProjectIndexObservation::unavailable(),
+                SemanticRetrievalReadinessState::Unavailable,
+            )
+        };
+        Self {
+            index_diagnostics: DoctorIndexDiagnostics::default(),
+            watcher_service: None,
+            embedding: None,
+            database: None,
+            project_index,
+            semantic,
+        }
+    }
+
+    /// Record the project-scoped parts of a readable native doctor report.
+    fn observe_project(
+        &mut self,
+        value: &Value,
+        checks: &mut Vec<DoctorCheck>,
+    ) -> Result<(), String> {
+        if let Some(reason) = value.pointer("/pathMapping/reason").and_then(Value::as_str) {
+            checks.push(doctor_warn(
+                "path-map",
+                reason,
+                "Check .codevetra/config.json on the project owner.".to_owned(),
+            ));
+        }
+        if let Some(watcher) = value.get("watcherService").filter(|w| !w.is_null()) {
+            self.watcher_service = Some(
+                serde_json::from_value(watcher.clone())
+                    .map_err(|_| "native watcher observation is malformed".to_owned())?,
+            );
+        }
+        self.index_diagnostics = DoctorIndexDiagnostics::from_status(&value["project"])?;
+        (self.project_index, self.semantic, self.embedding) =
+            observe_native_doctor_project(value, checks)?;
+        Ok(())
+    }
 }
 
 fn observe_native_doctor_project(
@@ -4036,6 +4272,15 @@ fn observe_native_doctor_project(
             "project-index",
             "No complete native generation is published.",
             "Run codevetra index <project>.".to_owned(),
+        )
+    } else if status["freshness_state"] == "unavailable" {
+        doctor_warn("project-index", "The published graph is available, but the source scan could not complete.",
+            "Inspect the source path and project indexing configuration, then run codevetra status.".to_owned())
+    } else if status["complete"] == false {
+        doctor_warn(
+            "project-index",
+            "The published generation is missing admitted source files or canonical items.",
+            "Inspect parse outcomes and skipped-item locations in codevetra status, correct or exclude the affected source, then run codevetra index.".to_owned(),
         )
     } else if !fresh {
         doctor_warn(
@@ -4156,7 +4401,7 @@ fn project_index_observation(status: &Value) -> ProjectIndexObservation {
         } else {
             IndexReadinessState::NotIndexed
         },
-        freshness: if !indexed {
+        freshness: if !indexed || status["freshness_state"] == "unavailable" {
             FreshnessReadinessState::Unavailable
         } else if status["fresh"] == true {
             FreshnessReadinessState::Current
@@ -4442,6 +4687,15 @@ fn load_doctor_llm_tier(
     let unavailable = tier
         .embedding
         .then_some(EmbeddingConfigurationState::Unavailable);
+    if tier.tier.disabled_on_host() == Ok(true) {
+        context.checks.push(doctor_pass(
+            format!("llm-{}", tier.label),
+            "Disabled by CODEVETRA_DISABLE_TIERS on this host.",
+        ));
+        return Err(tier
+            .embedding
+            .then_some(EmbeddingConfigurationState::NotConfigured));
+    }
     match load_exact_project_llm_tier(context.project_path, tier.tier) {
         Ok(Some(config)) => return Ok(config),
         Ok(None) => {
@@ -4706,8 +4960,32 @@ fn doctor_fail(
     check
 }
 
+fn watcher_summary(
+    registration: &str,
+    idle: Option<u64>,
+    log: &str,
+    reason: Option<&str>,
+) -> String {
+    let idle = idle.map_or_else(String::new, |s| format!(", idle exit after {s}s"));
+    let availability =
+        reason.map_or_else(String::new, |reason| format!(" (unavailable: {reason})"));
+    format!("Watcher registration {registration}{idle}. Managed log: {log}{availability}")
+}
+
 fn render_doctor_report(report: &DoctorReport) -> String {
     let mut output = "# CodeVetra v4 doctor\n".to_owned();
+    if let Some(watcher) = &report.watcher_service {
+        let _ = writeln!(
+            output,
+            "{}",
+            watcher_summary(
+                &watcher.registration,
+                watcher.idle_exit_seconds,
+                &watcher.log_path,
+                watcher.log_unavailable_reason.as_deref(),
+            )
+        );
+    }
     if !report.fixes_applied.is_empty() {
         output.push_str("\nRepairs applied:\n");
         for fix in &report.fixes_applied {
@@ -4759,6 +5037,7 @@ fn render_doctor_report(report: &DoctorReport) -> String {
     } else {
         "\nOne or more hard requirements failed. CodeVetra v4 is not ready.\n"
     });
+    report.index_diagnostics.write(&mut output);
     output
 }
 
@@ -5051,7 +5330,9 @@ mod tests {
             live_transport: HostVerificationReadinessState::NotChecked,
         });
         let report = DoctorReport {
+            index_diagnostics: DoctorIndexDiagnostics::default(),
             ready: true,
+            watcher_service: None,
             capabilities_ready: true,
             project_readiness,
             next_actions: doctor_next_actions(project_readiness, false, embedding.as_ref()),
@@ -5073,8 +5354,10 @@ mod tests {
     #[test]
     fn text_report_includes_actionable_failure_and_terminal_state() {
         let report = DoctorReport {
+            index_diagnostics: DoctorIndexDiagnostics::default(),
             embedding: None,
             ready: false,
+            watcher_service: None,
             capabilities_ready: false,
             project_readiness: build_project_readiness(ProjectReadinessInput {
                 capabilities_ready: false,
@@ -5119,8 +5402,10 @@ mod tests {
             live_transport: HostVerificationReadinessState::NotChecked,
         });
         let report = DoctorReport {
+            index_diagnostics: DoctorIndexDiagnostics::default(),
             embedding: None,
             ready: true,
+            watcher_service: None,
             capabilities_ready: true,
             project_readiness,
             next_actions: doctor_next_actions(project_readiness, false, None),

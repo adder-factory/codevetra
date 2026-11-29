@@ -136,7 +136,10 @@ pub async fn build_native_rocks_graph(
     }
     .run(runner)
     .await?;
-    Ok((input, report))
+    Ok((
+        input.with_skipped_items(report.skipped_items().clone())?,
+        report,
+    ))
 }
 
 /// Own native stage tasks without a PostgreSQL lease or connection.

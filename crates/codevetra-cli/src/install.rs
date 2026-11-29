@@ -1,6 +1,8 @@
 mod hermes;
 mod jsonc;
 mod registration;
+mod remote;
+pub(crate) use remote::{ProjectRegistrations, RemoteRegistration, is_ssh, project_registrations};
 
 use std::{
     env, fs,
@@ -11,7 +13,7 @@ use std::{
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, value};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 4096;
@@ -46,6 +48,8 @@ evidence. Start coding tasks with `codevetra_context`, narrow with
 freshness explicit, and run the repository's real quality gates before claiming
 completion. If MCP transport is unavailable, say so and use the native CLI as a
 control path; a CLI result does not prove an already-open host restarted MCP.
+For SSH registrations, run CLI checks and index operations on the server mirror.
+The client checkout does not need a local database.
 
 If legacy `.cartograph/` state exists, stop its host and run
 `codevetra migrate-name --project-path <project>` before indexing. Preserve the
@@ -341,6 +345,7 @@ pub(crate) struct InstallRequest {
     command_override: Option<String>,
     permissions: bool,
     use_environment: bool,
+    remote: Option<RemoteRegistration>,
 }
 
 impl InstallRequest {
@@ -377,6 +382,7 @@ impl InstallRequest {
             command_override,
             permissions,
             use_environment: true,
+            remote: None,
         })
     }
 
@@ -409,9 +415,16 @@ impl InstallRequest {
         config.path.exists() || config.path.parent().is_some_and(std::path::Path::exists)
     }
 
-    /// The command written into the registration: the `--command` override,
-    /// or the stable launcher of the absolute native executable.
+    pub(crate) fn with_remote(mut self, remote: Option<RemoteRegistration>) -> Self {
+        self.remote = remote;
+        self
+    }
+
+    /// The executable the agent host launches for this registration.
     pub(crate) fn command(&self) -> &str {
+        if self.remote.is_some() {
+            return "ssh";
+        }
         self.command_override.as_deref().unwrap_or(&self.executable)
     }
 
@@ -420,6 +433,9 @@ impl InstallRequest {
     }
 
     fn server_args(&self) -> Result<Vec<String>, InstallError> {
+        if let Some(remote) = &self.remote {
+            return Ok(remote.args());
+        }
         let mut args = vec!["serve".to_owned(), "--mcp".to_owned()];
         if self.local() {
             args.push("--project-path".to_owned());
@@ -429,12 +445,19 @@ impl InstallRequest {
     }
 
     fn config_location(&self) -> Result<ConfigLocation, InstallError> {
-        if let Some(location) = self.static_config_location() {
-            return Ok(location);
+        if self.local() && self.target.supports(InstallLocation::Local) {
+            return local_config_location(self.target, &self.project_root, Some(&self.home))?
+                .ok_or(InstallError::HostHome);
+        }
+        if let Some(rule) = config_rule(self.target, self.location) {
+            let root = match rule.root {
+                StaticConfigRoot::Home => &self.home,
+                StaticConfigRoot::Project => &self.project_root,
+            };
+            return Ok(config_under(root, rule.suffix));
         }
         match self.target {
-            InstallTarget::Codebuddy => Ok(self.codebuddy_location()),
-            InstallTarget::Copilot if self.local() => Ok(self.copilot_local_location()),
+            InstallTarget::Codebuddy => Ok(codebuddy_location(&self.home, InstallLocation::Global)),
             InstallTarget::Copilot => Ok(self.dynamic_config_location(
                 &self.env_root("COPILOT_HOME", ".copilot")?,
                 "mcp-config.json",
@@ -448,7 +471,7 @@ impl InstallRequest {
             InstallTarget::Hermes => Ok(self
                 .dynamic_config_location(&self.env_root("HERMES_HOME", ".hermes")?, "config.yaml")),
             InstallTarget::Antigravity => Ok(self.antigravity_location()),
-            InstallTarget::Rovo => self.rovo_location(),
+            InstallTarget::Rovo => rovo_location(&self.home, &self.project_root, Some(&self.home)),
             InstallTarget::Kimi => Ok(self.dynamic_config_location(
                 &self.env_root("KIMI_CODE_HOME", ".kimi-code")?,
                 "mcp.json",
@@ -459,17 +482,6 @@ impl InstallRequest {
             )),
             _ => Err(InstallError::InvalidConfig),
         }
-    }
-
-    fn static_config_location(&self) -> Option<ConfigLocation> {
-        let rule = STATIC_CONFIG_RULES
-            .iter()
-            .find(|rule| rule.target == self.target && rule.location == self.location)?;
-        let root = match rule.root {
-            StaticConfigRoot::Home => &self.home,
-            StaticConfigRoot::Project => &self.project_root,
-        };
-        Some(config_under(root, rule.suffix))
     }
 
     fn dynamic_config_location(&self, root: &Path, suffix: &str) -> ConfigLocation {
@@ -486,19 +498,6 @@ impl InstallRequest {
         }
     }
 
-    fn copilot_local_location(&self) -> ConfigLocation {
-        let direct = self.project_root.join(".mcp.json");
-        let github = self.project_root.join(".github/mcp.json");
-        ConfigLocation {
-            path: if github.exists() && !direct.exists() {
-                github
-            } else {
-                direct
-            },
-            allowed_root: self.project_root.clone(),
-        }
-    }
-
     fn env_root(&self, name: &str, fallback: &str) -> Result<PathBuf, InstallError> {
         if !self.use_environment {
             return Ok(self.home.join(fallback));
@@ -508,33 +507,6 @@ impl InstallRequest {
 
     fn xdg_root(&self) -> Result<PathBuf, InstallError> {
         self.env_root("XDG_CONFIG_HOME", ".config")
-    }
-
-    fn codebuddy_location(&self) -> ConfigLocation {
-        let candidates = if self.local() {
-            vec![
-                self.project_root.join(".mcp.json"),
-                self.project_root.join("mcp.json"),
-            ]
-        } else {
-            vec![
-                self.home.join(".codebuddy/.mcp.json"),
-                self.home.join(".codebuddy/mcp.json"),
-                self.home.join(".codebuddy.json"),
-            ]
-        };
-        ConfigLocation {
-            path: candidates
-                .iter()
-                .find(|candidate| candidate.exists())
-                .cloned()
-                .unwrap_or_else(|| candidates[0].clone()),
-            allowed_root: if self.local() {
-                self.project_root.clone()
-            } else {
-                self.home.clone()
-            },
-        }
     }
 
     fn antigravity_location(&self) -> ConfigLocation {
@@ -550,61 +522,113 @@ impl InstallRequest {
             allowed_root: self.home.clone(),
         }
     }
+}
 
-    fn rovo_location(&self) -> Result<ConfigLocation, InstallError> {
-        let root = if self.local() {
-            self.project_root.join(".rovodev")
-        } else {
-            self.home.join(".rovodev")
+fn config_rule(
+    target: InstallTarget,
+    location: InstallLocation,
+) -> Option<&'static StaticConfigRule> {
+    STATIC_CONFIG_RULES
+        .iter()
+        .find(|rule| rule.target == target && rule.location == location)
+}
+
+/// Shared by installation and read-only upgrade inventory. Some local host
+/// registrations are project entries inside a home-scoped configuration file.
+fn local_config_location(
+    target: InstallTarget,
+    project: &Path,
+    home: Option<&Path>,
+) -> Result<Option<ConfigLocation>, InstallError> {
+    if let Some(rule) = config_rule(target, InstallLocation::Local) {
+        let root = match rule.root {
+            StaticConfigRoot::Home => home,
+            StaticConfigRoot::Project => Some(project),
         };
-        let default = ConfigLocation {
-            path: root.join("mcp.json"),
-            allowed_root: if self.local() {
-                self.project_root.clone()
-            } else {
-                self.home.clone()
-            },
-        };
-        let config = root.join("config.yml");
-        let Some(contents) = read_optional_config(&config)? else {
-            return Ok(default);
-        };
-        let Some(raw) = contents.lines().find_map(|line| {
-            let line = line.trim();
-            (!line.starts_with('#'))
-                .then(|| line.strip_prefix("mcpConfigPath:").map(str::trim))
-                .flatten()
-                .filter(|value| !value.is_empty())
-        }) else {
-            return Ok(default);
-        };
-        let raw = strip_yaml_scalar(raw);
-        let candidate = if raw == "~" {
-            self.home.clone()
-        } else if let Some(suffix) = raw.strip_prefix("~/") {
-            self.home.join(suffix)
-        } else {
-            let path = PathBuf::from(raw);
-            if path.is_absolute() {
-                path
-            } else {
-                self.project_root.join(path)
-            }
-        };
-        let Some(parent) = candidate.parent() else {
-            return Ok(default);
-        };
-        let Ok(allowed_root) = parent.canonicalize() else {
-            return Ok(default);
-        };
-        if !allowed_root.is_dir() {
-            return Ok(default);
-        }
-        Ok(ConfigLocation {
-            path: candidate,
-            allowed_root,
-        })
+        return Ok(root.map(|root| config_under(root, rule.suffix)));
     }
+    let location = match target {
+        InstallTarget::Codebuddy => codebuddy_location(project, InstallLocation::Local),
+        InstallTarget::Copilot => {
+            let github = project.join(".github/mcp.json");
+            let direct = project.join(".mcp.json");
+            ConfigLocation {
+                path: if github.exists() && !direct.exists() {
+                    github
+                } else {
+                    direct
+                },
+                allowed_root: project.to_owned(),
+            }
+        }
+        InstallTarget::Rovo => rovo_location(project, project, home)?,
+        _ => return Err(InstallError::InvalidConfig),
+    };
+    Ok(Some(location))
+}
+
+fn codebuddy_location(root: &Path, location: InstallLocation) -> ConfigLocation {
+    let candidates: &[&str] = match location {
+        InstallLocation::Local => &[".mcp.json", "mcp.json"],
+        InstallLocation::Global => &[
+            ".codebuddy/.mcp.json",
+            ".codebuddy/mcp.json",
+            ".codebuddy.json",
+        ],
+    };
+    let suffix = candidates
+        .iter()
+        .find(|suffix| root.join(suffix).exists())
+        .unwrap_or(&candidates[0]);
+    config_under(root, suffix)
+}
+
+fn rovo_location(
+    scope: &Path,
+    project_root: &Path,
+    home: Option<&Path>,
+) -> Result<ConfigLocation, InstallError> {
+    let root = scope.join(".rovodev");
+    let default = config_under(scope, ".rovodev/mcp.json");
+    let config = root.join("config.yml");
+    let Some(contents) = read_optional_config(&config)? else {
+        return Ok(default);
+    };
+    let Some(raw) = contents.lines().find_map(|line| {
+        let line = line.trim();
+        (!line.starts_with('#'))
+            .then(|| line.strip_prefix("mcpConfigPath:").map(str::trim))
+            .flatten()
+            .filter(|value| !value.is_empty())
+    }) else {
+        return Ok(default);
+    };
+    let raw = strip_yaml_scalar(raw);
+    let candidate = if raw == "~" {
+        home.ok_or(InstallError::HostHome)?.to_owned()
+    } else if let Some(suffix) = raw.strip_prefix("~/") {
+        home.ok_or(InstallError::HostHome)?.join(suffix)
+    } else {
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            path
+        } else {
+            project_root.join(path)
+        }
+    };
+    let Some(parent) = candidate.parent() else {
+        return Ok(default);
+    };
+    let Ok(allowed_root) = parent.canonicalize() else {
+        return Ok(default);
+    };
+    if !allowed_root.is_dir() {
+        return Ok(default);
+    }
+    Ok(ConfigLocation {
+        path: candidate,
+        allowed_root,
+    })
 }
 
 /// The command `install` registers for `executable` without a `--command`
@@ -807,8 +831,21 @@ pub(crate) fn install_registration(
         });
     }
     let config = request.config_location()?;
+    // The writer below remains authoritative for validation, conflict handling and repair.
+    let preserved_ssh = request.remote.is_none()
+        && request.local()
+        && request
+            .registered_command()
+            .ok()
+            .flatten()
+            .as_deref()
+            .is_some_and(is_ssh);
     let files = vec![install_config(request, &config)?];
-    Ok(report(request, files))
+    let mut report = report(request, files);
+    if preserved_ssh {
+        "ssh".clone_into(&mut report.executable);
+    }
+    Ok(report)
 }
 
 pub(crate) fn uninstall(request: &InstallRequest) -> Result<InstallReport, InstallError> {
@@ -960,6 +997,22 @@ fn entry(request: &InstallRequest) -> Result<Value, InstallError> {
     Ok(value)
 }
 
+fn merged_entry(request: &InstallRequest, existing: Option<&Value>) -> Result<Value, InstallError> {
+    if let Some(existing) = existing {
+        if request.remote.is_some() {
+            return remote::merge_json(request, existing);
+        }
+        if remote::json_command(existing).is_some_and(is_ssh) {
+            return Ok(existing.clone());
+        }
+    }
+    Ok(registration::merge_json_entry(
+        existing,
+        entry(request)?,
+        request.command(),
+    ))
+}
+
 fn install_json(
     request: &InstallRequest,
     config: &ConfigLocation,
@@ -987,11 +1040,7 @@ fn install_json(
     }
     let servers = object_field(&mut root, wrapper)?;
     let migrated_name = migrate_json_registration_name(servers)?;
-    let desired = registration::merge_json_entry(
-        servers.get("codevetra"),
-        entry(request)?,
-        request.command(),
-    );
+    let desired = merged_entry(request, servers.get("codevetra"))?;
     if !migrated_name && servers.get("codevetra") == Some(&desired) {
         return Ok(file_report(&config.path, InstallAction::Unchanged));
     }
@@ -1057,8 +1106,7 @@ fn install_jsonc(
         .as_deref()
         .and_then(jsonc::parse)
         .and_then(|value| value.pointer(&format!("/{wrapper}/codevetra")).cloned());
-    let desired =
-        registration::merge_json_entry(existing.as_ref(), entry(request)?, request.command());
+    let desired = merged_entry(request, existing.as_ref())?;
     if !migrated_name && existing.as_ref() == Some(&desired) {
         return Ok(file_report(&config.path, InstallAction::Unchanged));
     }
@@ -1113,11 +1161,7 @@ fn install_claude(
         .ok_or(InstallError::InvalidConfig)?;
     let servers = object_field(project, "mcpServers")?;
     let migrated_name = migrate_json_registration_name(servers)?;
-    let desired = registration::merge_json_entry(
-        servers.get("codevetra"),
-        entry(request)?,
-        request.command(),
-    );
+    let desired = merged_entry(request, servers.get("codevetra"))?;
     if !migrated_name && servers.get("codevetra") == Some(&desired) {
         return Ok(file_report(&config.path, InstallAction::Unchanged));
     }
@@ -1177,28 +1221,13 @@ fn write_codex_table(
     let servers = document["mcp_servers"]
         .as_table_mut()
         .ok_or(InstallError::InvalidConfig)?;
-    if servers.contains_key("cartograph") {
-        if servers.contains_key("codevetra") {
-            return Err(InstallError::NameConflict);
-        }
-        let legacy = servers
-            .remove("cartograph")
-            .ok_or(InstallError::InvalidConfig)?;
-        servers.insert("codevetra", legacy);
-    }
+    adopt_cartograph_server(servers)?;
     let server_args = request.server_args()?;
     if let Some(existing) = servers
         .get_mut("codevetra")
         .and_then(Item::as_table_like_mut)
     {
-        registration::merge_codex_server(
-            existing,
-            &registration::DesiredServer {
-                command: request.command(),
-                args: &server_args,
-            },
-        );
-        return Ok(());
+        return update_codex_server(existing, request, server_args);
     }
     let mut server = Table::new();
     server["command"] = value(request.command());
@@ -1208,6 +1237,80 @@ fn write_codex_table(
     }
     server["args"] = Item::Value(toml_edit::Value::Array(args));
     servers["codevetra"] = Item::Table(server);
+    Ok(())
+}
+
+/// Rename a pre-rename `cartograph` server entry in place. Both names together
+/// are a conflict the operator must resolve.
+fn adopt_cartograph_server(servers: &mut Table) -> Result<(), InstallError> {
+    if !servers.contains_key("cartograph") {
+        return Ok(());
+    }
+    if servers.contains_key("codevetra") {
+        return Err(InstallError::NameConflict);
+    }
+    let legacy = servers
+        .remove("cartograph")
+        .ok_or(InstallError::InvalidConfig)?;
+    servers.insert("codevetra", legacy);
+    Ok(())
+}
+
+/// Update an existing Codex server entry. A local install leaves an SSH wrapper
+/// in place; a remote install rewrites the wrapper's arguments.
+fn update_codex_server(
+    existing: &mut dyn TableLike,
+    request: &InstallRequest,
+    server_args: Vec<String>,
+) -> Result<(), InstallError> {
+    if request.remote.is_none()
+        && existing
+            .get("command")
+            .and_then(Item::as_str)
+            .is_some_and(is_ssh)
+    {
+        return Ok(());
+    }
+    if request.remote.is_some() {
+        return update_remote_codex_server(existing, server_args);
+    }
+    registration::merge_codex_server(
+        existing,
+        &registration::DesiredServer {
+            command: request.command(),
+            args: &server_args,
+        },
+    );
+    Ok(())
+}
+
+/// Merge the desired server arguments into an existing remote SSH wrapper and
+/// write it back only when the command or arguments change.
+fn update_remote_codex_server(
+    existing: &mut dyn TableLike,
+    server_args: Vec<String>,
+) -> Result<(), InstallError> {
+    let command = existing
+        .get("command")
+        .and_then(Item::as_str)
+        .ok_or(InstallError::RemoteWrapper)?;
+    let previous = match existing.get("args") {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .ok_or(InstallError::RemoteWrapper)?
+            .iter()
+            .map(toml_edit::Value::as_str)
+            .collect::<Option<Vec<_>>>()
+            .ok_or(InstallError::RemoteWrapper)?,
+    };
+    let mut args = server_args;
+    remote::merge_args(command, &previous, &mut args)?;
+    if command != "ssh" || !args.iter().map(String::as_str).eq(previous) {
+        existing.insert("command", value("ssh"));
+        let args: Array = args.into_iter().collect();
+        existing.insert("args", value(args));
+    }
     Ok(())
 }
 
@@ -2289,6 +2392,14 @@ pub(crate) enum InstallError {
     WriteConfig,
     #[error("agent configuration requires UTF-8 project and executable paths")]
     NonUtf8Path,
+    #[error("--remote requires an SSH host alias or user@host of at most 255 bytes")]
+    InvalidRemoteHost,
+    #[error("invalid pathMap or remote project path; use a normalized absolute server directory")]
+    InvalidRemotePath,
+    #[error(
+        "cannot replace a custom launch wrapper with managed SSH; remove the wrapper explicitly first"
+    )]
+    RemoteWrapper,
     #[error("--command must be non-blank, single-line, and at most 4096 bytes")]
     InvalidCommand,
     #[error("{target} does not support project-local MCP configuration")]

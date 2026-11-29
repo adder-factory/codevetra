@@ -94,7 +94,7 @@ impl RocksProjectRuntime {
     ) -> Result<RocksIndexReport, RocksProjectError> {
         self.owned_operation(request, move |runtime, control| async move {
             let progress = options.progress.clone();
-            let result = runtime.index_inner(options, &control).await;
+            let result = Box::pin(runtime.index_inner(options, &control)).await;
             if let Some(progress) = progress {
                 progress
                     .finish(result.is_ok(), control.check().is_err())

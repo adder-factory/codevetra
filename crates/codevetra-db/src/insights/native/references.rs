@@ -8,7 +8,7 @@ use crate::{
         GroupedSymbolPeers, GroupedSymbolQuery, ImportInsight, IndexedFileFingerprint,
         RenameReferenceSite, validate_limit,
     },
-    retrieval::native::{RankedRows, visit_files, visit_symbols},
+    retrieval::native::{RankedRows, visit_declarations, visit_files},
     rocks::{GraphSnapshot, ReadBudget, RocksError},
 };
 use codevetra_domain::{FileId, NormalizedPath, ProjectId, SymbolId};
@@ -421,7 +421,7 @@ impl NativeDatabase {
                         .checked_mul(2 * std::mem::size_of::<usize>())
                         .ok_or_else(workspace)?,
                 };
-                visit_symbols(graph, budget, |symbol, budget| {
+                visit_declarations(graph, budget, |symbol, budget| {
                     if matches!(symbol.symbol_kind.as_str(), "file" | "import" | "parameter")
                         || request.excluded_symbol_id.as_ref() == Some(&symbol.symbol_id)
                     {
@@ -452,7 +452,7 @@ fn file_anchors(
     budget: &mut ReadBudget,
 ) -> Result<BTreeMap<FileId, SymbolId>, RocksError> {
     let mut anchors = BTreeMap::new();
-    visit_symbols(graph, budget, |symbol, _| {
+    visit_declarations(graph, budget, |symbol, _| {
         if symbol.symbol_kind == "file" {
             anchors.insert(symbol.file_id, symbol.symbol_id);
         }

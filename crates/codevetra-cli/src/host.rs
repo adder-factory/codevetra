@@ -71,6 +71,8 @@ pub(crate) enum HostInspectionError {
     InvalidOptions,
     #[error("host inspection root is unavailable")]
     RootUnavailable,
+    #[error("host discovery is outside the socket's project")]
+    OutsideProject,
     #[error("host inspection worker failed")]
     WorkerFailed,
     #[error("host inspection was cancelled")]
@@ -100,6 +102,7 @@ pub(crate) struct DiscoveryReport {
 pub(crate) struct ProjectDiscoveryRequest<'root> {
     active_root: &'root Path,
     requested_root: Option<&'root str>,
+    confined: bool,
     max_depth: u8,
     cancellation: ProjectCancellation,
 }
@@ -113,6 +116,7 @@ impl<'root> ProjectDiscoveryRequest<'root> {
         Self {
             active_root,
             requested_root: None,
+            confined: false,
             max_depth,
             cancellation,
         }
@@ -122,11 +126,17 @@ impl<'root> ProjectDiscoveryRequest<'root> {
         self.requested_root = requested_root;
         self
     }
+
+    pub(crate) const fn confined_to_active_root(mut self) -> Self {
+        self.confined = true;
+        self
+    }
 }
 
 struct ProjectDiscoveryWork {
     root: PathBuf,
     active_root: PathBuf,
+    confined: bool,
     max_depth: u8,
     cancellation: ProjectCancellation,
 }
@@ -190,6 +200,7 @@ pub(crate) async fn discover_projects(
     let ProjectDiscoveryRequest {
         active_root,
         requested_root,
+        confined,
         max_depth,
         cancellation,
     } = request;
@@ -197,20 +208,22 @@ pub(crate) async fn discover_projects(
         return Err(HostInspectionError::InvalidOptions);
     }
     let root = requested_root.map_or_else(|| active_root.to_path_buf(), PathBuf::from);
-    let root = fs::canonicalize(root).map_err(|_| HostInspectionError::RootUnavailable)?;
-    if !root.is_dir() {
-        return Err(HostInspectionError::RootUnavailable);
-    }
     let active_root = active_root.to_path_buf();
-    let work = ProjectDiscoveryWork {
-        root,
-        active_root,
-        max_depth,
-        cancellation,
-    };
-    tokio::task::spawn_blocking(move || discover_projects_blocking(work))
-        .await
-        .map_err(|_| HostInspectionError::WorkerFailed)?
+    tokio::task::spawn_blocking(move || {
+        let root = fs::canonicalize(root).map_err(|_| HostInspectionError::RootUnavailable)?;
+        if !root.is_dir() {
+            return Err(HostInspectionError::RootUnavailable);
+        }
+        discover_projects_blocking(ProjectDiscoveryWork {
+            root,
+            active_root,
+            confined,
+            max_depth,
+            cancellation,
+        })
+    })
+    .await
+    .map_err(|_| HostInspectionError::WorkerFailed)?
 }
 
 fn discover_projects_blocking(
@@ -219,6 +232,7 @@ fn discover_projects_blocking(
     let ProjectDiscoveryWork {
         root,
         active_root,
+        confined,
         max_depth,
         cancellation,
     } = work;
@@ -235,6 +249,16 @@ fn discover_projects_blocking(
             break;
         }
         visited = visited.saturating_add(1);
+        let directory = if confined {
+            let resolved =
+                fs::canonicalize(&directory).map_err(|_| HostInspectionError::RootUnavailable)?;
+            if !resolved.starts_with(&active_root) {
+                return Err(HostInspectionError::OutsideProject);
+            }
+            resolved
+        } else {
+            directory
+        };
         let children = discovery_children(&mut DiscoveryDirectoryInput {
             directory: &directory,
             depth,
@@ -720,6 +744,10 @@ fn registration_launch(input: &RegistrationDetectionInput<'_>) -> RegistrationLa
     let Some(command) = input.configured_command else {
         return RegistrationLaunch::without_executable(unlaunched_state(input));
     };
+    if crate::install::is_ssh(command) {
+        // Executables in an SSH command belong to the server's filesystem.
+        return RegistrationLaunch::without_executable("remote_ssh");
+    }
     if is_codevetra_executable(command) {
         return RegistrationLaunch {
             state: executable_state(command, input.selected_executable),
@@ -856,6 +884,7 @@ mod tests {
         let report = discover_projects_blocking(ProjectDiscoveryWork {
             root: root.path().to_path_buf(),
             active_root: project.clone(),
+            confined: false,
             max_depth: 4,
             cancellation: ProjectCancellation::new(),
         })
@@ -864,6 +893,27 @@ mod tests {
         assert_eq!(report.projects[0].path, project.to_string_lossy());
         assert!(report.projects[0].active);
         assert!(!report.truncated);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scoped_discovery_rechecks_its_traversal_root() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let project = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let root = project.path().canonicalize()?;
+        let target = root.join("src");
+        fs::create_dir(&target)?;
+        let request = ProjectDiscoveryRequest::new(&root, 1, ProjectCancellation::new())
+            .with_requested_root(target.to_str())
+            .confined_to_active_root();
+        fs::remove_dir(&target)?;
+        std::os::unix::fs::symlink(other.path(), &target)?;
+        assert_eq!(
+            discover_projects(request).await,
+            Err(HostInspectionError::OutsideProject)
+        );
+        Ok(())
     }
 
     #[tokio::test]

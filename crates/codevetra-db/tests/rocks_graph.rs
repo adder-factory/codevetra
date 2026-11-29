@@ -156,6 +156,46 @@ fn input(sequence: u64, facts: CanonicalGenerationFacts) -> TestResult<GraphPubl
 }
 
 #[test]
+fn centrality_only_rebuild_reuses_declarations_and_preserves_snapshot_scores() -> TestResult {
+    const SYMBOLS: u64 = 256;
+    let root = tempfile::tempdir()?;
+    let store = ProjectStore::open(root.path(), &digest(1), StorePolicy::default())?;
+    let scored = |score| -> TestResult<_> {
+        let mut candidate = raw_facts(SYMBOLS, vec![]);
+        for row in &mut candidate.symbols {
+            row.pagerank_ppb = Some(score);
+        }
+        canonical(candidate)
+    };
+    store.publish_graph(input(1, scored(91)?)?, &request()?)?;
+    let before = store.current_snapshot(None)?;
+    let updated = store.publish_graph(input(2, scored(72)?)?, &request()?)?;
+    let after = store.current_snapshot(None)?;
+    let id = symbol(1);
+    for (snapshot, expected) in [(&before, 91), (&after, 72)] {
+        let view = snapshot.graph(&mut budget()?)?;
+        let row = view.symbol(&id, &mut budget()?)?.ok_or("missing symbol")?;
+        assert_eq!(row.pagerank_ppb, Some(expected));
+        assert_eq!(row.betweenness_ppb, None);
+        let mut structural_budget = ReadBudget::new(257, 1_048_576, Duration::from_secs(5))?;
+        let (declarations, _) = view.declarations(None, 256, &mut structural_budget)?;
+        assert_eq!(declarations.len(), 256);
+        assert!(declarations.iter().all(|row| row.pagerank_ppb.is_none()));
+        let (rows, _) = view.symbols(None, 256, &mut budget()?)?;
+        assert_eq!(rows.len(), 256);
+        assert!(rows.iter().all(|row| row.pagerank_ppb == Some(expected)));
+    }
+    eprintln!(
+        "centrality-only publication: {} encoded version bytes",
+        updated.revision.changed_bytes
+    );
+    assert!(updated.revision.changed_bytes <= SYMBOLS * 64);
+    let same = store.publish_graph(input(3, scored(72)?)?, &request()?)?;
+    assert_eq!(same.revision.changed_bytes, 0);
+    Ok(())
+}
+
+#[test]
 fn canonical_edges_preserve_both_directions_and_distinct_provenance() -> TestResult {
     let root = tempfile::tempdir()?;
     let store = ProjectStore::open(root.path(), &digest(1), StorePolicy::default())?;

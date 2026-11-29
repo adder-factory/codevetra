@@ -1,16 +1,53 @@
 //! Native project status uses exact manifest counts and the same retained snapshot set.
 
 use super::{
-    GenerationCounts, GenerationSourceAdmission, GenerationStorageSummary,
+    FailedGeneration, GenerationCounts, GenerationSourceAdmission, GenerationStorageSummary,
     ProjectCurrentGeneration, ProjectSnapshot, validate_root_identity,
 };
 use crate::{
     NativeDatabase, StorageError,
     retrieval::native::visit_files,
-    rocks::{GraphInfo, ReadBudget, RevisionState, RocksError, StateTransaction, StoredRevision},
+    rocks::{
+        GraphInfo, ReadBudget, RevisionState, RocksError, StateNamespace, StateTransaction,
+        StoredRevision,
+    },
 };
 use codevetra_domain::ProjectId;
 use std::time::Duration;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredIndexFailure {
+    #[serde(flatten)]
+    failure: FailedGeneration,
+    // Zero denotes an empty publication pointer. Older records have only a timestamp.
+    #[serde(default)]
+    published_sequence: Option<u64>,
+}
+
+impl StoredIndexFailure {
+    fn for_snapshot(
+        mut self,
+        current_sequence: u64,
+        published_at: Option<&str>,
+    ) -> Result<FailedGeneration, RocksError> {
+        if !self.failure.valid() {
+            return Err(corrupt());
+        }
+        self.failure.superseded = if let Some(sequence) = self.published_sequence {
+            (sequence <= current_sequence).then_some(sequence < current_sequence)
+        } else if current_sequence == 0 {
+            Some(false)
+        } else if let Some(time) = published_at {
+            let timestamp = |s: &str| s.parse::<jiff::Timestamp>().map_err(|_| corrupt());
+            let published = timestamp(time)?;
+            let failed = timestamp(&self.failure.time)?;
+            (published != failed).then_some(published > failed)
+        } else {
+            None
+        };
+        Ok(self.failure)
+    }
+}
 
 impl NativeDatabase {
     /// Read an owned project identity and its complete current publication.
@@ -28,12 +65,30 @@ impl NativeDatabase {
         self.state(
             crate::rocks::StateAccess::read_only(None),
             move |transaction, budget| {
-                let current = transaction
-                    .current()?
+                let revision = transaction.current()?;
+                let last_failed_generation = transaction
+                    .get(StateNamespace::Metadata, FailedGeneration::KEY, budget)?
+                    .map(|bytes| {
+                        let record: StoredIndexFailure =
+                            serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
+                        record.for_snapshot(
+                            revision.as_ref().map_or(0, |r| r.sequence),
+                            revision.as_ref().and_then(|r| r.published_at.as_deref()),
+                        )
+                    })
+                    .transpose()?;
+                let mut parse_counts = super::FileParseCounts::default();
+                let generation_storage = summary(transaction, budget, |file| {
+                    parse_counts.observe(file.parse_status);
+                })?;
+                let current = revision
                     .map(|revision| {
                         let snapshot = transaction.graph_snapshot()?;
                         let graph = snapshot.graph(budget)?;
                         Ok::<_, RocksError>(ProjectCurrentGeneration {
+                            parse_counts,
+                            skipped_items: graph.info().skipped_items.clone(),
+                            changed_bytes: revision.changed_bytes,
                             generation_id: revision.generation_id,
                             sequence: i64::try_from(revision.sequence).map_err(|_| corrupt())?,
                             source_revision: revision.source_revision.to_string(),
@@ -50,10 +105,39 @@ impl NativeDatabase {
                     })
                     .transpose()?;
                 Ok(Some(ProjectSnapshot {
+                    last_failed_generation,
                     project_id: project,
                     current,
-                    generation_storage: summary(transaction, budget)?,
+                    generation_storage,
                 }))
+            },
+        )
+        .await
+    }
+
+    /// Retain the last terminal failure independently of graph publication and pruning.
+    /// # Errors
+    /// Returns bounded native state admission, encoding or durability failures.
+    pub async fn record_index_failure(
+        &self,
+        stage: &'static str,
+        code: &'static str,
+        path: Option<codevetra_domain::NormalizedPath>,
+    ) -> Result<(), StorageError> {
+        if !FailedGeneration::valid_token(stage) || !FailedGeneration::valid_token(code) {
+            return Err(StorageError::InvalidInput {
+                field: "index_failure",
+            });
+        }
+        self.state(
+            crate::rocks::StateAccess::write(None, 16_384, 1),
+            move |transaction, _| {
+                let record = StoredIndexFailure {
+                    failure: FailedGeneration::new(stage, code, path),
+                    published_sequence: Some(transaction.current_sequence()?.unwrap_or(0)),
+                };
+                let bytes = serde_json::to_vec(&record).map_err(|_| corrupt())?;
+                transaction.put(StateNamespace::Metadata, FailedGeneration::KEY, bytes)
             },
         )
         .await
@@ -87,8 +171,11 @@ impl NativeDatabase {
         project: &ProjectId,
     ) -> Result<GenerationStorageSummary, StorageError> {
         self.require_project(project)?;
-        self.state(crate::rocks::StateAccess::read_only(None), summary)
-            .await
+        self.state(
+            crate::rocks::StateAccess::read_only(None),
+            |transaction, budget| summary(transaction, budget, |_| {}),
+        )
+        .await
     }
 }
 
@@ -115,6 +202,7 @@ fn revisions(
 fn summary(
     transaction: &mut StateTransaction<'_>,
     budget: &mut ReadBudget,
+    mut visit_current: impl FnMut(&crate::FileInput),
 ) -> Result<GenerationStorageSummary, RocksError> {
     let mut output = GenerationStorageSummary::default();
     let now = jiff::Timestamp::now().as_second();
@@ -142,13 +230,17 @@ fn summary(
         ) {
             match transaction.retained_graph_snapshot(&revision.generation_id) {
                 Ok(snapshot) => visit_files(&snapshot.graph(budget)?, budget, |file, _| {
+                    if revision.state == RevisionState::Current {
+                        visit_current(&file);
+                    }
                     output.source_bytes = output
                         .source_bytes
                         .checked_add(file.byte_size)
                         .ok_or(corrupt())?;
                     Ok(())
                 })?,
-                Err(RocksError::GenerationUnavailable) => {}
+                Err(RocksError::GenerationUnavailable)
+                    if revision.state == RevisionState::Superseded => {}
                 Err(error) => return Err(error),
             }
         }
@@ -170,5 +262,43 @@ fn counts(info: &GraphInfo) -> Result<GenerationCounts, RocksError> {
 fn corrupt() -> RocksError {
     RocksError::Corrupt {
         field: "native_project_metadata",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_history_orders_legacy_timestamps_and_prefers_the_durable_sequence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy = serde_json::json!({
+            "time": "2026-01-02T01:00:00+01:00", "stage": "parse",
+            "code": "parse_failed", "location": {"path": "src/lib.rs"}
+        });
+        let read = |json: &serde_json::Value, sequence, published_at| {
+            let record: StoredIndexFailure = serde_json::from_value(json.clone())?;
+            Ok::<_, Box<dyn std::error::Error>>(
+                record.for_snapshot(sequence, published_at)?.superseded,
+            )
+        };
+        assert_eq!(read(&legacy, 0, None)?, Some(false));
+        assert_eq!(read(&legacy, 1, Some("2026-01-01T23:59:59Z"))?, Some(false));
+        assert_eq!(read(&legacy, 2, Some("2026-01-02T00:00:01Z"))?, Some(true));
+        assert_eq!(read(&legacy, 2, Some("2026-01-02T00:00:00Z"))?, None);
+        assert_eq!(read(&legacy, 2, None)?, None);
+        let mut recorded = legacy;
+        recorded["published_sequence"] = serde_json::json!(2);
+        assert_eq!(read(&recorded, 0, None)?, None);
+        assert_eq!(read(&recorded, 1, Some("2026-02-01T00:00:00Z"))?, None);
+        assert_eq!(
+            read(&recorded, 2, Some("2026-02-01T00:00:00Z"))?,
+            Some(false)
+        );
+        assert_eq!(
+            read(&recorded, 3, Some("2025-12-01T00:00:00Z"))?,
+            Some(true)
+        );
+        Ok(())
     }
 }

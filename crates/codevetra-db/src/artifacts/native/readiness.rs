@@ -7,7 +7,7 @@ use super::{
 use crate::{
     NativeDatabase, StorageError, SummaryCandidatePolicy, SummaryCoverageStats,
     native_database::decode,
-    retrieval::native::visit_symbols,
+    retrieval::native::visit_declarations,
     rocks::{GraphSnapshot, ReadBudget, RocksError, StateTransaction},
 };
 use codevetra_domain::{ContentDigest, GenerationId, ProjectId, SymbolId};
@@ -84,7 +84,7 @@ impl ReadinessReader<'_, '_, '_> {
             retained: 0,
         };
         let mut page = Vec::with_capacity(PAGE);
-        visit_symbols(graph, budget, |symbol, budget| {
+        visit_declarations(graph, budget, |symbol, budget| {
             let summary = summaries::eligible(&symbol, policy, &lengths);
             output.summaries.eligible_symbols += u64::from(summary);
             page.push(Candidate {

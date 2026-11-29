@@ -698,6 +698,9 @@ mod tests {
                     "canonical_name_truncated"
                 }
                 codevetra_extract::DiagnosticCode::NestingLimitExceeded => "nesting_limit_exceeded",
+                codevetra_extract::DiagnosticCode::UnprovenSqlConcatenation => {
+                    "unproven_sql_concatenation"
+                }
                 codevetra_extract::DiagnosticCode::OptionalFactsOmitted => "optional_facts_omitted",
             };
             hash_text(hasher, code);

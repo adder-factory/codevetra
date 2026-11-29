@@ -140,10 +140,7 @@ pub(super) async fn serve(mut arguments: McpServeArguments) -> Result<ExitCode, 
     let read_only = arguments.no_write_tools || arguments.profile == crate::McpProfile::ReadOnly;
     arguments.disable_tool = crate::canonical_disabled_tools(&arguments.disable_tool);
     let config = crate::mcp_server_config(arguments.profile, &arguments.disable_tool, read_only)?;
-    if owner::OwnerClient::connect(&arguments.project_path)
-        .await?
-        .is_some()
-    {
+    if let Some(_session_pin) = owner::existing_session(&arguments.project_path).await? {
         let mut definitions = crate::mcp_handler::RocksHandler::definitions(read_only)
             .map_err(|error| error.to_string())?;
         definitions.retain(|tool| {
@@ -185,27 +182,51 @@ pub(super) async fn serve(mut arguments: McpServeArguments) -> Result<ExitCode, 
     Ok(ExitCode::SUCCESS)
 }
 
-pub(super) async fn watch(root: &Path) -> Result<ExitCode, String> {
-    // Register the signal observers before starting any writer or watcher.
-    let shutdown = owner::Shutdown::new()?;
-    if owner::OwnerClient::connect(root).await?.is_some() {
-        return Err(
-            "another native project owner is active; the login service will retry after it exits"
-                .to_owned(),
-        );
+pub(super) async fn watch(
+    root: &Path,
+    idle: crate::watch_policy::IdleExit,
+    managed_log: bool,
+) -> Result<ExitCode, String> {
+    let policy =
+        crate::watch_policy::WatchPolicy::new(idle, managed_log.then(|| root.to_path_buf()));
+    policy.record("starting", None).await;
+    match run_watch(root, &policy).await {
+        Ok(code) => Ok(code),
+        Err((phase, error)) => {
+            policy.record("watch_failed", Some(phase)).await;
+            Err(error)
+        }
     }
-    let runtime = RocksProjectRuntime::open(root, &request()?)
+}
+
+async fn run_watch(
+    root: &Path,
+    policy: &crate::watch_policy::WatchPolicy,
+) -> Result<ExitCode, (&'static str, String)> {
+    let shutdown = owner::Shutdown::new().map_err(|error| ("signal_setup_failed", error))?;
+    if owner::OwnerClient::connect(root)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| ("owner_probe_failed", error))?
+        .is_some()
+    {
+        policy.record("owner_already_serving", None).await;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let request = request().map_err(|error| ("request_setup_failed", error))?;
+    let runtime = RocksProjectRuntime::open(root, &request)
+        .await
+        .map_err(|error| ("project_open_failed", error.to_string()))?;
     let handler = Arc::new(
         crate::mcp_handler::RocksHandler::new(runtime, false)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| ("handler_setup_failed", error.to_string()))?
+            .with_watch_policy(policy.clone())
             .with_synchronization(true)
-            .await?,
+            .await
+            .map_err(|error| ("watcher_setup_failed", error))?,
     );
-    let result = owner::watch(root, handler.clone(), shutdown).await;
-    let closed = handler.close().await.map_err(|error| error.to_string());
-    result?;
-    closed?;
+    let result = owner::watch(root, handler.clone(), shutdown, policy).await;
+    let closed = handler.close().await;
+    let _idle_fences = result.map_err(|error| ("owner_transport_failed", error))?;
+    closed.map_err(|error| ("storage_shutdown_failed", error.to_string()))?;
     Ok(ExitCode::SUCCESS)
 }

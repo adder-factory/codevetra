@@ -21,8 +21,28 @@ pub struct FileInput {
     pub content_hash: ContentDigest,
     /// Original source size in bytes.
     pub byte_size: u64,
-    /// Parser/extractor outcome.
+    /// Completeness after extraction and validation of source-derived facts.
     pub parse_status: FileParseStatus,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileSearchMetadata {
+    pub(super) byte_size: u64,
+    pub(super) parse_status: FileParseStatus,
+    pub(super) test_search_truncated: bool,
+}
+
+impl FileInput {
+    /// Project this file's metadata into its native search document.
+    #[must_use]
+    pub fn search_document_metadata(&self, test_search_truncated: bool) -> Value {
+        serde_json::json!(FileSearchMetadata {
+            byte_size: self.byte_size,
+            parse_status: self.parse_status,
+            test_search_truncated,
+        })
+    }
 }
 
 /// One code-symbol fact tied to a staged file.

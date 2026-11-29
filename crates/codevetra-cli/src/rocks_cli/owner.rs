@@ -4,6 +4,8 @@
 mod unavailable;
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+pub(crate) use unix::CachedOwner;
 
 use futures_util::FutureExt as _;
 
@@ -39,6 +41,20 @@ impl OwnerClient {
         expected_owner: Option<String>,
     ) -> impl Future<Output = Result<(String, ToolResult), ToolError>> {
         self.inner.call_owned(call, context, expected_owner)
+    }
+}
+
+pub(crate) fn existing_session(
+    root: &Path,
+) -> impl Future<Output = Result<Option<std::fs::File>, String>> {
+    #[cfg(unix)]
+    {
+        unix::existing_session(root)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        std::future::ready(Ok(None))
     }
 }
 
@@ -127,7 +143,8 @@ pub(crate) async fn serve(
         ProtocolServer::from_shared(config, handler.clone()).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
-        let mut listener = unix::OwnerListener::bind(root)?;
+        let mut listener = unix::OwnerListener::bind(root).await?;
+        handler.enable_secondary_owners();
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let stdio = async {
             let result = protocol
@@ -137,7 +154,7 @@ pub(crate) async fn serve(
             let _ = stop.send(true);
             result
         };
-        let (stdio, owner) = tokio::join!(stdio, listener.run(handler, stopped));
+        let (stdio, owner) = tokio::join!(stdio, listener.run(handler.project_socket(), stopped));
         stdio?;
         owner
     }
@@ -195,13 +212,15 @@ pub(super) fn watch(
     root: &Path,
     handler: Arc<crate::mcp_handler::RocksHandler>,
     shutdown: Shutdown,
-) -> impl Future<Output = Result<(), String>> {
+    policy: &crate::watch_policy::WatchPolicy,
+) -> impl Future<Output = Result<Vec<std::fs::File>, String>> {
     #[cfg(unix)]
     {
-        unix::watch(root, handler, shutdown)
+        unix::watch(root, handler, shutdown, policy)
     }
     #[cfg(not(unix))]
     {
-        unavailable::watch(root, handler, shutdown)
+        let _ = policy;
+        unavailable::watch(root, handler, shutdown).map(|result| result.map(|()| Vec::new()))
     }
 }

@@ -11,6 +11,7 @@ use crate::{
 };
 
 mod javascript_safety;
+pub(super) use javascript_safety::{constant_export, exported_sink};
 mod value_mapping;
 
 const MAX_DIAGNOSTICS: usize = 32;
@@ -171,6 +172,7 @@ struct HealthWalkInput<'tree, 'source> {
     language: SourceLanguage,
     async_symbol: bool,
     source: &'source str,
+    scopes: Option<&'source super::javascript_scopes::ScopeIndex<'source>>,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +180,7 @@ struct HealthNodeInput<'tree, 'source> {
     node: Node<'tree>,
     nesting: u32,
     root: bool,
+    http_status: bool,
     source: &'source str,
     language: SourceLanguage,
 }
@@ -277,6 +280,7 @@ pub(crate) struct SymbolHealthInput<'tree, 'source> {
     pub(crate) language: SourceLanguage,
     pub(crate) async_symbol: bool,
     pub(crate) source: &'source str,
+    pub(crate) scopes: Option<&'source super::javascript_scopes::ScopeIndex<'source>>,
 }
 
 pub(crate) fn symbol_health_metrics(
@@ -293,6 +297,7 @@ pub(crate) fn symbol_health_metrics(
         language,
         async_symbol,
         source,
+        scopes,
     } = input;
     let mut metrics = SymbolHealthMetrics {
         analyzed_language: Some(language),
@@ -328,6 +333,7 @@ pub(crate) fn symbol_health_metrics(
             language,
             async_symbol,
             source,
+            scopes,
         },
         cancelled,
     )?;
@@ -440,21 +446,22 @@ fn walk_symbol_health(
         if visited.is_multiple_of(HEALTH_POLL_STRIDE) && cancelled() {
             return Err(ExtractError::Cancelled);
         }
-        let Some(child_nesting) = inspect_health_node(
+        if !root && is_health_callable_node(node.kind(), input.language) {
+            continue;
+        }
+        let http_status =
+            is_javascript_language(input.language) && safety.record(metrics, node, cancelled)?;
+        let child_nesting = inspect_health_node(
             metrics,
             HealthNodeInput {
                 node,
                 nesting,
                 root,
+                http_status,
                 source: input.source,
                 language: input.language,
             },
-        ) else {
-            continue;
-        };
-        if is_javascript_language(input.language) {
-            safety.record(metrics, node, cancelled)?;
-        }
+        );
         for child in named_children(node) {
             stack.push((child, child_nesting, false));
         }
@@ -471,13 +478,7 @@ fn walk_symbol_health(
     Ok(())
 }
 
-fn inspect_health_node(
-    metrics: &mut SymbolHealthMetrics,
-    input: HealthNodeInput<'_, '_>,
-) -> Option<u32> {
-    if !input.root && is_health_callable_node(input.node.kind(), input.language) {
-        return None;
-    }
+fn inspect_health_node(metrics: &mut SymbolHealthMetrics, input: HealthNodeInput<'_, '_>) -> u32 {
     record_literal_health(
         metrics,
         LiteralHealthInput {
@@ -486,6 +487,7 @@ fn inspect_health_node(
             language: input.language,
         },
         input.root,
+        input.http_status,
     );
     let child_nesting = record_control_health(
         metrics,
@@ -511,13 +513,14 @@ fn inspect_health_node(
             },
         );
     }
-    Some(child_nesting)
+    child_nesting
 }
 
 fn record_literal_health(
     metrics: &mut SymbolHealthMetrics,
     input: LiteralHealthInput<'_, '_>,
     body_root: bool,
+    http_status: bool,
 ) {
     let node_text = text_for(input.source, input.node);
     let string_literal = is_string_literal(input.node.kind());
@@ -541,7 +544,10 @@ fn record_literal_health(
             .unwrap_or(u32::MAX),
         );
     }
-    if numeric_literal && is_magic_number(node_text, input.language) && !named_rust_constant(input)
+    if numeric_literal
+        && !http_status
+        && is_magic_number(node_text, input.language)
+        && !named_rust_constant(input)
     {
         metrics.magic_numbers = metrics.magic_numbers.saturating_add(1);
     }
@@ -1934,7 +1940,8 @@ fn catch_is_empty(node: Node<'_>, source: &str) -> bool {
     };
     let mut statements = named_children(body).filter(|child| !is_comment_node(child.kind()));
     let Some(statement) = statements.next() else {
-        return true;
+        return !named_children(body)
+            .any(|comment| text_for(source, comment).chars().any(char::is_alphanumeric));
     };
     if statements.next().is_some() {
         return false;
@@ -3231,6 +3238,7 @@ mod tests {
                 language: super::SourceLanguage::PowerShell,
                 async_symbol: false,
                 source,
+                scopes: None,
             },
             &mut || false,
         )

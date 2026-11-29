@@ -103,9 +103,14 @@ async fn local_edit(
         };
         let parsed = block_in_place(|| input.parse_local_edit(path, &old, request));
         request.check()?;
-        let Some(next) = parsed else {
+        let Some(mut next) = parsed else {
             return Ok(None);
         };
+        let mut skipped = codevetra_db::SkippedIndexItems::default();
+        super::canonical_items::quarantine(&mut next, &mut skipped);
+        if skipped.count() > 0 {
+            return Ok(None);
+        }
         let manifest = SourceManifestEntry {
             path: path.clone(),
             language: next.language,
@@ -349,6 +354,10 @@ fn same_symbol_resolution(
         && span == &next.span
         && signature == &next.signature
         && health.parameter_count == next.health.parameter_count
+        // Local replacement lacks the current cross-file SQL proof.
+        && !health.operation_sites.needs_sql_imports()
+        && !next.health.operation_sites.needs_sql_imports()
+        && *declaration_syntax != codevetra_extract::DeclarationSyntax::JavaScriptLogAdapter
         && implementation == &next.implementation
         && export == &next.export
         && execution == &next.execution

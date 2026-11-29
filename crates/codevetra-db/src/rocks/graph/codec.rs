@@ -28,6 +28,31 @@ pub(super) fn radix_prefix(entry: &[u8; ENTRY_BYTES], depth: usize) -> Result<[u
     Ok(prefix)
 }
 
+// Canonical scores are in 0..=1_000_000_000, so u32::MAX identifies an
+// unavailable score without conflating it with an observed zero.
+pub(super) fn centrality(row: &crate::SymbolInput) -> Vec<u8> {
+    [row.pagerank_ppb, row.betweenness_ppb]
+        .into_iter()
+        .flat_map(|score| score.unwrap_or(u32::MAX).to_be_bytes())
+        .collect()
+}
+
+pub(super) fn apply_centrality(row: &mut crate::SymbolInput, bytes: &[u8]) -> Result<()> {
+    fn score(bytes: [u8; 4]) -> Result<Option<u32>> {
+        match u32::from_be_bytes(bytes) {
+            u32::MAX => Ok(None),
+            value @ 0..=1_000_000_000 => Ok(Some(value)),
+            _ => Err(corrupt()),
+        }
+    }
+    let ([rank, between], []) = bytes.as_chunks::<4>() else {
+        return Err(corrupt());
+    };
+    row.pagerank_ppb = score(*rank)?;
+    row.betweenness_ppb = score(*between)?;
+    Ok(())
+}
+
 pub(super) fn corrupt() -> RocksError {
     RocksError::Corrupt {
         field: "graph_record",

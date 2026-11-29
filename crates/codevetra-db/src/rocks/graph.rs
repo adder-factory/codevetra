@@ -27,6 +27,7 @@ pub use read::{
 
 const MIB: usize = 1_048_576;
 const FILE: &[u8] = b"cg1/f/";
+const CENTRALITY: &[u8] = b"cg2/c/";
 const SYMBOL: &[u8] = b"cg1/s/";
 const EDGE: &[u8] = b"cg1/e/";
 const REFERENCE: &[u8] = b"cg1/r/";
@@ -106,6 +107,7 @@ pub struct GraphPublicationInput {
     identity: GraphRevision,
     payload: GraphPayload,
     changes: Option<ingest::FileChanges>,
+    skipped_items: crate::SkippedIndexItems,
     policy: GraphPolicy,
     retained_bytes: u64,
     run_excludes: Vec<String>,
@@ -114,7 +116,7 @@ pub struct GraphPublicationInput {
 
 enum GraphPayload {
     Resident(Arc<CanonicalGenerationFacts>),
-    Packed(packed::PackedGraph),
+    Packed(Box<packed::PackedGraph>),
 }
 
 impl GraphPublicationInput {
@@ -148,21 +150,39 @@ impl GraphPublicationInput {
     /// # Errors
     /// Rejects a count that cannot be represented in the durable manifest.
     pub fn info(&self) -> Result<GraphInfo> {
-        let facts = match &self.payload {
-            GraphPayload::Resident(facts) => facts,
-            GraphPayload::Packed(graph) => return Ok(graph.info.clone()),
+        let mut info = match &self.payload {
+            GraphPayload::Resident(facts) => GraphInfo::from_facts(facts, self.policy)?,
+            GraphPayload::Packed(graph) => graph.info.clone(),
         };
-        Ok(GraphInfo {
-            format_version: 1,
-            name_index_version: names::version(facts, self.policy),
-            content_digest: facts.digest().clone(),
-            files: count(facts.files().len())?,
-            symbols: count(facts.symbols().len())?,
-            edges: count(facts.edges().len())?,
-            references: count(facts.references().len())?,
-            numerical_sites: count(facts.numerical_sites().len())?,
-            documents: count(facts.documents().len())?,
-        })
+        info.skipped_items.clone_from(&self.skipped_items);
+        Ok(info)
+    }
+
+    /// Exact index omissions carried by this publication.
+    #[must_use]
+    pub const fn skipped_items(&self) -> &crate::SkippedIndexItems {
+        &self.skipped_items
+    }
+
+    /// Attach bounded omitted-item evidence to the same atomic graph manifest.
+    /// # Errors
+    /// Rejects a handoff exceeding the existing storage input reservation.
+    pub fn with_skipped_items(mut self, report: crate::SkippedIndexItems) -> Result<Self> {
+        if !report.valid() {
+            return Err(RocksError::InvalidInput {
+                field: "skipped_items",
+            });
+        }
+        self.retained_bytes = self
+            .retained_bytes
+            .checked_sub(count(self.skipped_items.retained_bytes())?)
+            .and_then(|n| n.checked_add(u64::try_from(report.retained_bytes()).ok()?))
+            .ok_or_else(limit)?;
+        if self.retained_bytes > self.policy.maximum_input_bytes {
+            return Err(limit());
+        }
+        self.skipped_items = report;
+        Ok(self)
     }
 
     /// Canonical source manifest for the owner's pre-publication source fence.
@@ -244,6 +264,12 @@ impl GraphPublicationInput {
 /// Exact canonical row counts and physical graph-format identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphInfo {
+    /// Exact parse omissions. Older manifests require counting the pinned file rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_counts: Option<crate::FileParseCounts>,
+    /// Canonical source items omitted in this exact published generation.
+    #[serde(default)]
+    pub skipped_items: crate::SkippedIndexItems,
     /// Version of the typed records and compact adjacency representation.
     pub format_version: u8,
     /// Exact-name postings format; zero requires bounded scan fallback.
@@ -264,6 +290,24 @@ pub struct GraphInfo {
     pub numerical_sites: u64,
     /// Durable canonical documents; a native lexical index is a separate capability.
     pub documents: u64,
+}
+
+impl GraphInfo {
+    fn from_facts(facts: &CanonicalGenerationFacts, policy: GraphPolicy) -> Result<Self> {
+        Ok(Self {
+            parse_counts: Some(crate::FileParseCounts::from_files(facts.files())),
+            skipped_items: crate::SkippedIndexItems::default(),
+            format_version: 2,
+            name_index_version: names::version(facts, policy),
+            content_digest: facts.digest().clone(),
+            files: count(facts.files().len())?,
+            symbols: count(facts.symbols().len())?,
+            edges: count(facts.edges().len())?,
+            references: count(facts.references().len())?,
+            numerical_sites: count(facts.numerical_sites().len())?,
+            documents: count(facts.documents().len())?,
+        })
+    }
 }
 
 /// Fixed-size accounting for one complete incremental replacement.

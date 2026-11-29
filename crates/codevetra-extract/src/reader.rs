@@ -100,34 +100,7 @@ impl SourceRoot {
         if cancelled() {
             return Err(SourceReadError::Cancelled);
         }
-        if !self.discovery_policy.supports_path(path.as_str()) {
-            return Err(SourceReadError::UnsupportedLanguage);
-        }
-        if self.discovery_policy.excludes(path.as_str()) {
-            return Err(SourceReadError::UnsupportedLanguage);
-        }
-        let target = self.resolve_target(path)?;
-        let target_metadata =
-            fs::metadata(&target).map_err(|_| SourceReadError::FileUnavailable)?;
-        if !target_metadata.is_file() {
-            return Err(SourceReadError::NotRegularFile);
-        }
-        let mut file = File::open(&target).map_err(|_| SourceReadError::FileUnavailable)?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| SourceReadError::FileUnavailable)?;
-        if !metadata.is_file() {
-            return Err(SourceReadError::NotRegularFile);
-        }
-        let max_source_bytes = u64::try_from(limits.max_source_bytes())
-            .map_err(|_| SourceReadError::SourceTooLarge)?;
-        if metadata.len() > max_source_bytes {
-            return Err(SourceReadError::SourceTooLarge);
-        }
-
-        let capacity = usize::try_from(metadata.len())
-            .unwrap_or(limits.max_source_bytes())
-            .min(limits.max_source_bytes());
+        let (mut file, capacity) = self.open_source(path, limits)?;
         let mut utf8 = Utf8Accumulator::with_capacity(capacity)?;
         let mut hasher = blake3::Hasher::new();
         let mut byte_size = 0_usize;
@@ -170,6 +143,95 @@ impl SourceRoot {
         Ok(snapshot)
     }
 
+    fn open_source(
+        &self,
+        path: &NormalizedPath,
+        limits: SourceLimits,
+    ) -> Result<(File, usize), SourceReadError> {
+        if !self.discovery_policy.supports_path(path.as_str()) {
+            return Err(SourceReadError::UnsupportedLanguage);
+        }
+        if self.discovery_policy.excludes(path.as_str()) {
+            return Err(SourceReadError::UnsupportedLanguage);
+        }
+        let target = self.resolve_target(path)?;
+        let target_metadata =
+            fs::metadata(&target).map_err(|_| SourceReadError::FileUnavailable)?;
+        if !target_metadata.is_file() {
+            return Err(SourceReadError::NotRegularFile);
+        }
+        let file = File::open(&target).map_err(|_| SourceReadError::FileUnavailable)?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| SourceReadError::FileUnavailable)?;
+        if !metadata.is_file() {
+            return Err(SourceReadError::NotRegularFile);
+        }
+        let max_source_bytes = u64::try_from(limits.max_source_bytes())
+            .map_err(|_| SourceReadError::SourceTooLarge)?;
+        if metadata.len() > max_source_bytes {
+            return Err(SourceReadError::SourceTooLarge);
+        }
+
+        let capacity = usize::try_from(metadata.len())
+            .unwrap_or(limits.max_source_bytes())
+            .min(limits.max_source_bytes());
+        Ok((file, capacity))
+    }
+
+    /// Locate a bounded set of sorted byte offsets in one streaming pass over
+    /// the exact source used for extraction. Results are released only after
+    /// verifying the recorded content hash.
+    /// # Errors
+    /// Returns admission, cancellation, changed-content or invalid-offset errors.
+    pub fn verified_source_columns<Cancel: FnMut() -> bool>(
+        &self,
+        path: &NormalizedPath,
+        digest: &codevetra_domain::ContentDigest,
+        offsets: &[u64],
+        options: SourceReadOptions<Cancel>,
+    ) -> Result<Vec<u32>, SourceReadError> {
+        if offsets.len() > 32 || !offsets.is_sorted() {
+            return Err(SourceReadError::ResourceLimit);
+        }
+        let SourceReadOptions {
+            limits,
+            mut cancelled,
+        } = options;
+        let (mut file, _) = self.open_source(path, limits)?;
+        let mut scan = ColumnScan {
+            offsets,
+            columns: Vec::with_capacity(offsets.len()),
+            consumed: 0,
+            line_start: 0,
+        };
+        let mut hash = blake3::Hasher::new();
+        let mut bytes = [0_u8; 4096];
+        loop {
+            if cancelled() {
+                return Err(SourceReadError::Cancelled);
+            }
+            let read = file
+                .read(&mut bytes)
+                .map_err(|_| SourceReadError::FileUnavailable)?;
+            let end = scan
+                .consumed
+                .checked_add(read)
+                .ok_or(SourceReadError::SourceTooLarge)?;
+            if end > limits.max_source_bytes() {
+                return Err(SourceReadError::SourceTooLarge);
+            }
+            hash.update(&bytes[..read]);
+            let start = scan.locate(&bytes, end)?;
+            if read == 0 {
+                break;
+            }
+            scan.note_newline(&bytes[start..read], start);
+            scan.consumed = end;
+        }
+        scan.finish(&hash, digest)
+    }
+
     /// Whether the project configuration exempts this indexed path from clone biomarkers.
     #[must_use]
     pub fn duplicate_code_allowlisted(&self, path: &str) -> bool {
@@ -191,6 +253,64 @@ impl SourceRoot {
 
     pub(crate) const fn discovery_policy(&self) -> &DiscoveryPolicy {
         &self.discovery_policy
+    }
+}
+
+/// Column state for one streaming pass over a source: sorted offsets are located
+/// in order, and the start of the current line persists across fixed-size reads.
+struct ColumnScan<'offsets> {
+    offsets: &'offsets [u64],
+    columns: Vec<u32>,
+    /// Source bytes read before the current chunk.
+    consumed: usize,
+    line_start: usize,
+}
+
+impl ColumnScan<'_> {
+    /// Record the column of every pending offset up to `end`, the source position
+    /// after the current chunk. Returns the chunk index up to which newlines have
+    /// been scanned: the last located offset, or 0 when none was located.
+    fn locate(&mut self, chunk: &[u8], end: usize) -> Result<usize, SourceReadError> {
+        let mut start = 0;
+        while let Some(&offset) = self.offsets.get(self.columns.len()) {
+            let offset = usize::try_from(offset).map_err(|_| SourceReadError::InvalidSnapshot)?;
+            if offset > end {
+                break;
+            }
+            let local = offset
+                .checked_sub(self.consumed)
+                .ok_or(SourceReadError::InvalidSnapshot)?;
+            self.note_newline(&chunk[start..local], start);
+            self.columns.push(
+                u32::try_from(offset - self.line_start)
+                    .map_err(|_| SourceReadError::InvalidSnapshot)?,
+            );
+            start = local;
+        }
+        Ok(start)
+    }
+
+    /// Move the line start past the last newline in `bytes`, which begin at
+    /// chunk index `from`.
+    fn note_newline(&mut self, bytes: &[u8], from: usize) {
+        if let Some(newline) = bytes.iter().rposition(|&ch| ch == b'\n') {
+            self.line_start = self.consumed + from + newline + 1;
+        }
+    }
+
+    /// Release the columns only when every offset was located in the exact
+    /// recorded content.
+    fn finish(
+        self,
+        hash: &blake3::Hasher,
+        digest: &codevetra_domain::ContentDigest,
+    ) -> Result<Vec<u32>, SourceReadError> {
+        if self.columns.len() != self.offsets.len()
+            || &codevetra_domain::ContentDigest::from_bytes(*hash.finalize().as_bytes()) != digest
+        {
+            return Err(SourceReadError::InvalidSnapshot);
+        }
+        Ok(self.columns)
     }
 }
 

@@ -23,6 +23,8 @@ use tokio::{
 const REQUEST_BYTES: usize = 64 * 1024;
 const RESPONSE_BYTES: usize = 2 * 1024 * 1024 + 4096;
 const CONNECTIONS: usize = 8;
+// All listeners in this process share the original eight-connection admission.
+static ADMISSION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(CONNECTIONS);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const PROTOCOL_VERSION: u8 = 4;
 const MAXIMUM_REQUEST_MILLIS: u32 = 300_000;
@@ -171,6 +173,44 @@ impl OwnerClient {
 
 type Connection = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+/// Lifetime follows the cache entry that owns this project's storage lease.
+pub(crate) struct CachedOwner {
+    stop: watch::Sender<bool>,
+    sessions: fs::File,
+    task: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl CachedOwner {
+    pub(crate) async fn start(
+        root: &Path,
+        handler: Arc<dyn ToolHandler>,
+        context: &ToolCallContext,
+    ) -> Result<Self, String> {
+        let sessions = session_directory(root).await?;
+        let mut listener = OwnerListener::bind_for(root, context).await?;
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(async move { listener.run(handler, stopped).await });
+        Ok(Self {
+            stop,
+            sessions,
+            task,
+        })
+    }
+
+    pub(crate) fn reserve_eviction(&self) -> bool {
+        self.sessions.try_lock().is_ok()
+    }
+
+    pub(crate) fn cancel_eviction(&self) -> Result<(), String> {
+        self.sessions.unlock().map_err(|_| unavailable())
+    }
+
+    pub(crate) async fn close(self) -> Result<(), String> {
+        self.stop.send_replace(true);
+        self.task.await.map_err(|_| unavailable())?
+    }
+}
+
 pub(crate) struct OwnerListener {
     listener: UnixListener,
     _guard: SocketGuard,
@@ -182,41 +222,77 @@ pub(crate) struct OwnerListener {
 
 impl OwnerListener {
     /// Called only after this process has acquired the project's native primary.
-    pub(crate) fn bind(root: &Path) -> Result<Self, String> {
-        let (path, project, uid) = endpoint(root)?;
-        let mut instance = [0_u8; OWNER_INSTANCE_BYTES];
-        getrandom::fill(&mut instance).map_err(|_| unavailable())?;
-        let mut instance_hex = String::with_capacity(OWNER_INSTANCE_BYTES * HEX_DIGITS_PER_BYTE);
-        for byte in instance {
-            write!(&mut instance_hex, "{byte:02x}").map_err(|_| unavailable())?;
+    pub(crate) async fn bind(root: &Path) -> Result<Self, String> {
+        Self::bind_for(root, &ToolCallContext::local(IO_TIMEOUT)).await
+    }
+
+    async fn bind_for(root: &Path, context: &ToolCallContext) -> Result<Self, String> {
+        let root = root.to_owned();
+        let (path, project, uid, previous) = tokio::task::spawn_blocking(move || {
+            let (path, project, uid) = endpoint(&root)?;
+            let previous = socket_identity(&path, uid)?;
+            Ok::<_, String>((path, project, uid, previous))
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        if context.should_stop() {
+            return Err(unavailable());
         }
-        let instance = instance_hex;
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_socket() && metadata.uid() == uid => {
-                match std::os::unix::net::UnixStream::connect(&path) {
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        fs::remove_file(&path).map_err(|_| unavailable())?;
-                    }
-                    _ => return Err("another project owner endpoint is active".to_owned()),
+        if previous.is_some() {
+            let probe = tokio::select! {
+                biased;
+                () = context.cancellation().cancelled() => return Err(unavailable()),
+                () = tokio::time::sleep_until(context.deadline()) => return Err(unavailable()),
+                result = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(&path)) => result,
+            };
+            match probe {
+                Ok(Err(error))
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) => {}
+                _ => {
+                    return Err(
+                        "another project owner endpoint is active or unavailable".to_owned()
+                    );
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            _ => return Err("native project owner endpoint is unsafe".to_owned()),
         }
-        let listener = UnixListener::bind(&path).map_err(|_| unavailable())?;
-        let metadata = fs::symlink_metadata(&path).map_err(|_| unavailable())?;
-        let guard = SocketGuard {
-            path,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        };
-        fs::set_permissions(&guard.path, fs::Permissions::from_mode(PRIVATE_SOCKET_MODE))
-            .map_err(|_| unavailable())?;
+        let (socket, guard, instance) = tokio::task::spawn_blocking(move || {
+            if let Some(previous) = previous {
+                match socket_identity(&path, uid)? {
+                    Some(current) if current == previous => {
+                        fs::remove_file(&path).map_err(|_| unavailable())?;
+                    }
+                    None => {}
+                    Some(_) => return Err(unavailable()),
+                }
+            }
+            let mut random = [0_u8; OWNER_INSTANCE_BYTES];
+            getrandom::fill(&mut random).map_err(|_| unavailable())?;
+            let mut instance = String::with_capacity(OWNER_INSTANCE_BYTES * HEX_DIGITS_PER_BYTE);
+            for byte in random {
+                write!(&mut instance, "{byte:02x}").map_err(|_| unavailable())?;
+            }
+            let socket =
+                std::os::unix::net::UnixListener::bind(&path).map_err(|_| unavailable())?;
+            let metadata = fs::symlink_metadata(&path).map_err(|_| unavailable())?;
+            let guard = SocketGuard {
+                path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            };
+            fs::set_permissions(&guard.path, fs::Permissions::from_mode(PRIVATE_SOCKET_MODE))
+                .map_err(|_| unavailable())?;
+            socket.set_nonblocking(true).map_err(|_| unavailable())?;
+            Ok::<_, String>((socket, guard, instance))
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        if context.should_stop() {
+            return Err(unavailable());
+        }
+        let listener = UnixListener::from_std(socket).map_err(|_| unavailable())?;
         Ok(Self {
             listener,
             _guard: guard,
@@ -243,7 +319,13 @@ impl OwnerListener {
                 accepted = self.listener.accept(), if self.connections.len() < CONNECTIONS => {
                     let Ok((stream, _)) = accepted else { break Err(unavailable()) };
                     if stream.peer_cred().is_ok_and(|credentials| credentials.uid() == self.uid) {
-                        self.connections.push(Box::pin(OwnerConnection { handler: handler.clone(), project: self.project.clone(), owner_instance: self.instance.clone() }.serve(stream, closing.subscribe())));
+                        let Ok(permit) = ADMISSION.try_acquire() else { continue };
+                        let connection = OwnerConnection { handler: handler.clone(), project: self.project.clone(), owner_instance: self.instance.clone() };
+                        let closing = closing.subscribe();
+                        self.connections.push(Box::pin(async move {
+                            let _permit = permit;
+                            connection.serve(stream, closing).await;
+                        }));
                     }
                 }
             }
@@ -270,6 +352,85 @@ impl Drop for SocketGuard {
                 && metadata.ino() == self.inode
         }) {
             let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn socket_identity(path: &Path, uid: u32) -> Result<Option<(u64, u64)>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid => {
+            Ok(Some((meta.dev(), meta.ino())))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => Err("native project owner endpoint is unsafe".to_owned()),
+    }
+}
+
+// Session presence uses an advisory lock on the existing state directory. The
+// native storage lock is independent. No marker, heartbeat or extra socket is needed.
+async fn session_directory(root: &Path) -> Result<fs::File, String> {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        let state = codevetra_config::project_state_directory(&root).map_err(|_| unavailable())?;
+        let fd = fs::File::from(
+            openat(
+                CWD,
+                state,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| unavailable())?,
+        );
+        if fd.metadata().map_err(|_| unavailable())?.uid() != rustix::process::geteuid().as_raw() {
+            return Err(unavailable());
+        }
+        Ok(fd)
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+pub(super) async fn existing_session(root: &Path) -> Result<Option<fs::File>, String> {
+    if OwnerClient::connect(root).await?.is_none() {
+        return Ok(None);
+    }
+    let directory = session_directory(root).await?;
+    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+    loop {
+        match directory.try_lock_shared() {
+            Ok(()) => return Ok(OwnerClient::connect(root).await?.map(|_| directory)),
+            Err(fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(_) => return Err("project owner is parking; retry the MCP connection".to_owned()),
+        }
+    }
+}
+
+async fn idle_project_sessions(
+    handler: &crate::mcp_handler::RocksHandler,
+    policy: &crate::watch_policy::WatchPolicy,
+) -> Result<Vec<fs::File>, String> {
+    'checking: loop {
+        policy.idle().await?;
+        let Some(since) = policy.idle_since() else {
+            continue;
+        };
+        let mut fences = Vec::new();
+        for root in handler.owned_projects().await {
+            let directory = session_directory(&root).await?;
+            match directory.try_lock() {
+                Ok(()) => fences.push(directory),
+                Err(fs::TryLockError::WouldBlock) => {
+                    policy.touch();
+                    continue 'checking;
+                }
+                Err(_) => return Err(unavailable()),
+            }
+        }
+        if policy.idle_since() == Some(since) {
+            return Ok(fences);
         }
     }
 }
@@ -460,23 +621,33 @@ pub(super) async fn watch(
     root: &Path,
     handler: Arc<crate::mcp_handler::RocksHandler>,
     mut shutdown: super::Shutdown,
-) -> Result<(), String> {
-    let mut listener = OwnerListener::bind(root)?;
+    policy: &crate::watch_policy::WatchPolicy,
+) -> Result<Vec<fs::File>, String> {
+    let mut listener = OwnerListener::bind(root).await?;
+    handler.enable_secondary_owners();
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let owner = listener.run(handler, stopped);
-    std::io::Write::write_all(
-        &mut std::io::stdout().lock(),
-        b"{\"owner\":\"ready\",\"autoSync\":true}\n",
-    )
-    .map_err(|_| "headless owner readiness output failed".to_owned())?;
-    tokio::pin!(owner);
-    tokio::select! {
-        result = &mut owner => result,
-        () = shutdown.requested() => {
-            let _ = stop.send(true);
-            owner.await
-        }
+    let owner = listener.run(handler.project_socket(), stopped);
+    policy.touch();
+    policy.record("ready", None).await;
+    if !policy.managed_log() {
+        std::io::Write::write_all(
+            &mut std::io::stdout().lock(),
+            b"{\"owner\":\"ready\",\"autoSync\":true}\n",
+        )
+        .map_err(|_| "headless owner readiness output failed".to_owned())?;
     }
+    tokio::pin!(owner);
+    let reason = tokio::select! {
+        biased;
+        result = &mut owner => return result.map(|()| Vec::new()),
+        () = shutdown.requested() => Ok(("shutdown", Vec::new())),
+        idle = idle_project_sessions(&handler, policy) => idle.map(|fences| ("idle_exit", fences)),
+    };
+    stop.send_replace(true);
+    owner.await?;
+    let (event, fences) = reason?;
+    policy.record(event, None).await;
+    Ok(fences)
 }
 
 #[cfg(test)]
@@ -486,6 +657,59 @@ mod tests {
     use codevetra_agent::RocksProjectRuntime;
     use codevetra_db::rocks::StorageRequest;
     use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_index_switches_to_ipc_when_the_primary_finishes_binding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let native =
+            RocksProjectRuntime::open(root, &StorageRequest::new(Duration::from_secs(10))?).await?;
+        let opening = crate::connect_index_runtime(root);
+        tokio::pin!(opening);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut opening)
+                .await
+                .is_err()
+        );
+        let listener = OwnerListener::bind(root).await?;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), opening).await?,
+            Ok(crate::IndexTarget::Owner)
+        ));
+        drop(listener);
+        native.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_secondary_listener_drains_the_new_native_lease()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let primary = tempfile::tempdir()?;
+        let secondary = tempfile::tempdir()?;
+        let request = StorageRequest::new(Duration::from_secs(30))?;
+        let runtime = RocksProjectRuntime::open(secondary.path(), &request).await?;
+        let occupied_socket = OwnerListener::bind(secondary.path()).await?;
+        runtime.shutdown().await?;
+        let primary_runtime = RocksProjectRuntime::open(primary.path(), &request).await?;
+        let handler = Arc::new(RocksHandler::new(primary_runtime, false)?);
+        handler.enable_secondary_owners();
+        let call = ToolCall {
+            name: "codevetra_status".to_owned(),
+            arguments: serde_json::from_value(json!({"projectPath":secondary.path()}))?,
+        };
+        assert!(
+            handler
+                .call(call, ToolCallContext::local(Duration::from_secs(10)))
+                .await
+                .is_err()
+        );
+        let reopened = RocksProjectRuntime::open(secondary.path(), &request).await?;
+        reopened.shutdown().await?;
+        drop(occupied_socket);
+        handler.close().await?;
+        Ok(())
+    }
 
     struct RetainedJobHandler {
         definition: codevetra_mcp::ToolDefinition,
@@ -541,7 +765,7 @@ mod tests {
                 .ok_or("admin missing")?,
             actions: std::sync::Mutex::new(Vec::new()),
         });
-        let mut listener = OwnerListener::bind(root.path())?;
+        let mut listener = OwnerListener::bind(root.path()).await?;
         let (stop, stopped) = watch::channel(false);
         let task = tokio::spawn(async move { listener.run(handler, stopped).await });
         let result = admin(root.path(), "oversized", None, None).await;
@@ -572,7 +796,7 @@ mod tests {
                 .ok_or("admin missing")?,
             actions: std::sync::Mutex::new(Vec::new()),
         });
-        let mut listener = OwnerListener::bind(root.path())?;
+        let mut listener = OwnerListener::bind(root.path()).await?;
         let (stop, stopped) = watch::channel(false);
         let serving = handler.clone();
         let task = tokio::spawn(async move { listener.run(serving, stopped).await });
@@ -714,7 +938,7 @@ mod tests {
             definition,
             gate: std::sync::Mutex::new(Some((entered, released))),
         });
-        let mut listener = OwnerListener::bind(root.path())?;
+        let mut listener = OwnerListener::bind(root.path()).await?;
         let (stop, stopped) = watch::channel(false);
         let serving = tokio::spawn(async move { listener.run(handler, stopped).await });
         let client = OwnerClient::connect(root.path())
@@ -768,7 +992,7 @@ mod tests {
         let runtime =
             RocksProjectRuntime::open(root, &StorageRequest::new(Duration::from_secs(30))?).await?;
         let handler = Arc::new(RocksHandler::new(runtime, false)?);
-        let mut listener = OwnerListener::bind(root)?;
+        let mut listener = OwnerListener::bind(root).await?;
         let (stop, stopped) = watch::channel(false);
         let serving = handler.clone();
         let task = tokio::spawn(async move { listener.run(serving, stopped).await });

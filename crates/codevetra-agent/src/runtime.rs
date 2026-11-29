@@ -51,7 +51,7 @@ impl ProjectRuntime {
         RocksProjectRuntime::open(root, request)
             .await
             .map(Self::from_native)
-            .map_err(native_error)
+            .map_err(|error| classify_native_error(&error))
     }
 
     /// Share the already-opened owner with the complete typed feature service.
@@ -131,7 +131,7 @@ impl ProjectRuntime {
             },
             result = &mut operation => result,
         }
-        .map_err(native_error)?;
+        .map_err(|error| classify_native_error(&error))?;
         let snapshot = self
             .database
             .project_snapshot_by_root(&self.root_identity)
@@ -140,14 +140,15 @@ impl ProjectRuntime {
         if cancellation.is_cancelled() {
             return Err(ProjectError::RequestCancelled);
         }
-        let fresh = snapshot
+        let current = snapshot
             .as_ref()
-            .and_then(|project| project.current.as_ref())
-            .is_some_and(|current| {
-                current.source_revision == source.live_source_revision.as_str()
-                    && current.digest_version == GenerationDigestVersion::CURRENT
-            });
+            .and_then(|project| project.current.as_ref());
+        let fresh = current.is_some_and(|generation| {
+            generation.source_revision == source.live_source_revision.as_str()
+                && generation.digest_version == GenerationDigestVersion::CURRENT
+        });
         Ok(ProjectStatus {
+            completeness: crate::IndexCompleteness::from_generation(current),
             snapshot,
             live_source_revision: source.live_source_revision,
             fresh,
@@ -267,6 +268,12 @@ impl ProjectRuntime {
             result=&mut operation=>result.map_err(index_error)?,
         };
         let output = IndexReport {
+            skipped_items: report.counts.skipped_items,
+            changed_bytes: if report.unchanged {
+                0
+            } else {
+                report.revision.changed_bytes
+            },
             incremental_files: report.incremental_files,
             project_id: self.database.project_id().clone(),
             generation_id: report.revision.generation_id,
@@ -393,14 +400,17 @@ impl ProjectRuntime {
             .maintain_retention(&request)
             .await
             .map(|report| GenerationRetentionStatus::Attempted { report })
-            .map_err(native_error)
+            .map_err(|error| classify_native_error(&error))
     }
 
     /// Drain native operations and close storage workers before releasing the project.
     /// # Errors
     /// Retains incomplete ownership for a later shutdown retry.
     pub async fn shutdown(&self) -> Result<(), ProjectError> {
-        self.native.shutdown().await.map_err(native_error)
+        self.native
+            .shutdown()
+            .await
+            .map_err(|error| classify_native_error(&error))
     }
 
     /// Drain the owned runtime before a command exits.
@@ -411,13 +421,14 @@ impl ProjectRuntime {
     }
 }
 
-fn native_error(error: RocksProjectError) -> ProjectError {
+pub(super) fn classify_native_error(error: &RocksProjectError) -> ProjectError {
     match error {
-        RocksProjectError::Source(error) => error,
+        RocksProjectError::Source(error) => error.clone(),
+        RocksProjectError::Unrecorded(primary) => classify_native_error(primary),
         RocksProjectError::SourceChanged => ProjectError::SourceChangedDuringIndex,
-        RocksProjectError::Storage(error) => native_storage_error(error),
+        RocksProjectError::Storage(error) => native_storage_error(*error),
         RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Storage(error)) => {
-            native_storage_error(error)
+            native_storage_error(*error)
         }
         RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Native(error)) => {
             if matches!(
@@ -446,9 +457,12 @@ fn native_error(error: RocksProjectError) -> ProjectError {
     }
 }
 fn index_error(error: RocksProjectError) -> IndexFailure {
+    if let RocksProjectError::Unrecorded(primary) = error {
+        return index_error(*primary).with_failed_record();
+    }
     let cleanup_failed =
         matches!(&error,RocksProjectError::Publication(error) if error.cleanup_failure.is_some());
-    let failure = IndexFailure::from(native_error(error));
+    let failure = IndexFailure::from(classify_native_error(&error));
     if cleanup_failed {
         failure.with_failed_cleanup()
     } else {
@@ -500,8 +514,8 @@ impl ProjectRuntime {
         tokio::pin!(operation);
         tokio::select! {
             biased;
-            ()=cancellation.cancelled()=>{request.cancel();operation.await.map_err(native_error)},
-            result=&mut operation=>result.map_err(native_error),
+            ()=cancellation.cancelled()=>{request.cancel();operation.await.map_err(|error| classify_native_error(&error))},
+            result=&mut operation=>result.map_err(|error| classify_native_error(&error)),
         }
     }
 }
@@ -546,9 +560,12 @@ mod tests {
         let error = codevetra_indexer::NativeRocksGraphError::Storage(
             request.check().err().ok_or("request unexpectedly active")?,
         );
-        assert_eq!(native_error(RocksProjectError::Native(error)), expected);
         assert_eq!(
-            native_error(RocksProjectError::Native(
+            classify_native_error(&RocksProjectError::Native(error)),
+            expected
+        );
+        assert_eq!(
+            classify_native_error(&RocksProjectError::Native(
                 codevetra_indexer::NativeRocksGraphError::Storage(RocksError::Cancelled)
             )),
             ProjectError::RequestCancelled

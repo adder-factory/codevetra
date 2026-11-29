@@ -63,13 +63,13 @@ sccache, including RocksDB and grammar builds. Local compiler-cache storage is
 capped at 8 GiB; CI uses 2 GiB. Cargo target artifacts have their usual lifecycle
 and are not included in that compiler-cache cap.
 
-Normal local incremental Rust builds remain enabled. sccache 0.19 passes those
+Normal local incremental Rust builds remain enabled. sccache 0.20 passes those
 through; it caches eligible non-incremental libraries and C/C++ objects. CI
 disables incremental compilation to use the shared compiler cache. Binaries,
 procedural macros and crates needing system linking are not Rust cache hits.
 Checkout paths and `CARGO_MANIFEST_DIR` are retained in keys, so a cache hit
 cannot silently substitute a fixture path from another worktree. See the
-[pinned sccache Rust limitations](https://github.com/mozilla/sccache/blob/v0.19.0/docs/Rust.md).
+[pinned sccache Rust limitations](https://github.com/mozilla/sccache/blob/v0.20.1/docs/Rust.md).
 
 Ubuntu unit, quality, and native jobs share the same dependency-cache key and
 fallback namespace. A workspace version bump changes the exact key but still
@@ -84,7 +84,7 @@ Linux release builds persist registry, toolchain, target and compiler caches
 under a key containing architecture, exact compiler and build-image digest.
 Inside the bounded Linux release container, Rust uses Cargo's persistent target
 cache and C/C++ uses sccache. Rust sccache is explicitly disabled there because
-version 0.19 eagerly hashes Rust inputs through a blocking pool without a
+version 0.19 hashed Rust inputs through a blocking pool without a
 configurable thread limit, which exhausted the 256-PID budget. Other builds
 retain Rust sccache, except for Windows release builds described below. A real
 compiler probe checks this split, native cache hits
@@ -101,14 +101,13 @@ build containers have 4 GiB RAM, no swap, two CPUs, 256 PIDs and a 55-minute
 deadline. A surviving build container fences the next run until inspected.
 
 Windows release builds invoke Cargo without Rust compiler wrappers and reuse
-Cargo's persisted target artifacts. The pinned sccache expands dependency
-arguments past Windows' process command-line limit for the release graph;
-direct Cargo-to-rustc execution supports response files instead. The scoped
-build helper preserves compiler flags, MSVC discovery, concurrency, and path
-remapping, and restores inherited wrapper settings on success or failure.
-Windows CI first reproduces the pinned wrapper's overflow, then compiles and
-runs the same fixture through the release helper with arguments exceeding
-Windows' 32,767-character limit, including a required flag at the end of the list.
+Cargo's persisted target artifacts. The scoped build helper preserves compiler
+flags, MSVC discovery, concurrency, and path remapping, and restores inherited
+wrapper settings on success or failure. Windows CI requires error 206 when a
+raw command exceeds the system limit. It then builds the fixture with sccache
+0.20.1 and with the release helper in separate output directories. Both probes
+must compile with the final flag intact past the 32,767-character limit and
+execute successfully.
 
 ## Test execution
 
