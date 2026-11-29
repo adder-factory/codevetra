@@ -76,7 +76,8 @@ pub enum RevisionState {
     Current,
     /// A newer revision replaced this complete immutable generation.
     Superseded,
-    /// The operation failed; its fact versions are never visible.
+    /// Incomplete work was terminalized by failure, cancellation or writer cleanup.
+    /// Its fact versions are never visible.
     Failed,
 }
 
@@ -769,18 +770,6 @@ fn put_revision(
         #[serde(flatten)]
         revision: &'a StoredRevision,
         run_excludes: &'a [String],
-    }
-    if revision.state == RevisionState::Failed {
-        let failure = crate::FailedGeneration::new("publish", "publication_interrupted", None);
-        let key = state::key_bytes(
-            super::StateNamespace::Metadata,
-            crate::FailedGeneration::KEY,
-        )?;
-        batch.put_cf(
-            meta,
-            key,
-            serde_json::to_vec(&failure).map_err(|_| operation("encode_index_failure"))?,
-        );
     }
     let bytes = serde_json::to_vec(&DurableRevision {
         revision,

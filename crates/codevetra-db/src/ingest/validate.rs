@@ -537,7 +537,7 @@ pub fn validate_source_generation_facts(
                 .file_id
                 .as_ref()
                 .and_then(|id| files.binary_search_by(|f| f.file_id.cmp(id)).ok())
-                .and_then(|idx| files.get(idx))
+                .and_then(|idx| files.get_mut(idx))
             else {
                 return Err(error);
             };
@@ -559,6 +559,9 @@ pub fn validate_source_generation_facts(
             else {
                 return Err(error);
             };
+            if file.parse_status == FileParseStatus::Parsed {
+                file.parse_status = FileParseStatus::Partial;
+            }
             if skipped.omit_when_full() {
                 return Ok(());
             }
@@ -630,7 +633,7 @@ fn validate_generation_with_documents<Cancel: FnMut() -> bool>(
     cancelled: Cancel,
     diagnostic_bytes: u64,
     mut reject: impl FnMut(
-        &[FileInput],
+        &mut [FileInput],
         &[SymbolInput],
         &SearchDocumentInput,
         GenerationValidationError,
@@ -640,14 +643,21 @@ fn validate_generation_with_documents<Cancel: FnMut() -> bool>(
     let mut control = ValidationControl::new(policy.limits, cancelled);
     control.admit(&facts)?;
     control.charge(diagnostic_bytes)?;
-    let files = reduce_files(facts.files, &mut control)?;
+    let mut files = reduce_files(facts.files, &mut control)?;
     let symbols = reduce_symbols(facts.symbols, &mut control)?;
     let edges = reduce_edges(facts.edges, &mut control)?;
     let references = reduce_references(facts.references, &mut control)?;
     let numerical_sites = reduce_numerical_sites(facts.numerical_sites, &mut control)?;
-    let documents = reduce_documents_with(facts.documents, &mut control, |doc, error, control| {
-        reject(&files, &symbols, doc, error, control)
-    })?;
+    let mut dropped_document = false;
+    let mut documents =
+        reduce_documents_with(facts.documents, &mut control, |doc, error, control| {
+            reject(&mut files, &symbols, doc, error, control)?;
+            dropped_document = true;
+            Ok(())
+        })?;
+    if dropped_document {
+        refresh_file_document_status(&files, &mut documents, &mut control)?;
+    }
     let tables = ValidatedFactTables {
         files,
         symbols,
@@ -669,6 +679,47 @@ fn validate_generation_with_documents<Cancel: FnMut() -> bool>(
     };
     let report = control.finish(&mut facts)?;
     Ok((facts, report))
+}
+
+fn refresh_file_document_status<Cancel: FnMut() -> bool>(
+    files: &[FileInput],
+    documents: &mut [CanonicalSearchDocument],
+    control: &mut ValidationControl<Cancel>,
+) -> Result<(), GenerationValidationError> {
+    for document in documents {
+        control.poll()?;
+        if !document.qualified_name.is_empty()
+            || !matches!(
+                document.kind,
+                codevetra_domain::DocumentKind::File | codevetra_domain::DocumentKind::Test
+            )
+        {
+            continue;
+        }
+        let Some(file) = document
+            .file_id
+            .as_ref()
+            .and_then(|id| files.binary_search_by(|file| file.file_id.cmp(id)).ok())
+            .map(|index| &files[index])
+            .filter(|file| file.parse_status == FileParseStatus::Partial)
+        else {
+            continue;
+        };
+        // Only the native file projection carries this schema. Keep arbitrary
+        // caller metadata intact, including objects with extra fields.
+        control.charge(usize_to_u64(document.metadata_json.len()))?;
+        if let Ok(metadata) =
+            serde_json::from_str::<super::model::FileSearchMetadata>(&document.metadata_json)
+            && metadata.parse_status == FileParseStatus::Parsed
+            && metadata.byte_size == file.byte_size
+        {
+            document.metadata_json = canonical_json(
+                &file.search_document_metadata(metadata.test_search_truncated),
+                control,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn reduce_files<Cancel>(
@@ -1973,10 +2024,107 @@ mod tests {
             },
             || false,
         )?;
+        assert_eq!(result.0.files()[0].parse_status, FileParseStatus::Partial);
         assert_eq!(result.0.symbols().len(), 1);
         assert_eq!(result.0.documents(), []);
         assert_eq!(skipped.items()[0].field, crate::CanonicalField::NaturalText);
         assert_eq!(skipped.items()[0].value, "<redacted>");
+        for status in [FileParseStatus::Failed, FileParseStatus::Skipped] {
+            let mut unparsed = candidate();
+            unparsed.files[0].parse_status = status;
+            assert_matches!(
+                validate_source_generation_facts(
+                    unparsed,
+                    limits,
+                    &mut crate::SkippedIndexItems::default(),
+                    |_, _| panic!("unparsed file supplied a source location"),
+                    || false,
+                )
+                .err(),
+                Some(GenerationValidationError::Storage(
+                    StorageError::InvalidInput {
+                        field: "symbol_file_parse_status"
+                    }
+                ))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsampled_rejected_document_marks_only_its_own_file_partial()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let neighbor_path = codevetra_domain::NormalizedPath::parse("src/other.rs")?;
+        let mut skipped = crate::SkippedIndexItems::default();
+        let span = codevetra_domain::SourceSpan::synthetic(codevetra_domain::SourcePosition::new(
+            0, 1, 0,
+        )?);
+        for _ in 0..32 {
+            skipped.record(
+                &neighbor_path,
+                span,
+                codevetra_domain::SymbolKind::Function,
+                crate::CanonicalField::ReferenceName,
+                " ",
+            );
+        }
+        let unaffected = FileInput {
+            file_id: FileId::from_uuid_v8([4; 16]),
+            normalized_path: "src/unchanged.rs".to_owned(),
+            ..file()
+        };
+        let raw = GenerationFacts {
+            files: vec![file(), unaffected.clone()],
+            symbols: vec![symbol()],
+            documents: vec![
+                SearchDocumentInput {
+                    document_id: DocumentId::from_uuid_v8([5; 16]),
+                    qualified_name: String::new(),
+                    kind: DocumentKind::Test,
+                    metadata: serde_json::json!({
+                        "byte_size": TEST_FILE_SIZE, "parse_status": "parsed", "test_search_truncated": true
+                    }),
+                    ..document()
+                },
+                SearchDocumentInput {
+                    document_id: DocumentId::from_uuid_v8([6; 16]),
+                    metadata: serde_json::json!({"caller_field": "preserved"}),
+                    ..document()
+                },
+                SearchDocumentInput {
+                    symbol_id: Some(symbol_id()),
+                    code: "invalid\0code".into(),
+                    ..document()
+                },
+            ],
+            ..GenerationFacts::default()
+        };
+        let (valid, _) = validate_source_generation_facts(
+            raw,
+            validation_limits(),
+            &mut skipped,
+            |_, _| panic!("an omitted sample triggered a source read"),
+            || false,
+        )?;
+        assert_eq!(skipped.items().len(), 32);
+        assert_eq!(skipped.count(), 33);
+        assert!(valid.files().contains(&unaffected));
+        let owner = valid
+            .files()
+            .iter()
+            .find(|f| f.file_id == file_id())
+            .ok_or("missing owner")?;
+        assert_eq!(owner.parse_status, FileParseStatus::Partial);
+        assert_eq!(valid.symbols(), &[symbol()]);
+        assert_eq!(valid.documents().len(), 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(valid.documents()[0].metadata_json())?,
+            serde_json::json!({"byte_size": TEST_FILE_SIZE, "parse_status": "partial", "test_search_truncated": true})
+        );
+        assert_eq!(
+            valid.documents()[1].metadata_json(),
+            r#"{"caller_field":"preserved"}"#
+        );
         Ok(())
     }
 

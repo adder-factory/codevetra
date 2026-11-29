@@ -112,6 +112,8 @@ fn completed_retention_terminalizes_an_expired_writer_and_collects_its_rows() ->
     let report = store.prune(RetentionPolicy::new(2, 4, 100), &mut budget()?)?;
     assert!(report.complete);
     assert_eq!(report.versions_removed, 1);
+    let failure = state::key_bytes(StateNamespace::Metadata, crate::FailedGeneration::KEY)?;
+    assert_eq!(store.get_meta(&failure)?, None);
     assert!(store.lock_writer()?.is_none());
     assert!(store.stage(&abandoned, &[]).is_err());
     assert_eq!(store.current_snapshot(None)?.revision().sequence, 1);
@@ -121,6 +123,42 @@ fn completed_retention_terminalizes_an_expired_writer_and_collects_its_rows() ->
             .versions_visited,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn writer_takeover_and_reopen_do_not_record_abandoned_reservations_as_index_failures() -> TestResult
+{
+    let root = tempfile::tempdir()?;
+    let store = ProjectStore::open(root.path(), &identity(7), StorePolicy::default())?;
+    let reserve = |sequence| {
+        store.begin_revision(
+            GenerationId::from_uuid_v8([sequence; 16]),
+            identity(1),
+            Duration::from_secs(30),
+        )
+    };
+    let first = reserve(1)?;
+    store
+        .lock_writer()?
+        .as_mut()
+        .ok_or("writer missing")?
+        .expires_at = Instant::now();
+    let second = reserve(2)?;
+    let failure = state::key_bytes(StateNamespace::Metadata, crate::FailedGeneration::KEY)?;
+    assert_eq!(
+        store.revision(first.sequence())?.state,
+        RevisionState::Failed
+    );
+    assert_eq!(store.get_meta(&failure)?, None);
+    store.seal(&second, identity(2), GenerationDigestVersion::CURRENT)?;
+    drop(store);
+    let reopened = ProjectStore::open(root.path(), &identity(7), StorePolicy::default())?;
+    assert_eq!(
+        reopened.revision(second.sequence())?.state,
+        RevisionState::Failed
+    );
+    assert_eq!(reopened.get_meta(&failure)?, None);
     Ok(())
 }
 

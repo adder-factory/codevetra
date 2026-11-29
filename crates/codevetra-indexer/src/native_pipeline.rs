@@ -9051,11 +9051,9 @@ impl ResolutionOutput<'_> {
             qualified_name: String::new(),
             code: try_clone_text(&input.identity.path)?,
             natural_text: take(&mut input.test_search_text),
-            metadata: json!({
-                "byte_size": input.file.byte_size,
-                "parse_status": input.file.parse_status.as_str(),
-                "test_search_truncated": input.test_search_truncated,
-            }),
+            metadata: input
+                .file
+                .search_document_metadata(input.test_search_truncated),
         });
         self.facts.symbols.push(native_file_symbol_input(&input)?);
         Ok(())
@@ -21779,6 +21777,62 @@ export function secondClone(value: number) {
                 .iter()
                 .all(|s| s.qualified_name != "bounded")
         );
+        drop(cancellation);
+        let report = tasks
+            .close_abort_and_reap_retained(Instant::now() + TEST_TIMEOUT)
+            .await;
+        assert!(report.all_joined);
+        assert!(!report.worker_failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_literal_signature_keeps_the_symbol_and_reports_the_redacted_field() {
+        let directory =
+            tempdir().unwrap_or_else(|error| panic!("signature fixture failed: {error}"));
+        let signature = format!("(value: 42{}): void", " ".repeat(65_536));
+        let source = format!(
+            "export function keep(value: 7): void {{}}\nexport function bounded{signature} {{}}\n"
+        );
+        assert!(fs::write(directory.path().join("fields.ts"), source).is_ok());
+        let root = SourceRoot::open(directory.path())
+            .unwrap_or_else(|error| panic!("source root failed: {error}"));
+        let (runner, tasks, cancellation) =
+            test_stage_runner(DRIFT_SCOPE_TASKS, TEST_SCOPE_BYTES).await;
+        let generation = build_native_generation(&runner, root, config(SERIAL_WORKERS))
+            .await
+            .unwrap_or_else(|error| {
+                panic!("literal-bearing signature failed the generation: {error}")
+            });
+        let skipped = generation.report.skipped_items();
+        assert_eq!(skipped.count(), 1);
+        let item = &skipped.items()[0];
+        assert_eq!(item.field, codevetra_db::CanonicalField::Signature);
+        assert_eq!(item.path.as_str(), "fields.ts");
+        assert_eq!((item.line, item.column), (2, 7));
+        assert_eq!(item.symbol_kind, SymbolKind::Function);
+        assert_eq!(item.value, "<redacted>");
+        assert_eq!(item.value_bytes, Some(signature.len()));
+        assert_eq!(
+            generation.facts.files()[0].parse_status,
+            codevetra_domain::FileParseStatus::Partial
+        );
+        for (name, literal) in [("bounded", "42"), ("keep", "7")] {
+            let symbol = generation
+                .facts
+                .symbols()
+                .iter()
+                .find(|s| s.qualified_name == name)
+                .unwrap_or_else(|| panic!("missing declaration {name}"));
+            assert!(symbol.signature.is_empty());
+            let document = generation
+                .facts
+                .documents()
+                .iter()
+                .find(|doc| doc.symbol_id() == Some(&symbol.symbol_id))
+                .unwrap_or_else(|| panic!("missing search document for {name}"));
+            assert_eq!(document.code().split_whitespace().next(), Some(name));
+            assert!(!document.code().contains(literal));
+        }
         drop(cancellation);
         let report = tasks
             .close_abort_and_reap_retained(Instant::now() + TEST_TIMEOUT)

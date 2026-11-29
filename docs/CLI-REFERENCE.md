@@ -89,6 +89,12 @@ name JSON payload modifier and is still passed unchanged to the retrieval tool.
 A successful index lists omitted canonical source items in `skipped_items`.
 Rejecting a declaration produces one entry and removes its dependent references
 and numerical sites. A reference with an independently invalid name gets its own entry.
+When an oversized signature is already ineligible for search, the declaration
+and its search document survive with the signature omitted. The signature
+entry gives its byte length and a redacted value. Rejecting a search document
+retains its symbol and marks its otherwise parsed file `partial`, including
+when the diagnostic sample is full. File details and the native file search
+document report the same final `parse_status`.
 The report includes up to 32 locations, the exact omitted example count, and
 a recovery hint. Each example carries the normalized project-relative path,
 one-based line, zero-based byte column, declaration kind, rejected field,
@@ -104,6 +110,16 @@ ordered path and hash set observed by the builder before it skipped those files.
 After a failed index, `project.snapshot.last_failed_generation` in status and
 `lastFailedGeneration` in doctor retain the time, stage, code and available
 source location, including failures before storage could reserve a revision.
+Cancellation, writer contention and abandoned-writer cleanup leave this history
+untouched. A failed storage revision can still count toward retention.
+`superseded` is true when the current generation was published after the
+recorded failure. It is false until a later publication, including while the
+project has no published generation. New records use the publication sequence
+captured with the failure. For older records, status and doctor compare the
+failure and publication timestamps and omit `superseded` when the publication
+time is missing or the two instants coincide.
+An older `publication_interrupted` entry identifies a terminalized revision.
+Its specific cause is unknown.
 The previous publication keeps its own identity and skipped-item report.
 If live-source verification fails, the durable snapshot remains available and
 status reports `freshness_state: "unavailable"`.

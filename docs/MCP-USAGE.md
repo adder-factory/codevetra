@@ -163,8 +163,11 @@ Index and sync results include `skipped_items` for the published graph.
 `codevetra_status` exposes the same report at
 `project.snapshot.current.skipped_items` and the last failed attempt at
 `project.snapshot.last_failed_generation`. The admin `doctor` action uses
-the same project snapshot. An `embed` job with no published generation
-returns `no_published_generation` before probing its model.
+the same project snapshot. The failure's `superseded` field reports whether
+a later generation was published. An omitted field means the ordering is
+unknown for an older record. Cancellation, lease contention and abandoned
+writer cleanup preserve the recorded failure. An `embed` job with no published
+generation returns `no_published_generation` before probing its model.
 
 A failed admin job's terminal status keeps the failure that ended it in
 `failure`. Additive objects sit beside it:

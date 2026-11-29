@@ -3880,6 +3880,11 @@ impl DoctorIndexDiagnostics {
             if let Some(location) = &failure.location {
                 let _ = write!(output, " in {}", location.path.as_str().escape_debug());
             }
+            match failure.superseded {
+                Some(true) => output.push_str(" (superseded by a later publication)"),
+                Some(false) => output.push_str(" (no later publication)"),
+                None => output.push_str(" (publication order unknown)"),
+            }
             output.push('\n');
         }
         if let Some(skipped) = &self.skipped_items {
