@@ -117,17 +117,20 @@ async fn pathless_rescan_publishes_missed_files_without_a_reconciliation_tick() 
     assert_eq!(receiver.len(), 1, "the pathless event must wake the worker");
 
     let (stop, cancellation) = watch::channel(false);
-    let worker = run_watch_sync(AutoSyncTask {
-        runtime: runtime.clone(),
-        events: receiver,
-        cancellation,
-        event_debounce: EventDebounce {
-            quiet_window: DEFAULT_DEBOUNCE,
-            maximum_latency: maximum_debounce_latency(DEFAULT_DEBOUNCE),
+    let watch_runtime: Arc<dyn SyncProject> = runtime.clone();
+    let worker = run_watch_sync(
+        &watch_runtime,
+        AutoSyncTask {
+            events: receiver,
+            cancellation,
+            event_debounce: EventDebounce {
+                quiet_window: DEFAULT_DEBOUNCE,
+                maximum_latency: maximum_debounce_latency(DEFAULT_DEBOUNCE),
+            },
+            state: state.clone(),
+            startup_reconciliation_enabled: false,
         },
-        state: state.clone(),
-        startup_reconciliation_enabled: false,
-    });
+    );
     let observe = async {
         let found = tokio::try_join!(
             wait_for_name(&runtime, "first_missed_edit"),
@@ -139,6 +142,7 @@ async fn pathless_rescan_publishes_missed_files_without_a_reconciliation_tick() 
     let ((), found) = tokio::join!(worker, observe);
     runtime.shutdown().await?;
     found?;
+    assert_eq!(state.sync_attempts.load(Ordering::Acquire), 1);
     assert_eq!(state.publications.load(Ordering::Acquire), 1);
     assert_eq!(state.reconciliations.load(Ordering::Acquire), 0);
     Ok(())

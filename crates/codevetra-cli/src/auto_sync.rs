@@ -1059,6 +1059,8 @@ mod tests {
     #[test]
     fn pathless_rescans_reload_watch_policy_and_coalesce_into_one_request()
     -> Result<(), Box<dyn std::error::Error>> {
+        use crate::watch_policy::{IdleExit, WatchPolicy};
+
         let project = tempfile::tempdir()?;
         let root = project.path();
         let source = Path::new("src/lib.rs");
@@ -1067,7 +1069,10 @@ mod tests {
         let mut dispatch = watcher_handler(WatcherContext {
             root: root.to_path_buf(),
             events,
-            state: Arc::new(AutoSyncState::default()),
+            state: Arc::new(AutoSyncState {
+                watch_policy: Some(WatchPolicy::new(IdleExit::default(), None)),
+                ..AutoSyncState::default()
+            }),
             filter: Arc::clone(&filter),
         });
         assert!(relevant_relative_path(source, &filter));
@@ -1075,14 +1080,24 @@ mod tests {
         std::fs::write(root.join(CONFIG_RELATIVE_PATH), r#"{"exclude":["src/**"]}"#)?;
 
         dispatch(Ok(Event::new(EventKind::Other)));
-        assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(relevant_relative_path(source, &filter));
         for _ in 0..2 {
             dispatch(Ok(
                 Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
             ));
         }
-        assert_eq!(requests.try_recv(), Ok(()));
-        assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert!(
+            matches!(requests.try_recv(), Ok(Some(_))),
+            "a headless rescan must queue a watch activity guard"
+        );
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
         assert!(!relevant_relative_path(source, &filter));
         Ok(())
     }
