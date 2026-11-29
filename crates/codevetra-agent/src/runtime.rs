@@ -148,9 +148,7 @@ impl ProjectRuntime {
                 && generation.digest_version == GenerationDigestVersion::CURRENT
         });
         Ok(ProjectStatus {
-            completeness: crate::IndexCompleteness::from_skipped_items(
-                current.map(|generation| &generation.skipped_items),
-            ),
+            completeness: crate::IndexCompleteness::from_generation(current),
             snapshot,
             live_source_revision: source.live_source_revision,
             fresh,

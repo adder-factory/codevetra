@@ -478,10 +478,26 @@ impl RocksProjectRuntime {
             revision.source_revision == source.digest
                 && revision.digest_version == Some(GenerationDigestVersion::CURRENT)
         });
+        let completeness = if let Some((revision, info)) = &current {
+            let parses = match info.parse_counts {
+                Some(counts) => counts,
+                None => {
+                    self.store
+                        .with_request(request)
+                        .read(
+                            Some(revision.generation_id.clone()),
+                            query::graph_read_budget()?,
+                            |snapshot, budget| snapshot.graph(budget)?.file_parse_counts(budget),
+                        )
+                        .await?
+                }
+            };
+            crate::IndexCompleteness::published(&info.skipped_items, parses)
+        } else {
+            crate::IndexCompleteness::default()
+        };
         Ok(RocksStatus {
-            completeness: crate::IndexCompleteness::from_skipped_items(
-                current.as_ref().map(|(_, info)| &info.skipped_items),
-            ),
+            completeness,
             storage: "rocksdb",
             engine_version: codevetra_db::rocks::ENGINE_VERSION,
             current: current.as_ref().map(|(revision, _)| revision.clone()),
@@ -745,6 +761,116 @@ fn new_generation_id() -> GenerationId {
 mod tests {
     use super::*;
     use codevetra_db::rocks::{Collection, RecordChange, RecordKey};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn published_parse_outcomes_explain_index_completeness()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use codevetra_db::{FileInput, GenerationFacts, GenerationValidationLimits};
+        use codevetra_domain::{FileId, FileParseStatus};
+
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("lib.rs"), b"")?;
+        let control = StorageRequest::new(Duration::from_secs(30))?;
+        let native = RocksProjectRuntime::open(root.path(), &control).await?;
+        let runtime = crate::ProjectRuntime::from_native(native.clone());
+        let initial = runtime.status().await?;
+        assert!(!initial.completeness.complete);
+        let mut base = GraphBase::Empty;
+        for (parse_status, complete, failed, skipped) in [
+            (FileParseStatus::Failed, false, 1, 0),
+            (FileParseStatus::Skipped, false, 0, 1),
+            (FileParseStatus::Partial, true, 0, 0),
+            (FileParseStatus::Parsed, true, 0, 0),
+        ] {
+            let facts = GenerationFacts {
+                files: vec![FileInput {
+                    file_id: FileId::from_uuid_v8([1; 16]),
+                    normalized_path: "lib.rs".into(),
+                    language: "rust".into(),
+                    content_hash: ContentDigest::from_bytes(*blake3::hash(b"").as_bytes()),
+                    byte_size: 0,
+                    parse_status,
+                }],
+                ..GenerationFacts::default()
+            };
+            let (facts, _) = codevetra_db::validate_generation_facts(
+                facts,
+                GenerationValidationLimits::new(1_048_576, 4 * 1_048_576)?,
+                || false,
+            )?;
+            let generation_id = new_generation_id();
+            let revision = GraphRevision {
+                generation_id: generation_id.clone(),
+                source_revision: initial.live_source_revision.clone(),
+                base,
+            };
+            let input = GraphPreparation::new(revision, GraphPolicy::default(), &control)
+                .resident(facts)?;
+            native
+                .store
+                .with_request(&control)
+                .publish_graph(input)
+                .await?;
+            base = GraphBase::Current(generation_id);
+
+            let status = runtime.status().await?;
+            assert!(status.fresh);
+            assert_eq!(
+                native.status(&control).await?.completeness,
+                status.completeness
+            );
+            let project = serde_json::to_value(status)?;
+            assert_eq!(project["complete"], complete, "{parse_status:?}");
+            assert_eq!(project["failed_parse_count"], failed);
+            assert_eq!(project["skipped_parse_count"], skipped);
+            assert_eq!(project["unindexable_file_count"], 0);
+            assert_eq!(project["skipped_item_count"], 0);
+        }
+        native.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_preserves_failure_with_a_sequence_ahead_of_the_pointer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use codevetra_db::rocks::{StateAccess, StateNamespace};
+
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("lib.rs"), "pub fn current() {}\n")?;
+        let request = StorageRequest::new(Duration::from_secs(30))?;
+        let native = RocksProjectRuntime::open(root.path(), &request).await?;
+        let indexed = native.index(RocksIndexOptions::default(), &request).await?;
+        let record = serde_json::to_vec(&serde_json::json!({
+            "time":"2026-01-02T00:00:00Z", "stage":"parse", "code":"parse_failed",
+            "location":{"path":"lib.rs"}, "published_sequence":indexed.revision.sequence + 1
+        }))?;
+        native
+            .store
+            .with_request(&request)
+            .state(
+                StateAccess::write(None, 4096, 1),
+                ReadBudget::new(8, 4096, Duration::from_secs(5))?,
+                move |transaction, _| {
+                    transaction.put(StateNamespace::Metadata, b"last_failed_generation", record)
+                },
+            )
+            .await?;
+        let status = crate::ProjectRuntime::from_native(native.clone())
+            .status()
+            .await?;
+        assert!(status.fresh);
+        let snapshot = status.snapshot.ok_or("missing snapshot")?;
+        assert_eq!(
+            snapshot.current.ok_or("missing generation")?.generation_id,
+            indexed.revision.generation_id
+        );
+        let failure = snapshot.last_failed_generation.ok_or("missing failure")?;
+        assert_eq!(failure.code, "parse_failed");
+        assert_eq!(failure.superseded, None);
+        assert!(serde_json::to_value(failure)?.get("superseded").is_none());
+        native.shutdown().await?;
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn busy_writer_and_failed_revision_cleanup_preserve_index_failure_history()

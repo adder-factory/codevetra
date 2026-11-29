@@ -23,7 +23,9 @@ use crate::host::{
     DiagnosticLocation, HostScope, InstallTargetDetection, ServerArgumentState,
     detect_install_targets, detect_install_targets_in, host_home,
 };
-use crate::install::{self, InstallLocation, InstallRequest, InstallRequestInput, InstallTarget};
+use crate::install::{
+    self, InstallLocation, InstallRequest, InstallRequestInput, InstallTarget, ProjectRegistrations,
+};
 use index_child::{
     ChildStop, DEFAULT_INDEX_CHILD_POLICY, IndexChildOutcome, IndexChildPolicy, IndexChildReport,
     IndexChildTimeout,
@@ -611,15 +613,16 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         launcher_warning,
     } = installed;
     let project = project_path.to_path_buf();
-    let remote_only = tokio::task::spawn_blocking(move || install::remote_only_project(&project))
+    let inventory = tokio::task::spawn_blocking(move || install::project_registrations(&project))
         .await
         .ok()
         .and_then(Result::ok);
-    let watcher = repin_local_watcher(remote_only, project_path, &path).await;
-    let project_reconciliation = match remote_only {
-        Some(false)
+    let remote_only = inventory == Some(ProjectRegistrations::SshOnly);
+    let watcher = repin_local_watcher(inventory, project_path, &path).await;
+    let project_reconciliation = match inventory {
+        Some(scope)
             if watcher.is_ok()
-                && project_upgrade_is_configured(project_path, &registrations_before) =>
+                && project_upgrade_is_configured(scope, project_path, &registrations_before) =>
         {
             Some(reconcile_project(&path, project_path, &installed_version).await)
         }
@@ -651,7 +654,7 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         client_binary_registered,
     );
     let mut next_steps = completion_next_steps(CompletionGuidance {
-        hosts: if remote_only == Some(true) {
+        hosts: if remote_only {
             RegisteredHosts::SshProject
         } else if registrations.iter().any(|host| host.codevetra_configured) {
             RegisteredHosts::Client
@@ -664,13 +667,9 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         completed,
         restart_required,
     });
-    match watcher {
-        Ok(Some(warning)) => next_steps.push(warning.to_owned()),
-        Ok(None) => {}
-        Err(reason) => next_steps.push(format!("Watcher registration repair failed ({reason}). Inspect `codevetra service status` for this project, then retry the upgrade.")),
-    }
+    add_watcher_steps(&mut next_steps, inventory, watcher);
     let status = completion_status(completed, binary_applied);
-    let message = if remote_only == Some(true) && completed {
+    let message = if remote_only && completed {
         format!(
             "CodeVetra {installed_version} is installed on this client. The project uses SSH registrations."
         )
@@ -697,15 +696,35 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
 }
 
 async fn repin_local_watcher(
-    remote_only: Option<bool>,
+    inventory: Option<ProjectRegistrations>,
     project_path: &Path,
     executable: &Path,
 ) -> Result<Option<&'static str>, String> {
-    // SSH-only projects run their watcher on the mirror. An unknown inventory blocks the upgrade.
-    if remote_only == Some(false) {
+    if matches!(
+        inventory,
+        Some(ProjectRegistrations::Local | ProjectRegistrations::HomeUnavailable { .. })
+    ) {
         crate::rocks_cli::service::repin(project_path, executable).await
     } else {
         Ok(None)
+    }
+}
+
+fn add_watcher_steps(
+    steps: &mut Vec<String>,
+    inventory: Option<ProjectRegistrations>,
+    watcher: Result<Option<&str>, String>,
+) {
+    if matches!(
+        inventory,
+        Some(ProjectRegistrations::HomeUnavailable { .. })
+    ) {
+        steps.push("Home-scoped MCP registrations could not be inspected. CodeVetra checked for a local watcher. Set HOME or USERPROFILE to the host home directory and retry the upgrade.".to_owned());
+    }
+    match watcher {
+        Ok(Some(warning)) => steps.push(warning.to_owned()),
+        Ok(None) => {}
+        Err(reason) => steps.push(format!("Watcher registration repair failed ({reason}). Inspect `codevetra service status` for this project, then retry the upgrade.")),
     }
 }
 
@@ -792,13 +811,22 @@ fn completion_message(completed: bool, binary_applied: bool, installed_version: 
 }
 
 fn project_upgrade_is_configured(
+    scope: ProjectRegistrations,
     project_path: &Path,
     registrations: &[InstallTargetDetection],
 ) -> bool {
-    project_path.join(".codevetra").exists()
-        || registrations
-            .iter()
-            .any(|registration| registration.codevetra_configured)
+    match scope {
+        ProjectRegistrations::SshOnly => false,
+        ProjectRegistrations::HomeUnavailable { local } => {
+            local || project_path.join(".codevetra").exists()
+        }
+        ProjectRegistrations::Local => {
+            project_path.join(".codevetra").exists()
+                || registrations
+                    .iter()
+                    .any(|registration| registration.codevetra_configured)
+        }
+    }
 }
 
 fn add_project_reconciliation_steps(
@@ -2305,14 +2333,23 @@ mod tests {
         let missing_project = project.path().join("missing-project");
         let repin =
             |remote_only| repin_local_watcher(remote_only, &missing_project, &missing_executable);
-        assert!(repin(Some(false)).await.is_err());
-        assert_eq!(repin(Some(true)).await, Ok(None));
+        assert!(repin(Some(ProjectRegistrations::Local)).await.is_err());
+        assert!(
+            repin(Some(ProjectRegistrations::HomeUnavailable { local: false }))
+                .await
+                .is_err()
+        );
+        assert_eq!(repin(Some(ProjectRegistrations::SshOnly)).await, Ok(None));
         assert_eq!(repin(None).await, Ok(None));
         // No local registration needs a new executable pin for this project.
         assert!(
-            repin_local_watcher(Some(false), project.path(), &missing_executable)
-                .await
-                .is_ok()
+            repin_local_watcher(
+                Some(ProjectRegistrations::Local),
+                project.path(),
+                &missing_executable
+            )
+            .await
+            .is_ok()
         );
         Ok(())
     }

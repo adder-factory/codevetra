@@ -150,26 +150,12 @@ impl GraphPublicationInput {
     /// # Errors
     /// Rejects a count that cannot be represented in the durable manifest.
     pub fn info(&self) -> Result<GraphInfo> {
-        let facts = match &self.payload {
-            GraphPayload::Resident(facts) => facts,
-            GraphPayload::Packed(graph) => {
-                let mut info = graph.info.clone();
-                info.skipped_items = self.skipped_items.clone();
-                return Ok(info);
-            }
+        let mut info = match &self.payload {
+            GraphPayload::Resident(facts) => GraphInfo::from_facts(facts, self.policy)?,
+            GraphPayload::Packed(graph) => graph.info.clone(),
         };
-        Ok(GraphInfo {
-            skipped_items: self.skipped_items.clone(),
-            format_version: 2,
-            name_index_version: names::version(facts, self.policy),
-            content_digest: facts.digest().clone(),
-            files: count(facts.files().len())?,
-            symbols: count(facts.symbols().len())?,
-            edges: count(facts.edges().len())?,
-            references: count(facts.references().len())?,
-            numerical_sites: count(facts.numerical_sites().len())?,
-            documents: count(facts.documents().len())?,
-        })
+        info.skipped_items.clone_from(&self.skipped_items);
+        Ok(info)
     }
 
     /// Exact index omissions carried by this publication.
@@ -278,6 +264,9 @@ impl GraphPublicationInput {
 /// Exact canonical row counts and physical graph-format identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphInfo {
+    /// Exact parse omissions. Older manifests require counting the pinned file rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_counts: Option<crate::FileParseCounts>,
     /// Canonical source items omitted in this exact published generation.
     #[serde(default)]
     pub skipped_items: crate::SkippedIndexItems,
@@ -301,6 +290,24 @@ pub struct GraphInfo {
     pub numerical_sites: u64,
     /// Durable canonical documents; a native lexical index is a separate capability.
     pub documents: u64,
+}
+
+impl GraphInfo {
+    fn from_facts(facts: &CanonicalGenerationFacts, policy: GraphPolicy) -> Result<Self> {
+        Ok(Self {
+            parse_counts: Some(crate::FileParseCounts::from_files(facts.files())),
+            skipped_items: crate::SkippedIndexItems::default(),
+            format_version: 2,
+            name_index_version: names::version(facts, policy),
+            content_digest: facts.digest().clone(),
+            files: count(facts.files().len())?,
+            symbols: count(facts.symbols().len())?,
+            edges: count(facts.edges().len())?,
+            references: count(facts.references().len())?,
+            numerical_sites: count(facts.numerical_sites().len())?,
+            documents: count(facts.documents().len())?,
+        })
+    }
 }
 
 /// Fixed-size accounting for one complete incremental replacement.

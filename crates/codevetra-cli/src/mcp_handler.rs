@@ -578,6 +578,8 @@ struct MacroStepExecution {
     duration_ms: u64,
     output: String,
     output_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_mapping: Option<mapped_paths::PathMappingWarning>,
 }
 
 #[derive(Serialize)]
@@ -587,6 +589,8 @@ struct MacroRunReport {
     steps: Vec<MacroStepExecution>,
     successful_steps: usize,
     failed_steps: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_mapping: Option<mapped_paths::PathMappingWarning>,
 }
 
 #[derive(Serialize)]
@@ -4594,6 +4598,16 @@ fn project_socket_scope_error() -> ToolError {
     )
 }
 
+fn ensure_request_active(context: &ToolCallContext) -> Result<(), ToolError> {
+    if context.should_stop() {
+        return Err(safe_error(
+            ToolErrorCode::Unavailable,
+            "CodeVetra request was cancelled before execution",
+        ));
+    }
+    Ok(())
+}
+
 /// Connection-level compatibility defaults applied only when a caller omits
 /// the corresponding explicit tool argument.
 #[derive(Clone, Copy, Debug, Default)]
@@ -4742,12 +4756,7 @@ impl CoreTools<'_> {
                 "tool is outside this host's authorization ceiling",
             ));
         }
-        if context.should_stop() {
-            return Err(safe_error(
-                ToolErrorCode::Unavailable,
-                "CodeVetra request was cancelled before execution",
-            ));
-        }
+        ensure_request_active(&context)?;
         if self.defaults.execution.read_only && !read_only_call_allowed(&self.definitions, &call) {
             return Err(safe_error(
                 ToolErrorCode::Unavailable,
@@ -4794,7 +4803,8 @@ impl CoreTools<'_> {
         self.apply_connection_defaults(&mut request.call);
         let output = mapped_paths::Output::for_call(&request.call);
         let empty = codevetra_config::ProjectPathMap::default();
-        let path_map = if mapped_paths::requires_input_map(&mut request.call)? {
+        let paths = mapped_paths::input_paths(&mut request.call)?;
+        let path_map = if paths.absolute {
             self.project_cache.path_map().await?
         } else {
             &empty
@@ -4822,21 +4832,21 @@ impl CoreTools<'_> {
         } else {
             None
         };
-        if request.context.should_stop() {
-            return Err(safe_error(
-                ToolErrorCode::Unavailable,
-                "CodeVetra request was cancelled before execution",
-            ));
-        }
+        ensure_request_active(&request.context)?;
         let reuse = source_reuse::take(&request.call.name, &mut request.call.arguments)?;
         let reuse_cancellation = request.cancellation.clone();
         let trace_name = request.call.name.clone();
         let trace_arguments = sanitize_trace_arguments(&request.call.arguments);
-        mapped_paths::map_arguments(
+        request.call = mapped_paths::admit_arguments(
+            paths,
             path_map,
             self.runtime.project_root_for_host_operations(),
-            &mut request.call,
-        )?;
+            self.routing,
+            request.call,
+            &request.context,
+        )
+        .await?;
+        ensure_request_active(&request.context)?;
         let started = Instant::now();
         // `dispatch` contains every MCP branch and therefore compiles into a large
         // future. Keep that state machine on the heap so a bounded macro replay
@@ -6216,6 +6226,11 @@ async fn discover_host_projects(
         cancellation.clone(),
     )
     .with_requested_root(path);
+    let discovery = if handler.routing == ProjectRouting::ProjectSocket {
+        discovery.confined_to_active_root()
+    } else {
+        discovery
+    };
     let report = discover_projects(discovery)
         .await
         .map_err(host_inspection_error)?;
@@ -10404,8 +10419,23 @@ impl SessionTools<'_> {
         ))
         .await;
         let duration_ms = u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (success, output) = macro_step_output(result);
-        let (output, output_truncated) = bounded_utf8_text(&output, MACRO_STEP_OUTPUT_BYTES);
+        let path_mapping = result
+            .as_ref()
+            .ok()
+            .and_then(mapped_paths::PathMappingWarning::from_result);
+        let (success, primary) = macro_step_output(&result);
+        let (output, output_truncated) = if let Some(warning) = &path_mapping {
+            let mut output = warning.text();
+            output.push('\n');
+            let (preview, truncated) = bounded_utf8_text(
+                primary,
+                MACRO_STEP_OUTPUT_BYTES.saturating_sub(output.len()),
+            );
+            output.push_str(&preview);
+            (output, truncated)
+        } else {
+            bounded_utf8_text(primary, MACRO_STEP_OUTPUT_BYTES)
+        };
         Ok(MacroStepExecution {
             step: run.index.saturating_add(1),
             tool: run.step.tool().to_owned(),
@@ -10414,6 +10444,7 @@ impl SessionTools<'_> {
             duration_ms,
             output,
             output_truncated,
+            path_mapping,
         })
     }
 
@@ -10478,11 +10509,21 @@ impl SessionTools<'_> {
             .await
             .map_err(internal_error)?;
         let failed_steps = executions.len().saturating_sub(successful_steps);
-        json_result(&MacroRunReport {
+        let path_mapping = executions.iter().find_map(|step| step.path_mapping.clone());
+        let message = path_mapping
+            .as_ref()
+            .map(mapped_paths::PathMappingWarning::text);
+        let result = json_result(&MacroRunReport {
             name: name.to_owned(),
             steps: executions,
             successful_steps,
             failed_steps,
+            path_mapping,
+        })?;
+        Ok(if let Some(message) = message {
+            result.with_additional_text(message)
+        } else {
+            result
         })
     }
 
@@ -16622,15 +16663,14 @@ async fn observe_project_status(
             if cancellation.is_cancelled() {
                 return Err(project_error(&ProjectError::RequestCancelled));
             }
-            let completeness = codevetra_agent::IndexCompleteness::from_skipped_items(
-                snapshot
-                    .as_ref()
-                    .and_then(|s| s.current.as_ref())
-                    .map(|g| &g.skipped_items),
+            let completeness = codevetra_agent::IndexCompleteness::from_generation(
+                snapshot.as_ref().and_then(|s| s.current.as_ref()),
             );
             Ok(ObservedProjectStatus::SourceUnavailable(json!({
                 "snapshot":snapshot, "live_source_revision":null, "fresh":false,
                 "complete":completeness.complete, "skipped_item_count":completeness.skipped_item_count,
+                "failed_parse_count":completeness.failed_parse_count, "skipped_parse_count":completeness.skipped_parse_count,
+                "unindexable_file_count":completeness.unindexable_file_count,
                 "freshness_state":"unavailable", "freshness_error":project_error_reason(&error)
             })))
         }
@@ -19253,7 +19293,7 @@ fn read_definition(mut input: ReadDefinition) -> Result<ToolDefinition, ToolCont
 fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: STATUS_TOOL,
-        description: "Report native storage health and current-generation inventory. project.fresh compares live source; project.complete requires a published generation with zero skipped items. project.skipped_item_count includes omitted samples; project.snapshot.current.skipped_items contains bounded examples. Includes the last failed index attempt, feature readiness, watcher registration, idle policy and log availability, with optional bounded hotspot and biomarker rollups.",
+        description: "Report native storage health and current-generation inventory. project.fresh compares live source. project.complete requires a published generation representing every admitted source file and canonical item. Counts report skipped items, failed and skipped parses, and unindexable files. project.snapshot.current.skipped_items contains bounded examples. Includes the last failed index attempt, feature readiness, watcher registration, idle policy and log availability, with optional bounded hotspot and biomarker rollups.",
         schema: json!({
             "topHotspots": {
                 "type": "number",
@@ -19277,11 +19317,14 @@ fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Too
     })?.with_output_schema(json!({
         "type": "object", "required": ["project"],
         "properties": {"project": {
-            "type": "object", "required": ["fresh", "complete", "skipped_item_count", "snapshot"],
+            "type": "object", "required": ["fresh", "complete", "skipped_item_count", "failed_parse_count", "skipped_parse_count", "unindexable_file_count", "snapshot"],
             "properties": {
                 "fresh": {"type": "boolean", "description":"Current source revision and extraction contract match."},
-                "complete": {"type":"boolean", "description":"A current generation exists and contains every admitted canonical item."},
+                "complete": {"type":"boolean", "description":"A current generation exists and represents every admitted source file and canonical item."},
                 "skipped_item_count": {"type":"integer","minimum":0,"description":"Exact total, including samples omitted from the bounded report."},
+                "failed_parse_count": {"type":"integer","minimum":0,"description":"Admitted file rows whose parse failed."},
+                "skipped_parse_count": {"type":"integer","minimum":0,"description":"Admitted file rows whose parse was skipped."},
+                "unindexable_file_count": {"type":"integer","minimum":0,"description":"Admitted files whose paths could not be represented. Included in skipped_item_count."},
                 "snapshot": {"type":["object","null"],"properties":{"current":{
                     "type":["object","null"],"properties":{"skipped_items":{
                         "type":"object","required":["items","omitted"],
@@ -20507,16 +20550,13 @@ fn session_not_found_error() -> ToolError {
     safe_error(ToolErrorCode::NotFound, "Session was not found")
 }
 
-fn macro_step_output(result: Result<ToolResult, ToolError>) -> (bool, String) {
+fn macro_step_output(result: &Result<ToolResult, ToolError>) -> (bool, &str) {
     match result {
         Ok(result) => (
             !result.is_error(),
-            result
-                .primary_text()
-                .unwrap_or("(no text content)")
-                .to_owned(),
+            result.primary_text().unwrap_or("(no text content)"),
         ),
-        Err(error) => (false, error.wire_message().to_owned()),
+        Err(error) => (false, error.wire_message()),
     }
 }
 
@@ -20944,7 +20984,7 @@ fn playbook_tool(arguments: &Map<String, Value>) -> Result<ToolResult, ToolError
 
 fn admin_definition() -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "action": {"type": "string", "description": "Index and sync report skipped source items. Doctor reports project.fresh, project.complete, skipped_item_count, bounded skipped-item samples and the last failed generation. Embed requires a published generation.", "enum": [
+        "action": {"type": "string", "description": "Index and sync report skipped source items. Doctor reports project.fresh, project.complete, counts of skipped items, failed and skipped parses and unindexable files, bounded skipped-item samples and the last failed generation. Embed requires a published generation.", "enum": [
             "init", "sync", "biomarkers-refresh", "index",
             "embed-only", "build-similarity-edges",
             "embedding-audit", "embedding-cleanup", "scip-export",
@@ -26107,6 +26147,7 @@ fn project_route_error(error: ProjectRouteError) -> ToolError {
 fn host_inspection_error(error: HostInspectionError) -> ToolError {
     match error {
         HostInspectionError::InvalidOptions => invalid_arguments(),
+        HostInspectionError::OutsideProject => project_socket_scope_error(),
         HostInspectionError::RootUnavailable => safe_error(
             ToolErrorCode::NotFound,
             "Host discovery root is unavailable",
@@ -27582,10 +27623,26 @@ mod tests {
         let project = &definition["outputSchema"]["properties"]["project"];
         assert_eq!(
             project["required"],
-            json!(["fresh", "complete", "skipped_item_count", "snapshot"])
+            json!([
+                "fresh",
+                "complete",
+                "skipped_item_count",
+                "failed_parse_count",
+                "skipped_parse_count",
+                "unindexable_file_count",
+                "snapshot"
+            ])
         );
         assert_eq!(project["properties"]["complete"]["type"], "boolean");
         assert_eq!(project["properties"]["skipped_item_count"]["minimum"], 0);
+        for count in [
+            "failed_parse_count",
+            "skipped_parse_count",
+            "unindexable_file_count",
+        ] {
+            assert_eq!(project["properties"][count]["type"], "integer");
+            assert_eq!(project["properties"][count]["minimum"], 0);
+        }
     }
 
     #[test]

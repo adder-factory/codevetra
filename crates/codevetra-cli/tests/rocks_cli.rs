@@ -50,6 +50,35 @@ fn project() -> Result<tempfile::TempDir, Box<dyn Error>> {
 }
 
 #[test]
+fn host_discovery_prints_unmapped_path_warning_to_stderr() -> TestResult {
+    let root = project()?;
+    json(root.path(), &["index", "--format", "json"])?;
+    fs::write(
+        root.path().join(".codevetra/config.json"),
+        r#"{"pathMap":{"relative":"/client"}}"#,
+    )?;
+    let result = cli(root.path(), &["host", "--mode", "discover"])?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(
+        report["discovery"]["root"],
+        serde_json::json!(root.path().canonicalize()?)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr)
+            .lines()
+            .filter(|line| line.starts_with("pathMapping unavailable."))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn cold_full_rebuild_reports_changed_version_bytes_for_one_added_function() -> TestResult {
     use std::fmt::Write as _;
     let root = tempfile::tempdir()?;
@@ -94,6 +123,11 @@ fn rejected_storage_paths_keep_valid_files_and_fence_skipped_source_changes() ->
     let status = json(root.path(), &["status", "--format", "json"])?;
     assert_eq!(status["project"]["fresh"], true);
     assert_eq!(status["project"]["complete"], false);
+    assert_eq!(status["project"]["unindexable_file_count"], 1);
+    let doctor = json(root.path(), &["doctor", "--format", "json"])?;
+    assert_eq!(doctor["unindexableFileCount"], 1);
+    assert_eq!(doctor["failedParseCount"], 0);
+    assert_eq!(doctor["skippedParseCount"], 0);
     assert_eq!(
         status["project"]["snapshot"]["current"]["counts"]["files"],
         1

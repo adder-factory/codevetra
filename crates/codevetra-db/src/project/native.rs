@@ -30,15 +30,11 @@ impl StoredIndexFailure {
         current_sequence: u64,
         published_at: Option<&str>,
     ) -> Result<FailedGeneration, RocksError> {
-        if !self.failure.valid()
-            || self
-                .published_sequence
-                .is_some_and(|s| s > current_sequence)
-        {
+        if !self.failure.valid() {
             return Err(corrupt());
         }
         self.failure.superseded = if let Some(sequence) = self.published_sequence {
-            Some(sequence < current_sequence)
+            (sequence <= current_sequence).then_some(sequence < current_sequence)
         } else if current_sequence == 0 {
             Some(false)
         } else if let Some(time) = published_at {
@@ -81,11 +77,16 @@ impl NativeDatabase {
                         )
                     })
                     .transpose()?;
+                let mut parse_counts = super::FileParseCounts::default();
+                let generation_storage = summary(transaction, budget, |file| {
+                    parse_counts.observe(file.parse_status);
+                })?;
                 let current = revision
                     .map(|revision| {
                         let snapshot = transaction.graph_snapshot()?;
                         let graph = snapshot.graph(budget)?;
                         Ok::<_, RocksError>(ProjectCurrentGeneration {
+                            parse_counts,
                             skipped_items: graph.info().skipped_items.clone(),
                             changed_bytes: revision.changed_bytes,
                             generation_id: revision.generation_id,
@@ -107,7 +108,7 @@ impl NativeDatabase {
                     last_failed_generation,
                     project_id: project,
                     current,
-                    generation_storage: summary(transaction, budget)?,
+                    generation_storage,
                 }))
             },
         )
@@ -170,8 +171,11 @@ impl NativeDatabase {
         project: &ProjectId,
     ) -> Result<GenerationStorageSummary, StorageError> {
         self.require_project(project)?;
-        self.state(crate::rocks::StateAccess::read_only(None), summary)
-            .await
+        self.state(
+            crate::rocks::StateAccess::read_only(None),
+            |transaction, budget| summary(transaction, budget, |_| {}),
+        )
+        .await
     }
 }
 
@@ -198,6 +202,7 @@ fn revisions(
 fn summary(
     transaction: &mut StateTransaction<'_>,
     budget: &mut ReadBudget,
+    mut visit_current: impl FnMut(&crate::FileInput),
 ) -> Result<GenerationStorageSummary, RocksError> {
     let mut output = GenerationStorageSummary::default();
     let now = jiff::Timestamp::now().as_second();
@@ -225,13 +230,17 @@ fn summary(
         ) {
             match transaction.retained_graph_snapshot(&revision.generation_id) {
                 Ok(snapshot) => visit_files(&snapshot.graph(budget)?, budget, |file, _| {
+                    if revision.state == RevisionState::Current {
+                        visit_current(&file);
+                    }
                     output.source_bytes = output
                         .source_bytes
                         .checked_add(file.byte_size)
                         .ok_or(corrupt())?;
                     Ok(())
                 })?,
-                Err(RocksError::GenerationUnavailable) => {}
+                Err(RocksError::GenerationUnavailable)
+                    if revision.state == RevisionState::Superseded => {}
                 Err(error) => return Err(error),
             }
         }
@@ -280,6 +289,8 @@ mod tests {
         assert_eq!(read(&legacy, 2, None)?, None);
         let mut recorded = legacy;
         recorded["published_sequence"] = serde_json::json!(2);
+        assert_eq!(read(&recorded, 0, None)?, None);
+        assert_eq!(read(&recorded, 1, Some("2026-02-01T00:00:00Z"))?, None);
         assert_eq!(
             read(&recorded, 2, Some("2026-02-01T00:00:00Z"))?,
             Some(false)

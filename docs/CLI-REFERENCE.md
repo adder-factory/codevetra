@@ -102,12 +102,16 @@ bounded value preview and original byte length for text fields. Structured
 metadata and source-bearing search text are redacted. A no-op index returns the
 same report. `status --format json` exposes it under
 `project.snapshot.current.skipped_items`, and `doctor --format json` exposes
-`skippedItems`. Status reports the exact total in `project.skipped_item_count`.
-Doctor exposes the same total in `skippedItemCount`. A generation that matches
-live source and skipped one canonical item reports `fresh: true` and
-`complete: false`. A published generation with zero skips reports
-`complete: true`, even if the source has since changed. Before the first
-publication both flags are false and the count is zero.
+`skippedItems`. Status reports `project.complete: true` only when the published
+graph represents every admitted source file and canonical item. The exact
+counts in `project` are `skipped_item_count`, `failed_parse_count`,
+`skipped_parse_count`, and `unindexable_file_count`. The last count is a
+subset of skipped items. Doctor exposes these as `skippedItemCount`,
+`failedParseCount`, `skippedParseCount`, and `unindexableFileCount`.
+A failed parse can leave the generation fresh and incomplete with zero skipped
+items. A partial parse that retains structural evidence and skips no canonical
+items can be complete. Before the first publication both flags are false and
+all four counts are zero.
 `unindexable_files`, when present, counts discovered paths the canonical graph
 cannot represent. The accompanying `observed_source_manifest` binds the complete
 ordered path and hash set observed by the builder before it skipped those files.
@@ -118,9 +122,10 @@ source location, including failures before storage could reserve a revision.
 Cancellation, writer contention and abandoned-writer cleanup leave this history
 untouched. A failed storage revision can still count toward retention.
 `superseded` is true when the current generation was published after the
-recorded failure. It is false until a later publication, including while the
-project has no published generation. New records use the publication sequence
-captured with the failure. For older records, status and doctor compare the
+recorded failure. An equal pointer sequence, including zero before the first
+publication, reports false. If the sequence captured with the failure is
+ahead of the current pointer, status retains the failure and omits
+`superseded` because the order is unknown. For older records, status and doctor compare the
 failure and publication timestamps and omit `superseded` when the publication
 time is missing or the two instants coincide.
 An older `publication_interrupted` entry identifies a terminalized revision.

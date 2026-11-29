@@ -1771,6 +1771,9 @@ fn admin_job_identity(result: &ToolResult) -> Option<(u64, String)> {
 }
 
 fn render_tool_result(result: &ToolResult, mode: CliRenderMode) {
+    for message in result.additional_text() {
+        eprintln!("{message}");
+    }
     if !result.is_error() {
         match mode {
             CliRenderMode::Json if render_structured_json(result) => return,

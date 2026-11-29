@@ -154,6 +154,9 @@ pub struct ToolErrorDiagnostic {
 }
 
 impl ToolError {
+    /// Maximum UTF-8 bytes in a public error message.
+    pub const MAXIMUM_SAFE_MESSAGE_BYTES: usize = 1_024;
+
     /// Construct an agent-visible failure. The caller must pass only text that
     /// is safe to cross the MCP boundary.
     ///
@@ -166,7 +169,9 @@ impl ToolError {
         safe_message: impl Into<String>,
     ) -> Result<Self, ToolContractError> {
         let safe_message = safe_message.into();
-        if code == ToolErrorCode::Internal || safe_message.is_empty() || safe_message.len() > 1_024
+        if code == ToolErrorCode::Internal
+            || safe_message.is_empty()
+            || safe_message.len() > Self::MAXIMUM_SAFE_MESSAGE_BYTES
         {
             return Err(ToolContractError::InvalidSafeError);
         }

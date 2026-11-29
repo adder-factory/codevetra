@@ -59,7 +59,13 @@ their configured case. Multiple clients sharing the same mirror share this mappi
 If a running owner cannot load the map, a request that supplies an absolute checkout
 argument returns `invalid_arguments` with the configuration error. Run status
 or admin doctor on the connected project without a path argument to inspect
-`pathMapping.reason` and the stored generation.
+`pathMapping.reason` and the stored generation. When a tool result contains
+absolute server paths and the map cannot be loaded, its structured content
+includes `pathMapping.state` set to `unavailable` and `pathMapping.reason`.
+For non-diagnostic tools, a separate one-line MCP text block warns that the
+paths use the server namespace. The primary Markdown or JSON result keeps its
+usual format. The CLI prints the warning on stderr. A macro retains the warning
+with the affected step, including when the step's output preview is truncated.
 
 ## Register the client
 
@@ -80,8 +86,10 @@ the default is the same absolute POSIX path on both hosts.
 Reopen the agent and run `codevetra_status` and a file lookup against the mirror.
 A fresh SSH registration performs registration and guidance setup on the client.
 For an SSH-only project, subsequent project-local reinstalls and client upgrades
-keep the SSH selection and skip local index setup. Upgrade the mirror separately,
-then reopen its owner and the client connection. Changing the destination with
+keep the SSH selection and skip local index setup. If the client
+cannot resolve its host home through `HOME` or `USERPROFILE`, the upgrade
+reports the incomplete inventory and checks the local watcher.
+Upgrade the mirror separately, then reopen its owner and the client connection. Changing the destination with
 `--remote` preserves ordinary server options such as the MCP profile. To switch
 back to local operation, uninstall the project registration and install it locally.
 Existing independently started watchers and previously installed Git hooks have
