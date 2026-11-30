@@ -319,7 +319,7 @@ fn finish_extraction(
     } else {
         input.parse_status
     };
-    let file = ExtractedFile {
+    let mut file = ExtractedFile {
         file_id: snapshot.file_id().clone(),
         path: snapshot.path().clone(),
         language: snapshot.language(),
@@ -342,7 +342,7 @@ fn finish_extraction(
         test_search_truncated: false,
         diagnostics,
     };
-    if file.modeled_retained_bytes() > output_limit {
+    if !file.fits_retained_output(output_limit) {
         return Err(ExtractError::OutputLimit);
     }
     Ok(file)

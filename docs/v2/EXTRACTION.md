@@ -244,6 +244,13 @@ facts the extractor produced before those facts existed and carries the
 non-degrading `optional_facts_omitted` diagnostic, added only when it fits too;
 such a file is not reported as degraded.
 
+The output limit bounds the facts a completed file retains, not the spare
+capacity its fact vectors gained while growing. A file that appears over the
+limit first releases that unused capacity and is measured again, so a dense
+declaration table whose fact count lands just past a power of two is not
+rejected for allocation slack. A file whose retained facts still exceed the
+limit fails with `extraction_output_limit_exceeded`.
+
 <details>
 <summary>Details: file-local failures, recoverable partial files, and fatal errors</summary>
 
