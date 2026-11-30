@@ -1041,6 +1041,19 @@ struct ProjectSourcePolicy {
     maximum_file_bytes: Option<usize>,
     maximum_generation_bytes: Option<u64>,
     index: SourceIndexPolicy,
+    /// Settings and exclusions this policy was derived from.
+    origin: (ProjectSourceSettings, Vec<String>),
+}
+
+impl ProjectSourcePolicy {
+    /// Every input that decides an unchanged file's observation under this policy.
+    fn observation_policy(&self) -> source_scan::ObservationPolicy {
+        source_scan::ObservationPolicy::new(
+            self.origin.0.clone(),
+            self.origin.1.clone(),
+            self.maximum_file_bytes.unwrap_or(DEFAULT_MAX_SOURCE_BYTES),
+        )
+    }
 }
 
 /// Cheap, immutable source-policy snapshot used by filesystem watchers before
@@ -1170,6 +1183,7 @@ impl ProjectSourcePolicy {
             maximum_file_bytes: settings.maximum_file_bytes(),
             maximum_generation_bytes: settings.maximum_generation_bytes(),
             index: SourceIndexPolicy::from_settings(settings),
+            origin: (settings.clone(), excludes.to_vec()),
         })
     }
 }
@@ -1232,8 +1246,24 @@ struct SourceRevisionRequest<'path> {
 
 fn source_revision_with_options<Cancel>(
     request: SourceRevisionRequest<'_>,
-    mut cancelled: Cancel,
+    cancelled: Cancel,
 ) -> Result<SourceRevision, ProjectError>
+where
+    Cancel: FnMut() -> bool + Send,
+{
+    source_revision_observing(request, None, cancelled).map(|(revision, _)| revision)
+}
+
+/// Scan source; with `observations`, reuse that set's unchanged files and
+/// return the settled observations of this complete scan under its policy.
+fn source_revision_observing<Cancel>(
+    request: SourceRevisionRequest<'_>,
+    observations: Option<(
+        Option<&source_scan::ObservedSources>,
+        source_scan::ObservedSources,
+    )>,
+    mut cancelled: Cancel,
+) -> Result<(SourceRevision, Option<source_scan::ObservedSources>), ProjectError>
 where
     Cancel: FnMut() -> bool + Send,
 {
@@ -1252,28 +1282,30 @@ where
     let (files, exclusions) = source_root
         .discover_with_evidence(SourceDiscoveryOptions::new(discovery, &mut cancelled))
         .map_err(|_| ProjectError::SourceScanFailed)?;
-    let mut manifest_entries = Vec::new();
-    manifest_entries
-        .try_reserve_exact(files.len())
-        .map_err(|_| ProjectError::SourceScanFailed)?;
-    let mut v1_manifest_entries = Vec::new();
-    v1_manifest_entries
-        .try_reserve_exact(files.len())
-        .map_err(|_| ProjectError::SourceScanFailed)?;
+    let mut manifest_entries = reserved_manifest(files.len())?;
+    let mut v1_manifest_entries = reserved_manifest(files.len())?;
     let mut captures = SourceCaptures::default();
-    let mut admitted_manifest_entries = Vec::new();
-    admitted_manifest_entries
-        .try_reserve_exact(files.len())
-        .map_err(|_| ProjectError::SourceScanFailed)?;
+    let mut admitted_manifest_entries = reserved_manifest(files.len())?;
     let mut source_bytes = 0_u64;
     let mut native_manifest =
         retain_scip_overlay.then(|| codevetra_indexer::NativeObservedManifest::new(exclusions));
+    // Captures need bytes and native retention needs snapshots: neither reuses.
+    let (previous, mut next) = match observations {
+        Some((previous, next)) if capture_paths.is_empty() && !retain_scip_overlay => {
+            (previous, Some(next))
+        }
+        _ => (None, None),
+    };
+    let reuse = next
+        .as_ref()
+        .map(|next| source_scan::ObservationReuse::new(root, previous, next, &files));
     source_scan::HashScan {
         root: &source_root,
         files: &files,
         limits: source_limits,
         maximum_bytes: max_source_bytes,
         retain_native: retain_scip_overlay,
+        reuse: reuse.as_ref(),
     }
     .read_sources(
         &mut cancelled,
@@ -1282,6 +1314,7 @@ where
             captures: &mut captures,
         },
         |observed| {
+            observed.record_into(next.as_mut());
             if let Some(file) = observed.native {
                 if native_manifest
                     .as_mut()
@@ -1315,17 +1348,28 @@ where
         |overlay_digest| source_overlay_digest(&source_digest, overlay_digest),
     );
     let digest = source_index_policy_digest(&source_and_overlay_digest, index_policy);
-    Ok(SourceRevision {
-        digest,
-        admitted_source_digest: finish_source_manifest(&admitted_manifest_entries)?,
-        admitted_manifest: admitted_manifest_entries,
-        v1_source_manifest,
-        files: manifest_entries.len(),
-        source_bytes,
-        captures: captures.entries,
-        scip_overlay: overlay.input,
-        native_manifest,
-    })
+    Ok((
+        SourceRevision {
+            digest,
+            admitted_source_digest: finish_source_manifest(&admitted_manifest_entries)?,
+            admitted_manifest: admitted_manifest_entries,
+            v1_source_manifest,
+            files: manifest_entries.len(),
+            source_bytes,
+            captures: captures.entries,
+            scip_overlay: overlay.input,
+            native_manifest,
+        },
+        next,
+    ))
+}
+
+fn reserved_manifest(files: usize) -> Result<Vec<(NormalizedPath, ContentDigest)>, ProjectError> {
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(files)
+        .map_err(|_| ProjectError::SourceScanFailed)?;
+    Ok(entries)
 }
 
 fn finish_source_manifest(

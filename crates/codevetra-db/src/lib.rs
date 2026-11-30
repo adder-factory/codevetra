@@ -76,7 +76,7 @@ pub use insights::{
     StructuralFindingComputation, StructuralFindingComputationState, StructuralFindingGroup,
     StructuralFindingGroupQuery, StructuralFindingQuery, StructuralFindingSeverity,
     StructuralFindingStats, StructuralHotspot, StructuralHotspotCategory, StructuralHotspotQuery,
-    StructuralHotspotSort,
+    StructuralHotspotReport, StructuralHotspotSort,
 };
 pub use interchange::{
     InterchangeEdge, InterchangeFile, InterchangeReference, InterchangeSnapshot,

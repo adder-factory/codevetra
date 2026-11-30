@@ -5,6 +5,8 @@ mod impact;
 mod references;
 mod risk;
 
+pub(crate) use risk::StructuralInventoryCache;
+
 use crate::{
     ReferenceInput,
     rocks::{GraphSnapshot, ReadBudget, RocksError},

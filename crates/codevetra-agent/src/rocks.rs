@@ -26,7 +26,8 @@ use crate::{
     DEFAULT_MAX_GENERATION_BYTES, DEFAULT_MAX_SOURCE_BYTES, IndexProfile, NativeIndexMetrics,
     PipelineBounds, ProjectError, ProjectSourcePolicy, SourceRevision, SourceRevisionRequest,
     finish_source_manifest, monotonic_millis, pipeline_config, project_source_policy_with_excludes,
-    run_source_worker, select_worker_count, source_revision_with_options,
+    run_source_worker, select_worker_count, source_revision_observing,
+    source_scan::{ObservationCache, ObservedSources},
 };
 
 const CURRENT_GRAPH_READ_ROWS: usize = 8;
@@ -302,6 +303,8 @@ pub struct RocksProjectRuntime {
     source_pause: std::sync::Mutex<Option<Arc<SourceScanPause>>>,
     indexing: Mutex<Option<incremental::WarmGraph>>,
     operations: std::sync::Mutex<operations::OperationRegistry>,
+    /// Latest settled source observations of a query freshness scan.
+    observations: ObservationCache,
 }
 
 impl RocksProjectRuntime {
@@ -378,6 +381,7 @@ impl RocksProjectRuntime {
             source_pause: std::sync::Mutex::new(None),
             indexing: Mutex::new(None),
             operations: std::sync::Mutex::new(operations::OperationRegistry::default()),
+            observations: ObservationCache::default(),
         }))
     }
 
@@ -418,6 +422,28 @@ impl RocksProjectRuntime {
         retain_overlay: bool,
         admission: SourceAdmission,
     ) -> Result<(SourceRevision, ProjectSourcePolicy), RocksProjectError> {
+        self.scan_observing(request, retain_overlay, admission, false)
+            .await
+    }
+
+    /// Rediscover and stamp every file, reusing the hash of each file whose
+    /// stamp is unchanged since the previous freshness scan.
+    async fn scan_reusing(
+        &self,
+        request: &StorageRequest,
+    ) -> Result<(SourceRevision, ProjectSourcePolicy), RocksProjectError> {
+        let current = self.current(request).await?;
+        let admission = SourceAdmission::inherited(current.map(|(revision, _)| revision));
+        self.scan_observing(request, false, admission, true).await
+    }
+
+    async fn scan_observing(
+        &self,
+        request: &StorageRequest,
+        retain_overlay: bool,
+        admission: SourceAdmission,
+        reuse: bool,
+    ) -> Result<(SourceRevision, ProjectSourcePolicy), RocksProjectError> {
         request.check()?;
         let permit = tokio::select! {
             permit = self.scans.clone().acquire_owned() => permit.map_err(|_| RocksError::Closed)?,
@@ -431,18 +457,30 @@ impl RocksProjectRuntime {
             .lock()
             .map_err(|_| ProjectError::SourceScanFailed)?
             .clone();
-        Ok(run_source_worker(move || {
+        let latest = reuse.then(|| self.observations.latest());
+        let (source, policy, observed) = run_source_worker(move || {
             let _permit = permit;
             #[cfg(test)]
             if let Some(pause) = pause {
                 pause.wait()?;
             }
             let policy = admission.policy(&root)?;
-            let source = crate::source_scan::retry_complete_scan(|| {
+            let observation_policy = latest.map(|latest| {
+                let observation_policy = policy.observation_policy();
+                (
+                    ObservedSources::matching(latest, &observation_policy),
+                    observation_policy,
+                )
+            });
+            let (source, observed) = crate::source_scan::retry_complete_scan(|| {
                 if control.check().is_err() {
                     return Err(ProjectError::RequestCancelled);
                 }
-                source_revision_with_options(
+                // A restarted attempt discards every observation of the incomplete one.
+                let observations = observation_policy.as_ref().map(|(previous, policy)| {
+                    (previous.as_deref(), ObservedSources::new(policy.clone()))
+                });
+                source_revision_observing(
                     SourceRevisionRequest {
                         root: &root,
                         capture_paths: &BTreeSet::new(),
@@ -453,12 +491,17 @@ impl RocksProjectRuntime {
                         discovery_policy: policy.discovery.clone(),
                         index_policy: policy.index,
                     },
+                    observations,
                     || control.check().is_err(),
                 )
             })?;
-            Ok((source, policy))
+            Ok((source, policy, observed))
         })
-        .await?)
+        .await?;
+        if let Some(observed) = observed {
+            self.observations.replace(observed);
+        }
+        Ok((source, policy))
     }
 
     async fn current(
@@ -498,7 +541,21 @@ impl RocksProjectRuntime {
         &self,
         request: &StorageRequest,
     ) -> Result<RocksStatus, RocksProjectError> {
-        let (source, _) = self.scan(request, false).await?;
+        self.status_observing(request, false).await
+    }
+
+    /// Compare live source with the current graph; with `reuse`, unchanged
+    /// file stamps reuse their earlier content hashes.
+    async fn status_observing(
+        &self,
+        request: &StorageRequest,
+        reuse: bool,
+    ) -> Result<RocksStatus, RocksProjectError> {
+        let (source, _) = if reuse {
+            self.scan_reusing(request).await?
+        } else {
+            self.scan(request, false).await?
+        };
         let current = self.current(request).await?;
         let fresh = current.as_ref().is_some_and(|(revision, _)| {
             revision.source_revision == source.digest

@@ -1,4 +1,11 @@
-//! Joined, bounded source hashing. Every scan still discovers and reads actual bytes.
+//! Joined, bounded source hashing. Every scan still discovers every file; only a
+//! query freshness scan may reuse the hash of a file whose stamp is unchanged.
+
+mod observed;
+
+pub(crate) use observed::{
+    ObservationCache, ObservationPolicy, ObservationReuse, ObservedFile, ObservedSources,
+};
 
 use super::{ProjectError, oversized_source_digest};
 use codevetra_domain::{ContentDigest, NormalizedPath, SourceLanguage};
@@ -16,6 +23,8 @@ pub(super) struct HashScan<'a> {
     pub(super) limits: SourceLimits,
     pub(super) maximum_bytes: usize,
     pub(super) retain_native: bool,
+    /// Stamp files and reuse unchanged observations; never with captures or native retention.
+    pub(super) reuse: Option<&'a ObservationReuse<'a>>,
 }
 
 const HASH_WORKERS: usize = 4;
@@ -48,6 +57,25 @@ pub(super) struct Observation {
     pub(super) admitted: bool,
     pub(super) v1: bool,
     pub(super) native: Option<codevetra_indexer::NativeObservedFile>,
+    /// Settled pre-read stamp when this scan records observations.
+    pub(super) stamp: Option<observed::FileStamp>,
+}
+
+impl Observation {
+    /// Retain this settled observation for the next freshness scan.
+    pub(super) fn record_into(&self, next: Option<&mut ObservedSources>) {
+        if let (Some(next), Some(stamp)) = (next, self.stamp) {
+            next.record(
+                self.path.clone(),
+                ObservedFile {
+                    stamp,
+                    hash: self.hash.clone(),
+                    bytes: self.bytes,
+                    v1: self.v1,
+                },
+            );
+        }
+    }
 }
 
 /// Discard incomplete observations and rediscover after a concurrent edit.
@@ -168,6 +196,22 @@ impl HashScan<'_> {
                 admitted: false,
                 v1: SourceLanguage::is_v1_candidate_path(file.path().as_str()),
                 native: None,
+                stamp: None,
+            }));
+        }
+        // The stamp precedes the read: a write during the read changes the next stamp.
+        let stamp = self.reuse.and_then(|reuse| reuse.stamp(file.path()));
+        if let (Some(reuse), Some(stamp)) = (self.reuse, stamp)
+            && let Some(previous) = reuse.previous(file.path(), &stamp)
+        {
+            return Ok(Some(Observation {
+                path: file.path().clone(),
+                hash: previous.hash.clone(),
+                bytes: previous.bytes,
+                admitted: true,
+                v1: previous.v1,
+                native: None,
+                stamp: Some(stamp),
             }));
         }
         let snapshot = match self.root.read_with_cancellation(
@@ -192,6 +236,7 @@ impl HashScan<'_> {
             native: self
                 .retain_native
                 .then(|| codevetra_indexer::NativeObservedFile::from_snapshot(&snapshot)),
+            stamp,
         }))
     }
 }
@@ -290,6 +335,7 @@ mod tests {
                 limits: source_limits_with_max(DEFAULT_MAX_SOURCE_BYTES)?,
                 maximum_bytes: DEFAULT_MAX_SOURCE_BYTES,
                 retain_native: false,
+                reuse: None,
             }
             .read_sources(
                 &mut || false,
@@ -351,6 +397,7 @@ mod tests {
                 limits: source_limits_with_max(DEFAULT_MAX_SOURCE_BYTES)?,
                 maximum_bytes: DEFAULT_MAX_SOURCE_BYTES,
                 retain_native: false,
+                reuse: None,
             }
             .read_sources(
                 &mut || false,
@@ -376,6 +423,77 @@ mod tests {
             captures.entries[&captured_path].source.as_ref(),
             "pub fn new_value() {}\n"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn freshness_scans_reuse_only_unchanged_stamps_and_match_full_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("nested"))?;
+        for index in 0..64 {
+            std::fs::write(
+                root.path().join(format!("nested/file_{index:03}.rs")),
+                format!("pub fn value_{index}() -> u32 {{ {index} }}\n"),
+            )?;
+        }
+        let policy = project_source_policy(root.path())?;
+        let no_captures = BTreeSet::new();
+        let request = |policy: &ProjectSourcePolicy| SourceRevisionRequest {
+            root: root.path(),
+            capture_paths: &no_captures,
+            retain_scip_overlay: false,
+            max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
+            discovery_policy: policy.discovery.clone(),
+            index_policy: policy.index,
+        };
+        let empty = || {
+            super::ObservedSources::new(policy.observation_policy())
+                .with_racy_write_window(Duration::ZERO)
+        };
+        let full = source_revision_with_options(request(&policy), || false)?;
+        let (first, observed) =
+            source_revision_observing(request(&policy), Some((None, empty())), || false)?;
+        let mut observed = observed.ok_or("observations were not recorded")?;
+        assert_eq!(first.digest, full.digest);
+        assert_eq!(observed.len(), 64);
+        let (second, _) =
+            source_revision_observing(request(&policy), Some((Some(&observed), empty())), || {
+                false
+            })?;
+        assert_eq!(second.digest, full.digest);
+        assert_eq!(second.source_bytes, full.source_bytes);
+        assert_eq!(second.admitted_manifest, full.admitted_manifest);
+        assert_eq!(second.v1_source_manifest, full.v1_source_manifest);
+        // A forged hash for an unchanged stamp is reused, proving no bytes were read.
+        let forged = NormalizedPath::parse("nested/file_007.rs")?;
+        assert!(observed.forge_hash(&forged, ContentDigest::from_bytes([9; 32])));
+        let (reused, _) =
+            source_revision_observing(request(&policy), Some((Some(&observed), empty())), || {
+                false
+            })?;
+        assert_ne!(reused.digest, full.digest);
+        // An in-place rewrite of equal length changes the stamp and is read in full.
+        // Exceed coarse kernel timestamp granularity before rewriting.
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(
+            root.path().join("nested/file_007.rs"),
+            "pub fn value_8() -> u32 { 7 }\n",
+        )?;
+        let changed = source_revision_with_options(request(&policy), || false)?;
+        assert_ne!(changed.digest, full.digest);
+        let (observed_change, _) =
+            source_revision_observing(request(&policy), Some((Some(&observed), empty())), || {
+                false
+            })?;
+        assert_eq!(observed_change.digest, changed.digest);
+        // Captured or native-retaining scans never stamp or reuse.
+        let mut retained = request(&policy);
+        retained.retain_scip_overlay = true;
+        let (_, none) =
+            source_revision_observing(retained, Some((Some(&observed), empty())), || false)?;
+        assert!(none.is_none());
         Ok(())
     }
 

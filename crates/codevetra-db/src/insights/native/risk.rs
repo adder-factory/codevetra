@@ -1,32 +1,26 @@
 //! Native file pressure and orphan analysis preserve source and ranking fences.
 
-use super::{corrupt, visit_references, workspace};
+mod inventory;
+
+pub(crate) use inventory::StructuralInventoryCache;
+
+use super::{corrupt, workspace};
 use crate::{
     FileHistoryMetrics, FileInput, GraphDirection, NativeDatabase, StorageError, SymbolInput,
     artifacts::native::summaries::visit_documents,
     insights::{
         DEFAULT_INSIGHT_TIMEOUT, DeadCodeCandidate, DeadCodeQuery, StructuralHotspot,
-        StructuralHotspotCategory as Category, StructuralHotspotQuery,
+        StructuralHotspotCategory as Category, StructuralHotspotQuery, StructuralHotspotReport,
         StructuralHotspotSort as Sort, validate_limit,
     },
-    retrieval::native::{simple_name, visit_files, visit_symbols},
-    rocks::{GraphSnapshot, ReadBudget, RocksError},
+    native_database::{request_for, storage_error},
+    retrieval::native::{simple_name, visit_symbols},
+    rocks::{GraphSnapshot, ReadBudget, RocksError, StateAccess, StateTransaction},
 };
-use codevetra_domain::{DocumentKind, EdgeKind, FileId, ProjectId, Visibility};
+use codevetra_domain::{DocumentKind, EdgeKind, ProjectId, Visibility};
+use inventory::{FileRisk, StructuralInventory};
 use num_traits::ToPrimitive as _;
-use std::collections::{BTreeMap, BTreeSet};
-
-struct Risk {
-    file: FileInput,
-    symbols: u64,
-    routes: u64,
-    centrality: u32,
-    incoming: u64,
-    outgoing: u64,
-    unresolved: u64,
-    dependents: BTreeSet<FileId>,
-    history: Option<FileHistoryMetrics>,
-}
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 impl NativeDatabase {
     /// Rank current files under the default structural/change-risk policy.
@@ -49,47 +43,66 @@ impl NativeDatabase {
         project: &ProjectId,
         request: StructuralHotspotQuery,
     ) -> Result<Vec<StructuralHotspot>, StorageError> {
+        let report = self.structural_hotspot_report(project, &[request]).await?;
+        Ok(report.into_lenses().into_iter().next().unwrap_or_default())
+    }
+
+    /// Rank each lens over one current generation and report history coverage.
+    ///
+    /// The generation's structural inventory is computed once and retained for
+    /// that generation; durable churn rows are joined on every request. When no
+    /// churn snapshot exists and every lens requires one, no lens can match and
+    /// the inventory is not read.
+    /// # Errors
+    /// Rejects invalid bounds, malformed graph/history evidence, a generation
+    /// change between stages, or exhausted native reads or workspace.
+    pub async fn structural_hotspot_report(
+        &self,
+        project: &ProjectId,
+        queries: &[StructuralHotspotQuery],
+    ) -> Result<StructuralHotspotReport, StorageError> {
         self.require_project(project)?;
-        validate_limit(request.limit)?;
-        self.state(
-            crate::rocks::StateAccess::read_only(None),
-            move |transaction, budget| {
-                if transaction.current()?.is_none() {
-                    return Ok(Vec::new());
-                }
-                let snapshot = transaction.graph_snapshot()?;
-                let graph = snapshot.graph(budget)?;
-                let mut files = risk_inventory(&graph, budget)?;
-                let paths = files
-                    .iter()
-                    .map(|(id, row)| (row.file.normalized_path.clone(), id.clone()))
-                    .collect::<BTreeMap<_, _>>();
-                crate::history::native::visit_metrics(transaction, budget, |path, metrics| {
-                    if let Some(row) = paths.get(path).and_then(|id| files.get_mut(id)) {
-                        row.history = Some(metrics);
-                    }
-                    Ok(())
-                })?;
-                let now = jiff::Timestamp::now().as_second();
-                let mut rows = Vec::new();
-                let (mut maximum_pressure, mut maximum_churn) = (0_u64, 0_u64);
-                for (_, row) in files {
-                    let row = hotspot(row)?;
-                    if !matches_hotspot(&row, &request, now) {
-                        continue;
-                    }
-                    maximum_pressure = maximum_pressure.max(row.structural_risk);
-                    maximum_churn = maximum_churn.max(churn(&row)?);
-                    rows.push(row);
-                }
-                RiskScale {
-                    maximum_pressure,
-                    maximum_churn,
-                }
-                .rank(rows, request)
-            },
-        )
-        .await
+        for query in queries {
+            validate_limit(query.limit)?;
+        }
+        let request = request_for(DEFAULT_INSIGHT_TIMEOUT).map_err(storage_error)?;
+        let empty = |history_available| StructuralHotspotReport {
+            history_available,
+            lenses: vec![Vec::new(); queries.len()],
+        };
+        let history_available = self
+            .state_with_request(
+                StateAccess::read_only(None),
+                &request,
+                |transaction, budget| {
+                    crate::history::native::history_available(transaction, budget)
+                },
+            )
+            .await?;
+        if !history_available && queries.iter().all(StructuralHotspotQuery::requires_history) {
+            return Ok(empty(false));
+        }
+        let Some(inventory) = self.structural_inventory(&request).await? else {
+            return Ok(empty(history_available));
+        };
+        let joined = std::sync::Arc::clone(&inventory);
+        let (history_available, history) = self
+            .state_with_request(
+                StateAccess::read_only(Some(inventory.generation.clone())),
+                &request,
+                move |transaction, budget| join_history(transaction, budget, &joined),
+            )
+            .await?;
+        let now = jiff::Timestamp::now().as_second();
+        let lenses = queries
+            .iter()
+            .map(|query| rank_lens(&inventory, &history, *query, now))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage_error)?;
+        Ok(StructuralHotspotReport {
+            history_available,
+            lenses,
+        })
     }
 
     /// Select structurally unreferenced current implementations with conservative exclusions.
@@ -192,75 +205,50 @@ impl RiskScale {
     }
 }
 
-fn risk_inventory(
-    graph: &GraphSnapshot<'_, '_>,
+/// Durable churn presence and each inventory file's current metrics.
+fn join_history(
+    transaction: &StateTransaction<'_>,
     budget: &mut ReadBudget,
-) -> Result<BTreeMap<FileId, Risk>, RocksError> {
-    let mut files = BTreeMap::new();
-    let mut bytes = 0_usize;
-    visit_files(graph, budget, |file, _| {
-        bytes = bytes.saturating_add(file.normalized_path.len() * 2 + file.language.len() + 768);
-        if bytes > 32 * 1_048_576 {
-            return Err(workspace());
-        }
-        files.insert(
-            file.file_id.clone(),
-            Risk {
-                file,
-                symbols: 0,
-                routes: 0,
-                centrality: 0,
-                incoming: 0,
-                outgoing: 0,
-                unresolved: 0,
-                dependents: BTreeSet::new(),
-                history: None,
-            },
-        );
-        Ok(())
-    })?;
-    visit_symbols(graph, budget, |symbol, budget| {
-        let row = files.get_mut(&symbol.file_id).ok_or(corrupt())?;
-        row.symbols += u64::from(symbol.symbol_kind != "file");
-        row.routes += u64::from(symbol.symbol_kind == "route");
-        row.centrality = row.centrality.max(symbol.pagerank_ppb.unwrap_or(0));
-        graph
-            .adjacency(&symbol.symbol_id, GraphDirection::Outgoing)
-            .visit(budget, |link, budget| {
-                if link.kind() == EdgeKind::Contains {
-                    return Ok(());
-                }
-                let count = u64::from(graph.edge(&link, budget)?.site_count);
-                let target = graph
-                    .symbol(link.target_symbol_id(), budget)?
-                    .ok_or(corrupt())?;
-                let source = files.get_mut(&symbol.file_id).ok_or(corrupt())?;
-                source.outgoing = source.outgoing.checked_add(count).ok_or(corrupt())?;
-                let target = files.get_mut(&target.file_id).ok_or(corrupt())?;
-                target.incoming = target.incoming.checked_add(count).ok_or(corrupt())?;
-                if target.file.file_id != symbol.file_id
-                    && target.dependents.insert(symbol.file_id.clone())
-                {
-                    bytes = bytes.saturating_add(128);
-                }
-                if bytes > 48 * 1_048_576 {
-                    return Err(workspace());
-                }
-                Ok(())
-            })?;
-        Ok(())
-    })?;
-    visit_references(graph, budget, |reference, _| {
-        if reference.target_symbol_id.is_none() {
-            let row = files.get_mut(&reference.file_id).ok_or(corrupt())?;
-            row.unresolved = row
-                .unresolved
-                .checked_add(u64::from(reference.site_count))
-                .ok_or(corrupt())?;
+    inventory: &StructuralInventory,
+) -> Result<(bool, Vec<Option<FileHistoryMetrics>>), RocksError> {
+    let paths = inventory
+        .files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| (file.path.as_str(), index))
+        .collect::<HashMap<_, _>>();
+    let mut history = vec![None; inventory.files.len()];
+    let available = crate::history::native::visit_metrics(transaction, budget, |path, metrics| {
+        if let Some(slot) = paths.get(path).and_then(|index| history.get_mut(*index)) {
+            *slot = Some(metrics);
         }
         Ok(())
     })?;
-    Ok(files)
+    Ok((available, history))
+}
+
+fn rank_lens(
+    inventory: &StructuralInventory,
+    history: &[Option<FileHistoryMetrics>],
+    request: StructuralHotspotQuery,
+    now: i64,
+) -> Result<Vec<StructuralHotspot>, RocksError> {
+    let mut rows = Vec::new();
+    let (mut maximum_pressure, mut maximum_churn) = (0_u64, 0_u64);
+    for (file, history) in inventory.files.iter().zip(history) {
+        let row = hotspot(file, *history)?;
+        if !matches_hotspot(&row, &request, now) {
+            continue;
+        }
+        maximum_pressure = maximum_pressure.max(row.structural_risk);
+        maximum_churn = maximum_churn.max(churn(&row)?);
+        rows.push(row);
+    }
+    RiskScale {
+        maximum_pressure,
+        maximum_churn,
+    }
+    .rank(rows, request)
 }
 
 const STRUCTURAL_COMPOSITE_WEIGHT: u64 = 100;
@@ -269,9 +257,12 @@ const COMMIT_COMPOSITE_WEIGHT: u64 = 10;
 const CHANGED_LINE_COMPOSITE_SCALE: u64 = 10;
 const CHANGED_LINE_COMPOSITE_CAP: u64 = 1000;
 
-fn hotspot(row: Risk) -> Result<StructuralHotspot, RocksError> {
-    let available = row.history.is_some();
-    let history = row.history.unwrap_or(FileHistoryMetrics {
+fn hotspot(
+    row: &FileRisk,
+    history: Option<FileHistoryMetrics>,
+) -> Result<StructuralHotspot, RocksError> {
+    let available = history.is_some();
+    let history = history.unwrap_or(FileHistoryMetrics {
         commit_count: 0,
         author_count: 0,
         insertions: 0,
@@ -321,8 +312,8 @@ fn hotspot(row: Risk) -> Result<StructuralHotspot, RocksError> {
         })
         .transpose()?;
     Ok(StructuralHotspot {
-        path: row.file.normalized_path,
-        language: row.file.language,
+        path: row.path.clone(),
+        language: row.language.clone(),
         symbols: row.symbols,
         incoming_edges: row.incoming,
         outgoing_edges: row.outgoing,
@@ -343,7 +334,7 @@ fn hotspot(row: Risk) -> Result<StructuralHotspot, RocksError> {
         risk_score: 0.0,
         maintenance_score: 0.0,
         brittle_score: 0.0,
-        external_dependents: row.dependents.len() as u64,
+        external_dependents: row.dependents,
     })
 }
 fn churn(row: &StructuralHotspot) -> Result<u64, RocksError> {

@@ -127,9 +127,30 @@ impl ProjectRuntime {
         &self,
         cancellation: ProjectCancellation,
     ) -> Result<ProjectStatus, ProjectError> {
+        self.status_observing(cancellation, false).await
+    }
+
+    /// Query-side status: rediscover and stamp every source file, reusing the
+    /// content hash of each file whose stamp is unchanged since the previous
+    /// freshness scan. A file written within the racy-write window, below a
+    /// symlinked directory, or whose stamp differs is read in full.
+    /// # Errors
+    /// Rejects failed bounded native reads, source scans or requested cancellation.
+    pub async fn freshness_status(
+        &self,
+        cancellation: ProjectCancellation,
+    ) -> Result<ProjectStatus, ProjectError> {
+        self.status_observing(cancellation, true).await
+    }
+
+    async fn status_observing(
+        &self,
+        cancellation: ProjectCancellation,
+        reuse: bool,
+    ) -> Result<ProjectStatus, ProjectError> {
         let request = CodeVetraDatabase::request_control(Duration::from_secs(30))
             .map_err(|_| ProjectError::StatusFailed)?;
-        let operation = self.native.status(&request);
+        let operation = self.native.status_observing_owned(&request, reuse);
         tokio::pin!(operation);
         let source = tokio::select! {
             biased;
