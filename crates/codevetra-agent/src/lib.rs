@@ -111,7 +111,8 @@ pub use drift::{
     FileDriftBasis, FileDriftError, FileDriftOptions, FileDriftReport, MAXIMUM_UNIX_MILLISECONDS,
 };
 pub use embeddings::{
-    EmbeddingClientRequest, EmbeddingOptions, EmbeddingStatusReport, EmbeddingSweepReport,
+    AutomaticEmbeddingOutcome, EmbeddingClientRequest, EmbeddingOptions, EmbeddingStatusReport,
+    EmbeddingSweepReport,
 };
 pub use git_intelligence::{
     GitBlameLine, GitCommitPathSet, GitHistoryCommit, GitLineHistory, GitLineHistoryRequest,

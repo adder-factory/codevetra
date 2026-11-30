@@ -138,7 +138,141 @@ impl EmbeddingSweepReport {
     }
 }
 
+/// What one opt-in coverage catch-up found or did for the current generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutomaticEmbeddingOutcome {
+    /// No valid embedding endpoint and model are configured for this project.
+    NotConfigured,
+    /// No explicit sweep registered the configured model here, or it was retired.
+    NotOptedIn,
+    /// Every current document already has a matching vector; nothing was sent.
+    Complete,
+    /// A bounded sweep embedded the current documents that lacked vectors.
+    Embedded(Box<EmbeddingSweepReport>),
+    /// A newer generation replaced the one this sweep was completing.
+    Superseded,
+}
+
 impl ProjectRuntime {
+    /// Keep an opted-in model's current coverage complete after a publication.
+    ///
+    /// Only a model that an earlier explicit sweep registered in this project
+    /// qualifies. A project that never opted in is answered from local state:
+    /// no model is registered and no endpoint is contacted. Unchanged documents
+    /// reuse their content-addressed vectors, so only missing ones are sent.
+    /// # Errors
+    ///
+    /// Returns an error when the registration or readiness read fails, no
+    /// current generation exists, a bounded embedding operation fails for the
+    /// generation it started on, or `cancellation` wins.
+    pub async fn embed_current_if_opted_in(
+        &self,
+        options: EmbeddingOptions,
+        cancellation: ProjectCancellation,
+    ) -> Result<AutomaticEmbeddingOutcome, ProjectError> {
+        let client = match configured_client(self.project_root_for_host_operations()) {
+            Ok(client) => client,
+            Err(ProjectError::EmbeddingConfigurationUnavailable) => {
+                return Ok(AutomaticEmbeddingOutcome::NotConfigured);
+            }
+            Err(error) => return Err(error),
+        };
+        self.embed_current_if_opted_in_with_client(EmbeddingClientRequest::new(
+            client,
+            options,
+            cancellation,
+        ))
+        .await
+    }
+
+    /// Opt-in coverage catch-up with an explicitly constructed, already validated client.
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::embed_current_if_opted_in`].
+    pub async fn embed_current_if_opted_in_with_client(
+        &self,
+        input: EmbeddingClientRequest,
+    ) -> Result<AutomaticEmbeddingOutcome, ProjectError> {
+        let cancellation = input.cancellation.clone();
+        let identity = input.client.identity().clone();
+        let registered = native_embedding_call(&cancellation, async {
+            self.database()
+                .registered_embedding_model_by_identity(
+                    identity.model_id(),
+                    identity.fingerprint(),
+                    SEMANTIC_STATEMENT_TIMEOUT,
+                )
+                .await
+                .map_err(|_| ProjectError::EmbeddingOperationFailed)
+        })
+        .await?;
+        let Some(registered) = registered.filter(|model| !model.state().is_retired()) else {
+            return Ok(AutomaticEmbeddingOutcome::NotOptedIn);
+        };
+        let project_id = self.embedding_project(&cancellation).await?;
+        let request = SemanticReadinessRequest::new(
+            project_id.clone(),
+            registered.selector().clone(),
+            SEMANTIC_STATEMENT_TIMEOUT,
+        )
+        .map_err(|_| ProjectError::EmbeddingOperationFailed)?;
+        let before = native_embedding_call(&cancellation, async {
+            self.database()
+                .semantic_readiness(request)
+                .await
+                .map_err(|_| ProjectError::EmbeddingOperationFailed)
+        })
+        .await?;
+        if before.embedded() >= before.documents() {
+            return Ok(AutomaticEmbeddingOutcome::Complete);
+        }
+        let started_on = before.generation_id().cloned();
+        match self.embed_project(input, project_id).await {
+            Ok(report) if report.readiness().generation_id() == Some(&report.generation_id) => {
+                Ok(AutomaticEmbeddingOutcome::Embedded(Box::new(report)))
+            }
+            // Its final readiness already describes a newer publication.
+            Ok(_) => Ok(AutomaticEmbeddingOutcome::Superseded),
+            Err(ProjectError::RequestCancelled) => Err(ProjectError::RequestCancelled),
+            Err(error) => {
+                if self
+                    .current_generation_changed(started_on.as_ref(), &cancellation)
+                    .await
+                {
+                    Ok(AutomaticEmbeddingOutcome::Superseded)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// Whether the current generation is no longer the one a sweep started on.
+    async fn current_generation_changed(
+        &self,
+        started_on: Option<&GenerationId>,
+        cancellation: &ProjectCancellation,
+    ) -> bool {
+        let current = native_embedding_call(cancellation, async {
+            self.database()
+                .project_snapshot_by_root(self.root_identity())
+                .await
+                .map_err(|_| ProjectError::StatusFailed)
+        })
+        .await;
+        match current {
+            Ok(snapshot) => {
+                snapshot
+                    .and_then(|snapshot| snapshot.current)
+                    .map(|current| current.generation_id)
+                    .as_ref()
+                    != started_on
+            }
+            // Unknown currency keeps the original failure.
+            Err(_) => false,
+        }
+    }
+
     /// Probe the configured model and return non-mutating current semantic readiness.
     /// # Errors
     ///

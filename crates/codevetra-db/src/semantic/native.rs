@@ -15,6 +15,7 @@ use crate::{
     native_database::{decode, encode, visit_state},
     rocks::{ReadBudget, RocksError, StateNamespace, StateTransaction},
 };
+use codevetra_domain::{ContentDigest, ModelId};
 use std::time::Duration;
 
 const NAMESPACE: StateNamespace = StateNamespace::Embeddings;
@@ -55,6 +56,35 @@ impl NativeDatabase {
         )
         .await
     }
+
+    /// Find the registration of one configured endpoint/model identity without
+    /// probing its provider for a dimension. Only an explicit embedding sweep
+    /// registers a model, so `None` means this project never opted in to it.
+    /// # Errors
+    /// Rejects invalid deadlines, corrupt model metadata, and bounded native read failures.
+    pub async fn registered_embedding_model_by_identity(
+        &self,
+        model_id: &ModelId,
+        fingerprint: &ContentDigest,
+        timeout: Duration,
+    ) -> Result<Option<RegisteredEmbeddingModel>, SemanticStorageError> {
+        validate_timeout(timeout)?;
+        let key = model_id_key(model_id);
+        let fingerprint = fingerprint.clone();
+        self.transaction(
+            crate::rocks::StateAccess::read_only(None),
+            timeout,
+            move |transaction, budget| {
+                let model: Option<RegisteredEmbeddingModel> = transaction
+                    .get(NAMESPACE, &key, budget)?
+                    .map(|bytes| decode(&bytes))
+                    .transpose()?;
+                Ok(model.filter(|model| model.selector.fingerprint == fingerprint))
+            },
+        )
+        .await
+    }
+
     /// Register one immutable non-secret model identity in this project database.
     /// # Errors
     /// Rejects conflicting fingerprints, invalid deadlines, or corrupt model metadata.
@@ -123,7 +153,11 @@ impl NativeDatabase {
 }
 
 fn model_key(model: &EmbeddingModelSelector) -> Vec<u8> {
-    format!("m/{}", model.model_id.as_str()).into_bytes()
+    model_id_key(&model.model_id)
+}
+
+fn model_id_key(model_id: &ModelId) -> Vec<u8> {
+    format!("m/{}", model_id.as_str()).into_bytes()
 }
 
 fn load_model(
