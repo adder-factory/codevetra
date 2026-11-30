@@ -334,16 +334,28 @@ fn validate_fact(fact: &FileHistoryFact) -> Result<(), RocksError> {
     Ok(())
 }
 
+/// Whether a durable churn snapshot has been published for this project.
+pub(crate) fn history_available(
+    transaction: &StateTransaction<'_>,
+    budget: &mut ReadBudget,
+) -> Result<bool, RocksError> {
+    Ok(dataset::Reader::new(transaction, NAMESPACE)
+        .at(NAME)
+        .manifest(budget)?
+        .is_some())
+}
+
+/// Visit every file's churn metrics; returns whether a snapshot exists.
 pub(crate) fn visit_metrics(
     transaction: &StateTransaction<'_>,
     budget: &mut ReadBudget,
     mut visitor: impl FnMut(&str, super::FileHistoryMetrics) -> Result<(), RocksError>,
-) -> Result<(), RocksError> {
+) -> Result<bool, RocksError> {
     let Some(manifest) = dataset::Reader::new(transaction, NAMESPACE)
         .at(NAME)
         .manifest(budget)?
     else {
-        return Ok(());
+        return Ok(false);
     };
     dataset::Reader::new(transaction, NAMESPACE)
         .at(NAME)
@@ -362,7 +374,8 @@ pub(crate) fn visit_metrics(
                 )?;
             }
             Ok(())
-        })
+        })?;
+    Ok(true)
 }
 
 fn corrupt() -> RocksError {

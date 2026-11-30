@@ -22,6 +22,7 @@ pub use engine::{
     StateScan, StateTransaction, StoredRevision,
 };
 pub(crate) use graph::codec::{uuid as packed_uuid, uuid_text as unpacked_uuid};
+pub(crate) use graph::{EdgeSite, SymbolKey};
 pub use graph::{
     FileReferences, GraphAdjacency, GraphBase, GraphCursor, GraphInfo, GraphLink,
     GraphNeighborPage, GraphPolicy, GraphPreparation, GraphPublication, GraphPublicationError,

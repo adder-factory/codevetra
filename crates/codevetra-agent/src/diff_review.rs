@@ -641,7 +641,7 @@ impl crate::ProjectRuntime {
             comparison.retain_path_filter(filter, input.options.max_changed_files);
         }
         let status = self
-            .status_with_cancellation(input.cancellation.clone())
+            .freshness_status(input.cancellation.clone())
             .await
             .map_err(|error| map_project_error(&error))?;
         let (project_id, freshness) = match status.snapshot {

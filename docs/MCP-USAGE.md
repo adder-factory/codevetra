@@ -3,7 +3,7 @@
 [Documentation home](README.md) · [Project overview](../README.md) ·
 [CLI reference](CLI-REFERENCE.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Last release audit: 2026-11-29 (`v4.0.11`).
+Last release audit: 2026-11-30 (`v4.0.12`).
 
 CodeVetra v2 exposes a compact native stdio MCP server. Its core returns
 bounded, generation-scoped evidence and never makes the database a source of
@@ -159,6 +159,33 @@ through its awaited maintenance/source checks, excluding debounce and query
 transport. `autoSync.lastIncrementalFiles` is positive for a proven local
 replacement and zero for full/no-op reconciliation. These fields distinguish
 watcher detection time from actual index work.
+
+### Semantic coverage after automatic sync
+
+Hybrid retrieval uses semantic evidence only while every current document has
+a vector for the configured embedding model. A project opts in by running one
+explicit `embed` (or an MCP admin index whose enrichment embeds), which
+registers that model. After each successful automatic sync, and once after
+startup reconciliation, the watcher checks that model's coverage and runs one
+bounded catch-up that sends only documents without a matching vector.
+Unchanged documents keep their content-addressed vectors.
+
+- A project that never opted in, a retired model, or a missing embedding
+  configuration is answered from local state; no endpoint is contacted.
+- The catch-up runs beside the watcher. It never holds the index writer lease,
+  never delays a publication, and keeps the five-minute ceiling of an explicit
+  `embed` job. A headless watcher cancels it on shutdown and waits for admitted
+  work to drain, and does not park in the middle of one. An MCP host stops it
+  with the watcher; the next catch-up resumes from the vectors already written.
+- Syncs within one second share one catch-up (a continuous burst starts it
+  within ten seconds). Syncs during a running catch-up share one follow-up.
+- A failed catch-up never fails or retries the sync. It is reported as
+  `autoSync.embeddingFailures` (consecutive), `lastEmbeddingErrorCode`, and
+  `nextEmbeddingAt`, with backoff from 30 seconds doubling to 4 minutes. After
+  five consecutive failures only the next sync starts another attempt.
+- `embeddingAttempts` counts sweeps that ran; a check that found complete
+  coverage is not an attempt. `lastEmbeddingEndpointDocuments` reports the
+  documents the latest successful catch-up sent.
 
 ### Watcher timing and sync flags
 
@@ -455,6 +482,23 @@ statement timeout is a typed `dead_code_query_timeout`. `codevetra_digest`
 isolates all five concurrent sections: `sectionStatus` records `ready`,
 `timeout`, or `unavailable`, safe fallback values replace only failed sections,
 and `degraded` states whether any section was incomplete.
+
+### Hotspots
+
+`codevetra_hotspots` joins durable Git churn to a structural inventory of the
+current generation. The inventory (declarations, centrality, relationship
+sites, dependents and unresolved references per file) is computed once per
+generation in separately admitted, generation-fenced stages that share one
+deadline, then reused by every lens, digest, status rollup and risk review of
+that generation; churn rows are joined on each call. `category: "all"` ranks
+its three lenses from one inventory. Every response carries `state` and
+`history`. Without a stored churn snapshot, `minCommits` above zero (the
+default is 3) and `recencyDays` match no file: the tool returns
+`state: "history_not_indexed"` at once, without reading the graph, and names
+the `codevetra_history` refresh call and the structural-only `minCommits: 0`
+alternative. With `minCommits: 0` it ranks structure alone as
+`ready_without_history`. A stopped inventory reports its deadline, read or
+workspace bound, or generation change instead of a generic failure.
 
 ### Find content mode
 

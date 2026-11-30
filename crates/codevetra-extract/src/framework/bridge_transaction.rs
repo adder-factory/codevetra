@@ -110,8 +110,8 @@ impl<'cancel> BridgeTransaction<'cancel> {
         )
     }
 
-    pub(crate) fn retained_output_fits(&self) -> bool {
-        self.file.modeled_retained_bytes() <= self.budget.output_limit()
+    pub(crate) fn retained_output_fits(&mut self) -> bool {
+        self.file.fits_retained_output(self.budget.output_limit())
     }
 
     pub(crate) fn omit_facts(&mut self, checkpoint: BridgeCheckpoint) {

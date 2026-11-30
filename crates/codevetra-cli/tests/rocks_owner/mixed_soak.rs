@@ -26,7 +26,7 @@ fn evidence(reply: &Value) -> Result<&Value> {
 async fn reader(root: std::path::PathBuf, stop: Arc<AtomicBool>, mode: u8) -> Result<Value> {
     let mut mcp = McpProcess::open(&root, &["serve", "--mcp", "--profile", "full"])
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("reader {mode} open: {error}"))?;
     let mut samples = Vec::new();
     while !stop.load(Ordering::Acquire) {
         let started = Instant::now();
@@ -47,7 +47,7 @@ async fn reader(root: std::path::PathBuf, stop: Arc<AtomicBool>, mode: u8) -> Re
         let reply = mcp
             .call(tool, arguments)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("reader {mode} {tool} call: {error}"))?;
         let result = evidence(&reply).map_err(|error| format!("reader {mode} {tool}: {error}"))?;
         assert!(
             matches!(result["freshness"].as_str(), Some("current" | "stale")),
@@ -56,7 +56,9 @@ async fn reader(root: std::path::PathBuf, stop: Arc<AtomicBool>, mode: u8) -> Re
         samples.push(started.elapsed().as_secs_f64() * 1000.0);
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    mcp.close().await.map_err(|error| error.to_string())?;
+    mcp.close()
+        .await
+        .map_err(|error| format!("reader {mode} close: {error}"))?;
     Ok(json!({"mode":mode, "millis":statistics(&mut samples)}))
 }
 

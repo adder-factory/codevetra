@@ -264,7 +264,10 @@ fn compact_turbo_module_specs_fit_the_shared_byte_work_budget() {
 
 #[test]
 fn optional_bridge_retained_output_exhaustion_preserves_native_methods() {
-    const METHOD_COUNT: usize = 32;
+    // Each selector yields eleven Swift base-name aliases; for this many
+    // methods their facts exceed the output limit even once the file's unused
+    // vector capacity is released.
+    const METHOD_COUNT: usize = 64;
     let mut source = "@implementation Thing\n".to_owned();
     for index in 0..METHOD_COUNT {
         writeln!(

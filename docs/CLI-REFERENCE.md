@@ -3,7 +3,7 @@
 [Documentation home](README.md) · [Project overview](../README.md) ·
 [MCP usage](MCP-USAGE.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Last release audit: 2026-11-29 (`v4.0.11`).
+Last release audit: 2026-11-30 (`v4.0.12`).
 
 The installed executable is `codevetra`. Run `codevetra <command> --help` for
 the exact bounds in the installed version. Bounded maintenance and its
@@ -256,7 +256,10 @@ configured endpoint. Its report distinguishes:
 
 `reused_documents` and `endpoint_documents` together cover the corpus when
 readiness is complete. `embedding-status` is read-only and should be used before
-requesting an explicit sweep.
+requesting an explicit sweep. After one explicit sweep registers the model, a
+running watcher (`serve`, `watch` or `service start`) keeps its coverage complete
+after each automatic sync; see
+[semantic coverage after automatic sync](MCP-USAGE.md#semantic-coverage-after-automatic-sync).
 
 ### Hook-driven sync: `sync-if-dirty`
 

@@ -87,7 +87,18 @@ changes use complete reconciliation. Preparation is included in the supervised
 
 Every publication still fences the exact base generation and digest and checks
 the complete live source before/after publication. Query freshness uses live
-source checks; it has no freshness TTL. Optional post-index model and structural
+source checks; it has no freshness TTL. Each query scan rediscovers every file
+and reads its metadata. It reuses an earlier content hash only for a file whose
+device, inode, size, modification time and status-change time equal the stamp
+taken before its bytes were last read, whose directories below the project root
+are not symlinks, and whose times preceded that read by more than a two-second
+racy-write window; any other file is read in full. Status-change times cannot
+be set by userspace, so an in-place rewrite, copy, rename or `touch` changes the
+stamp. A filesystem whose clock runs more than the window behind the host and
+that stores timestamps no finer than that window can hide a second write in the
+same timestamp tick, as with Git's index; so can a writer that modifies a file
+through a long-lived memory mapping, whose timestamps update late. Publication,
+its verification and auto-sync status always read every byte. Optional post-index model and structural
 enrichment has a separate completion time from the base graph. Measure the
 watcher's structural edit-to-current-query latency separately from an explicit
 admin job's enrichment completion.

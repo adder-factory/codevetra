@@ -844,7 +844,7 @@ impl<'source, 'cancel> FrameworkBuilder<'source, 'cancel> {
             .map(|symbol| symbol.id.clone())
     }
 
-    fn finish(self) -> Result<ExtractedFile, ExtractError> {
+    fn finish(mut self) -> Result<ExtractedFile, ExtractError> {
         if !self.bridge.retained_output_fits() {
             return Err(ExtractError::OutputLimit);
         }

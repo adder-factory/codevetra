@@ -12,8 +12,40 @@ use crate::{
         StoredRevision,
     },
 };
-use codevetra_domain::ProjectId;
-use std::time::Duration;
+use codevetra_domain::{GenerationId, ProjectId};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+/// Source bytes and parse outcomes of one published generation's file rows.
+#[derive(Clone, Copy, Default)]
+struct FileTotals {
+    source_bytes: u64,
+    parse_counts: super::FileParseCounts,
+}
+
+/// File totals of the retained published generations.
+///
+/// A published generation's file rows are immutable, so its totals are
+/// computed once. Every summary still enumerates the durable revisions, opens
+/// and validates each retained graph, and keeps only the generations it saw,
+/// so entries are bounded by the retained revisions and pruned with them.
+#[derive(Default)]
+pub(crate) struct GenerationFileTotals(Mutex<HashMap<GenerationId, FileTotals>>);
+
+impl GenerationFileTotals {
+    fn get(&self, generation: &GenerationId) -> Option<FileTotals> {
+        self.0.lock().ok()?.get(generation).copied()
+    }
+
+    fn retain_only(&self, retained: HashMap<GenerationId, FileTotals>) {
+        if let Ok(mut totals) = self.0.lock() {
+            *totals = retained;
+        }
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredIndexFailure {
@@ -62,6 +94,7 @@ impl NativeDatabase {
             return Ok(None);
         }
         let project = self.project_id.clone();
+        let totals = Arc::clone(&self.generation_file_totals);
         self.state(
             crate::rocks::StateAccess::read_only(None),
             move |transaction, budget| {
@@ -77,10 +110,7 @@ impl NativeDatabase {
                         )
                     })
                     .transpose()?;
-                let mut parse_counts = super::FileParseCounts::default();
-                let generation_storage = summary(transaction, budget, |file| {
-                    parse_counts.observe(file.parse_status);
-                })?;
+                let (generation_storage, parse_counts) = summary(transaction, budget, &totals)?;
                 let current = revision
                     .map(|revision| {
                         let snapshot = transaction.graph_snapshot()?;
@@ -171,9 +201,12 @@ impl NativeDatabase {
         project: &ProjectId,
     ) -> Result<GenerationStorageSummary, StorageError> {
         self.require_project(project)?;
+        let totals = Arc::clone(&self.generation_file_totals);
         self.state(
             crate::rocks::StateAccess::read_only(None),
-            |transaction, budget| summary(transaction, budget, |_| {}),
+            move |transaction, budget| {
+                summary(transaction, budget, &totals).map(|(summary, _)| summary)
+            },
         )
         .await
     }
@@ -199,54 +232,108 @@ fn revisions(
         }
     }
 }
+/// Summarize every durable revision; also returns the current generation's parse counts.
 fn summary(
     transaction: &mut StateTransaction<'_>,
     budget: &mut ReadBudget,
-    mut visit_current: impl FnMut(&crate::FileInput),
-) -> Result<GenerationStorageSummary, RocksError> {
+    cache: &GenerationFileTotals,
+) -> Result<(GenerationStorageSummary, super::FileParseCounts), RocksError> {
     let mut output = GenerationStorageSummary::default();
+    let mut current_parse_counts = super::FileParseCounts::default();
+    let mut retained = HashMap::new();
     let now = jiff::Timestamp::now().as_second();
     for revision in revisions(transaction, budget)? {
-        match revision.state {
-            RevisionState::Staging => output.staging += 1,
-            RevisionState::Ready => output.ready += 1,
-            RevisionState::Current => output.current += 1,
-            RevisionState::Superseded => output.superseded += 1,
-            RevisionState::Failed => output.failed += 1,
-        }
-        if matches!(
-            revision.state,
-            RevisionState::Superseded | RevisionState::Failed
-        ) && let Some(reserved) = &revision.reserved_at
-        {
-            let timestamp = reserved.parse::<jiff::Timestamp>().map_err(|_| corrupt())?;
-            let age = u64::try_from(now.saturating_sub(timestamp.as_second()).max(0))
-                .map_err(|_| corrupt())?;
+        count_state(&mut output, revision.state);
+        if let Some(age) = terminal_age(&revision, now)? {
             output.oldest_terminal_age_seconds = output.oldest_terminal_age_seconds.max(age);
         }
-        if matches!(
-            revision.state,
-            RevisionState::Current | RevisionState::Superseded
-        ) {
-            match transaction.retained_graph_snapshot(&revision.generation_id) {
-                Ok(snapshot) => visit_files(&snapshot.graph(budget)?, budget, |file, _| {
-                    if revision.state == RevisionState::Current {
-                        visit_current(&file);
-                    }
-                    output.source_bytes = output
-                        .source_bytes
-                        .checked_add(file.byte_size)
-                        .ok_or(corrupt())?;
-                    Ok(())
-                })?,
-                Err(RocksError::GenerationUnavailable)
-                    if revision.state == RevisionState::Superseded => {}
-                Err(error) => return Err(error),
+        if let Some(totals) = retained_totals(transaction, budget, cache, &revision)? {
+            if revision.state == RevisionState::Current {
+                current_parse_counts = totals.parse_counts;
             }
+            output.source_bytes = output
+                .source_bytes
+                .checked_add(totals.source_bytes)
+                .ok_or(corrupt())?;
+            retained.insert(revision.generation_id.clone(), totals);
         }
     }
+    cache.retain_only(retained);
     output.estimated_retained_bytes = output.source_bytes;
-    Ok(output)
+    Ok((output, current_parse_counts))
+}
+
+fn count_state(output: &mut GenerationStorageSummary, state: RevisionState) {
+    match state {
+        RevisionState::Staging => output.staging += 1,
+        RevisionState::Ready => output.ready += 1,
+        RevisionState::Current => output.current += 1,
+        RevisionState::Superseded => output.superseded += 1,
+        RevisionState::Failed => output.failed += 1,
+    }
+}
+
+/// Age in seconds of a terminal (superseded or failed) revision's reservation.
+fn terminal_age(revision: &StoredRevision, now: i64) -> Result<Option<u64>, RocksError> {
+    if !matches!(
+        revision.state,
+        RevisionState::Superseded | RevisionState::Failed
+    ) {
+        return Ok(None);
+    }
+    let Some(reserved) = &revision.reserved_at else {
+        return Ok(None);
+    };
+    let timestamp = reserved.parse::<jiff::Timestamp>().map_err(|_| corrupt())?;
+    let age =
+        u64::try_from(now.saturating_sub(timestamp.as_second()).max(0)).map_err(|_| corrupt())?;
+    Ok(Some(age))
+}
+
+/// File totals of a current or superseded revision whose graph is retained,
+/// from the cache when present. A superseded revision whose graph is already
+/// gone has none.
+fn retained_totals(
+    transaction: &StateTransaction<'_>,
+    budget: &mut ReadBudget,
+    cache: &GenerationFileTotals,
+    revision: &StoredRevision,
+) -> Result<Option<FileTotals>, RocksError> {
+    if !matches!(
+        revision.state,
+        RevisionState::Current | RevisionState::Superseded
+    ) {
+        return Ok(None);
+    }
+    match transaction.retained_graph_snapshot(&revision.generation_id) {
+        Ok(snapshot) => {
+            let graph = snapshot.graph(budget)?;
+            Ok(Some(match cache.get(&revision.generation_id) {
+                Some(totals) => totals,
+                None => file_totals(&graph, budget)?,
+            }))
+        }
+        Err(RocksError::GenerationUnavailable) if revision.state == RevisionState::Superseded => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn file_totals(
+    graph: &crate::rocks::GraphSnapshot<'_, '_>,
+    budget: &mut ReadBudget,
+) -> Result<FileTotals, RocksError> {
+    let mut totals = FileTotals::default();
+    visit_files(graph, budget, |file, _| {
+        totals.parse_counts.observe(file.parse_status);
+        totals.source_bytes = totals
+            .source_bytes
+            .checked_add(file.byte_size)
+            .ok_or(corrupt())?;
+        Ok(())
+    })?;
+    Ok(totals)
 }
 fn counts(info: &GraphInfo) -> Result<GenerationCounts, RocksError> {
     let count = |n| i64::try_from(n).map_err(|_| corrupt());

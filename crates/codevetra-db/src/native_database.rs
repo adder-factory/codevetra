@@ -42,6 +42,8 @@ pub struct NativeDatabase {
     pub(crate) root_identity: String,
     pub(crate) finding_computation: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) semantic_cache: std::sync::Arc<crate::semantic::native::cache::SemanticCache>,
+    pub(crate) hotspot_inventory: std::sync::Arc<crate::insights::StructuralInventoryCache>,
+    pub(crate) generation_file_totals: std::sync::Arc<crate::project::GenerationFileTotals>,
 }
 
 impl NativeDatabase {
@@ -102,6 +104,8 @@ impl NativeDatabase {
             project_id: ProjectId::from_uuid_v8(bytes),
             root_identity: codevetra_domain::project_root_identity(identity),
             semantic_cache: std::sync::Arc::default(),
+            hotspot_inventory: std::sync::Arc::default(),
+            generation_file_totals: std::sync::Arc::default(),
             finding_computation: std::sync::Arc::default(),
         }
     }

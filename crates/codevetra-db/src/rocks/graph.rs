@@ -20,6 +20,7 @@ mod read;
 pub use preparation::GraphPreparation;
 
 pub use lexical::{LexicalPosting, LexicalStatistics, TokenPostings};
+pub(crate) use read::{EdgeSite, SymbolKey};
 pub use read::{
     FileReferences, GraphAdjacency, GraphCursor, GraphLink, GraphNeighborPage, GraphSnapshot,
     NamedSymbols,

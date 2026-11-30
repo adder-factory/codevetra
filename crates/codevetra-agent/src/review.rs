@@ -313,7 +313,7 @@ impl super::ProjectRuntime {
     ) -> Result<ReviewReport, ReviewError> {
         let comparison = discover_git_comparison(&self.root, options).await?;
         let status = self
-            .status_with_cancellation(cancellation)
+            .freshness_status(cancellation)
             .await
             .map_err(|_| ReviewError::ProjectStateUnavailable)?;
         let (project_id, freshness) = match status.snapshot {

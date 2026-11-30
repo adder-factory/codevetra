@@ -454,7 +454,7 @@ impl<'a> Navigator<'a> {
     async fn check_source(&self) -> Result<(), ProjectError> {
         let status = self
             .runtime
-            .status_with_cancellation(self.cancellation.clone())
+            .freshness_status(self.cancellation.clone())
             .await?;
         if !status.fresh
             || status.snapshot.as_ref().is_none_or(|snapshot| {

@@ -1,5 +1,7 @@
 mod native;
 
+pub(crate) use native::GenerationFileTotals;
+
 use codevetra_domain::{ContentDigest, GenerationDigestVersion, GenerationId, ProjectId};
 use serde::Serialize;
 

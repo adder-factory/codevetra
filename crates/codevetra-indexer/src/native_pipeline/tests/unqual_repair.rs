@@ -542,8 +542,12 @@ fn unqual_production_functions_respect_code_health_limits() {
     assert!(issues.is_empty(), "{}", issues.join("\n"));
 }
 
-fn rust_use_module_sources() -> [(&'static str, &'static str); 6] {
+fn rust_use_module_sources() -> [(&'static str, &'static str); 7] {
     [
+        (
+            "rust_reexport_chains.rs",
+            include_str!("../rust_reexport_chains.rs"),
+        ),
         (
             "rust_path_guards.rs",
             include_str!("../rust_path_guards.rs"),

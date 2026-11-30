@@ -135,7 +135,9 @@ path/content-digest pairs in deterministic order. The encoding lives in
 source context, indexing, and v1 import. An exact set mismatch fails closed.
 
 Generation freshness additionally requires the current native generation-digest
-contract. V37 refines JavaScript-family health findings, scopes TypeScript type
+contract. V38 resolves Rust paths through a facade module's file-level named
+and glob `use` re-exports, in the root package and member crates. V37 refines
+JavaScript-family health findings, scopes TypeScript type
 parameters, and resolves script-relative shell library bindings. It also reads
 SQL relation names across adjacent static literals and records diagnostics for
 quarantined source items. Contract V36 records inline test ownership on symbol
@@ -176,10 +178,11 @@ separate from the source-manifest digest so v1 import still compares exact
 checkout bytes rather than a binary-specific identity.
 
 <details>
-<summary>Details: generation-digest contract history (V5–V37)</summary>
+<summary>Details: generation-digest contract history (V5–V38)</summary>
 
 | Contract | What it fences |
 | --- | --- |
+| V38 | Rust paths through facade modules' named and glob `use` re-exports, bounded and abstaining on ambiguity |
 | V37 | Constant SQL fragments, documented catches, structured logging adapters, contextual HTTP statuses, scoped TypeScript type parameters, script-relative shell libraries, SQL relation names across adjacent static literals, and quarantine of invalid source items |
 | V36 | Same-impl Rust method calls and inline test ownership on graph symbols |
 | V35 | Unique numeric source spans, retained numeric body roots, and PowerShell callable metric ownership; requires a source rebuild |
@@ -243,6 +246,13 @@ enrichment), the file is extracted again without them. It keeps exactly the
 facts the extractor produced before those facts existed and carries the
 non-degrading `optional_facts_omitted` diagnostic, added only when it fits too;
 such a file is not reported as degraded.
+
+The output limit bounds the facts a completed file retains, not the spare
+capacity its fact vectors gained while growing. A file that appears over the
+limit first releases that unused capacity and is measured again, so a dense
+declaration table whose fact count lands just past a power of two is not
+rejected for allocation slack. A file whose retained facts still exceed the
+limit fails with `extraction_output_limit_exceeded`.
 
 <details>
 <summary>Details: file-local failures, recoverable partial files, and fatal errors</summary>

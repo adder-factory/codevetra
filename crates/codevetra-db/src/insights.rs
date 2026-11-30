@@ -2,6 +2,8 @@ use std::{collections::BTreeMap, time::Duration};
 
 mod native;
 
+pub(crate) use native::StructuralInventoryCache;
+
 use codevetra_domain::{ContentDigest, GenerationId, NormalizedPath, ProjectId, SymbolId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -266,6 +268,35 @@ impl StructuralHotspotQuery {
         }
         self.recency_days = days;
         Ok(self)
+    }
+
+    /// Whether only files with durable churn can pass this lens's filters.
+    #[must_use]
+    pub const fn requires_history(&self) -> bool {
+        self.minimum_commits > 0 || self.recency_days.is_some()
+    }
+}
+
+/// Ranked hotspot lenses over one current generation and its churn coverage.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuralHotspotReport {
+    pub(crate) history_available: bool,
+    pub(crate) lenses: Vec<Vec<StructuralHotspot>>,
+}
+
+impl StructuralHotspotReport {
+    /// Whether a durable Git churn snapshot was joined. Without one every
+    /// file has zero commits, so commit and recency filters match nothing.
+    #[must_use]
+    pub const fn history_available(&self) -> bool {
+        self.history_available
+    }
+
+    /// One ranked page per requested lens, in request order.
+    #[must_use]
+    pub fn into_lenses(self) -> Vec<Vec<StructuralHotspot>> {
+        self.lenses
     }
 }
 
