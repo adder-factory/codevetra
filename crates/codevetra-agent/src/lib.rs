@@ -191,6 +191,11 @@ const TWO_WORKERS: u16 = 2;
 const FOUR_WORKERS: u16 = 4;
 const EIGHT_WORKERS: u16 = 8;
 const DEFAULT_ITEM_TIMEOUT: Duration = Duration::from_mins(5);
+// A single-item stage that reports no progress inside its item is bounded by
+// this item deadline, which must end it before the no-progress watchdog could
+// misreport it as stalled. The one longer item, resolution, reports its work.
+const _: () =
+    assert!(DEFAULT_ITEM_TIMEOUT.as_secs() < codevetra_indexer::NATIVE_PROGRESS_TIMEOUT.as_secs());
 const DEFAULT_STAGE_TIMEOUT: Duration = Duration::from_mins(90);
 const DEFAULT_CANCELLATION_GRACE: Duration = Duration::from_secs(10);
 const OVERSIZED_SOURCE_DIGEST_DOMAIN: &[u8] = b"cartograph-v2-oversized-source-v1";

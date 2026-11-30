@@ -251,16 +251,18 @@ async fn an_interrupted_batch_leaves_only_marked_invisible_rows()
             release: released,
         });
         let writing = database.clone();
+        // Preparation needs well under a second; five seconds lets a slow
+        // runner finish every marker and chunk before the gated header.
         let work = tokio::spawn(async move {
             NativeDatabase::with_preparation_deadline(
-                Duration::from_millis(500),
+                Duration::from_secs(5),
                 writing.prepare_cache(entries),
             )
             .await
         });
         tokio::time::timeout(Duration::from_secs(10), started).await??;
         // The header commit is held past the batch's deadline, so it never runs.
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
         release.send(())?;
         let result = tokio::time::timeout(Duration::from_secs(10), work).await??;
         assert!(result.is_err(), "an expired header commit became visible");

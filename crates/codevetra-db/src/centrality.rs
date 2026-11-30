@@ -106,10 +106,27 @@ pub enum PageRankError {
 /// overflows, or a bounded worker fails or panics.
 pub fn apply_page_rank<Cancel>(
     facts: &mut GenerationFacts,
-    mut cancelled: Cancel,
+    cancelled: Cancel,
 ) -> Result<PageRankReport, PageRankError>
 where
     Cancel: FnMut() -> bool,
+{
+    apply_page_rank_reporting(facts, cancelled, || {})
+}
+
+/// [`apply_page_rank`], reporting each completed power iteration through
+/// `completed` as finished work for a no-progress watchdog.
+/// # Errors
+///
+/// Returns the same errors as [`apply_page_rank`].
+pub fn apply_page_rank_reporting<Cancel, Completed>(
+    facts: &mut GenerationFacts,
+    mut cancelled: Cancel,
+    mut completed: Completed,
+) -> Result<PageRankReport, PageRankError>
+where
+    Cancel: FnMut() -> bool,
+    Completed: FnMut(),
 {
     if cancelled() {
         return Err(PageRankError::Cancelled);
@@ -145,6 +162,7 @@ where
             scores: &scores,
             uniform,
         })?;
+        completed();
     }
     if cancelled() {
         return Err(PageRankError::Cancelled);
@@ -340,7 +358,24 @@ fn page_rank_step(step: &PageRankStep<'_>) -> Result<Vec<f64>, PageRankError> {
 /// overflows, or a bounded worker fails or panics.
 pub fn apply_sampled_betweenness<Cancel>(
     facts: &mut GenerationFacts,
+    cancelled: Cancel,
+) -> Result<BetweennessReport, BetweennessError>
+where
+    Cancel: FnMut() -> bool,
+{
+    apply_sampled_betweenness_reporting(facts, cancelled, &|| {})
+}
+
+/// [`apply_sampled_betweenness`], reporting each completed source sample
+/// through `completed` as finished work for a no-progress watchdog. Worker
+/// threads report directly, so `completed` must be shareable across them.
+/// # Errors
+///
+/// Returns the same errors as [`apply_sampled_betweenness`].
+pub fn apply_sampled_betweenness_reporting<Cancel>(
+    facts: &mut GenerationFacts,
     mut cancelled: Cancel,
+    completed: &(dyn Fn() + Sync),
 ) -> Result<BetweennessReport, BetweennessError>
 where
     Cancel: FnMut() -> bool,
@@ -363,7 +398,7 @@ where
     }
     let sources = sampled_sources(node_count, DEFAULT_SAMPLE_COUNT, DEFAULT_SEED);
     let worker_count = bounded_worker_count(node_count, graph.targets.len(), sources.len());
-    let scores = compute_parallel(&graph, &sources, worker_count)?;
+    let scores = compute_parallel(&graph, &sources, worker_count, completed)?;
     if cancelled() {
         return Err(BetweennessError::Cancelled);
     }
@@ -469,12 +504,13 @@ fn compute_parallel(
     graph: &BetweennessGraph,
     sources: &[usize],
     workers: usize,
+    completed: &(dyn Fn() + Sync),
 ) -> Result<Vec<f64>, BetweennessError> {
     let chunk_size = sources.len().div_ceil(workers);
     thread::scope(|scope| {
         let handles = sources
             .chunks(chunk_size)
-            .map(|chunk| scope.spawn(move || compute_source_shard(graph, chunk)))
+            .map(|chunk| scope.spawn(move || compute_source_shard(graph, chunk, completed)))
             .collect::<Vec<_>>();
         let mut combined = vec![0.0_f64; graph.out_offsets.len().saturating_sub(1)];
         for handle in handles {
@@ -487,7 +523,11 @@ fn compute_parallel(
     })
 }
 
-fn compute_source_shard(graph: &BetweennessGraph, sources: &[usize]) -> Vec<f64> {
+fn compute_source_shard(
+    graph: &BetweennessGraph,
+    sources: &[usize],
+    completed: &(dyn Fn() + Sync),
+) -> Vec<f64> {
     let node_count = graph.out_offsets.len().saturating_sub(1);
     let predecessor_capacity = graph.targets.len().max(1);
     let mut scratch = BrandesScratch {
@@ -504,6 +544,7 @@ fn compute_source_shard(graph: &BetweennessGraph, sources: &[usize]) -> Vec<f64>
     };
     for source in sources {
         scratch.accumulate(graph, *source);
+        completed();
     }
     scratch.centrality
 }
@@ -624,6 +665,39 @@ mod tests {
     const TEST_UUID_BYTES: usize = 16;
     const TEST_UUID_LAYOUT: (usize, usize, u8, u8, u8, u8) = (6, 8, 0x0f, 0x80, 0x3f, 0x80);
 
+    /// Each completed `PageRank` iteration and each betweenness source sample
+    /// is reported as finished work, the same result is computed as without
+    /// reporting, and the counts match what the reports say was done.
+    #[test]
+    fn centrality_reports_every_iteration_and_every_sample() {
+        let edges = (0..40)
+            .map(|node| (node, (node + 1) % 40))
+            .collect::<Vec<_>>();
+        let mut plain = graph_facts_with(40, &edges);
+        apply_page_rank(&mut plain, || false)
+            .unwrap_or_else(|error| panic!("PageRank failed: {error}"));
+        let mut reported = graph_facts_with(40, &edges);
+        let mut iterations = 0_usize;
+        let report = apply_page_rank_reporting(&mut reported, || false, || iterations += 1)
+            .unwrap_or_else(|error| panic!("reported PageRank failed: {error}"));
+        assert_eq!(iterations, PAGERANK_ITERATIONS);
+        assert_eq!(report.iterations, iterations);
+        assert_eq!(plain.symbols, reported.symbols);
+
+        let samples = std::sync::atomic::AtomicUsize::new(0);
+        let mut plain = graph_facts_with(40, &edges);
+        apply_sampled_betweenness(&mut plain, || false)
+            .unwrap_or_else(|error| panic!("betweenness failed: {error}"));
+        let mut reported = graph_facts_with(40, &edges);
+        let report = apply_sampled_betweenness_reporting(&mut reported, || false, &|| {
+            samples.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+        .unwrap_or_else(|error| panic!("reported betweenness failed: {error}"));
+        assert_eq!(report.sample_count, 40);
+        assert_eq!(samples.into_inner(), report.sample_count);
+        assert_eq!(plain.symbols, reported.symbols);
+    }
+
     #[test]
     fn directed_chain_marks_only_the_structural_bridge() {
         let mut facts = graph_facts(&[(0, 1), (1, 2)]);
@@ -689,7 +763,11 @@ mod tests {
     }
 
     fn graph_facts(edges: &[(usize, usize)]) -> GenerationFacts {
-        let symbols = (0..3).map(symbol).collect::<Vec<_>>();
+        graph_facts_with(3, edges)
+    }
+
+    fn graph_facts_with(nodes: usize, edges: &[(usize, usize)]) -> GenerationFacts {
+        let symbols = (0..nodes).map(symbol).collect::<Vec<_>>();
         let edges = edges
             .iter()
             .map(|(source, target)| EdgeInput {

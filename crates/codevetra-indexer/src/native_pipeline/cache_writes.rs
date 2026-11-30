@@ -4,8 +4,10 @@
 //! several separately synced transactions behind the project's single state
 //! writer. Workers now hand serialized entries to one bounded queue, and its
 //! flusher writes whatever accumulated while the previous batch was being
-//! written as one cache batch. Pending payload bytes and entries are bounded,
-//! and a full queue makes workers wait instead of buffering more.
+//! written as one cache batch. Queued and in-flight payloads share one 64 MiB
+//! byte bound; the channel holds up to 512 entries, so at most about 768
+//! entries are alive together with the batch being written. A full queue makes
+//! workers wait instead of buffering more.
 //!
 //! Cache writes stay best effort: a failed batch counts its entries as write
 //! errors and never fails the parse. The flusher is polled beside the stage on
@@ -26,10 +28,12 @@ use super::{NativeParseCache, NativeParseCacheReport, ParseManifestFailure};
 const CACHE_WRITE_BATCH_ENTRIES: usize = 256;
 /// Payload bytes one flush gathers before writing.
 const CACHE_WRITE_BATCH_BYTES: usize = 32 * 1_048_576;
-/// Serialized payload bytes waiting for a flush. It admits the largest cache
-/// payload on its own, so every admissible entry can eventually enter.
+/// Serialized payload bytes queued or being written, released only once their
+/// batch is durable or rejected. It admits the largest cache payload on its
+/// own, so every admissible entry can eventually enter.
 const CACHE_WRITE_QUEUE_BYTES: usize = MAX_NATIVE_PARSE_CACHE_PAYLOAD_BYTES;
-/// Entries waiting for a flush.
+/// Entries the channel holds while waiting for a flush; the batch being
+/// written holds up to [`CACHE_WRITE_BATCH_ENTRIES`] more.
 const CACHE_WRITE_QUEUE_ENTRIES: usize = 2 * CACHE_WRITE_BATCH_ENTRIES;
 
 /// One serialized entry and the queue bytes it holds until it is written.

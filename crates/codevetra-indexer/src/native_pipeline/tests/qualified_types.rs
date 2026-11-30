@@ -93,6 +93,7 @@ fn fixture_resolution_index(
             source_root: &source_root,
             budget: &mut budget,
             cancelled: &mut || false,
+            work: &crate::WorkProgress::detached(),
         },
     )
     .unwrap_or_else(|_| {

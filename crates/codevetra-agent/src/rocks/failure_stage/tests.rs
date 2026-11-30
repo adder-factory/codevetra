@@ -318,13 +318,15 @@ async fn an_index_request_that_expires_before_the_pipeline_records_discovery() -
     let gate = ReleaseGate::new();
     let pause = gate.pause();
     *runtime.source_pause.lock().map_err(|_| "pause lock")? = Some(Arc::clone(&pause));
-    let request = StorageRequest::new(Duration::from_secs(5))?;
+    // Generous enough that even a slow runner reaches the held scan first;
+    // the pause, not the clock, then keeps the request there until it expires.
+    let request = StorageRequest::new(Duration::from_secs(15))?;
     let index = {
         let runtime = Arc::clone(&runtime);
         let request = request.clone();
         tokio::spawn(async move { runtime.index(RocksIndexOptions::default(), &request).await })
     };
-    tokio::time::timeout(Duration::from_secs(5), pause.entered.notified()).await?;
+    tokio::time::timeout(Duration::from_secs(15), pause.entered.notified()).await?;
     // Hold the source scan until the request's own deadline has elapsed.
     assert!(matches!(
         request.stopped().await,
@@ -368,7 +370,9 @@ async fn an_index_request_that_expires_after_reduction_records_the_stage_it_reac
     let admission_pause = admission.pause();
     *runtime.source_pause.lock().map_err(|_| "pause lock")? = Some(Arc::clone(&admission_pause));
     let progress = NativeBuildProgress::default();
-    let request = StorageRequest::new(Duration::from_secs(5))?;
+    // The one-file build needs well under a second; thirty seconds lets a slow
+    // runner still reach the held verification scan before the request ends.
+    let request = StorageRequest::new(Duration::from_secs(30))?;
     let index = {
         let runtime = Arc::clone(&runtime);
         let request = request.clone();
@@ -378,7 +382,7 @@ async fn an_index_request_that_expires_after_reduction_records_the_stage_it_reac
         };
         tokio::spawn(async move { runtime.index(options, &request).await })
     };
-    tokio::time::timeout(Duration::from_secs(5), admission_pause.entered.notified()).await?;
+    tokio::time::timeout(Duration::from_secs(30), admission_pause.entered.notified()).await?;
     // The admission scan holds its own pause; the next scan is the
     // verification of the built graph's source.
     let verification = ReleaseGate::new();

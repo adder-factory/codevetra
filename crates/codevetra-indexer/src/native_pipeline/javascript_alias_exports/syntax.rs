@@ -233,6 +233,7 @@ mod tests {
                 source_root: &source_root,
                 budget: &mut budget,
                 cancelled: &mut || false,
+                work: &crate::WorkProgress::detached(),
             },
         )
         .unwrap_or_else(|_| panic!("group reservation"));
@@ -254,6 +255,7 @@ mod tests {
                     source_root: &source_root,
                     budget: &mut tight,
                     cancelled: &mut || false,
+                    work: &crate::WorkProgress::detached(),
                 }
             )
             .is_err()

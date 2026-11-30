@@ -277,7 +277,8 @@ impl SourceScanPause {
         let (released, _) = self
             .gate
             .1
-            .wait_timeout_while(released, Duration::from_secs(10), |released| !*released)
+            // Hold longer than the longest request a pause test lets expire.
+            .wait_timeout_while(released, Duration::from_mins(1), |released| !*released)
             .map_err(|_| ProjectError::SourceScanFailed)?;
         self.finished
             .store(true, std::sync::atomic::Ordering::Release);

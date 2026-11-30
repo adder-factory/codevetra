@@ -1972,6 +1972,7 @@ async fn run_scip_overlay_stage(
             let source_root = source_root.clone();
             async move {
                 let cancellation = item.cancellation();
+                let progress = item.work();
                 let (_, _, work) = item.into_parts();
                 block_in_place(move || {
                     apply_scip_overlay_work(
@@ -1984,6 +1985,7 @@ async fn run_scip_overlay_stage(
                             evidence_policy,
                         },
                         &cancellation,
+                        &progress,
                     )
                 })
             }
@@ -2019,6 +2021,7 @@ struct ScipOverlayExecution {
 fn apply_scip_overlay_work(
     execution: ScipOverlayExecution,
     cancellation: &crate::StageCancellation,
+    progress: &crate::WorkProgress,
 ) -> Result<ScipOverlayStageOutput, StageItemFailure> {
     let ScipOverlayExecution {
         work,
@@ -2046,14 +2049,13 @@ fn apply_scip_overlay_work(
         || overlay_cancellation.is_cancelled(),
     )
     .map_err(|_| StageItemFailure)?;
-    if evidence_policy.centrality.page_rank {
-        apply_page_rank(&mut facts, || cancellation.is_cancelled())
-            .map_err(|_| StageItemFailure)?;
-    }
-    if evidence_policy.centrality.betweenness {
-        apply_sampled_betweenness(&mut facts, || cancellation.is_cancelled())
-            .map_err(|_| StageItemFailure)?;
-    }
+    progress.completed(1);
+    apply_centrality(
+        &mut facts,
+        evidence_policy,
+        &mut || cancellation.is_cancelled(),
+        progress,
+    )?;
     if !evidence_policy.retention.call_sites {
         facts.references.clear();
     }
@@ -5093,6 +5095,7 @@ struct CloneAnalysisInput<'context> {
     source_root: &'context SourceRoot,
     policy: NativeClonePolicy,
     budget: &'context mut ResolveBudget,
+    work: &'context crate::WorkProgress,
 }
 
 struct CloneCandidateCollectionInput<'context> {
@@ -5107,6 +5110,7 @@ struct PartialCloneBand<'context, Cancel> {
     minimum_overlap_ppm: u32,
     exclude_first_band: bool,
     cancelled: &'context mut Cancel,
+    work: &'context crate::WorkProgress,
 }
 
 struct PartialCloneLink<'context> {
@@ -5131,6 +5135,7 @@ struct DerivedResolutionEvidence<'context, Cancel> {
     policy: NativeEvidencePolicy,
     cancelled: &'context mut Cancel,
     event_handlers: &'context native_event_calls::HandlerIndex,
+    work: &'context crate::WorkProgress,
 }
 
 #[cfg(test)]
@@ -5182,6 +5187,7 @@ where
             source_root: &source_root,
             policy: clone_policy,
             budget: &mut budget,
+            work,
         },
         &mut cancelled,
     )
@@ -5193,6 +5199,7 @@ where
             source_root: &source_root,
             budget: &mut budget,
             cancelled: &mut cancelled,
+            work,
         },
     )
     .map_err(|_| classify_resolve_failure(&budget))?;
@@ -5231,6 +5238,7 @@ where
         policy: evidence_policy,
         cancelled: &mut cancelled,
         event_handlers: &event_handlers,
+        work,
     })
     .map_err(|_| classify_resolve_failure(&budget))?;
     work.completed(1);
@@ -5247,6 +5255,28 @@ where
     report.retained_bytes = measurement.retained_bytes();
     report.charged_high_water_bytes = budget.charged_bytes;
     Ok((facts, report))
+}
+
+/// Apply the enabled centrality passes, reporting each `PageRank` iteration
+/// and each betweenness source sample as finished work.
+fn apply_centrality<Cancel>(
+    facts: &mut GenerationFacts,
+    policy: NativeEvidencePolicy,
+    cancelled: &mut Cancel,
+    work: &crate::WorkProgress,
+) -> Result<(), StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if policy.centrality.page_rank {
+        apply_page_rank_reporting(facts, &mut *cancelled, || work.completed(1))
+            .map_err(|_| StageItemFailure)?;
+    }
+    if policy.centrality.betweenness {
+        apply_sampled_betweenness_reporting(facts, &mut *cancelled, &|| work.completed(1))
+            .map_err(|_| StageItemFailure)?;
+    }
+    Ok(())
 }
 
 fn classify_resolve_failure(budget: &ResolveBudget) -> ResolveGenerationFailure {
@@ -5283,13 +5313,17 @@ where
         policy,
         cancelled,
         event_handlers,
+        work,
     } = input;
+    // Each derived-evidence pass is finished work: report it before the next
+    // one starts, and report the centrality passes as they iterate.
     append_framework_bridge_edges(ResolutionMutation {
         index,
         facts: &mut *facts,
         budget: &mut *budget,
         cancelled: &mut *cancelled,
     })?;
+    work.completed(1);
     native_event_calls::append(
         ResolutionMutation {
             index,
@@ -5299,30 +5333,29 @@ where
         },
         event_handlers,
     )?;
+    work.completed(1);
     append_go_structural_edges(GoStructuralEdges {
         index,
         facts: &mut *facts,
         budget: &mut *budget,
         cancelled: &mut *cancelled,
     })?;
+    work.completed(1);
     append_module_reexport_edges(ResolutionMutation {
         index,
         facts: &mut *facts,
         budget: &mut *budget,
         cancelled: &mut *cancelled,
     })?;
+    work.completed(1);
     append_test_subject_edges(ResolutionMutation {
         index,
         facts: &mut *facts,
         budget: &mut *budget,
         cancelled: &mut *cancelled,
     })?;
-    if policy.centrality.page_rank {
-        apply_page_rank(facts, &mut *cancelled).map_err(|_| StageItemFailure)?;
-    }
-    if policy.centrality.betweenness {
-        apply_sampled_betweenness(facts, &mut *cancelled).map_err(|_| StageItemFailure)?;
-    }
+    work.completed(1);
+    apply_centrality(facts, policy, cancelled, work)?;
     if !policy.retention.call_sites {
         facts.references.clear();
     }
@@ -5392,6 +5425,7 @@ where
         source_root,
         policy,
         budget,
+        work,
     } = input;
     let mut candidates = collect_clone_candidates(
         CloneCandidateCollectionInput {
@@ -5400,6 +5434,7 @@ where
             budget: &mut *budget,
         },
         cancelled,
+        work,
     )?;
     if candidates.len() < 2 {
         return Ok(());
@@ -5408,14 +5443,15 @@ where
         .saturating_mul(usize_to_u64(size_of::<usize>()))
         .saturating_mul(3);
     budget.charge(order_bytes)?;
-    mark_exact_clone_candidates(extracted, &mut candidates, cancelled)?;
-    mark_near_clone_candidates(extracted, &mut candidates, cancelled)?;
+    mark_exact_clone_candidates(extracted, &mut candidates, cancelled, work)?;
+    mark_near_clone_candidates(extracted, &mut candidates, cancelled, work)?;
     compare_partial_clone_band(PartialCloneBand {
         extracted,
         candidates: &mut candidates,
         minimum_overlap_ppm: DUPLICATE_PARTIAL_DEFAULT_OVERLAP_PPM,
         exclude_first_band: false,
         cancelled,
+        work,
     })?;
     if policy.wider_partial_band {
         compare_partial_clone_band(PartialCloneBand {
@@ -5424,6 +5460,7 @@ where
             minimum_overlap_ppm: DUPLICATE_PARTIAL_WIDER_OVERLAP_PPM,
             exclude_first_band: true,
             cancelled,
+            work,
         })?;
     }
     persist_partial_clone_evidence(PersistPartialClones {
@@ -5431,12 +5468,15 @@ where
         candidates: &candidates,
         budget,
         cancelled,
-    })
+    })?;
+    work.completed(1);
+    Ok(())
 }
 
 fn collect_clone_candidates<Cancel>(
     input: CloneCandidateCollectionInput<'_>,
     cancelled: &mut Cancel,
+    work: &crate::WorkProgress,
 ) -> Result<Vec<CloneAnalysisCandidate>, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
@@ -5508,6 +5548,7 @@ where
                 partial_component_rank: 0,
             });
         }
+        work.completed(1);
     }
     Ok(candidates)
 }
@@ -5516,6 +5557,7 @@ fn mark_exact_clone_candidates<Cancel>(
     extracted: &NativeFactAccumulator,
     candidates: &mut [CloneAnalysisCandidate],
     cancelled: &mut Cancel,
+    work: &crate::WorkProgress,
 ) -> Result<(), StageItemFailure>
 where
     Cancel: FnMut() -> bool,
@@ -5558,6 +5600,7 @@ where
             }
         }
         start = end;
+        work.completed(1);
     }
     Ok(())
 }
@@ -5566,6 +5609,7 @@ fn mark_near_clone_candidates<Cancel>(
     extracted: &mut NativeFactAccumulator,
     candidates: &mut [CloneAnalysisCandidate],
     cancelled: &mut Cancel,
+    work: &crate::WorkProgress,
 ) -> Result<(), StageItemFailure>
 where
     Cancel: FnMut() -> bool,
@@ -5598,6 +5642,7 @@ where
             end = end.saturating_add(1);
         }
         mark_near_clone_group(extracted, candidates, &order[start..end]);
+        work.completed(1);
         start = end;
     }
     Ok(())
@@ -5659,6 +5704,7 @@ where
         minimum_overlap_ppm,
         exclude_first_band,
         cancelled,
+        work,
     } = input;
     let mut order = clone_candidate_order(candidates.len())?;
     order.retain(|index| {
@@ -5693,6 +5739,7 @@ where
             left_position,
             minimum_overlap_ppm,
         })?;
+        work.completed(1);
     }
     Ok(())
 }
@@ -7374,6 +7421,8 @@ struct ResolutionIndexContext<'context, Cancel> {
     source_root: &'context SourceRoot,
     budget: &'context mut ResolveBudget,
     cancelled: &'context mut Cancel,
+    /// Reports each indexed file and each finished index pass.
+    work: &'context crate::WorkProgress,
 }
 
 fn build_resolution_index<Cancel>(
@@ -7392,14 +7441,17 @@ where
             cancelled: context.cancelled,
         })?;
         qualtype_resolution::index_syntax(&mut index, file, &mut context)?;
+        context.work.completed(1);
     }
     index_typescript_aliases(&mut index.modules, extracted, &mut context)?;
+    context.work.completed(1);
     index_rust_workspace_packages(RustWorkspacePackageIndexInput {
         index: &mut index,
         extracted,
         budget: context.budget,
         cancelled: context.cancelled,
     })?;
+    context.work.completed(1);
     for file in &extracted.files {
         index_resolution_file_symbols(ResolutionIndexFileInput {
             index: &mut index,
@@ -7407,8 +7459,15 @@ where
             budget: context.budget,
             cancelled: context.cancelled,
         })?;
+        context.work.completed(1);
     }
-    finalize_resolution_candidate_order(&mut index, context.budget, context.cancelled)?;
+    finalize_resolution_candidate_order(
+        &mut index,
+        context.budget,
+        context.cancelled,
+        context.work,
+    )?;
+    context.work.completed(1);
     Ok(index)
 }
 
@@ -7416,16 +7475,23 @@ fn finalize_resolution_candidate_order<Cancel>(
     index: &mut ResolutionIndex,
     budget: &mut ResolveBudget,
     cancelled: &mut Cancel,
+    work: &crate::WorkProgress,
 ) -> Result<(), StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
     python_resolution::index_source_roots(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
+    work.completed(1);
     ocaml_module_resolution::finalize(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
+    work.completed(1);
     shell_resolution::finalize(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
+    work.completed(1);
     rust_root_ownership::index(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
+    work.completed(1);
     rust_path_guards::finalize(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
+    work.completed(1);
     rust_facade_resolution::index(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
+    work.completed(1);
     let mut order = Vec::new();
     order
         .try_reserve_exact(index.candidates.len())
@@ -7439,8 +7505,11 @@ where
     }
     order.sort_unstable();
     index.candidate_order = order;
+    work.completed(1);
     native_bridge_details::prepare(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
+    work.completed(1);
     native_event_calls::prepare(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
+    work.completed(1);
     receiver_resolution::prepare_index(&mut ResolutionIndexTarget { index, budget }, cancelled)
 }
 
@@ -14818,8 +14887,8 @@ use codevetra_db::{
     GenerationMemoryModelError, GenerationValidationError, GenerationValidationLimits,
     GenerationValidationReport, MAX_NATIVE_PARSE_CACHE_PAYLOAD_BYTES, NativeParseCacheKey,
     NativeParseCacheKeyInput, NativeParseCacheWrite, NumericalSiteInput, ReferenceInput,
-    ReferenceSpanPrecision, SearchDocumentInput, StorageError, SymbolInput, apply_page_rank,
-    apply_sampled_betweenness,
+    ReferenceSpanPrecision, SearchDocumentInput, StorageError, SymbolInput,
+    apply_page_rank_reporting, apply_sampled_betweenness_reporting,
 };
 
 #[cfg(test)]
@@ -14847,6 +14916,7 @@ mod tests {
     mod qualified_types;
     mod receiver_types;
     mod repr;
+    mod resolve_progress;
     mod rust_file_attributes;
     mod rust_module_paths;
     mod rust_receivers;
@@ -16917,6 +16987,7 @@ pub fn score(a: u16, b: u16, value: f32) -> f32 {
                 source_root: &test_source_root(),
                 budget: &mut budget,
                 cancelled: &mut || false,
+                work: &crate::WorkProgress::detached(),
             },
         )
         .unwrap_or_else(|_| panic!("index exceeded budget"))

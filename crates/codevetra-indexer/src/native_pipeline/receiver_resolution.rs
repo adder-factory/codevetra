@@ -908,6 +908,7 @@ mod tests {
                 source_root: &root,
                 budget: &mut budget,
                 cancelled: &mut || false,
+                work: &crate::WorkProgress::detached(),
             },
         )
         .unwrap_or_else(|_| panic!("resolution index"));

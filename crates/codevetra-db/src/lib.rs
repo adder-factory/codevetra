@@ -41,7 +41,8 @@ pub use artifacts::{
 };
 pub use centrality::{
     BetweennessError, BetweennessReport, PageRankError, PageRankReport, SymbolBetweennessScore,
-    SymbolPageRankScore, apply_page_rank, apply_sampled_betweenness,
+    SymbolPageRankScore, apply_page_rank, apply_page_rank_reporting, apply_sampled_betweenness,
+    apply_sampled_betweenness_reporting,
 };
 pub use coverage::{
     CoverageCount, CoverageLoadInput, CoverageLoadReport, CoverageLoadRequest,

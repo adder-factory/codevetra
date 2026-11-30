@@ -1,11 +1,13 @@
 //! Remove the two receiver calls and restore centrality, retaining the bridge
 //! delta. Removing that delta afterwards reconstructs the wave-2 base facts.
 
+use codevetra_db::{apply_page_rank, apply_sampled_betweenness};
+
 use super::{
     CanonicalGenerationFacts, CapabilityReferenceQuery, EdgeKind, GENERIC_FAMILY_FIXTURES,
     GenerationFacts, PipelineStage, ReferenceKind, TEST_GENERATION_BYTES, UNRESOLVED_CONFIDENCE,
-    apply_page_rank, apply_sampled_betweenness, assert_confidence, build_capability_generation,
-    capability_symbol, generation_validation_limits, validate_generation_facts,
+    assert_confidence, build_capability_generation, capability_symbol,
+    generation_validation_limits, validate_generation_facts,
 };
 
 // V37 changes only the domain for this unchanged frozen corpus.
