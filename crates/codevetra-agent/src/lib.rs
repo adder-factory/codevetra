@@ -31,13 +31,14 @@ use codevetra_extract::{
     DiscoveryLimits, DiscoveryPolicy, NestedRepositoryPolicy, SourceDiscoveryOptions, SourceLimits,
     SourceRoot,
 };
+pub use codevetra_indexer::{
+    NATIVE_PROGRESS_TIMEOUT, PipelineFailureReason, PipelineFileFailure, PipelineStage,
+    SupervisorState, SupervisorStatus,
+};
 use codevetra_indexer::{
     NativeBuildProgress, NativeGenerationStorage, NativePipelineConfig, NativePipelineDeadlines,
     NativePipelineLimits, NativePipelineParallelism, NativePipelineReport, NativeRetainedLimits,
     PipelineStageTiming, ScipOverlayInput, StageCapacity,
-};
-pub use codevetra_indexer::{
-    PipelineFailureReason, PipelineFileFailure, PipelineStage, SupervisorState, SupervisorStatus,
 };
 use codevetra_scip::ScipOverlayReport;
 use serde::Serialize;
@@ -69,7 +70,7 @@ mod retrieval;
 mod review;
 mod rocks;
 pub use rocks::{
-    RocksIndexOptions, RocksIndexReport, RocksMaintenanceReport, RocksProjectError,
+    IndexStopBound, RocksIndexOptions, RocksIndexReport, RocksMaintenanceReport, RocksProjectError,
     RocksProjectRuntime, RocksQuery, RocksQueryResult, RocksStatus,
 };
 mod scip_interchange;
@@ -190,6 +191,11 @@ const TWO_WORKERS: u16 = 2;
 const FOUR_WORKERS: u16 = 4;
 const EIGHT_WORKERS: u16 = 8;
 const DEFAULT_ITEM_TIMEOUT: Duration = Duration::from_mins(5);
+// A single-item stage that reports no progress inside its item is bounded by
+// this item deadline, which must end it before the no-progress watchdog could
+// misreport it as stalled. The one longer item, resolution, reports its work.
+const _: () =
+    assert!(DEFAULT_ITEM_TIMEOUT.as_secs() < codevetra_indexer::NATIVE_PROGRESS_TIMEOUT.as_secs());
 const DEFAULT_STAGE_TIMEOUT: Duration = Duration::from_mins(90);
 const DEFAULT_CANCELLATION_GRACE: Duration = Duration::from_secs(10);
 const OVERSIZED_SOURCE_DIGEST_DOMAIN: &[u8] = b"cartograph-v2-oversized-source-v1";
@@ -1780,11 +1786,12 @@ pub enum ProjectError {
 }
 
 mod runtime;
-pub use runtime::ProjectRuntime;
+pub use runtime::{INDEX_OPERATION_TIMEOUT, ProjectRuntime};
 mod index_failure;
 mod index_failure_codes;
 pub use index_failure_codes::{
-    INDEX_CLEANUP_FAILED_CODE, SCHEMA_BUSY_CODE, index_stage_failure_code,
+    INDEX_CLEANUP_FAILED_CODE, INDEX_DEADLINE_EXCEEDED_CODE, SCHEMA_BUSY_CODE,
+    index_stage_failure_code,
 };
 mod source_runtime;
 mod source_scan;

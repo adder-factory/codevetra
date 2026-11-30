@@ -192,3 +192,92 @@ fn verify_native_graph(
     }
     Ok(())
 }
+
+/// Active build progress that has entered `stage`.
+async fn running_stage(stage: PipelineStage) -> Result<SharedProgress, Box<dyn Error>> {
+    let progress = SharedProgress::new();
+    assert!(progress.reserve().await);
+    progress.mark_active().await;
+    progress.begin_stage(stage).await?;
+    Ok(progress)
+}
+
+/// Stage work that never completes anything until its stages are cancelled.
+async fn wait_for_cancellation(mut stopped: watch::Receiver<bool>) -> Result<(), ()> {
+    while !*stopped.borrow_and_update() {
+        if stopped.changed().await.is_err() {
+            break;
+        }
+    }
+    Err(())
+}
+
+/// A stage that makes no genuine progress is stopped once the progress
+/// timeout elapses, and the stalled stage is named. Tokio's paused clock
+/// advances the ten minutes deterministically.
+#[tokio::test(start_paused = true)]
+async fn a_stage_without_progress_is_stopped_at_the_progress_timeout() -> TestResult {
+    let progress = running_stage(PipelineStage::Resolve).await?;
+    let (cancellation, stopped) = watch::channel(false);
+    let request = request()?;
+    let started = Instant::now();
+    let (result, stalled) = supervise(
+        wait_for_cancellation(stopped),
+        Supervision {
+            request: &request,
+            progress: &progress,
+            cancellation: &cancellation,
+            progress_timeout: NATIVE_PROGRESS_TIMEOUT,
+        },
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(result, Err(()));
+    assert_eq!(stalled, Some(PipelineStage::Resolve));
+    assert!(
+        elapsed >= NATIVE_PROGRESS_TIMEOUT,
+        "stopped early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < NATIVE_PROGRESS_TIMEOUT + Duration::from_secs(1),
+        "stopped late: {elapsed:?}"
+    );
+    Ok(())
+}
+
+/// A long stage that keeps completing work, through items or through work
+/// units inside one item, runs well past the progress timeout.
+#[tokio::test(start_paused = true)]
+async fn a_stage_that_keeps_progressing_is_not_stopped() -> TestResult {
+    let progress = running_stage(PipelineStage::Resolve).await?;
+    let (cancellation, _stopped) = watch::channel(false);
+    let request = request()?;
+    let reporter = progress.clone();
+    let work = async move {
+        for step in 0_u8..8 {
+            tokio::time::sleep(Duration::from_mins(9)).await;
+            if step % 2 == 0 {
+                reporter.work().completed(1);
+            } else {
+                reporter.advance(1, 0).await.map_err(|_| ())?;
+            }
+        }
+        Ok::<(), ()>(())
+    };
+    let started = Instant::now();
+    let (result, stalled) = supervise(
+        work,
+        Supervision {
+            request: &request,
+            progress: &progress,
+            cancellation: &cancellation,
+            progress_timeout: NATIVE_PROGRESS_TIMEOUT,
+        },
+    )
+    .await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(stalled, None);
+    assert!(started.elapsed() >= Duration::from_mins(72));
+    assert!(!*cancellation.borrow());
+    Ok(())
+}

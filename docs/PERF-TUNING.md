@@ -33,8 +33,17 @@ independent native storage budget or eliminate global extraction working sets.
 Native state reads derive their time budget from the caller's remaining original
 request deadline before admission. Queue time counts against that deadline;
 nested requests can shorten it and cannot renew it. Default state requests keep
-their thirty-second limit, while explicitly longer operations retain their
-accepted bound of at most five minutes. Cancellation and row, byte, workspace,
+their thirty-second limit, and every single storage call is admitted with at
+most five minutes. Only a whole index operation may span up to two hours; each
+storage call inside it still receives at most five minutes from its own
+submission.
+
+A parse stage writes its extraction cache through one queue bounded at 64 MiB
+of queued and in-flight payload bytes, with a 512-entry channel (about 768
+entries alive counting the batch being written): whatever accumulated while
+the previous batch was being written becomes the next cache batch, so one
+durable sync covers many files instead of several syncs per file. An interrupted batch leaves only marked, invisible rows for bounded
+cleanup. Cancellation and row, byte, workspace,
 and write limits remain enforced independently.
 
 ## Freshness

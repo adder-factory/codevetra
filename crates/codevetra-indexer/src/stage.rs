@@ -15,7 +15,7 @@ use tokio::{
 
 use crate::{
     PipelineFailure, PipelineStage, ProgressError, ScopedTaskError,
-    progress::SharedProgress,
+    progress::{SharedProgress, WorkProgress},
     task_scope::{TaskReservationGuard, TaskScope},
 };
 
@@ -135,6 +135,7 @@ pub struct StageWorkItem<Key, Payload> {
     key: Key,
     payload: Payload,
     cancellation: StageCancellation,
+    work: WorkProgress,
 }
 
 impl<Key, Payload> StageWorkItem<Key, Payload> {
@@ -154,6 +155,14 @@ impl<Key, Payload> StageWorkItem<Key, Payload> {
     #[must_use]
     pub fn cancellation(&self) -> StageCancellation {
         self.cancellation.clone()
+    }
+
+    /// Reporter for completed units of work inside this item. A long item
+    /// reports them so the no-progress watchdog sees it advance before the
+    /// item itself completes.
+    #[must_use]
+    pub fn work(&self) -> WorkProgress {
+        self.work.clone()
     }
 
     /// Consume the work item without exposing mutable metadata.
@@ -1155,6 +1164,7 @@ where
                 self.schedule.cancellation.subscribe(),
                 deadline,
             ),
+            work: self.control.runner.progress.work(),
         };
         let work_cancellation = item.cancellation();
         let gate = self.workers.gate.clone();

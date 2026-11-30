@@ -31,7 +31,8 @@ pub use graph::{
 pub use key::{Collection, RecordKey};
 pub use policy::{ReadBudget, StateAccess, StorePolicy};
 pub use runtime::{
-    AsyncProjectStore, AsyncRevisionWriter, RequestedProject, StorageRequest, StorageRuntime,
+    AsyncProjectStore, AsyncRevisionWriter, MAXIMUM_STORAGE_CALL_TIMEOUT,
+    MAXIMUM_STORAGE_OPERATION_TIMEOUT, RequestedProject, StorageRequest, StorageRuntime,
     WorkerPolicy,
 };
 

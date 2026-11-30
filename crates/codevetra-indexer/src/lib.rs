@@ -27,10 +27,10 @@ pub use native_pipeline::{
 };
 pub use progress::{
     CancellationReason, CancellationSignal, PipelineStage, PipelineStageTiming, ProgressError,
-    ProgressReporter, SupervisorState, SupervisorStatus,
+    ProgressReporter, SupervisorState, SupervisorStatus, WorkProgress,
 };
 pub use rocks_graph::{
-    NativeBuildProgress, NativeRocksGraphError, build_native_rocks_graph,
+    NATIVE_PROGRESS_TIMEOUT, NativeBuildProgress, NativeRocksGraphError, build_native_rocks_graph,
     build_native_rocks_graph_observed, build_native_rocks_graph_owned,
 };
 pub use stage::{

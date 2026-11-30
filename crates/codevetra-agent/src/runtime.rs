@@ -17,7 +17,15 @@ use super::{
 };
 use codevetra_db::rocks::{RocksError, StorageRequest};
 
-const INDEX_TIMEOUT: Duration = Duration::from_secs(300);
+/// Whole-operation budget of one index request: the source scan, every native
+/// stage, graph preparation, publication and source verification, including
+/// bounded source-drift rebuilds. Each storage call inside it keeps its own
+/// five-minute bound, and a stage without genuine progress is stopped after
+/// [`codevetra_indexer::NATIVE_PROGRESS_TIMEOUT`]. Its expiry is reported as
+/// `index_deadline_exceeded` at the stage the attempt reached.
+pub const INDEX_OPERATION_TIMEOUT: Duration = Duration::from_hours(2);
+/// Longest an index request waits for another project writer to finish.
+const INDEX_WRITER_WAIT: Duration = Duration::from_mins(5);
 const SOURCE_REBUILD_ATTEMPTS: usize = 3;
 const INDEX_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -196,28 +204,13 @@ impl ProjectRuntime {
         cancellation: ProjectCancellation,
     ) -> Result<IndexReport, IndexFailure> {
         let started = Instant::now();
-        let request = CodeVetraDatabase::request_control(INDEX_TIMEOUT)
+        let request = CodeVetraDatabase::operation_control(INDEX_OPERATION_TIMEOUT)
             .map_err(|_| ProjectError::RequestCancelled)?;
+        let writer_wait = tokio::time::Instant::now() + INDEX_WRITER_WAIT;
         for attempt in 0..SOURCE_REBUILD_ATTEMPTS {
-            let result = loop {
-                match self
-                    .index_once(options.clone(), cancellation.clone(), &request)
-                    .await
-                {
-                    Err(failure) if matches!(failure.error(), ProjectError::IndexLeaseBusy) => {
-                        // A watcher can have published before completing its
-                        // maintenance. Wait within the original request rather
-                        // than failing an explicit no-op reconciliation.
-                        tokio::select! {
-                            biased;
-                            () = cancellation.cancelled() => return Err(ProjectError::RequestCancelled.into()),
-                            error = request.stopped() => return Err(native_storage_error(error).into()),
-                            () = tokio::time::sleep(INDEX_ADMISSION_POLL_INTERVAL) => {},
-                        }
-                    }
-                    result => break result,
-                }
-            };
+            let result = self
+                .index_once_admitted(&options, &cancellation, &request, writer_wait)
+                .await;
             match result {
                 Ok(mut report) => {
                     if options.refresh_history {
@@ -236,6 +229,40 @@ impl ProjectRuntime {
             }
         }
         Err(ProjectError::SourceChangedDuringIndex.into())
+    }
+
+    /// Run one index attempt, waiting until `writer_wait` while another
+    /// project writer holds the index lease.
+    async fn index_once_admitted(
+        &self,
+        options: &IndexOptions,
+        cancellation: &ProjectCancellation,
+        request: &StorageRequest,
+        writer_wait: tokio::time::Instant,
+    ) -> Result<IndexReport, IndexFailure> {
+        loop {
+            match self
+                .index_once(options.clone(), cancellation.clone(), request)
+                .await
+            {
+                Err(failure) if matches!(failure.error(), ProjectError::IndexLeaseBusy) => {
+                    // A watcher can have published before completing its
+                    // maintenance. Wait within the original request rather
+                    // than failing an explicit no-op reconciliation.
+                    // The operation budget does not extend this wait.
+                    if tokio::time::Instant::now() >= writer_wait {
+                        return Err(failure);
+                    }
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => return Err(ProjectError::RequestCancelled.into()),
+                        error = request.stopped() => return Err(native_storage_error(error).into()),
+                        () = tokio::time::sleep_until(writer_wait.min(tokio::time::Instant::now() + INDEX_ADMISSION_POLL_INTERVAL)) => {},
+                    }
+                }
+                result => return result,
+            }
+        }
     }
 
     async fn index_once(
@@ -425,6 +452,11 @@ pub(super) fn classify_native_error(error: &RocksProjectError) -> ProjectError {
     match error {
         RocksProjectError::Source(error) => error.clone(),
         RocksProjectError::Unrecorded(primary) => classify_native_error(primary),
+        RocksProjectError::IndexStage {
+            stage,
+            bound,
+            error,
+        } => crate::rocks::classify_attributed_failure(*stage, *bound, error),
         RocksProjectError::SourceChanged => ProjectError::SourceChangedDuringIndex,
         RocksProjectError::Storage(error) => native_storage_error(*error),
         RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Storage(error)) => {
@@ -460,8 +492,7 @@ fn index_error(error: RocksProjectError) -> IndexFailure {
     if let RocksProjectError::Unrecorded(primary) = error {
         return index_error(*primary).with_failed_record();
     }
-    let cleanup_failed =
-        matches!(&error,RocksProjectError::Publication(error) if error.cleanup_failure.is_some());
+    let cleanup_failed = publication_cleanup_failed(&error);
     let failure = IndexFailure::from(classify_native_error(&error));
     if cleanup_failed {
         failure.with_failed_cleanup()
@@ -469,6 +500,19 @@ fn index_error(error: RocksProjectError) -> IndexFailure {
         failure
     }
 }
+fn publication_cleanup_failed(error: &RocksProjectError) -> bool {
+    match error {
+        RocksProjectError::Publication(error) => error.cleanup_failure.is_some(),
+        RocksProjectError::IndexStage { error, .. } => publication_cleanup_failed(error),
+        _ => false,
+    }
+}
+
+/// Context-free classification of one native storage error.
+///
+/// A storage error carries no pipeline position, so the stage named here is
+/// only a fallback. Index attempts attribute their failures to the stage they
+/// actually reached before classifying (see `rocks::failure_stage`).
 fn native_storage_error(error: RocksError) -> ProjectError {
     match error {
         RocksError::Cancelled | RocksError::Closed => ProjectError::RequestCancelled,
@@ -523,6 +567,32 @@ impl ProjectRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Attributing a publication failure to its stage must not hide the
+    /// independent cleanup failure that the next attempt has to retry.
+    #[test]
+    fn attributed_publication_failures_keep_their_cleanup_failure() {
+        let primary = RocksProjectError::Publication(codevetra_db::rocks::GraphPublicationError {
+            primary: RocksError::Limit {
+                resource: "read_deadline",
+            },
+            cleanup_failure: Some(RocksError::Closed),
+        });
+        let failure = index_error(RocksProjectError::IndexStage {
+            stage: PipelineStage::Publish,
+            bound: crate::IndexStopBound::StageStorage,
+            error: Box::new(primary),
+        });
+        assert!(failure.cleanup_failed());
+        assert_eq!(
+            failure.error(),
+            &ProjectError::IndexStageFailedWithReason {
+                stage: PipelineStage::Publish,
+                reason: PipelineFailureReason::DeadlineExceeded,
+            }
+        );
+    }
+
     #[test]
     fn native_read_bounds_and_deadlines_keep_their_classification() {
         for resource in ["read_rows", "read_bytes"] {

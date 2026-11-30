@@ -90,6 +90,8 @@ impl ProjectOpening {
                 stripes: std::array::from_fn(|_| Mutex::new(())),
                 writer: Mutex::new(None),
                 policy,
+                #[cfg(test)]
+                durable_writes: std::sync::atomic::AtomicU64::new(0),
             }),
             control,
         };

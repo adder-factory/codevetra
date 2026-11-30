@@ -280,9 +280,38 @@ mod runtime {
             worker.await.unwrap();
         });
     }
+
+    pub fn operation_cancellation_reaches_storage_calls() {
+        shuttle::future::block_on(async {
+            // A two-hour operation admits each storage call with at most the
+            // per-call bound, and cancelling the operation stops every call it
+            // started, including one already waiting.
+            assert!(StorageRequest::new(MAXIMUM_STORAGE_OPERATION_TIMEOUT).is_err());
+            let operation = StorageRequest::operation(MAXIMUM_STORAGE_OPERATION_TIMEOUT).unwrap();
+            let narrowed = operation
+                .with_operation_timeout(Duration::from_secs(3600))
+                .unwrap();
+            assert!(narrowed.deadline <= operation.deadline);
+            // The narrowed operation still has an hour left, so only the
+            // per-call bound, counted from admission, can set this deadline.
+            let before = Instant::now();
+            let call = narrowed.storage_call().unwrap();
+            let after = Instant::now();
+            assert!(call.deadline >= before + MAXIMUM_STORAGE_CALL_TIMEOUT);
+            assert!(call.deadline <= after + MAXIMUM_STORAGE_CALL_TIMEOUT);
+            assert!(call.deadline < narrowed.deadline);
+            let observer = call.clone();
+            let waiter = tokio::spawn(async move { observer.stopped().await });
+            let canceller = tokio::spawn(async move { operation.cancel() });
+            assert_eq!(waiter.await.unwrap(), RocksError::Cancelled);
+            canceller.await.unwrap();
+            assert_eq!(call.check(), Err(RocksError::Cancelled));
+            assert_eq!(narrowed.storage_call().err(), Some(RocksError::Cancelled));
+        });
+    }
 }
 
-const CASES: [(&str, fn()); 8] = [
+const CASES: [(&str, fn()); 9] = [
     ("cancellation_wakes_all", runtime::cancellation_wakes_all),
     (
         "parent_and_owner_cancellation",
@@ -311,6 +340,10 @@ const CASES: [(&str, fn()); 8] = [
     (
         "abandoned_wait_can_be_retried",
         runtime::abandoned_wait_can_be_retried,
+    ),
+    (
+        "operation_cancellation_reaches_storage_calls",
+        runtime::operation_cancellation_reaches_storage_calls,
     ),
 ];
 

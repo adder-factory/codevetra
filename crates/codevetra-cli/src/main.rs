@@ -71,6 +71,11 @@ use supervised_index::{CancellableIndex, IndexSupervision, InterruptForwarding};
 const RETENTION_CONFIRMATION: &str = "prune-old-generations";
 /// Longest `sync-if-dirty` waits for other project writers' leases in total.
 const SYNC_IF_DIRTY_LEASE_WAIT: Duration = Duration::from_mins(5);
+/// How long a CLI follows an index or sync job delegated to the project
+/// owner: the owner's own index operation budget plus its bounded
+/// cancellation and cleanup, so the owner reports the job's own outcome.
+const REMOTE_INDEX_WAIT: Duration =
+    codevetra_agent::INDEX_OPERATION_TIMEOUT.saturating_add(Duration::from_mins(5));
 /// Bound on the post-failure lookup of whether a generation is still current.
 const FAILURE_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAXIMUM_TRANSIENT_FILE_BYTES: usize = 10 * 1024 * 1024;
@@ -2967,7 +2972,7 @@ async fn run_owner_index(
         format,
     } = arguments;
     interrupts.request_started();
-    let context = codevetra_mcp::ToolCallContext::local(Duration::from_secs(300));
+    let context = codevetra_mcp::ToolCallContext::local(REMOTE_INDEX_WAIT);
     let call=codevetra_mcp::ToolCall {name:"codevetra_admin".to_owned(),arguments:serde_json::json!({"action":"index","workers":workers.unwrap_or(16),"force":force,"exclude":exclude,"preserveCurrentExcludes":preserve_current_excludes,"singlePublication":supervised,"refreshHistory":!supervised,"enrich":false,"baseOnly":true}).as_object().cloned().ok_or_else(||"native index request is malformed".to_owned())?};
     let operation = rocks_cli::remote_job::RemoteJobs::new(&project_path).run(
         call,
@@ -3095,7 +3100,7 @@ async fn run_owner_sync_if_dirty(
     let cancellation = ProjectCancellation::new();
     let interrupts = InterruptForwarding::install(cancellation.clone(), !quiet);
     interrupts.request_started();
-    let context = codevetra_mcp::ToolCallContext::local(Duration::from_secs(300));
+    let context = codevetra_mcp::ToolCallContext::local(REMOTE_INDEX_WAIT);
     let operation = rocks_cli::remote_job::RemoteJobs::new(project_path).run(
         codevetra_mcp::ToolCall {
             name: "codevetra_admin".to_owned(),

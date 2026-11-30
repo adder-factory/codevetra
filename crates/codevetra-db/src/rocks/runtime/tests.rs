@@ -72,6 +72,69 @@ fn request() -> Result<StorageRequest> {
     StorageRequest::new(Duration::from_secs(10))
 }
 
+/// One storage call keeps the per-call bound, while only an explicit
+/// operation request may outlive it.
+#[test]
+fn operation_requests_outlive_the_call_bound_only_explicitly() -> TestResult {
+    assert!(StorageRequest::new(MAXIMUM_STORAGE_CALL_TIMEOUT).is_ok());
+    assert_eq!(
+        StorageRequest::new(MAXIMUM_STORAGE_CALL_TIMEOUT + Duration::from_secs(1)).err(),
+        Some(RocksError::Limit {
+            resource: "operation_deadline"
+        })
+    );
+    let operation = StorageRequest::operation(MAXIMUM_STORAGE_OPERATION_TIMEOUT)?;
+    assert!(operation.deadline > Instant::now() + Duration::from_mins(119));
+    assert_eq!(
+        StorageRequest::operation(MAXIMUM_STORAGE_OPERATION_TIMEOUT + Duration::from_secs(1)).err(),
+        Some(RocksError::Limit {
+            resource: "operation_deadline"
+        })
+    );
+    // A short parent keeps its earlier deadline and cancellation.
+    let parent = request()?;
+    let narrowed = parent.with_operation_timeout(MAXIMUM_STORAGE_OPERATION_TIMEOUT)?;
+    assert_eq!(narrowed.deadline, parent.deadline);
+    parent.cancel();
+    assert_eq!(narrowed.check(), Err(RocksError::Cancelled));
+    // Secondary budgets for one call never exceed the per-call bound.
+    assert!(operation.remaining_timeout()? <= MAXIMUM_STORAGE_CALL_TIMEOUT);
+    Ok(())
+}
+
+/// Inside a two-hour operation each admitted storage call still receives at
+/// most the per-call bound from its own submission, and shares cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_calls_inside_an_operation_keep_the_call_bound() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let runtime = StorageRuntime::new(WorkerPolicy::default())?;
+    let store = open(&runtime, root.path()).await?;
+    let operation = StorageRequest::operation(MAXIMUM_STORAGE_OPERATION_TIMEOUT)?;
+    let submitted = Instant::now();
+    let admitted = store
+        .pool
+        .run(&operation, JobCapacity::write(4_096), |control| {
+            Ok(control.deadline)
+        })
+        .await?;
+    assert!(admitted <= Instant::now() + MAXIMUM_STORAGE_CALL_TIMEOUT);
+    assert!(admitted >= submitted + MAXIMUM_STORAGE_CALL_TIMEOUT);
+    // A state call whose budget derives from the operation's remaining time
+    // is admitted instead of exceeding the read-budget ceiling.
+    let database = crate::NativeDatabase::new(store, &identity(7));
+    database
+        .state_with_request(
+            crate::rocks::StateAccess::read_only(None),
+            &operation,
+            |transaction, budget| {
+                transaction.get(super::super::StateNamespace::Metadata, b"absent", budget)
+            },
+        )
+        .await?;
+    runtime.shutdown(&request()?).await?;
+    Ok(())
+}
+
 fn identity(byte: u8) -> ContentDigest {
     ContentDigest::from_bytes([byte; 32])
 }

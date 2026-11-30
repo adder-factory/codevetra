@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use serde::Serialize;
 use thiserror::Error;
@@ -35,7 +41,36 @@ pub enum PipelineStage {
     Publish,
 }
 
+/// Every stage in its exact pipeline order.
+const PIPELINE_STAGES: [PipelineStage; 11] = [
+    PipelineStage::Discover,
+    PipelineStage::Read,
+    PipelineStage::Parse,
+    PipelineStage::Resolve,
+    PipelineStage::Overlay,
+    PipelineStage::Reduce,
+    PipelineStage::Copy,
+    PipelineStage::RelationalMerge,
+    PipelineStage::Bm25,
+    PipelineStage::Vector,
+    PipelineStage::Publish,
+];
+
 impl PipelineStage {
+    /// Position in [`PIPELINE_STAGES`], used for lock-free stage observation.
+    const fn position(self) -> u8 {
+        self as u8
+    }
+
+    const fn at(position: u8) -> Option<Self> {
+        let index = position as usize;
+        if index < PIPELINE_STAGES.len() {
+            Some(PIPELINE_STAGES[index])
+        } else {
+            None
+        }
+    }
+
     /// Stable credential-safe stage name used by CLI and MCP diagnostics.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -133,6 +168,7 @@ pub struct SupervisorStatus {
     grace_exceeded: bool,
     stage_timings: Vec<PipelineStageTiming>,
     total_elapsed_millis: u64,
+    work_units: u64,
 }
 
 impl SupervisorStatus {
@@ -195,6 +231,94 @@ impl SupervisorStatus {
     pub const fn total_elapsed_millis(&self) -> u64 {
         self.total_elapsed_millis
     }
+
+    /// Completed units of work inside long stage items, such as files whose
+    /// references were resolved. Like items and bytes, it only increases.
+    #[must_use]
+    pub const fn work_units(&self) -> u64 {
+        self.work_units
+    }
+}
+
+/// Lock-free record of genuine progress for the no-progress watchdog.
+///
+/// The watchdog shares a task with pipeline work, so it must never await the
+/// progress record lock (see [`SharedProgress`]). Stage entries, completed
+/// items or bytes, and completed work units each advance `events`.
+#[derive(Default)]
+struct ProgressPulse {
+    events: AtomicU64,
+    /// Current stage position plus one, or zero before the first stage.
+    stage: AtomicU8,
+    work_units: AtomicU64,
+}
+
+/// One lock-free observation of genuine progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProgressMark {
+    events: u64,
+    stage: Option<PipelineStage>,
+}
+
+/// Reports completed units of work from inside one long stage item.
+///
+/// A unit is finished work, such as one source file whose references were
+/// resolved; a liveness probe or a cancellation poll is not progress.
+#[derive(Clone)]
+pub struct WorkProgress {
+    pulse: Arc<ProgressPulse>,
+}
+
+impl WorkProgress {
+    /// A reporter no watchdog observes, for work outside a supervised stage.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        Self {
+            pulse: Arc::default(),
+        }
+    }
+
+    /// Record `units` newly completed units of work.
+    pub fn completed(&self, units: u64) {
+        if units == 0 {
+            return;
+        }
+        self.pulse.work_units.fetch_add(units, Ordering::Relaxed);
+        self.pulse.events.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Decides that a stage stalled after a bounded time without genuine progress.
+///
+/// It is a pure function of observed progress marks and their observation
+/// times, so the bound is testable without a clock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StallWatchdog {
+    timeout: Duration,
+    last: ProgressMark,
+    since: Instant,
+}
+
+impl StallWatchdog {
+    pub(crate) const fn new(timeout: Duration, mark: ProgressMark, now: Instant) -> Self {
+        Self {
+            timeout,
+            last: mark,
+            since: now,
+        }
+    }
+
+    /// Observe progress at `now`. Returns the stalled stage once no progress
+    /// arrived for the whole timeout while a stage was running.
+    pub(crate) fn observe(&mut self, mark: ProgressMark, now: Instant) -> Option<PipelineStage> {
+        if mark.events != self.last.events {
+            self.last = mark;
+            self.since = now;
+            return None;
+        }
+        let stage = mark.stage?;
+        (now.saturating_duration_since(self.since) >= self.timeout).then_some(stage)
+    }
 }
 
 struct ProgressRecord {
@@ -216,6 +340,7 @@ struct ProgressRecord {
 #[derive(Clone)]
 pub(crate) struct SharedProgress {
     record: Arc<RwLock<ProgressRecord>>,
+    pulse: Arc<ProgressPulse>,
 }
 
 impl SharedProgress {
@@ -233,12 +358,33 @@ impl SharedProgress {
                     grace_exceeded: false,
                     stage_timings: Vec::new(),
                     total_elapsed_millis: 0,
+                    work_units: 0,
                 },
                 last_progress: Instant::now(),
                 started: false,
                 operation_started: None,
                 stage_started: None,
             })),
+            pulse: Arc::default(),
+        }
+    }
+
+    /// Lock-free mark of the latest genuine progress.
+    pub(crate) fn mark(&self) -> ProgressMark {
+        let events = self.pulse.events.load(Ordering::Acquire);
+        let stage = self
+            .pulse
+            .stage
+            .load(Ordering::Acquire)
+            .checked_sub(1)
+            .and_then(PipelineStage::at);
+        ProgressMark { events, stage }
+    }
+
+    /// Reporter for completed work inside long stage items.
+    pub(crate) fn work(&self) -> WorkProgress {
+        WorkProgress {
+            pulse: Arc::clone(&self.pulse),
         }
     }
 
@@ -256,6 +402,7 @@ impl SharedProgress {
         let record = self.record.read().await;
         let mut status = record.status.clone();
         status.progress_idle_millis = millis(record.last_progress.elapsed());
+        status.work_units = self.pulse.work_units.load(Ordering::Relaxed);
         if let Some(started) = record.operation_started {
             status.total_elapsed_millis = millis(started.elapsed());
         }
@@ -315,6 +462,10 @@ impl SharedProgress {
         let now = Instant::now();
         record.stage_started = Some(now);
         record.last_progress = now;
+        self.pulse
+            .stage
+            .store(stage.position().saturating_add(1), Ordering::Release);
+        self.pulse.events.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -337,6 +488,7 @@ impl SharedProgress {
             .checked_add(bytes)
             .ok_or(ProgressError::CounterOverflow)?;
         record.last_progress = Instant::now();
+        self.pulse.events.fetch_add(1, Ordering::Release);
         Ok(())
     }
 }
@@ -485,6 +637,91 @@ mod tests {
             assert_eq!(stage.as_str(), name);
             assert_eq!(stage.to_string(), name);
         }
+    }
+
+    #[test]
+    fn every_stage_round_trips_through_its_lock_free_position() {
+        for stage in PIPELINE_STAGES {
+            assert_eq!(PipelineStage::at(stage.position()), Some(stage));
+        }
+        assert_eq!(PipelineStage::at(11), None);
+    }
+
+    const STALL: Duration = Duration::from_mins(10);
+
+    fn mark(events: u64, stage: Option<PipelineStage>) -> ProgressMark {
+        ProgressMark { events, stage }
+    }
+
+    /// The watchdog is a pure function of observed marks and times.
+    #[test]
+    fn a_stage_without_progress_stalls_exactly_at_the_timeout() {
+        let start = Instant::now();
+        let running = mark(1, Some(PipelineStage::Resolve));
+        let mut watchdog = StallWatchdog::new(STALL, running, start);
+        let just_before = start + STALL - Duration::from_millis(1);
+        assert_eq!(watchdog.observe(running, just_before), None);
+        assert_eq!(
+            watchdog.observe(running, start + STALL),
+            Some(PipelineStage::Resolve)
+        );
+    }
+
+    #[test]
+    fn genuine_progress_restarts_the_window_and_no_stage_never_stalls() {
+        let start = Instant::now();
+        let mut events = 1;
+        let mut watchdog =
+            StallWatchdog::new(STALL, mark(events, Some(PipelineStage::Parse)), start);
+        // Progress every nine minutes keeps a stage alive for an hour.
+        let step = Duration::from_mins(9);
+        let mut now = start;
+        for _ in 0..7 {
+            now += step;
+            events += 1;
+            let progressed = mark(events, Some(PipelineStage::Parse));
+            assert_eq!(watchdog.observe(progressed, now), None);
+        }
+        let idle = mark(events, Some(PipelineStage::Parse));
+        assert_eq!(watchdog.observe(idle, now + step), None);
+        assert_eq!(
+            watchdog.observe(idle, now + STALL),
+            Some(PipelineStage::Parse)
+        );
+        // Before the first stage there is nothing to stall.
+        let mut idle_start = StallWatchdog::new(STALL, mark(0, None), start);
+        assert_eq!(idle_start.observe(mark(0, None), start + STALL * 6), None);
+    }
+
+    /// Work units, items and stage entries all count as progress; a status
+    /// read does not.
+    #[tokio::test]
+    async fn work_units_items_and_stages_advance_the_mark() {
+        let shared = SharedProgress::new();
+        assert!(shared.reserve().await);
+        shared.mark_active().await;
+        let initial = shared.mark();
+        assert_eq!(initial.stage, None);
+        shared
+            .begin_stage(PipelineStage::Resolve)
+            .await
+            .unwrap_or_else(|error| panic!("stage entry failed: {error}"));
+        let entered = shared.mark();
+        assert_ne!(entered, initial);
+        assert_eq!(entered.stage, Some(PipelineStage::Resolve));
+        let _ = shared.status().await;
+        assert_eq!(shared.mark(), entered);
+        shared.work().completed(0);
+        assert_eq!(shared.mark(), entered);
+        shared.work().completed(3);
+        let worked = shared.mark();
+        assert_ne!(worked, entered);
+        assert_eq!(shared.status().await.work_units(), 3);
+        shared
+            .advance(1, 0)
+            .await
+            .unwrap_or_else(|error| panic!("item progress failed: {error}"));
+        assert_ne!(shared.mark(), worked);
     }
 
     #[tokio::test]

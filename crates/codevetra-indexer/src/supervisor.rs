@@ -66,6 +66,10 @@ pub enum PipelineFailureReason {
     DeadlineExceeded,
     /// The supervisor observed no durable stage progress inside its watchdog horizon.
     ProgressStalled,
+    /// The index request's own whole-operation deadline elapsed while the
+    /// named stage was running. No item or stage horizon of that stage was
+    /// reached; the stage only records where the operation budget ran out.
+    OperationDeadlineExceeded,
     /// The configured in-memory generation ceiling rejected bounded work.
     GenerationCapacityExceeded,
     /// A finite native read exceeded its physical record or byte budget.
@@ -123,6 +127,7 @@ const fn pipeline_failure_text(reason: PipelineFailureReason) -> PipelineFailure
     match reason {
         PipelineFailureReason::DeadlineExceeded
         | PipelineFailureReason::ProgressStalled
+        | PipelineFailureReason::OperationDeadlineExceeded
         | PipelineFailureReason::GenerationCapacityExceeded
         | PipelineFailureReason::NativeReadCapacityExceeded
         | PipelineFailureReason::SourceReadFailed
@@ -153,6 +158,10 @@ const fn pipeline_control_failure_text(reason: PipelineFailureReason) -> Pipelin
         PipelineFailureReason::ProgressStalled => PipelineFailureText::new(
             "progress_stalled",
             "the stage made no durable progress inside its watchdog horizon",
+        ),
+        PipelineFailureReason::OperationDeadlineExceeded => PipelineFailureText::new(
+            "operation_deadline_exceeded",
+            "the index request's whole-operation deadline elapsed during this stage",
         ),
         PipelineFailureReason::GenerationCapacityExceeded => PipelineFailureText::new(
             "generation_capacity_exceeded",

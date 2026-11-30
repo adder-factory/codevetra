@@ -3,7 +3,7 @@
 [Documentation home](README.md) · [Project overview](../README.md) ·
 [MCP usage](MCP-USAGE.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Last release audit: 2026-11-29 (`v4.0.10`).
+Last release audit: 2026-11-29 (`v4.0.11`).
 
 The installed executable is `codevetra`. Run `codevetra <command> --help` for
 the exact bounds in the installed version. Bounded maintenance and its
@@ -230,8 +230,10 @@ explicit job cancellation action.
 ### Admin background jobs
 
 Generated admin commands poll the admitted job until its terminal result.
-Native jobs have a five-minute storage-operation ceiling; shorter request and
-stage budgets still apply. Cancellation changes a running job to `cancelling`
+Native jobs have a five-minute ceiling, except `init`, `index`, `sync` and
+`scip-import`, which build a generation and receive the two-hour index
+operation budget; each storage call inside a job keeps its own five-minute
+bound, and shorter request and stage budgets still apply. Cancellation changes a running job to `cancelling`
 until its actual work drains. A bounded shutdown wait that expires reports
 unverified cleanup and retains the admitted operation instead of marking it
 finished. Completed reports are retained in a bounded eight-job history.

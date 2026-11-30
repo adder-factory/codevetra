@@ -87,7 +87,8 @@ impl SyncProject for RocksProjectRuntime {
 
     fn sync_index(self: Arc<Self>) -> SyncFuture<Result<SyncIndexReport, IndexFailure>> {
         Box::pin(async move {
-            let request = request().map_err(project_error)?;
+            let request = StorageRequest::operation(codevetra_agent::INDEX_OPERATION_TIMEOUT)
+                .map_err(|error| project_error(error.into()))?;
             let report = self
                 .index(RocksIndexOptions::default(), &request)
                 .await
@@ -127,6 +128,8 @@ fn request() -> Result<StorageRequest, RocksProjectError> {
 fn project_error(error: RocksProjectError) -> ProjectError {
     match error {
         RocksProjectError::Source(error) => error,
+        // The index attempt already named the stage and bound it reached.
+        error @ RocksProjectError::IndexStage { .. } => error.project_error(),
         RocksProjectError::SourceChanged => ProjectError::SourceChangedDuringIndex,
         RocksProjectError::Storage(RocksError::WriterBusy) => ProjectError::IndexLeaseBusy,
         RocksProjectError::Storage(RocksError::Cancelled | RocksError::Closed) => {

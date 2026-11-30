@@ -761,6 +761,7 @@ fn static_member_resolution_work(size: usize) -> u64 {
             source_root: &test_source_root(),
             budget: &mut budget,
             cancelled: &mut || false,
+            work: &crate::WorkProgress::detached(),
         },
     )
     .unwrap_or_else(|_| panic!("index"));

@@ -185,7 +185,9 @@ impl StoragePool {
         if maximum_reclamation > reservation {
             return Err(crate::rocks::operation("worker_reclamation"));
         }
-        let control = request.child(self.queue.closing.clone());
+        // One call receives at most the per-call bound, also inside a longer
+        // operation; the operation's earlier deadline and cancellation remain.
+        let control = request.storage_call()?.child(self.queue.closing.clone());
         let mut cancel_on_drop = CancelOnDrop {
             cancellation: control.cancellation.clone(),
             queue: Arc::clone(&self.queue),
