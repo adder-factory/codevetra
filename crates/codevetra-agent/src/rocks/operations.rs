@@ -74,8 +74,21 @@ impl RocksProjectRuntime {
         self: &Arc<Self>,
         request: &StorageRequest,
     ) -> Result<RocksStatus, RocksProjectError> {
-        self.owned_operation(request, |runtime, control| async move {
-            runtime.status_inner(&control).await
+        self.status_observing_owned(request, false).await
+    }
+
+    /// Compare live source to the current revision; with `reuse`, a file whose
+    /// stamp is unchanged since the previous freshness scan keeps its hash.
+    ///
+    /// # Errors
+    /// Returns bounded admission, source, policy, or native read failures.
+    pub async fn status_observing_owned(
+        self: &Arc<Self>,
+        request: &StorageRequest,
+        reuse: bool,
+    ) -> Result<RocksStatus, RocksProjectError> {
+        self.owned_operation(request, move |runtime, control| async move {
+            runtime.status_observing(&control, reuse).await
         })
         .await
     }

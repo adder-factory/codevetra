@@ -6255,7 +6255,7 @@ async fn discover_host_projects(
         .map_err(host_inspection_error)?;
     let active_status = handler
         .runtime
-        .status_with_cancellation(cancellation)
+        .freshness_status(cancellation)
         .await
         .map_err(|error| project_error(&error))?;
     json_result(&json!({
@@ -6284,7 +6284,7 @@ async fn host_diagnostics(
     let low_tokens = optional_bool(arguments, "lowTokens")?.unwrap_or(false);
     let status = handler
         .runtime
-        .status_with_cancellation(cancellation.clone())
+        .freshness_status(cancellation.clone())
         .await
         .map_err(|error| project_error(&error))?;
     let install_targets = if include_targets {
@@ -12559,7 +12559,7 @@ impl SummaryReviewTools<'_> {
         )?;
         let status = self
             .runtime
-            .status_with_cancellation(cancellation.clone())
+            .freshness_status(cancellation.clone())
             .await
             .map_err(|error| project_error(&error))?;
         let capabilities = native_capabilities();
@@ -14844,7 +14844,7 @@ async fn run_role_classification_sweep(
     }
     let status = context
         .runtime
-        .status_with_cancellation(context.cancellation.clone())
+        .freshness_status(context.cancellation.clone())
         .await?;
     let snapshot = status.snapshot.ok_or(ProjectError::StatusFailed)?;
     let _current = snapshot.current.ok_or(ProjectError::StatusFailed)?;
@@ -16668,7 +16668,7 @@ async fn observe_project_status(
     runtime: &ProjectRuntime,
     cancellation: ProjectCancellation,
 ) -> Result<ObservedProjectStatus, ToolError> {
-    match runtime.status_with_cancellation(cancellation.clone()).await {
+    match runtime.freshness_status(cancellation.clone()).await {
         Ok(status) => Ok(ObservedProjectStatus::Verified(Box::new(status))),
         Err(
             error @ (ProjectError::ProjectConfiguration(_)
@@ -19136,7 +19136,7 @@ async fn current_project_generation(
 ) -> Result<(ProjectId, GenerationId, IndexFreshness), ToolError> {
     let status = handler
         .runtime
-        .status_with_cancellation(cancellation)
+        .freshness_status(cancellation)
         .await
         .map_err(|error| project_error(&error))?;
     let Some(snapshot) = status.snapshot else {
