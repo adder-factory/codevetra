@@ -390,7 +390,7 @@ pub(crate) fn extract(
         budget.reserve_fact(diagnostic_budget_bytes(), std::iter::empty())?;
     }
     let output_limit = budget.output_limit();
-    let extracted = ExtractedFile {
+    let mut extracted = ExtractedFile {
         file_id: snapshot.file_id().clone(),
         path: snapshot.path().clone(),
         language: snapshot.language(),
@@ -413,7 +413,7 @@ pub(crate) fn extract(
         test_search_truncated: false,
         diagnostics,
     };
-    if extracted.modeled_retained_bytes() > output_limit {
+    if !extracted.fits_retained_output(output_limit) {
         return Err(ExtractError::OutputLimit);
     }
     Ok(extracted)

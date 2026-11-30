@@ -517,7 +517,7 @@ impl<'source, 'cancel> CustomBuilder<'source, 'cancel> {
             });
         }
         let output_limit = self.budget.output_limit();
-        let file = ExtractedFile {
+        let mut file = ExtractedFile {
             file_id: self.snapshot.file_id().clone(),
             path: self.snapshot.path().clone(),
             language: self.snapshot.language(),
@@ -540,7 +540,7 @@ impl<'source, 'cancel> CustomBuilder<'source, 'cancel> {
             test_search_truncated: false,
             diagnostics,
         };
-        if file.modeled_retained_bytes() > output_limit {
+        if !file.fits_retained_output(output_limit) {
             return Err(ExtractError::OutputLimit);
         }
         Ok(file)

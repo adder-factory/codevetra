@@ -146,7 +146,7 @@ pub(crate) fn note_optional_omission(file: &mut ExtractedFile, output_limit: u64
         code: DiagnosticCode::OptionalFactsOmitted,
         span: None,
     });
-    if file.modeled_retained_bytes() > output_limit {
+    if !file.fits_retained_output(output_limit) {
         file.diagnostics.pop();
         file.diagnostics.shrink_to_fit();
     }

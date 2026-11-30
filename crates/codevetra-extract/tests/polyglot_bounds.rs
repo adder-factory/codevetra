@@ -22,23 +22,40 @@ const DENSE_TABLE_NAMES: usize = 3_000;
 /// Elements of a single-line generated literal table dense enough that one
 /// fact per element exceeds the per-file output limit.
 const DENSE_LITERAL_ELEMENTS: usize = 20_000;
-/// Reads in a generated constant-read table dense enough to exceed the limit.
-const DENSE_READ_LINES: usize = 4_500;
+/// Lines of a generated constant-read table dense enough to exceed the limit.
+const DENSE_READ_LINES: usize = 400;
+/// Two-letter constant reads per line of that table: each one's reference
+/// retains more bytes than the output limit grants its source.
+const DENSE_READS_PER_LINE: usize = 32;
 /// Names in an ordinary block, well within the per-file output limit.
 const ORDINARY_TABLE_NAMES: usize = 200;
 /// Parameters in a scope beyond the per-scope binding scan budget.
 const SATURATING_PARAMETERS: usize = 4_200;
 /// Calls in a file whose core facts fill its output limit almost exactly.
-const FILLING_CALLS: usize = 4_500;
+const FILLING_CALLS: usize = 12_000;
 /// Comment padding that leaves the filling file's core facts no room for
 /// another fact once its optional facts are omitted. Each vector field added to
 /// `ExtractedFile` moves this exact boundary. Sparse operation sites and boxed
 /// clone profiles and sparse immutable health records reduce its allocation.
-const FILLING_PADDING_BYTES: usize = 9_220;
+/// An output over the limit releases its unused vector capacity before it is
+/// measured again, so the boundary counts exactly the retained facts.
+const FILLING_PADDING_BYTES: usize = 2_837;
+/// Further padding whose 160 bytes of output limit admit the one
+/// constant-read reference, a full reference slot with its owner and name.
+const ROOMY_PADDING_BYTES: usize = 5;
 /// Names of a multi-name Go declaration whose facts fit the output limit.
 const MULTI_NAME_FIELDS: usize = 200;
 /// Names of a long multi-name Go constant declaration in a body.
 const MULTI_NAME_CONSTANTS: usize = 4_000;
+/// Type aliases of a dense generated foreign-binding table. With its constants
+/// and two-parameter functions, its symbol and reference counts land just past
+/// a power of two, where amortized growth leaves the fact vectors almost half
+/// empty: the retained facts fit the output limit, the grown vectors do not.
+const FOREIGN_TYPES: usize = 70;
+/// Constants of that foreign-binding table.
+const FOREIGN_CONSTANTS: usize = 207;
+/// Two-parameter foreign functions of that table.
+const FOREIGN_FUNCTIONS: usize = 292;
 
 #[test]
 fn dense_go_constant_blocks_keep_core_facts_instead_of_failing() {
@@ -144,7 +161,10 @@ fn a_fallback_without_room_for_its_diagnostic_keeps_its_core_facts() {
         FILLING_CALLS
     );
 
-    let roomy = extract("src/a.rs", &source(FILLING_PADDING_BYTES + 2));
+    let roomy = extract(
+        "src/a.rs",
+        &source(FILLING_PADDING_BYTES + ROOMY_PADDING_BYTES),
+    );
     assert!(has_reference(&roomy, "LIMIT", ReferenceKind::References));
     let tight = source(FILLING_PADDING_BYTES - 1);
     let limits = SourceLimits::new(SOURCE_LIMIT_BYTES)
@@ -158,6 +178,77 @@ fn a_fallback_without_room_for_its_diagnostic_keeps_its_core_facts() {
         result,
         Err(codevetra_extract::ExtractError::OutputLimit)
     ));
+}
+
+#[test]
+fn dense_rust_foreign_tables_are_not_rejected_for_vector_growth_slack() {
+    let mut source = String::from("//! Generated foreign bindings.\n\nuse crate::prelude::*;\n\n");
+    for index in 0..FOREIGN_TYPES {
+        push_line(&mut source, &format!("pub type handle_{index}_t = u32;"));
+    }
+    for index in 0..FOREIGN_CONSTANTS {
+        push_line(
+            &mut source,
+            &format!("pub const OPTION_{index}: c_int = {index};"),
+        );
+    }
+    source.push_str("\nextern \"C\" {\n");
+    for index in 0..FOREIGN_FUNCTIONS {
+        push_line(
+            &mut source,
+            &format!("    pub fn operation_{index}(arg1: *mut c_char, arg2: size_t) -> c_int;"),
+        );
+    }
+    source.push_str("}\n");
+
+    let file = extract("src/ffi/mod.rs", &source);
+
+    assert_eq!(diagnostic_codes(&file), NO_DIAGNOSTICS);
+    assert_eq!(
+        names_of_kind(&file, SymbolKind::TypeAlias).len(),
+        FOREIGN_TYPES
+    );
+    assert_eq!(
+        names_of_kind(&file, SymbolKind::Constant).len(),
+        FOREIGN_CONSTANTS
+    );
+    assert_eq!(
+        names_of_kind(&file, SymbolKind::Function).len(),
+        FOREIGN_FUNCTIONS
+    );
+    assert_eq!(
+        names_of_kind(&file, SymbolKind::Parameter).len(),
+        2 * FOREIGN_FUNCTIONS
+    );
+    assert!(has_reference(&file, "c_char", ReferenceKind::TypeOf));
+    let limit = codevetra_extract::native_output_limit(file.byte_size)
+        .unwrap_or_else(|| panic!("fixture output limit overflowed"));
+    let retained = file.modeled_retained_bytes();
+    assert!(retained <= limit, "{retained} > {limit}");
+    // The fixture only exercises the bound while growth slack alone carries
+    // it over: with its vectors at the doubled capacity their pushes reach,
+    // the same facts exceed the limit.
+    let facts = retained
+        - unused_slot_bytes(&file.symbols, file.symbols.capacity())
+        - unused_slot_bytes(&file.containments, file.containments.capacity())
+        - unused_slot_bytes(&file.references, file.references.capacity());
+    let grown = facts
+        + unused_slot_bytes(&file.symbols, file.symbols.len().next_power_of_two())
+        + unused_slot_bytes(
+            &file.containments,
+            file.containments.len().next_power_of_two(),
+        )
+        + unused_slot_bytes(&file.references, file.references.len().next_power_of_two());
+    assert!(
+        grown > limit,
+        "the fixture no longer reaches the limit through growth slack: {grown} <= {limit}"
+    );
+}
+
+/// Bytes of the slots beyond `facts` in an allocation of `capacity` slots.
+fn unused_slot_bytes<T>(facts: &[T], capacity: usize) -> u64 {
+    u64::try_from((capacity - facts.len()) * std::mem::size_of::<T>())
+        .unwrap_or_else(|error| panic!("unused slot bytes overflowed: {error}"))
 }
 
 #[test]
@@ -192,15 +283,19 @@ fn multi_name_go_declarations_declare_and_bind_every_name() {
 #[test]
 fn dense_rust_constant_reads_keep_core_facts_instead_of_failing() {
     let mut source = String::from("fn table() {\n    helper();\n");
+    let row = format!(
+        "    let _ = [{}];",
+        "LX,LY,".repeat(DENSE_READS_PER_LINE / 2)
+    );
     for _ in 0..DENSE_READ_LINES {
-        push_line(&mut source, "    let _ = LIMIT_X + LIMIT_Y;");
+        push_line(&mut source, &row);
     }
     source.push_str("}\n");
 
     let file = extract("src/table.rs", &source);
 
     assert_optional_facts_omitted(&file);
-    assert!(!has_reference(&file, "LIMIT_X", ReferenceKind::References));
+    assert!(!has_reference(&file, "LX", ReferenceKind::References));
     assert_eq!(names_of_kind(&file, SymbolKind::Function), ["table"]);
     assert!(has_reference(&file, "helper", ReferenceKind::Calls));
 }

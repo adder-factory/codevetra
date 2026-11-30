@@ -226,6 +226,40 @@ impl ExtractedFile {
             .and_then(|bytes| bytes.checked_add(usize_to_u64(self.test_search_text.capacity())))
             .unwrap_or(u64::MAX)
     }
+
+    /// Whether this output fits the per-file retained-output `limit`.
+    ///
+    /// Facts are pushed with amortized doubling, so a completed fact vector can carry nearly
+    /// one unused slot per retained element. The transient construction budget already charges
+    /// that growth; the retained-output ceiling bounds the facts the completed file keeps. An
+    /// output over the limit therefore returns its unused capacity to the allocator and is
+    /// measured again, so the verdict no longer depends on where a fact count falls between
+    /// two powers of two. An output within the limit is left untouched.
+    pub(crate) fn fits_retained_output(&mut self, limit: u64) -> bool {
+        if self.modeled_retained_bytes() <= limit {
+            return true;
+        }
+        self.release_unused_capacity();
+        self.modeled_retained_bytes() <= limit
+    }
+
+    fn release_unused_capacity(&mut self) {
+        self.symbols.shrink_to_fit();
+        self.containments.shrink_to_fit();
+        self.references.shrink_to_fit();
+        self.call_scope_sites.shrink_to_fit();
+        self.javascript_member_calls.shrink_to_fit();
+        self.resolution_abstentions.shrink_to_fit();
+        self.local_type_scopes.shrink_to_fit();
+        if let Some(evidence) = self.receiver_evidence.as_deref_mut() {
+            evidence.lookups.shrink_to_fit();
+            evidence.bindings.shrink_to_fit();
+        }
+        self.numerical_sites.shrink_to_fit();
+        self.import_bindings.shrink_to_fit();
+        self.diagnostics.shrink_to_fit();
+        self.test_search_text.shrink_to_fit();
+    }
 }
 
 fn receiver_evidence_bytes(evidence: &ExtractedReceiverEvidence) -> u64 {
@@ -403,4 +437,96 @@ fn vector_bytes<T>(capacity: usize) -> u64 {
 
 fn usize_to_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use codevetra_domain::{FileParseStatus, SymbolId};
+
+    use super::{containment_string_bytes, native_output_limit, vector_bytes};
+    use crate::{Containment, ExtractedFile, SourceLimits, SourceSnapshot};
+
+    /// A fact-free output for a small Rust source and that source's retained-output limit.
+    fn empty_output() -> (ExtractedFile, u64) {
+        let limits =
+            SourceLimits::new(1024).unwrap_or_else(|error| panic!("source limits failed: {error}"));
+        let snapshot = SourceSnapshot::from_bytes("src/lib.rs", b"pub fn entry() {}\n", limits)
+            .unwrap_or_else(|error| panic!("snapshot failed: {error}"));
+        let limit = native_output_limit(snapshot.byte_size())
+            .unwrap_or_else(|| panic!("output limit overflowed"));
+        let file = ExtractedFile {
+            file_id: snapshot.file_id().clone(),
+            path: snapshot.path().clone(),
+            language: snapshot.language(),
+            content_hash: snapshot.content_hash().clone(),
+            byte_size: snapshot.byte_size(),
+            line_count: snapshot.line_count(),
+            parse_status: FileParseStatus::Parsed,
+            symbols: Vec::new(),
+            containments: Vec::new(),
+            references: Vec::new(),
+            call_scope_sites: Vec::new(),
+            javascript_member_calls: Vec::new(),
+            resolution_abstentions: Vec::new(),
+            local_type_scopes: Vec::new(),
+            receiver_evidence: None,
+            numerical_sites: Vec::new(),
+            import_bindings: Vec::new(),
+            has_inline_tests: false,
+            test_search_text: String::new(),
+            test_search_truncated: false,
+            diagnostics: Vec::new(),
+        };
+        (file, limit)
+    }
+
+    /// `count` retained edges in an allocation of at least `capacity` slots.
+    fn edges(count: usize, capacity: usize) -> Vec<Containment> {
+        let parent = SymbolId::from_uuid_v8([1; 16]);
+        let child = SymbolId::from_uuid_v8([2; 16]);
+        let mut edges = Vec::with_capacity(capacity);
+        edges.extend((0..count).map(|_| Containment {
+            parent: parent.clone(),
+            child: child.clone(),
+        }));
+        edges
+    }
+
+    #[test]
+    fn unused_vector_capacity_alone_never_exceeds_the_retained_output_limit() {
+        let (mut file, limit) = empty_output();
+        file.containments = edges(4, 16 * 1024);
+        assert!(file.modeled_retained_bytes() > limit);
+
+        assert!(file.fits_retained_output(limit));
+        assert_eq!(file.containments.len(), 4);
+        assert!(file.containments.capacity() < 16 * 1024);
+        assert!(file.modeled_retained_bytes() <= limit);
+    }
+
+    #[test]
+    fn output_within_the_limit_keeps_its_allocation() {
+        let (mut file, limit) = empty_output();
+        file.containments = edges(4, 64);
+        let capacity = file.containments.capacity();
+
+        assert!(file.fits_retained_output(limit));
+        assert_eq!(file.containments.capacity(), capacity);
+    }
+
+    #[test]
+    fn retained_facts_over_the_limit_still_exceed_it() {
+        let (mut file, limit) = empty_output();
+        let edge_bytes = edges(1, 1)
+            .iter()
+            .fold(vector_bytes::<Containment>(1), |bytes, edge| {
+                bytes + containment_string_bytes(edge)
+            });
+        let count = usize::try_from(limit / edge_bytes + 1)
+            .unwrap_or_else(|error| panic!("edge count overflowed: {error}"));
+        file.containments = edges(count, count);
+
+        assert!(!file.fits_retained_output(limit));
+        assert_eq!(file.containments.len(), count);
+    }
 }

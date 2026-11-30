@@ -49,7 +49,7 @@ fn enrich(
         Err(ExtractError::OutputLimit) => {}
         Err(error) => return Err(error),
     }
-    if file.modeled_retained_bytes() > builder.context.budget.output_limit() {
+    if !file.fits_retained_output(builder.context.budget.output_limit()) {
         file.receiver_evidence = None;
     }
     Ok(file)

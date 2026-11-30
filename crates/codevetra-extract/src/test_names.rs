@@ -62,7 +62,7 @@ pub(crate) fn enrich(
     extracted.test_search_text = text;
     let output_limit =
         native_output_limit(snapshot.byte_size()).ok_or(ExtractError::OutputLimit)?;
-    if extracted.modeled_retained_bytes() > output_limit {
+    if !extracted.fits_retained_output(output_limit) {
         return Err(ExtractError::OutputLimit);
     }
     Ok(extracted)
