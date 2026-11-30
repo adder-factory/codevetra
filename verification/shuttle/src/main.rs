@@ -292,9 +292,14 @@ mod runtime {
                 .with_operation_timeout(Duration::from_secs(3600))
                 .unwrap();
             assert!(narrowed.deadline <= operation.deadline);
+            // The narrowed operation still has an hour left, so only the
+            // per-call bound, counted from admission, can set this deadline.
+            let before = Instant::now();
             let call = narrowed.storage_call().unwrap();
-            assert!(call.deadline <= narrowed.deadline);
-            assert!(call.remaining_timeout().unwrap() <= MAXIMUM_STORAGE_CALL_TIMEOUT);
+            let after = Instant::now();
+            assert!(call.deadline >= before + MAXIMUM_STORAGE_CALL_TIMEOUT);
+            assert!(call.deadline <= after + MAXIMUM_STORAGE_CALL_TIMEOUT);
+            assert!(call.deadline < narrowed.deadline);
             let observer = call.clone();
             let waiter = tokio::spawn(async move { observer.stopped().await });
             let canceller = tokio::spawn(async move { operation.cancel() });
