@@ -63,6 +63,7 @@ mod rust_local_types;
 mod rust_path_guards;
 mod rust_path_resolution;
 mod rust_path_visibility;
+mod rust_reexport_chains;
 mod rust_root_ownership;
 mod rust_scoped_modules;
 mod rust_uniform_paths;
@@ -11374,12 +11375,14 @@ fn reference_kind_candidate(
     reference_kind: ReferenceKind,
     candidate: &ResolutionCandidate,
 ) -> bool {
-    if candidate.augmentation {
-        return false;
-    }
+    !candidate.augmentation && reference_kind_admits(reference_kind, candidate.kind)
+}
+
+/// Whether a reference of this kind can name a declaration of `kind`.
+fn reference_kind_admits(reference_kind: ReferenceKind, kind: SymbolKind) -> bool {
     if reference_kind == ReferenceKind::Inherits {
         return matches!(
-            candidate.kind,
+            kind,
             SymbolKind::Class | SymbolKind::Interface | SymbolKind::Struct | SymbolKind::Trait
         );
     }
@@ -11388,7 +11391,7 @@ fn reference_kind_candidate(
         ReferenceKind::TypeOf | ReferenceKind::Returns
     ) {
         return matches!(
-            candidate.kind,
+            kind,
             SymbolKind::Class
                 | SymbolKind::Struct
                 | SymbolKind::Union
@@ -11402,7 +11405,7 @@ fn reference_kind_candidate(
     !(matches!(
         reference_kind,
         ReferenceKind::Calls | ReferenceKind::Instantiates
-    ) && candidate.kind == SymbolKind::Module)
+    ) && kind == SymbolKind::Module)
 }
 
 enum ImportResolution {
@@ -14920,6 +14923,7 @@ mod tests {
     mod rust_file_attributes;
     mod rust_module_paths;
     mod rust_receivers;
+    mod rust_reexport_chains;
     mod rust_review_regressions;
     mod rust_use_bindings;
     mod rust_use_regressions;

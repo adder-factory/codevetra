@@ -20,7 +20,7 @@ enum ExplicitPath {
     Ambiguous,
 }
 
-enum ModuleLookup<'a> {
+pub(super) enum ModuleLookup<'a> {
     Known(ModuleScope<'a>),
     Unproven,
     Inaccessible,
@@ -33,6 +33,7 @@ pub(super) struct PathIndex {
     pub(super) modules: HashMap<FileId, HashMap<String, Option<ModuleEdge>>>,
     pub(super) roots: super::rust_root_ownership::RootIndex,
     pub(super) facades: super::rust_facade_resolution::FacadeIndex,
+    pub(super) reexports: super::rust_reexport_chains::ReexportIndex,
     pub(super) use_scopes: super::rust_use_bindings::ImplScopes,
     pub(super) scoped_imports: super::rust_scoped_modules::ScopedImports,
     pub(super) declarations: super::rust_path_guards::Declarations,
@@ -87,6 +88,7 @@ where
         return Ok(());
     }
     super::rust_use_bindings::index_file(target, file, cancelled)?;
+    super::rust_reexport_chains::index_file(target, file, cancelled)?;
     let visibility = collect_module_visibility(target, file, cancelled)?;
     let mut edges = HashMap::<String, Option<ModuleEdge>>::new();
     for binding in &file.import_bindings {
@@ -476,7 +478,7 @@ where
     ))
 }
 
-fn local_path(path: &str) -> bool {
+pub(super) fn local_path(path: &str) -> bool {
     matches!(path.split("::").next(), Some("crate" | "self" | "super"))
 }
 
@@ -567,12 +569,35 @@ fn resolve_target<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    let resolution = checked_path(index, query, cancelled)?;
+    let (request, path) = query;
+    let mut walk = super::rust_reexport_chains::Walk::default();
+    resolve_reexported_target(index, (request, path, &mut walk), cancelled)
+}
+
+/// Declared modules first, then crate-root named facades, then bounded chains
+/// through file-level `use` bindings, which share one walk per reference.
+pub(super) fn resolve_reexported_target<Cancel>(
+    index: &ResolutionIndex,
+    (request, path, walk): (
+        &ResolutionRequest<'_>,
+        &str,
+        &mut super::rust_reexport_chains::Walk,
+    ),
+    cancelled: &mut Cancel,
+) -> Result<ImportResolution, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let resolution = checked_path(index, (request, path), cancelled)?;
     if !matches!(resolution, ImportResolution::NotBound) {
         return Ok(resolution);
     }
+    if let Some(target) = super::rust_facade_resolution::resolve(index, (request, path), cancelled)?
+    {
+        return Ok(ImportResolution::Resolved(target));
+    }
     Ok(
-        super::rust_facade_resolution::resolve(index, query, cancelled)?
+        super::rust_reexport_chains::resolve(index, (request, path, walk), cancelled)?
             .map_or(ImportResolution::NotBound, ImportResolution::Resolved),
     )
 }
@@ -702,7 +727,7 @@ where
         .map_or(ImportResolution::Unresolved, ImportResolution::Resolved))
 }
 
-fn module_file<'a, Cancel>(
+pub(super) fn module_file<'a, Cancel>(
     index: &'a ResolutionIndex,
     query: (&ResolutionRequest<'_>, &str),
     cancelled: &mut Cancel,
