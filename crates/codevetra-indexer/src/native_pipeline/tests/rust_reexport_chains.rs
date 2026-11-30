@@ -407,6 +407,164 @@ fn rust_reexport_chains_and_glob_cycles_stay_bounded() {
     }
 }
 
+#[test]
+fn rust_reexport_item_macros_fence_facade_globs() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.extend([
+        ("src/lib.rs", "pub mod caller;\nmod generated;\nmod plain;\n"),
+        // The item macro declares a namesake that shadows the glob's item.
+        (
+            "src/generated.rs",
+            "pub(crate) use base_kit::numbers::*;\nmacro_rules! define_items { ($($name:ident),*) => { $(pub(crate) fn $name(value: u32) -> u32 { value })* }; }\ndefine_items!(classify);\n",
+        ),
+        // The same glob without an item macro still resolves.
+        ("src/plain.rs", "pub(crate) use base_kit::numbers::*;\n"),
+        (
+            "src/caller.rs",
+            "pub fn run() { crate::generated::classify(1); crate::plain::classify(2); }\n",
+        ),
+    ]);
+    let facts = generation(&without_replaced(&fixture));
+    resolved(
+        &facts,
+        (
+            ("src/caller.rs", "run"),
+            "crate::plain::classify",
+            ReferenceKind::Calls,
+        ),
+        (CLASSIFY, QUALIFIED),
+    );
+    unresolved(
+        &facts,
+        (
+            ("src/caller.rs", "run"),
+            "crate::generated::classify",
+            ReferenceKind::Calls,
+        ),
+    );
+}
+
+#[test]
+fn rust_reexport_super_and_path_scoped_uses_reach_only_the_facade_subtree() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.extend([
+        ("src/lib.rs", "pub mod caller;\npub mod outer;\n"),
+        (
+            "src/outer.rs",
+            "pub mod facade;\npub fn parent() -> u32 { crate::outer::facade::classify(5).0 + crate::outer::facade::parse(6) }\n",
+        ),
+        // `pub(super)` and `pub(in path)` bindings keep the module reach of a
+        // private `use`, not the crate reach of `pub(crate)`.
+        (
+            "src/outer/facade.rs",
+            "pub mod child;\npub(super) use base_kit::numbers::classify;\npub(in crate::outer) use base_kit::model::parse;\n",
+        ),
+        (
+            "src/outer/facade/child.rs",
+            "pub fn run() -> u32 { crate::outer::facade::classify(1).0 + crate::outer::facade::parse(2) }\n",
+        ),
+        (
+            "src/caller.rs",
+            "pub fn run() -> u32 { crate::outer::facade::classify(3).0 + crate::outer::facade::parse(4) }\n",
+        ),
+    ]);
+    let facts = generation(&without_replaced(&fixture));
+    for (name, target) in [
+        ("crate::outer::facade::classify", CLASSIFY),
+        ("crate::outer::facade::parse", PARSE),
+    ] {
+        resolved(
+            &facts,
+            (
+                ("src/outer/facade/child.rs", "run"),
+                name,
+                ReferenceKind::Calls,
+            ),
+            (target, QUALIFIED),
+        );
+        // Rust also admits the parent module, but module reach stays
+        // conservative: the facade's own subtree at most.
+        for owner in [("src/outer.rs", "parent"), ("src/caller.rs", "run")] {
+            unresolved(&facts, (owner, name, ReferenceKind::Calls));
+        }
+    }
+}
+
+#[test]
+fn rust_reexport_renamed_bindings_resolve_only_by_their_local_name() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.extend([
+        ("src/lib.rs", "pub mod caller;\nmod facade;\nmod relay;\n"),
+        (
+            "src/facade.rs",
+            "pub(crate) use base_kit::numbers::classify as categorize;\npub(crate) use crate::relay::parse as decode;\n",
+        ),
+        ("src/relay.rs", "pub(crate) use base_kit::model::*;\n"),
+        (
+            "src/caller.rs",
+            "pub fn renamed() -> u32 { crate::facade::categorize(1).0 + crate::facade::decode(2) }\npub fn original() -> u32 { crate::facade::classify(3).0 + crate::facade::parse(4) }\n",
+        ),
+    ]);
+    let facts = generation(&without_replaced(&fixture));
+    // `decode` -> `crate::relay::parse` -> `pub(crate) use base_kit::model::*`.
+    for (name, target) in [
+        ("crate::facade::categorize", CLASSIFY),
+        ("crate::facade::decode", PARSE),
+    ] {
+        resolved(
+            &facts,
+            (("src/caller.rs", "renamed"), name, ReferenceKind::Calls),
+            (target, QUALIFIED),
+        );
+    }
+    // A renamed binding does not bind the imported item's own name.
+    for name in ["crate::facade::classify", "crate::facade::parse"] {
+        unresolved(
+            &facts,
+            (("src/caller.rs", "original"), name, ReferenceKind::Calls),
+        );
+    }
+}
+
+/// An enum is not a module: a glob over its variants names no proven module,
+/// so the facade abstains, even for a name only a module glob beside it provides.
+#[test]
+fn rust_reexport_enum_variant_globs_are_unproven_and_abstain() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.extend([
+        (
+            "src/lib.rs",
+            "pub mod caller;\nmod kinds;\nmod mixed;\nmod states;\nmod variants;\n",
+        ),
+        ("src/kinds.rs", "pub enum Signal { Start(u32), Stop }\n"),
+        ("src/variants.rs", "pub(crate) use crate::kinds::Signal::*;\n"),
+        (
+            "src/mixed.rs",
+            "pub(crate) use crate::kinds::Signal::*;\npub(crate) use base_kit::numbers::*;\n",
+        ),
+        // A relative glob over the facade's own enum.
+        (
+            "src/states.rs",
+            "pub enum Phase { Begin(u32), End }\npub(crate) use Phase::*;\n",
+        ),
+        (
+            "src/caller.rs",
+            "pub fn run() { crate::variants::Start(1); crate::mixed::classify(2); crate::states::Begin(3); }\n",
+        ),
+    ]);
+    let facts = generation(&without_replaced(&fixture));
+    for name in [
+        "crate::variants::Start",
+        "crate::mixed::classify",
+        "crate::states::Begin",
+    ] {
+        unresolved(
+            &facts,
+            (("src/caller.rs", "run"), name, ReferenceKind::Calls),
+        );
+    }
+}
+
 /// Later entries replace earlier fixtures at the same path.
 fn without_replaced<'a>(fixture: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     let mut retained: Vec<(&str, &str)> = Vec::new();
