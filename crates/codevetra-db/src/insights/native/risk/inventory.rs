@@ -208,48 +208,7 @@ impl Build {
         let mut rows = 0_usize;
         while rows < STAGE_ROWS && self.phase != Phase::Complete {
             let after = self.cursor.take();
-            let (read, next) = match self.phase {
-                Phase::Files => {
-                    let (page, next) = graph.files(after.as_ref(), INVENTORY_PAGE_ROWS, budget)?;
-                    let read = page.len();
-                    for file in page {
-                        budget.checkpoint()?;
-                        self.file(file)?;
-                    }
-                    (read, next)
-                }
-                Phase::Symbols => {
-                    let (page, next) =
-                        graph.symbols(after.as_ref(), INVENTORY_PAGE_ROWS, budget)?;
-                    let read = page.len();
-                    for symbol in page {
-                        budget.checkpoint()?;
-                        self.symbol(&symbol)?;
-                    }
-                    (read, next)
-                }
-                Phase::Edges => {
-                    let (page, next) =
-                        graph.edge_sites(after.as_ref(), INVENTORY_PAGE_ROWS, budget)?;
-                    let read = page.len();
-                    for edge in page {
-                        budget.checkpoint()?;
-                        self.edge(&edge)?;
-                    }
-                    (read, next)
-                }
-                Phase::References => {
-                    let (page, next) =
-                        graph.reference_records(after.as_ref(), INVENTORY_PAGE_ROWS, budget)?;
-                    let read = page.len();
-                    for reference in page {
-                        budget.checkpoint()?;
-                        self.reference(&reference)?;
-                    }
-                    (read, next)
-                }
-                Phase::Complete => (0, None),
-            };
+            let (read, next) = self.page(graph, after.as_ref(), budget)?;
             rows = rows.saturating_add(read).saturating_add(1);
             self.cursor = next;
             if self.cursor.is_none() {
@@ -257,6 +216,55 @@ impl Build {
             }
         }
         Ok(())
+    }
+
+    /// Read and aggregate one page of the current phase's table after `after`,
+    /// returning the rows read and the next cursor.
+    fn page(
+        &mut self,
+        graph: &GraphSnapshot<'_, '_>,
+        after: Option<&RecordKey>,
+        budget: &mut ReadBudget,
+    ) -> Result<(usize, Option<RecordKey>), RocksError> {
+        Ok(match self.phase {
+            Phase::Files => {
+                let (page, next) = graph.files(after, INVENTORY_PAGE_ROWS, budget)?;
+                let read = page.len();
+                for file in page {
+                    budget.checkpoint()?;
+                    self.file(file)?;
+                }
+                (read, next)
+            }
+            Phase::Symbols => {
+                let (page, next) = graph.symbols(after, INVENTORY_PAGE_ROWS, budget)?;
+                let read = page.len();
+                for symbol in page {
+                    budget.checkpoint()?;
+                    self.symbol(&symbol)?;
+                }
+                (read, next)
+            }
+            Phase::Edges => {
+                let (page, next) = graph.edge_sites(after, INVENTORY_PAGE_ROWS, budget)?;
+                let read = page.len();
+                for edge in page {
+                    budget.checkpoint()?;
+                    self.edge(&edge)?;
+                }
+                (read, next)
+            }
+            Phase::References => {
+                let (page, next) = graph.reference_records(after, INVENTORY_PAGE_ROWS, budget)?;
+                let read = page.len();
+                for reference in page {
+                    budget.checkpoint()?;
+                    self.reference(&reference)?;
+                }
+                (read, next)
+            }
+            Phase::Complete => (0, None),
+        })
     }
 
     fn finish_phase(&mut self) -> Result<(), RocksError> {

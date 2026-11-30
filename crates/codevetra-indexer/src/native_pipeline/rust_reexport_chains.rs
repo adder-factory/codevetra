@@ -98,13 +98,7 @@ where
         let Some(declaration) = enclosing_declaration(&declarations, binding.span) else {
             continue;
         };
-        let reach = if binding.kind == ImportBindingKind::ReExportNamed {
-            Reach::Public
-        } else if declaration.crate_visible {
-            Reach::Crate
-        } else {
-            Reach::Module
-        };
+        let reach = binding_reach(binding, declaration);
         if binding.local_name == "*" {
             retain_glob(target, (&mut uses, binding, declaration, reach))?;
         } else {
@@ -122,6 +116,18 @@ where
     files.try_reserve(1).map_err(|_| StageItemFailure)?;
     files.insert(file.file.file_id.clone(), uses);
     Ok(())
+}
+
+/// How far a `use` binding is visible: an exact `pub` re-export from anywhere,
+/// `pub(crate)` within its crate, anything else only inside its module.
+fn binding_reach(binding: &super::ExtractedImportBinding, declaration: &Declaration<'_>) -> Reach {
+    if binding.kind == ImportBindingKind::ReExportNamed {
+        Reach::Public
+    } else if declaration.crate_visible {
+        Reach::Crate
+    } else {
+        Reach::Module
+    }
 }
 
 fn candidate_binding(binding: &super::ExtractedImportBinding) -> bool {
