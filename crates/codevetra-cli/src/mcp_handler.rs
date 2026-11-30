@@ -247,6 +247,18 @@ const TESTS_FOR_DESCRIPTION_MATCHES: usize = 10;
 const REVIEW_DEFAULT_FILES: u16 = 200;
 const REVIEW_MAXIMUM_FILES: u16 = 512;
 const ADMIN_JOB_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Job bound for one admin action. Actions that build a generation receive
+/// the index operation budget, like a direct index; every storage call inside
+/// them keeps its own five-minute bound.
+const fn admin_job_timeout(action: AdminAction) -> Duration {
+    match action {
+        AdminAction::Init | AdminAction::Index | AdminAction::Sync | AdminAction::ScipImport => {
+            codevetra_agent::INDEX_OPERATION_TIMEOUT
+        }
+        _ => ADMIN_JOB_TIMEOUT,
+    }
+}
 const ADMIN_RECENT_JOB_LIMIT: usize = 8;
 const EXPLORE_SOURCE_SYMBOL_LIMIT: usize = 100;
 const EXPLORE_SOURCE_BYTES: usize = 512 * 1024;
@@ -3294,7 +3306,8 @@ impl AdminJobs {
             .checked_add(1)
             .ok_or_else(ToolError::internal)?;
         let view = AdminJobView::running(job_id, action);
-        let native_control = codevetra_db::rocks::StorageRequest::new(ADMIN_JOB_TIMEOUT)
+        let job_timeout = admin_job_timeout(action);
+        let native_control = codevetra_db::rocks::StorageRequest::operation(job_timeout)
             .map_err(|_| ToolError::internal())?;
         let job_cancellation = cancellation.clone();
         let watch_policy = self.watch_policy.clone();
@@ -3310,7 +3323,7 @@ impl AdminJobs {
             let result = tokio::select! {
                 result = &mut operation => result,
                 () = job_cancellation.cancelled() => { native_control.cancel(); operation.await },
-                () = tokio::time::sleep(ADMIN_JOB_TIMEOUT) => { job_cancellation.cancel(); native_control.cancel(); operation.await },
+                () = tokio::time::sleep(job_timeout) => { job_cancellation.cancel(); native_control.cancel(); operation.await },
             }.map_err(|_| IndexFailure::from(ProjectError::IndexFailed)).and_then(|result| result.map_err(Into::into));
             let mut state = shared.state.lock().await;
             let Some(active) = state.active.take() else {
@@ -27812,6 +27825,36 @@ mod tests {
         assert!(!detail.next_action.contains("generationStorage=postgres"));
         assert!(detail.next_action.contains("native working limits"));
         assert!(detail.next_action.contains("--exclude"));
+    }
+
+    /// Admin actions that build a generation get the same operation budget as
+    /// a direct index, so a large project's full build is not cut to the
+    /// five-minute job bound that other admin actions keep.
+    #[test]
+    fn generation_building_admin_jobs_get_the_index_operation_budget() {
+        for action in [
+            AdminAction::Init,
+            AdminAction::Index,
+            AdminAction::Sync,
+            AdminAction::ScipImport,
+        ] {
+            assert_eq!(
+                admin_job_timeout(action),
+                codevetra_agent::INDEX_OPERATION_TIMEOUT
+            );
+        }
+        for action in [
+            AdminAction::Doctor,
+            AdminAction::Embed,
+            AdminAction::PruneGenerations,
+            AdminAction::GraphExport,
+        ] {
+            assert_eq!(admin_job_timeout(action), ADMIN_JOB_TIMEOUT);
+        }
+        assert!(
+            codevetra_db::rocks::StorageRequest::operation(admin_job_timeout(AdminAction::Index))
+                .is_ok()
+        );
     }
 
     /// An index request that outlives its whole-operation deadline reports

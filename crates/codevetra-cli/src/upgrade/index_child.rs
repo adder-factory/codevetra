@@ -23,14 +23,16 @@ use tokio::{
 use crate::supervised_index::{SUPERVISED_STARTUP_ALLOWANCE, SUPERVISED_WRITER_WAIT};
 
 /// Longest the index child may go without a changed progress line. The
-/// child's own supervisor stops a stage after 10 minutes without progress
-/// with a precise `*_progress_stalled` code, so this backstop fires only when
-/// the child stops reporting altogether, including a startup that outlived
-/// its liveness allowance; the margin also absorbs delayed lease heartbeats
-/// and unreported preparation such as the source scan.
+/// child's own watchdog stops a native build stage after 10 minutes without
+/// genuine progress with a precise `*_progress_stalled` code, and each storage
+/// call, such as publication, is bounded at five minutes, so this backstop
+/// fires only when the child stops reporting altogether, including a startup
+/// that outlived its liveness allowance; the margin also absorbs unreported
+/// preparation such as the source scan.
 pub(super) const INDEX_INACTIVITY_TIMEOUT: Duration = Duration::from_mins(15);
-/// Time for one generation build: the child's 2-hour supervisor operation
-/// budget plus source scans, Git history, and retention around it.
+/// Time for one generation build: the child's 2-hour index operation budget
+/// (`codevetra_agent::INDEX_OPERATION_TIMEOUT`) plus the retention and
+/// verification around it.
 const INDEX_BUILD_ALLOWANCE: Duration = Duration::from_mins(150);
 /// Absolute bound on the index child even while it keeps reporting progress:
 /// its startup (connection and schema migrations), its bounded wait for a

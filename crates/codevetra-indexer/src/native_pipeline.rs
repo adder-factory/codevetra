@@ -1,4 +1,5 @@
 mod application_boundaries;
+mod cache_writes;
 mod canonical_items;
 mod codeigniter_resolution;
 mod codeigniter_resources;
@@ -1373,6 +1374,12 @@ async fn run_parse_stage(
         stage_deadline: deadline.deadline(),
     };
     let source_root = stages.source_root.clone();
+    // Parsed files' cache entries share batched durable writes; the flusher
+    // runs beside the stage below and ends after it.
+    let (cache_writes, flusher) = parse_cache
+        .clone()
+        .map(cache_writes::cache_write_queue)
+        .unzip();
     let worker_cache = parse_cache;
     let maximum_ast_depth = config.maximum_ast_depth();
     let failures = Arc::new(Mutex::new(BTreeMap::new()));
@@ -1388,6 +1395,7 @@ async fn run_parse_stage(
             move |item: StageWorkItem<FileId, SourceManifestEntry>| {
                 let source_root = source_root.clone();
                 let parse_cache = worker_cache.clone();
+                let cache_writes = cache_writes.clone();
                 let failures = Arc::clone(&worker_failures);
                 async move {
                     let cancellation = item.cancellation();
@@ -1397,6 +1405,7 @@ async fn run_parse_stage(
                             source_root: &source_root,
                             manifest,
                             parse_cache: parse_cache.as_ref(),
+                            cache_writes: cache_writes.as_ref(),
                             maximum_ast_depth,
                         },
                         cancellation,
@@ -1416,8 +1425,17 @@ async fn run_parse_stage(
         ),
         StageFold::new(initial, ParseStageAccumulator::collect_parsed_file),
     );
-    match stages.runner.execute(execution).await {
-        Ok(state) => Ok((state.facts, state.cache)),
+    // Keep the stage and its flusher out of the enclosing pipeline future.
+    let (result, written) = Box::pin(cache_writes::run_beside(
+        flusher,
+        stages.runner.execute(execution),
+    ))
+    .await;
+    match result {
+        Ok(mut state) => {
+            state.cache.add(written);
+            Ok((state.facts, state.cache))
+        }
         Err(StageRunError::Reduce {
             stage: PipelineStage::Parse,
             ..
@@ -1534,6 +1552,8 @@ struct ParseManifestRequest<'input> {
     source_root: &'input SourceRoot,
     manifest: SourceManifestEntry,
     parse_cache: Option<&'input NativeParseCache>,
+    /// The stage's batched cache writes; without it each file stores its own.
+    cache_writes: Option<&'input cache_writes::CacheWriteQueue>,
     maximum_ast_depth: usize,
 }
 
@@ -1627,6 +1647,7 @@ async fn parse_manifest_entry_with_cache(
         source_root,
         manifest,
         parse_cache,
+        cache_writes,
         maximum_ast_depth,
     } = request;
     let path = manifest.path.clone();
@@ -1674,15 +1695,20 @@ async fn parse_manifest_entry_with_cache(
             ParseManifestFailure::from_extract(ExtractError::Cancelled).with_path(path.clone())
         );
     }
-    if let (Some(cache), Some(key)) = (parse_cache, key.as_ref()) {
-        store_cached_manifest(CacheWriteRequest {
+    match (parse_cache, key.as_ref(), cache_writes) {
+        (Some(_), Some(key), Some(queue)) => queue
+            .submit(key, &file, &mut metrics)
+            .await
+            .map_err(|failure| failure.with_path(path))?,
+        (Some(cache), Some(key), None) => store_cached_manifest(CacheWriteRequest {
             cache,
             key,
             file: &file,
             metrics: &mut metrics,
         })
         .await
-        .map_err(|failure| failure.with_path(path))?;
+        .map_err(|failure| failure.with_path(path))?,
+        _ => {}
     }
     Ok(ParsedManifestEntry {
         file,
@@ -1824,9 +1850,10 @@ async fn run_resolve_stage(
                 let worker_failure_reason = Arc::clone(&worker_failure_reason);
                 async move {
                     let cancellation = item.cancellation();
+                    let work = item.work();
                     let (_, _, extracted) = item.into_parts();
                     let result = block_in_place(move || {
-                        resolve_generation(
+                        resolve_generation_reporting(
                             ResolveGenerationRequest {
                                 extracted,
                                 maximum_bytes: maximum,
@@ -1834,6 +1861,7 @@ async fn run_resolve_stage(
                                 evidence_policy,
                                 clone_policy,
                             },
+                            &work,
                             || cancellation.is_cancelled(),
                         )
                     });
@@ -5105,8 +5133,22 @@ struct DerivedResolutionEvidence<'context, Cancel> {
     event_handlers: &'context native_event_calls::HandlerIndex,
 }
 
+#[cfg(test)]
 fn resolve_generation<Cancel>(
     request: ResolveGenerationRequest,
+    cancelled: Cancel,
+) -> Result<(GenerationFacts, ResolutionReport), ResolveGenerationFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    resolve_generation_reporting(request, &crate::WorkProgress::detached(), cancelled)
+}
+
+/// Resolve one generation, reporting each resolved file and each completed
+/// resolution phase as finished work for the no-progress watchdog.
+fn resolve_generation_reporting<Cancel>(
+    request: ResolveGenerationRequest,
+    work: &crate::WorkProgress,
     mut cancelled: Cancel,
 ) -> Result<(GenerationFacts, ResolutionReport), ResolveGenerationFailure>
 where
@@ -5144,6 +5186,7 @@ where
         &mut cancelled,
     )
     .map_err(|_| classify_resolve_failure(&budget))?;
+    work.completed(1);
     let index = build_resolution_index(
         &extracted,
         ResolutionIndexContext {
@@ -5153,6 +5196,7 @@ where
         },
     )
     .map_err(|_| classify_resolve_failure(&budget))?;
+    work.completed(1);
     let diagnostics = extracted.diagnostics;
     let mut report = ResolutionReport {
         diagnostics,
@@ -5174,10 +5218,12 @@ where
             output
                 .append_file(file, &mut cancelled)
                 .map_err(|_| classify_resolve_failure(output.budget))?;
+            work.completed(1);
         }
     }
     health_imports::confirm_logging_adapters(&index, &mut facts, &mut budget, &mut cancelled)
         .map_err(|_| classify_resolve_failure(&budget))?;
+    work.completed(1);
     append_derived_resolution_evidence(DerivedResolutionEvidence {
         index: &index,
         facts: &mut facts,
@@ -5187,6 +5233,7 @@ where
         event_handlers: &event_handlers,
     })
     .map_err(|_| classify_resolve_failure(&budget))?;
+    work.completed(1);
     // Unordered facts are the resolver's bounded working set. Canonical
     // validation below separately enforces `maximum_bytes` on the reduced
     // output, so applying that final-output ceiling here rejects inputs that

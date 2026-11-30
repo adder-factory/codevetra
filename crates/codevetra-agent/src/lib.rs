@@ -31,13 +31,14 @@ use codevetra_extract::{
     DiscoveryLimits, DiscoveryPolicy, NestedRepositoryPolicy, SourceDiscoveryOptions, SourceLimits,
     SourceRoot,
 };
+pub use codevetra_indexer::{
+    NATIVE_PROGRESS_TIMEOUT, PipelineFailureReason, PipelineFileFailure, PipelineStage,
+    SupervisorState, SupervisorStatus,
+};
 use codevetra_indexer::{
     NativeBuildProgress, NativeGenerationStorage, NativePipelineConfig, NativePipelineDeadlines,
     NativePipelineLimits, NativePipelineParallelism, NativePipelineReport, NativeRetainedLimits,
     PipelineStageTiming, ScipOverlayInput, StageCapacity,
-};
-pub use codevetra_indexer::{
-    PipelineFailureReason, PipelineFileFailure, PipelineStage, SupervisorState, SupervisorStatus,
 };
 use codevetra_scip::ScipOverlayReport;
 use serde::Serialize;
@@ -1780,7 +1781,7 @@ pub enum ProjectError {
 }
 
 mod runtime;
-pub use runtime::ProjectRuntime;
+pub use runtime::{INDEX_OPERATION_TIMEOUT, ProjectRuntime};
 mod index_failure;
 mod index_failure_codes;
 pub use index_failure_codes::{

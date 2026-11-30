@@ -50,6 +50,13 @@ fn request() -> Result<StorageRequest, String> {
     StorageRequest::new(Duration::from_secs(300)).map_err(|error| error.to_string())
 }
 
+/// One full source rebuild receives the index operation budget; each storage
+/// call inside it keeps its own five-minute bound.
+fn index_request() -> Result<StorageRequest, String> {
+    StorageRequest::operation(codevetra_agent::INDEX_OPERATION_TIMEOUT)
+        .map_err(|error| error.to_string())
+}
+
 async fn index(
     runtime: &Arc<RocksProjectRuntime>,
     options: RocksIndexOptions,
@@ -72,7 +79,7 @@ async fn index(
 }
 
 pub(super) async fn migrate(arguments: MigrationArguments) -> Result<ExitCode, String> {
-    let control = request()?;
+    let control = index_request()?;
     let root = arguments.project_path.clone();
     let guard = tokio::task::spawn_blocking(move || storage_migration_guard(&root))
         .await
@@ -108,7 +115,7 @@ pub(super) async fn initialize_project(
     root: &Path,
     format: OutputFormat,
 ) -> Result<ExitCode, String> {
-    let control = request()?;
+    let control = index_request()?;
     let runtime = RocksProjectRuntime::open(root, &control)
         .await
         .map_err(|error| error.to_string())?;

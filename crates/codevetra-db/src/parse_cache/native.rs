@@ -15,7 +15,14 @@ use codevetra_domain::ContentDigest;
 use serde::{Deserialize, Serialize};
 
 const CHUNK_BYTES: usize = 4 * 1_048_576;
-const CHUNK_WRITE_BYTES: u32 = 4 * 1_048_576 + 4096;
+/// Bytes one preparation transaction may write: one full chunk with its key,
+/// or the markers and chunks of many small entries.
+const PREPARATION_WRITE_BYTES: u32 = 4 * 1_048_576 + 4096;
+/// Rows one preparation transaction may write.
+const PREPARATION_WRITE_ROWS: u32 = 1_024;
+/// Conservative per-row charge for the namespaced key and the state layer's
+/// own row overhead, so a planned transaction never exceeds its admission.
+const PREPARATION_ROW_OVERHEAD: usize = 512;
 const HEADER_COMMIT_ROWS: u32 = 512;
 mod retention;
 #[cfg(test)]
@@ -138,7 +145,13 @@ impl NativeDatabase {
         &self,
         entries: Vec<NativeParseCacheEntry>,
     ) -> Result<NativeParseCacheBatchWrite, NativeParseCacheError> {
+        // Every entry's marker and immutable chunks are durable before any
+        // header can name them, and its marker is never written after its own
+        // chunks, so an interrupted batch leaves only marked, invisible rows
+        // for bounded cleanup. Rows of many entries share one atomic
+        // transaction, so one durable sync covers many files.
         let mut headers = Vec::with_capacity(entries.len());
+        let mut pending = PreparationRows::default();
         for entry in entries {
             let header = make_header(entry.key, &entry.payload)?;
             let marker =
@@ -148,28 +161,20 @@ impl NativeDatabase {
                 created: now(),
             })
             .map_err(|_| NativeParseCacheError::CorruptStoredValue)?;
-            self.state(
-                crate::rocks::StateAccess::write(None, HEADER_BATCH_BYTES, 1),
-                move |transaction, _| transaction.put(NAMESPACE, &marker, prepared),
-            )
-            .await
-            .map_err(NativeParseCacheError::from)?;
+            self.stage_cache_preparation(&mut pending, marker, prepared)
+                .await?;
             for (part, bytes) in entry.payload.chunks(CHUNK_BYTES).enumerate() {
                 let key = chunk_key(
                     &header,
                     u32::try_from(part).map_err(|_| NativeParseCacheError::CorruptStoredValue)?,
                 )
                 .map_err(|_| NativeParseCacheError::CorruptStoredValue)?;
-                let bytes = bytes.to_vec();
-                self.state(
-                    crate::rocks::StateAccess::write(None, CHUNK_WRITE_BYTES, 1),
-                    move |transaction, _| transaction.put(NAMESPACE, &key, bytes),
-                )
-                .await
-                .map_err(NativeParseCacheError::from)?;
+                self.stage_cache_preparation(&mut pending, key, bytes.to_vec())
+                    .await?;
             }
             headers.push(header);
         }
+        self.write_cache_preparation(&mut pending).await?;
         self.state(
             crate::rocks::StateAccess::write(None, HEADER_BATCH_BYTES, HEADER_COMMIT_ROWS),
             move |transaction, budget| {
@@ -181,6 +186,47 @@ impl NativeDatabase {
                     transaction.delete(NAMESPACE, &prepared_key(&header)?)?;
                 }
                 Ok(report)
+            },
+        )
+        .await
+        .map_err(NativeParseCacheError::from)
+    }
+
+    /// Add one preparation row, first writing the rows already planned when
+    /// this one would exceed the transaction's byte or row admission.
+    async fn stage_cache_preparation(
+        &self,
+        pending: &mut PreparationRows,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(), NativeParseCacheError> {
+        let cost = key
+            .len()
+            .saturating_add(value.len())
+            .saturating_add(PREPARATION_ROW_OVERHEAD);
+        if !pending.admits(cost) {
+            self.write_cache_preparation(pending).await?;
+        }
+        pending.push(key, value, cost);
+        Ok(())
+    }
+
+    /// Durably write the planned preparation rows as one atomic transaction.
+    async fn write_cache_preparation(
+        &self,
+        pending: &mut PreparationRows,
+    ) -> Result<(), NativeParseCacheError> {
+        let rows = std::mem::take(pending).rows;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.state(
+            crate::rocks::StateAccess::write(None, PREPARATION_WRITE_BYTES, PREPARATION_WRITE_ROWS),
+            move |transaction, _| {
+                for (key, value) in rows {
+                    transaction.put(NAMESPACE, &key, value)?;
+                }
+                Ok(())
             },
         )
         .await
@@ -215,6 +261,28 @@ impl NativeDatabase {
         )
         .await
         .map_err(NativeParseCacheError::from)
+    }
+}
+
+/// Markers and chunks planned for the next preparation transaction.
+#[derive(Default)]
+struct PreparationRows {
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl PreparationRows {
+    /// Whether one more row of `cost` charged bytes fits this transaction. An
+    /// empty transaction always admits one row: a chunk with its key fits.
+    fn admits(&self, cost: usize) -> bool {
+        self.rows.is_empty()
+            || (self.rows.len() < PREPARATION_WRITE_ROWS as usize
+                && self.bytes.saturating_add(cost) <= PREPARATION_WRITE_BYTES as usize)
+    }
+
+    fn push(&mut self, key: Vec<u8>, value: Vec<u8>, cost: usize) {
+        self.bytes = self.bytes.saturating_add(cost);
+        self.rows.push((key, value));
     }
 }
 

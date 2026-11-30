@@ -176,6 +176,9 @@ struct Inner {
     stripes: [Mutex<()>; 256],
     writer: Mutex<Option<ActiveWriter>>,
     policy: StorePolicy,
+    /// Synced WAL writes, so tests can prove how many durable syncs work takes.
+    #[cfg(test)]
+    durable_writes: std::sync::atomic::AtomicU64,
 }
 
 /// The sole writable owner of one project's `RocksDB` directory.
@@ -583,10 +586,24 @@ impl ProjectStore {
         let mut options = WriteOptions::default();
         options.set_sync(matches!(sync, WalSync::Immediate));
         options.disable_wal(false);
+        #[cfg(test)]
+        if matches!(sync, WalSync::Immediate) {
+            self.inner
+                .durable_writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.inner
             .database
             .write_opt(batch, &options)
             .map_err(|_| operation("durable_write"))
+    }
+
+    /// Synced WAL writes this store has issued.
+    #[cfg(test)]
+    pub(crate) fn durable_writes(&self) -> u64 {
+        self.inner
+            .durable_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

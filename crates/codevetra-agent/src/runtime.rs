@@ -18,9 +18,14 @@ use super::{
 use codevetra_db::rocks::{RocksError, StorageRequest};
 
 /// Whole-operation budget of one index request: the source scan, every native
-/// stage, graph preparation, publication and source verification. Its expiry
-/// is reported as `index_deadline_exceeded` at the stage the attempt reached.
-const INDEX_TIMEOUT: Duration = Duration::from_secs(300);
+/// stage, graph preparation, publication and source verification, including
+/// bounded source-drift rebuilds. Each storage call inside it keeps its own
+/// five-minute bound, and a stage without genuine progress is stopped after
+/// [`codevetra_indexer::NATIVE_PROGRESS_TIMEOUT`]. Its expiry is reported as
+/// `index_deadline_exceeded` at the stage the attempt reached.
+pub const INDEX_OPERATION_TIMEOUT: Duration = Duration::from_hours(2);
+/// Longest an index request waits for another project writer to finish.
+const INDEX_WRITER_WAIT: Duration = Duration::from_mins(5);
 const SOURCE_REBUILD_ATTEMPTS: usize = 3;
 const INDEX_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -199,8 +204,9 @@ impl ProjectRuntime {
         cancellation: ProjectCancellation,
     ) -> Result<IndexReport, IndexFailure> {
         let started = Instant::now();
-        let request = CodeVetraDatabase::request_control(INDEX_TIMEOUT)
+        let request = CodeVetraDatabase::operation_control(INDEX_OPERATION_TIMEOUT)
             .map_err(|_| ProjectError::RequestCancelled)?;
+        let writer_wait = tokio::time::Instant::now() + INDEX_WRITER_WAIT;
         for attempt in 0..SOURCE_REBUILD_ATTEMPTS {
             let result = loop {
                 match self
@@ -211,11 +217,15 @@ impl ProjectRuntime {
                         // A watcher can have published before completing its
                         // maintenance. Wait within the original request rather
                         // than failing an explicit no-op reconciliation.
+                        // The operation budget does not extend this wait.
+                        if tokio::time::Instant::now() >= writer_wait {
+                            return Err(failure);
+                        }
                         tokio::select! {
                             biased;
                             () = cancellation.cancelled() => return Err(ProjectError::RequestCancelled.into()),
                             error = request.stopped() => return Err(native_storage_error(error).into()),
-                            () = tokio::time::sleep(INDEX_ADMISSION_POLL_INTERVAL) => {},
+                            () = tokio::time::sleep_until(writer_wait.min(tokio::time::Instant::now() + INDEX_ADMISSION_POLL_INTERVAL)) => {},
                         }
                     }
                     result => break result,

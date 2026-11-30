@@ -103,11 +103,23 @@ impl Cancellation {
     }
 }
 
+/// Longest bound one storage call receives, including its queue wait.
+///
+/// Every call is admitted with at most this much time from its own
+/// submission, also inside a longer operation.
+pub const MAXIMUM_STORAGE_CALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Longest whole operation one request may span across many storage calls.
+pub const MAXIMUM_STORAGE_OPERATION_TIMEOUT: Duration = Duration::from_hours(2);
+
 /// Deadline and cooperative cancellation shared by a bounded storage request.
 ///
 /// Queue wait counts against the deadline. Cancelling cannot interrupt a native
 /// WAL sync already in progress; the owning workers retain and reap that work.
 /// A completed commit returns its actual result instead of a false rollback.
+/// An operation request (see [`StorageRequest::operation`]) may outlive the
+/// per-call bound; each storage call it makes is still admitted with at most
+/// [`MAXIMUM_STORAGE_CALL_TIMEOUT`], or less when the operation ends sooner.
 #[derive(Clone)]
 pub struct StorageRequest {
     deadline: Instant,
@@ -123,7 +135,23 @@ impl StorageRequest {
     /// # Errors
     /// Rejects zero, excessive, or unrepresentable deadlines.
     pub fn new(timeout: Duration) -> Result<Self> {
-        if timeout.is_zero() || timeout > Duration::from_secs(300) {
+        Self::bounded(timeout, MAXIMUM_STORAGE_CALL_TIMEOUT)
+    }
+
+    /// Admit one multi-call operation lasting at most two hours.
+    ///
+    /// The operation's deadline bounds its CPU work and every check, while
+    /// each storage call inside it is admitted with the lesser of the
+    /// operation's remaining time and [`MAXIMUM_STORAGE_CALL_TIMEOUT`].
+    ///
+    /// # Errors
+    /// Rejects zero, excessive, or unrepresentable deadlines.
+    pub fn operation(timeout: Duration) -> Result<Self> {
+        Self::bounded(timeout, MAXIMUM_STORAGE_OPERATION_TIMEOUT)
+    }
+
+    fn bounded(timeout: Duration, maximum: Duration) -> Result<Self> {
+        if timeout.is_zero() || timeout > maximum {
             return Err(RocksError::Limit {
                 resource: "operation_deadline",
             });
@@ -150,11 +178,28 @@ impl StorageRequest {
     /// # Errors
     /// Rejects invalid bounds or a request whose original control has stopped.
     pub fn with_timeout(&self, timeout: Duration) -> Result<Self> {
+        self.narrowed(Self::new(timeout)?.deadline)
+    }
+
+    /// Narrow a request to an operation bound while preserving its
+    /// cancellation and owner. A shorter parent deadline remains effective.
+    /// # Errors
+    /// Rejects invalid bounds or a request whose original control has stopped.
+    pub fn with_operation_timeout(&self, timeout: Duration) -> Result<Self> {
+        self.narrowed(Self::operation(timeout)?.deadline)
+    }
+
+    fn narrowed(&self, deadline: Instant) -> Result<Self> {
         self.check()?;
-        let bound = Self::new(timeout)?;
         let mut request = self.clone();
-        request.deadline = request.deadline.min(bound.deadline);
+        request.deadline = request.deadline.min(deadline);
         Ok(request)
+    }
+
+    /// This request as one storage call: the per-call bound counts from now,
+    /// and an operation that ends sooner still ends the call.
+    pub(super) fn storage_call(&self) -> Result<Self> {
+        self.with_timeout(MAXIMUM_STORAGE_CALL_TIMEOUT)
     }
 
     /// Bind a CPU stage's monotonic parent/stage cancellation signals and deadline.
@@ -183,12 +228,15 @@ impl StorageRequest {
         Ok(request)
     }
 
-    // Build secondary budgets before admission without renewing this request.
+    // Build secondary budgets for one storage call before admission without
+    // renewing this request. A longer operation still grants one call at most
+    // the per-call bound.
     pub(crate) fn remaining_timeout(&self) -> Result<Duration> {
         self.check()?;
         self.deadline
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
+            .map(|remaining| remaining.min(MAXIMUM_STORAGE_CALL_TIMEOUT))
             .ok_or(RocksError::Limit {
                 resource: "operation_deadline",
             })
@@ -419,6 +467,17 @@ impl AsyncProjectStore {
             store: self,
             request,
         }
+    }
+
+    /// Synced WAL writes the project store has issued, for durability tests.
+    #[cfg(test)]
+    pub(crate) async fn durable_writes(&self, request: &StorageRequest) -> Result<u64> {
+        let project = self.project.clone();
+        self.pool
+            .run(request, JobCapacity::new(4_096, false), move |control| {
+                project.run(&control, |store| Ok(store.durable_writes()))
+            })
+            .await
     }
 
     /// Open one project database without blocking a Tokio executor thread.

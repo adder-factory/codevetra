@@ -13,6 +13,12 @@ pub(crate) fn request_for(timeout: Duration) -> Result<StorageRequest, RocksErro
         .try_with(|request| request.with_timeout(timeout))
         .unwrap_or_else(|_| StorageRequest::new(timeout))
 }
+
+fn operation_request_for(timeout: Duration) -> Result<StorageRequest, RocksError> {
+    ACTIVE_REQUEST
+        .try_with(|request| request.with_operation_timeout(timeout))
+        .unwrap_or_else(|_| StorageRequest::operation(timeout))
+}
 pub(crate) mod dataset;
 mod graph_read;
 pub(crate) mod retention;
@@ -44,6 +50,16 @@ impl NativeDatabase {
     /// Rejects elapsed/cancelled parents and invalid timeout bounds.
     pub fn request_control(timeout: Duration) -> Result<StorageRequest, StorageError> {
         request_for(timeout).map_err(storage_error)
+    }
+
+    /// Derive a multi-call operation control, such as one index request.
+    ///
+    /// An active caller's earlier deadline and cancellation still bound it,
+    /// and each storage call inside it keeps the per-call bound.
+    /// # Errors
+    /// Rejects elapsed/cancelled parents and invalid operation bounds.
+    pub fn operation_control(timeout: Duration) -> Result<StorageRequest, StorageError> {
+        operation_request_for(timeout).map_err(storage_error)
     }
 
     /// Run typed feature calls under the caller's original storage control.

@@ -1,10 +1,11 @@
-use codevetra_db::rocks::{GraphPreparation, GraphPublicationInput, RocksError};
-use std::time::Duration;
+use codevetra_db::rocks::{GraphPreparation, GraphPublicationInput, RocksError, StorageRequest};
+use std::{future::Future, time::Duration};
 use thiserror::Error;
 use tokio::{sync::watch, time::Instant};
 
 use crate::{
-    CancellationReason, PipelineStage, SupervisorStatus, progress::SharedProgress,
+    CancellationReason, PipelineFailureReason, PipelineStage, SupervisorStatus,
+    progress::{SharedProgress, StallWatchdog},
     task_scope::TaskScope,
 };
 
@@ -14,6 +15,11 @@ const NATIVE_TASK_CAPACITY: usize = 64;
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const REAP_DEADLINE: Duration = Duration::from_secs(10);
 const REAP_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+/// Longest a native build stage may run without genuine progress: a stage
+/// entry, a completed item or bytes, or a completed unit of work inside a
+/// long item. A stage that keeps progressing is bounded by its own stage and
+/// item deadlines and by the index operation's deadline instead.
+pub const NATIVE_PROGRESS_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// One-shot native build and publication progress, shared with its request host.
 #[derive(Clone)]
@@ -155,7 +161,12 @@ pub async fn build_native_rocks_graph_owned(
 ) -> Result<(GraphPublicationInput, NativePipelineReport), NativeRocksGraphError> {
     let request = preparation.request().clone();
     let progress = NativeBuildProgress::default();
-    let result = build_native_rocks_graph_observed(build, preparation, &progress).await;
+    let result = Box::pin(build_native_rocks_graph_observed(
+        build,
+        preparation,
+        &progress,
+    ))
+    .await;
     progress
         .finish(result.is_ok(), request.check().is_err())
         .await;
@@ -191,22 +202,17 @@ pub async fn build_native_rocks_graph_observed(
         tasks,
         cancellation,
     };
-    let runner = StageRunner::new(progress, receiver, owner.tasks.clone());
-    let result = {
-        let work = build_native_rocks_graph(&runner, build, preparation);
-        tokio::pin!(work);
-        let mut probe = tokio::time::interval(CANCELLATION_POLL_INTERVAL);
-        loop {
-            tokio::select! {
-                result = &mut work => break result,
-                _ = probe.tick() => {
-                    if request.check().is_err() {
-                        owner.cancellation.send_replace(true);
-                    }
-                }
-            }
-        }
-    };
+    let runner = StageRunner::new(progress.clone(), receiver, owner.tasks.clone());
+    let (result, stalled) = supervise(
+        Box::pin(build_native_rocks_graph(&runner, build, preparation)),
+        Supervision {
+            request: &request,
+            progress: &progress,
+            cancellation: &owner.cancellation,
+            progress_timeout: NATIVE_PROGRESS_TIMEOUT,
+        },
+    )
+    .await;
     // The project retains this coordinator beyond request cancellation. Keep
     // its scope and admission until blocking native tasks actually finish;
     // shutdown may time out while retaining this unfinished operation.
@@ -231,7 +237,67 @@ pub async fn build_native_rocks_graph_observed(
         }
         .into());
     }
-    result
+    match (result, stalled) {
+        // The watchdog stopped this build: report the stage it stalled in,
+        // not the cancellation it used to stop the stage's work.
+        (Err(_), Some(stage)) => {
+            progress
+                .mark_cancelled(CancellationReason::ProgressStalled, false)
+                .await;
+            Err(NativePipelineError::StageWithReason {
+                stage,
+                reason: PipelineFailureReason::ProgressStalled,
+            }
+            .into())
+        }
+        (result, _) => result,
+    }
+}
+
+/// Bounds that stop one supervised native build.
+struct Supervision<'a> {
+    request: &'a StorageRequest,
+    progress: &'a SharedProgress,
+    cancellation: &'a watch::Sender<bool>,
+    progress_timeout: Duration,
+}
+
+/// Drive `work` until it ends, cancelling its stages when the request stops
+/// or when no genuine progress arrives for `progress_timeout` while a stage
+/// runs. Returns the work's result and the stage that stalled, if any.
+///
+/// Work is polled inline on this task, so the probe only takes lock-free
+/// progress marks and never awaits the progress record lock.
+async fn supervise<Work: Future>(
+    work: Work,
+    bounds: Supervision<'_>,
+) -> (Work::Output, Option<PipelineStage>) {
+    let Supervision {
+        request,
+        progress,
+        cancellation,
+        progress_timeout,
+    } = bounds;
+    tokio::pin!(work);
+    let mut probe = tokio::time::interval(CANCELLATION_POLL_INTERVAL);
+    let mut watchdog = StallWatchdog::new(progress_timeout, progress.mark(), Instant::now());
+    let mut stalled = None;
+    loop {
+        tokio::select! {
+            result = &mut work => return (result, stalled),
+            _ = probe.tick() => {
+                if request.check().is_err() {
+                    cancellation.send_replace(true);
+                }
+                if stalled.is_none()
+                    && let Some(stage) = watchdog.observe(progress.mark(), Instant::now())
+                {
+                    stalled = Some(stage);
+                    cancellation.send_replace(true);
+                }
+            }
+        }
+    }
 }
 
 struct NativeGraphTasks {

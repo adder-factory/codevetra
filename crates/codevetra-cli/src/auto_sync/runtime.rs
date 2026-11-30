@@ -87,7 +87,8 @@ impl SyncProject for RocksProjectRuntime {
 
     fn sync_index(self: Arc<Self>) -> SyncFuture<Result<SyncIndexReport, IndexFailure>> {
         Box::pin(async move {
-            let request = request().map_err(project_error)?;
+            let request = StorageRequest::operation(codevetra_agent::INDEX_OPERATION_TIMEOUT)
+                .map_err(|error| project_error(error.into()))?;
             let report = self
                 .index(RocksIndexOptions::default(), &request)
                 .await

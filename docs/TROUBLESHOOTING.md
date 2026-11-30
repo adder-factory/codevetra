@@ -219,11 +219,16 @@ slicing the wrong bytes.
 
 ## Native stage reports `progress_stalled`
 
-The supervisor requests cancellation when a stage produces no completed work
-checkpoint within its watchdog. Inspect the named stage, progress counters,
-finite queue/memory/byte budgets, and host resource pressure before retrying.
-A running admin job reports stages, completed items/bytes, heartbeat counts,
-elapsed and idle time, and cancellation state without exposing source text.
+The native build stops a stage after ten minutes without genuine progress
+and reports `<stage>_progress_stalled`. Progress is a stage entry, a completed
+item or its bytes, or a completed unit of work inside a long item, such as one
+source file whose references were resolved; a liveness probe does not count.
+A stage that keeps progressing is bounded by its own stage and item deadlines
+and the index operation budget instead. Inspect the named stage, progress
+counters, finite queue/memory/byte budgets, and host resource pressure before
+retrying. A running admin job reports stages, completed items/bytes, work
+units, elapsed and idle time, and cancellation state without exposing source
+text.
 
 An item or stage `*_deadline_exceeded` means its finite execution horizon
 elapsed. A storage bound that expires inside a stage is reported for the stage
@@ -236,12 +241,14 @@ reconciles. Inspect independent cleanup diagnostics before another attempt.
 
 ## Index reports `index_deadline_exceeded`
 
-**What it means:** One index request has a whole-operation deadline of five
-minutes. It covers the source scan, every native stage, graph preparation,
-publication and source verification. The attempt ran out of that budget; the
-recorded failure's `stage` names where it was running when it did. No item or
-stage horizon of that stage elapsed, so this is not `<stage>_deadline_exceeded`.
-The previous complete generation remains current.
+**What it means:** One index request has a whole-operation deadline of two
+hours. It covers the source scan, every native stage, graph preparation,
+publication and source verification; each storage call inside it keeps its own
+five-minute bound. The attempt ran out of that budget; the recorded failure's
+`stage` names where it was running when it did. No item or stage horizon of that
+stage elapsed, so this is not `<stage>_deadline_exceeded`. The previous complete
+generation remains current. An admin job, a project owner or another caller with
+a shorter deadline of its own bounds the request by that deadline instead.
 
 **What to do:** Run the index again. Files parsed before the deadline are kept
 in the parse cache, so a repeated full rebuild spends less time in the parse

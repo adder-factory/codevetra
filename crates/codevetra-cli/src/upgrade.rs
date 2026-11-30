@@ -2386,7 +2386,7 @@ mod tests {
             index_child::INDEX_ABSOLUTE_CEILING
                 >= crate::supervised_index::SUPERVISED_STARTUP_ALLOWANCE
                     + crate::supervised_index::SUPERVISED_WRITER_WAIT
-                    + Duration::from_hours(2)
+                    + codevetra_agent::INDEX_OPERATION_TIMEOUT
         );
         // The backstop leaves the child's own 10-minute stall detector to
         // report the precise stage first.
@@ -2394,6 +2394,7 @@ mod tests {
             index_child::INDEX_INACTIVITY_TIMEOUT,
             Duration::from_mins(15)
         );
+        assert!(index_child::INDEX_INACTIVITY_TIMEOUT > codevetra_agent::NATIVE_PROGRESS_TIMEOUT);
         // A forced stop never leaves a lease longer than the 5-minute TTL
         // the old immediate kill did.
         assert!(index_child::INDEX_TERMINATION_GRACE < Duration::from_mins(5));

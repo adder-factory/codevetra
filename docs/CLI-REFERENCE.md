@@ -230,8 +230,10 @@ explicit job cancellation action.
 ### Admin background jobs
 
 Generated admin commands poll the admitted job until its terminal result.
-Native jobs have a five-minute storage-operation ceiling; shorter request and
-stage budgets still apply. Cancellation changes a running job to `cancelling`
+Native jobs have a five-minute ceiling, except `init`, `index`, `sync` and
+`scip-import`, which build a generation and receive the two-hour index
+operation budget; each storage call inside a job keeps its own five-minute
+bound, and shorter request and stage budgets still apply. Cancellation changes a running job to `cancelling`
 until its actual work drains. A bounded shutdown wait that expires reports
 unverified cleanup and retains the admitted operation instead of marking it
 finished. Completed reports are retained in a bounded eight-job history.

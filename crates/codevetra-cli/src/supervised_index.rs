@@ -648,6 +648,7 @@ impl SupervisedProgress {
             stage: status.and_then(SupervisorStatus::stage),
             completed_items: status.map_or(0, SupervisorStatus::completed_items),
             completed_bytes: status.map_or(0, SupervisorStatus::completed_bytes),
+            work_units: status.map_or(0, SupervisorStatus::work_units),
             heartbeats: status.map_or(0, SupervisorStatus::heartbeat_count),
         }
     }
@@ -678,13 +679,14 @@ enum SupervisedPhase {
 
 /// One observation of the child's work; a line is written only on change.
 ///
-/// Work counters (stage, items, bytes, started source scans and the
-/// discovery/hashing checkpoints inside them) show direct advancement,
-/// including during the unsupervised source scans before and after the
-/// build. `heartbeats` counts the supervisor's lease renewals: while they
-/// continue, its own watchdog is running and stops the build itself after 10
-/// minutes without stage or database-preparation progress, so the parent
-/// need only detect a child whose renewals and counters all stopped.
+/// Work counters (stage, items, bytes, completed work units inside long
+/// stage items, started source scans and the discovery/hashing checkpoints
+/// inside them) show direct advancement, including during the source scans
+/// before and after the build. The child's own watchdog stops a native build
+/// stage after [`codevetra_agent::NATIVE_PROGRESS_TIMEOUT`] without such
+/// progress and reports `<stage>_progress_stalled`, so the parent need only
+/// detect a child whose counters all stopped. `heartbeats` counts lease
+/// renewals of a supervisor that has them; the native runtime reports none.
 /// `writer_heartbeats` shows another writer is alive during the bounded wait.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct ProgressSnapshot {
@@ -697,6 +699,7 @@ struct ProgressSnapshot {
     stage: Option<PipelineStage>,
     completed_items: u64,
     completed_bytes: u64,
+    work_units: u64,
     heartbeats: u64,
 }
 
