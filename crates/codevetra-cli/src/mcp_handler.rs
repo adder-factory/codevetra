@@ -9174,6 +9174,64 @@ fn parse_hotspot_input(arguments: &Map<String, Value>) -> Result<HotspotInput<'_
     })
 }
 
+/// Hotspot state and the churn coverage its filters depend on.
+struct HotspotHistory {
+    state: &'static str,
+    detail: Value,
+}
+
+/// Explain missing durable churn instead of returning an unexplained empty page.
+fn hotspot_history(available: bool, query: &StructuralHotspotQuery) -> HotspotHistory {
+    if available {
+        return HotspotHistory {
+            state: "ready",
+            detail: json!({"available": true}),
+        };
+    }
+    let requires_history = query.requires_history();
+    HotspotHistory {
+        state: if requires_history {
+            "history_not_indexed"
+        } else {
+            "ready_without_history"
+        },
+        detail: json!({
+            "available": false,
+            "reason": "no durable Git churn snapshot is stored for this project",
+            "effect": if requires_history {
+                "every file has zero commits and no last-touched time, so minCommits above 0 and recencyDays match no file"
+            } else {
+                "ranking uses structural pressure and centrality only; churn scores are zero"
+            },
+            "refresh": {"tool": HISTORY_TOOL, "arguments": {"mode": "refresh"}},
+            "structuralOnly": {"minCommits": 0},
+        }),
+    }
+}
+
+/// Name the bound or fence that stopped a hotspot inventory.
+fn hotspot_storage_error(error: &StorageError) -> ToolError {
+    match error {
+        StorageError::StatementTimeout { .. } => safe_error(
+            ToolErrorCode::Timeout,
+            "CodeVetra hotspot inventory did not finish before its native deadline; retry the read",
+        ),
+        StorageError::NativeCapacityExceeded => safe_error(
+            ToolErrorCode::Unavailable,
+            "CodeVetra hotspot inventory exceeded its bounded native read or workspace allowance for this graph",
+        ),
+        StorageError::CurrentGenerationChanged => safe_error(
+            ToolErrorCode::Conflict,
+            "CodeVetra generation changed during the hotspot inventory; retry the read",
+        ),
+        StorageError::CorruptStoredValue { .. } | StorageError::NativeRecordInvalid => safe_error(
+            ToolErrorCode::Unavailable,
+            "CodeVetra hotspot inventory found an invalid stored graph or history record",
+        ),
+        _ => ToolError::internal(),
+    }
+}
+
 struct NumericalSiteSelection {
     owner: Option<CurrentSymbolRecord>,
     query: NumericalSiteQuery,
@@ -9829,27 +9887,34 @@ impl InsightTools<'_> {
         };
         if input.category_name == "all" {
             let per_category = input.limit.div_ceil(3);
-            let risk = make_query(StructuralHotspotCategory::Risk, per_category)?;
-            let maintenance = make_query(StructuralHotspotCategory::Maintenance, per_category)?;
-            let brittle = make_query(StructuralHotspotCategory::Brittle, per_category)?;
-            let database = self.runtime.database();
-            let (risk, maintenance, brittle) = tokio::join!(
-                database.query_structural_hotspots(&project_id, risk),
-                database.query_structural_hotspots(&project_id, maintenance),
-                database.query_structural_hotspots(&project_id, brittle),
-            );
+            let queries = [
+                make_query(StructuralHotspotCategory::Risk, per_category)?,
+                make_query(StructuralHotspotCategory::Maintenance, per_category)?,
+                make_query(StructuralHotspotCategory::Brittle, per_category)?,
+            ];
+            // One generation-scoped inventory serves all three lenses.
+            let report = self
+                .runtime
+                .database()
+                .structural_hotspot_report(&project_id, &queries)
+                .await
+                .map_err(|error| hotspot_storage_error(&error))?;
+            let history = hotspot_history(report.history_available(), &queries[0]);
+            let mut lenses = report.into_lenses().into_iter();
             return fresh_json_result(
                 freshness,
                 &json!({
                     "category": "all",
+                    "state": history.state,
                     "limit": input.limit,
                     "perCategoryLimit": per_category,
                     "minimumCommits": input.minimum_commits,
                     "minimumCentrality": input.minimum_centrality,
                     "recencyDays": input.recency_days,
-                    "risk": risk.map_err(internal_error)?,
-                    "maintenance": maintenance.map_err(internal_error)?,
-                    "brittle": brittle.map_err(internal_error)?,
+                    "risk": lenses.next().unwrap_or_default(),
+                    "maintenance": lenses.next().unwrap_or_default(),
+                    "brittle": lenses.next().unwrap_or_default(),
+                    "history": history.detail,
                     "scoreModel": "pagerank_plus_normalized_structural_pressure_and_git_churn",
                     "filtersAppliedBeforeLimit": true,
                 }),
@@ -9861,21 +9926,26 @@ impl InsightTools<'_> {
             "brittle" => StructuralHotspotCategory::Brittle,
             _ => return Err(invalid_arguments()),
         };
-        let rows = self
+        let query = make_query(category, input.limit)?;
+        let report = self
             .runtime
             .database()
-            .query_structural_hotspots(&project_id, make_query(category, input.limit)?)
+            .structural_hotspot_report(&project_id, &[query])
             .await
-            .map_err(internal_error)?;
+            .map_err(|error| hotspot_storage_error(&error))?;
+        let history = hotspot_history(report.history_available(), &query);
+        let rows = report.into_lenses().into_iter().next().unwrap_or_default();
         fresh_json_result(
             freshness,
             &json!({
                 "category": input.category_name,
+                "state": history.state,
                 "sortBy": input.sort_name,
                 "minimumCommits": input.minimum_commits,
                 "minimumCentrality": input.minimum_centrality,
                 "recencyDays": input.recency_days,
                 "rows": rows,
+                "history": history.detail,
                 "scoreModel": "pagerank_plus_normalized_structural_pressure_and_git_churn",
                 "filtersAppliedBeforeLimit": true,
             }),
@@ -26243,6 +26313,49 @@ impl CodeVetraMcpHandler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hotspots_name_missing_churn_and_typed_inventory_failures() {
+        let empty = serde_json::Map::new();
+        let defaulted = super::parse_hotspot_input(&empty)
+            .unwrap_or_else(|error| panic!("default hotspot input failed: {error:?}"));
+        let query = codevetra_db::StructuralHotspotQuery::new(defaulted.limit)
+            .and_then(|query| query.with_minimum_commits(defaulted.minimum_commits))
+            .unwrap_or_else(|error| panic!("default hotspot query failed: {error}"));
+        let missing = super::hotspot_history(false, &query);
+        assert_eq!(missing.state, "history_not_indexed");
+        assert_eq!(missing.detail["available"], false);
+        assert_eq!(missing.detail["refresh"]["tool"], super::HISTORY_TOOL);
+        assert_eq!(missing.detail["refresh"]["arguments"]["mode"], "refresh");
+        assert_eq!(missing.detail["structuralOnly"]["minCommits"], 0);
+        let structural = codevetra_db::StructuralHotspotQuery::new(5)
+            .unwrap_or_else(|error| panic!("structural hotspot query failed: {error}"));
+        assert_eq!(
+            super::hotspot_history(false, &structural).state,
+            "ready_without_history"
+        );
+        assert_eq!(super::hotspot_history(true, &query).state, "ready");
+        for (error, code) in [
+            (
+                codevetra_db::StorageError::NativeCapacityExceeded,
+                super::ToolErrorCode::Unavailable,
+            ),
+            (
+                codevetra_db::StorageError::StatementTimeout {
+                    operation: "native-request",
+                },
+                super::ToolErrorCode::Timeout,
+            ),
+            (
+                codevetra_db::StorageError::CurrentGenerationChanged,
+                super::ToolErrorCode::Conflict,
+            ),
+        ] {
+            let mapped = super::hotspot_storage_error(&error);
+            assert_eq!(mapped.code(), code);
+            assert!(mapped.wire_message().contains("hotspot inventory"));
+        }
+    }
+
     #[tokio::test]
     async fn graph_cursor_counts_nested_symbol_rows_and_retains_changed_hops() {
         let cache = super::CursorCache::new();
@@ -32300,14 +32413,7 @@ pub fn target(value: u32) -> u32 {
         execute_live_tool(handler, DEAD_CODE_TOOL, json!({"via": "rule", "limit": 20})).await;
         execute_live_tool(handler, DEPS_TOOL, json!({"mode": "unused"})).await;
         execute_live_tool(handler, DEPS_TOOL, json!({"mode": "coverage", "limit": 20})).await;
-        for category in ["risk", "maintenance", "brittle", "all"] {
-            execute_live_tool(
-                handler,
-                HOTSPOTS_TOOL,
-                json!({"category": category, "limit": 20, "minCommits": 0}),
-            )
-            .await;
-        }
+        verify_hotspot_states(handler).await;
         execute_live_tool(
             handler,
             HOST_TOOL,
@@ -32320,6 +32426,29 @@ pub fn target(value: u32) -> u32 {
             json!({"mode": "discover", "path": project, "maxDepth": 2}),
         )
         .await;
+    }
+
+    async fn verify_hotspot_states(handler: &CodeVetraMcpHandler) {
+        for category in ["risk", "maintenance", "brittle", "all"] {
+            let hotspots = execute_live_tool(
+                handler,
+                HOTSPOTS_TOOL,
+                json!({"category": category, "limit": 20, "minCommits": 0}),
+            )
+            .await;
+            let evidence = &hotspots["structuredContent"]["evidence"];
+            let available = evidence["history"]["available"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("hotspots omitted history state: {hotspots}"));
+            assert_eq!(
+                evidence["state"],
+                if available {
+                    "ready"
+                } else {
+                    "ready_without_history"
+                }
+            );
+        }
     }
 
     async fn verify_agent_history_and_insight_surfaces(handler: &CodeVetraMcpHandler) {

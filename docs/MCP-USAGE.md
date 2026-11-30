@@ -456,6 +456,23 @@ isolates all five concurrent sections: `sectionStatus` records `ready`,
 `timeout`, or `unavailable`, safe fallback values replace only failed sections,
 and `degraded` states whether any section was incomplete.
 
+### Hotspots
+
+`codevetra_hotspots` joins durable Git churn to a structural inventory of the
+current generation. The inventory (declarations, centrality, relationship
+sites, dependents and unresolved references per file) is computed once per
+generation in separately admitted, generation-fenced stages that share one
+deadline, then reused by every lens, digest, status rollup and risk review of
+that generation; churn rows are joined on each call. `category: "all"` ranks
+its three lenses from one inventory. Every response carries `state` and
+`history`. Without a stored churn snapshot, `minCommits` above zero (the
+default is 3) and `recencyDays` match no file: the tool returns
+`state: "history_not_indexed"` at once, without reading the graph, and names
+the `codevetra_history` refresh call and the structural-only `minCommits: 0`
+alternative. With `minCommits: 0` it ranks structure alone as
+`ready_without_history`. A stopped inventory reports its deadline, read or
+workspace bound, or generation change instead of a generic failure.
+
 ### Find content mode
 
 `codevetra_find` content mode treats `query` as a bounded Rust regular

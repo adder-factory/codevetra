@@ -13,9 +13,40 @@ use crate::{
 use super::super::engine::PointReaders;
 use super::super::{Collection, ReadBudget, RecordKey, Result, RevisionSnapshot, RocksError};
 use super::{
-    DOCUMENT, FILE, GraphInfo, INCOMING, MANIFEST, NUMERICAL, OUTGOING, REFERENCE, SYMBOL, codec,
-    ingest::EdgeProperties, names,
+    DOCUMENT, EDGE, FILE, GraphInfo, INCOMING, MANIFEST, NUMERICAL, OUTGOING, REFERENCE, SYMBOL,
+    codec, ingest::EdgeProperties, names,
 };
+
+/// Binary identity of a canonical symbol inside graph keys.
+pub(crate) type SymbolKey = [u8; codec::ID_BYTES];
+
+/// One canonical relationship's endpoints, kind, and source-site multiplicity.
+///
+/// Whole-graph inventories read each property row once in key order instead of
+/// traversing every vertex's adjacency and hydrating each link separately.
+pub(crate) struct EdgeSite {
+    pub(crate) source: SymbolKey,
+    pub(crate) target: SymbolKey,
+    pub(crate) kind: EdgeKind,
+    pub(crate) site_count: u32,
+}
+
+/// Decode one property row and verify it against the provenance digest in its key.
+fn edge_properties(bytes: &[u8], provenance_digest: &[u8]) -> Result<EdgeProperties> {
+    let properties: EdgeProperties = codec::decode(bytes)?;
+    // The inclusive range also rejects NaN and either infinity.
+    if !(0.0..=1.0).contains(&properties.confidence)
+        || !(1..=100_000_000).contains(&properties.site_count)
+        || properties.provenance.len() > 256
+        || blake3::hash(properties.provenance.as_bytes())
+            .as_bytes()
+            .as_slice()
+            != provenance_digest
+    {
+        return Err(codec::corrupt());
+    }
+    Ok(properties)
+}
 
 /// Opaque cursor tied to one revision, vertex, direction, and packed block.
 #[derive(Clone)]
@@ -365,18 +396,7 @@ impl<'view, 'store> GraphSnapshot<'view, 'store> {
             .point_readers
             .get(Collection::Graph, &key, budget)?
             .ok_or_else(codec::corrupt)?;
-        let properties: EdgeProperties = codec::decode(&bytes)?;
-        // The inclusive range also rejects NaN and either infinity.
-        if !(0.0..=1.0).contains(&properties.confidence)
-            || !(1..=100_000_000).contains(&properties.site_count)
-            || properties.provenance.len() > 256
-            || blake3::hash(properties.provenance.as_bytes())
-                .as_bytes()
-                .as_slice()
-                != &link.entry[codec::ID_BYTES + 1..]
-        {
-            return Err(codec::corrupt());
-        }
+        let properties = edge_properties(&bytes, &link.entry[codec::ID_BYTES + 1..])?;
         Ok(EdgeInput {
             source_symbol_id: link.source.clone(),
             target_symbol_id: link.target.clone(),
@@ -385,6 +405,48 @@ impl<'view, 'store> GraphSnapshot<'view, 'store> {
             provenance: properties.provenance,
             site_count: properties.site_count,
         })
+    }
+
+    /// Read a finite page of canonical relationships in storage-key order.
+    ///
+    /// Every row passes the same property validation as [`Self::edge`].
+    /// # Errors
+    /// Returns cursor, malformed-key, decoding, read-budget, or storage failures.
+    pub(crate) fn edge_sites(
+        &self,
+        after: Option<&RecordKey>,
+        limit: u16,
+        budget: &mut ReadBudget,
+    ) -> Result<(Vec<EdgeSite>, Option<RecordKey>)> {
+        let page = self
+            .snapshot
+            .scan_prefix(Collection::Graph, EDGE)
+            .page(after, limit, budget)?;
+        let mut sites = Vec::with_capacity(page.rows.len());
+        for (key, bytes) in page.rows {
+            let suffix = key
+                .as_bytes()
+                .strip_prefix(EDGE)
+                .ok_or_else(codec::corrupt)?;
+            let (source, rest) = suffix
+                .split_first_chunk::<{ codec::ID_BYTES }>()
+                .ok_or_else(codec::corrupt)?;
+            let (target, rest) = rest
+                .split_first_chunk::<{ codec::ID_BYTES }>()
+                .ok_or_else(codec::corrupt)?;
+            let (kind, digest) = rest.split_first().ok_or_else(codec::corrupt)?;
+            if digest.len() != codec::ENTRY_BYTES - codec::ID_BYTES - 1 {
+                return Err(codec::corrupt());
+            }
+            let properties = edge_properties(&bytes, digest)?;
+            sites.push(EdgeSite {
+                source: *source,
+                target: *target,
+                kind: codec::kind(*kind)?,
+                site_count: properties.site_count,
+            });
+        }
+        Ok((sites, page.next_after))
     }
 
     fn table<'query>(

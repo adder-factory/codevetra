@@ -11,6 +11,8 @@ mod features;
 mod file_dependencies;
 #[path = "rocks_graph/findings.rs"]
 mod findings;
+#[path = "rocks_graph/hotspots.rs"]
+mod hotspots;
 #[path = "rocks_graph/layout.rs"]
 mod layout;
 #[path = "rocks_graph/lexical.rs"]
