@@ -3,8 +3,8 @@
 use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 
 use codevetra_agent::{
-    IndexFailure, IndexOptions, ProjectError, ProjectRuntime, RocksIndexOptions, RocksProjectError,
-    RocksProjectRuntime,
+    AutomaticEmbeddingOutcome, EmbeddingOptions, IndexFailure, IndexOptions, ProjectCancellation,
+    ProjectError, ProjectRuntime, RocksIndexOptions, RocksProjectError, RocksProjectRuntime,
 };
 use codevetra_db::rocks::{RocksError, StorageRequest};
 use codevetra_domain::ContentDigest;
@@ -28,6 +28,11 @@ pub(crate) trait SyncProject: Send + Sync {
     fn sync_status(self: Arc<Self>) -> SyncFuture<Result<SyncObservation, ProjectError>>;
     fn sync_index(self: Arc<Self>) -> SyncFuture<Result<SyncIndexReport, IndexFailure>>;
     fn sync_retention(self: Arc<Self>) -> SyncFuture<bool>;
+    /// Complete an opted-in model's current coverage; never registers a model.
+    fn sync_embeddings(
+        self: Arc<Self>,
+        cancellation: ProjectCancellation,
+    ) -> SyncFuture<Result<AutomaticEmbeddingOutcome, ProjectError>>;
 }
 
 impl SyncProject for ProjectRuntime {
@@ -65,6 +70,16 @@ impl SyncProject for ProjectRuntime {
                 true,
                 codevetra_agent::GenerationRetentionStatus::maintenance_failed,
             )
+        })
+    }
+
+    fn sync_embeddings(
+        self: Arc<Self>,
+        cancellation: ProjectCancellation,
+    ) -> SyncFuture<Result<AutomaticEmbeddingOutcome, ProjectError>> {
+        Box::pin(async move {
+            self.embed_current_if_opted_in(EmbeddingOptions::default(), cancellation)
+                .await
         })
     }
 }
@@ -117,6 +132,17 @@ impl SyncProject for RocksProjectRuntime {
                 true,
                 codevetra_agent::RocksMaintenanceReport::maintenance_failed,
             )
+        })
+    }
+
+    fn sync_embeddings(
+        self: Arc<Self>,
+        cancellation: ProjectCancellation,
+    ) -> SyncFuture<Result<AutomaticEmbeddingOutcome, ProjectError>> {
+        Box::pin(async move {
+            ProjectRuntime::from_native(self)
+                .embed_current_if_opted_in(EmbeddingOptions::default(), cancellation)
+                .await
         })
     }
 }

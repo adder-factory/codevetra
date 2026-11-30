@@ -53,6 +53,37 @@ async fn pending_embeddings_continue_after_an_empty_already_embedded_page() -> T
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registration_lookup_by_identity_needs_no_dimension_and_exact_fingerprint() -> TestResult {
+    let fixture = Fixture::new(false).await?;
+    let registered = fixture
+        .database
+        .registered_embedding_model_by_identity(
+            &ModelId::from_uuid_v8([1; 16]),
+            &digest(8),
+            TIMEOUT,
+        )
+        .await?
+        .ok_or("the registered identity was not found")?;
+    assert_eq!(registered.selector(), &fixture.model);
+    assert!(!registered.state().is_retired());
+    for (model_id, fingerprint) in [
+        (ModelId::from_uuid_v8([1; 16]), digest(7)),
+        (ModelId::from_uuid_v8([2; 16]), digest(8)),
+    ] {
+        assert!(
+            fixture
+                .database
+                .registered_embedding_model_by_identity(&model_id, &fingerprint, TIMEOUT)
+                .await?
+                .is_none(),
+            "an unregistered identity must not count as an opt-in"
+        );
+    }
+    fixture.runtime.shutdown(&super::tests::request()?).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn embedding_cursor_seeks_past_consumed_document_bodies() -> TestResult {
     let fixture = Fixture::new(false).await?;
     let ids = {

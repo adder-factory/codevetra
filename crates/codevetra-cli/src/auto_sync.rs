@@ -27,8 +27,12 @@ use crate::error_codes::{
     INDEX_CLEANUP_FAILED_CODE, is_generation_capacity_failure, project_index_failure_code,
 };
 
+mod embedding;
 mod runtime;
+use embedding::AutoSyncEmbeddingStatus;
 use runtime::SyncProject;
+#[cfg(test)]
+mod embedding_tests;
 #[cfg(test)]
 mod rocks_tests;
 
@@ -175,6 +179,7 @@ impl ProjectAutoSync {
             capacity_scope: capacity_failure_active.then_some(GENERATION_CAPACITY_SCOPE),
             capacity_next_action: capacity_failure_active
                 .then_some(GENERATION_CAPACITY_NEXT_ACTION),
+            embedding: self.state.embedding.status(),
         }
     }
 
@@ -222,6 +227,7 @@ struct AutoSyncState {
     last_incremental_files: AtomicU64,
     last_index_profile: RwLock<Option<codevetra_agent::IndexProfile>>,
     failure: RwLock<AutoSyncFailureState>,
+    embedding: embedding::EmbeddingFollower,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -556,6 +562,9 @@ pub(crate) struct AutoSyncStatus {
     /// Bounded operator recovery action for an unresolved capacity failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity_next_action: Option<&'static str>,
+    /// Opt-in semantic coverage catch-up after each sync, apart from index retries.
+    #[serde(flatten)]
+    pub embedding: AutoSyncEmbeddingStatus,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -699,13 +708,20 @@ async fn run_auto_sync(project: Arc<WatchTarget>, input: AutoSyncTask) {
         input.cancellation.clone(),
         input.startup_reconciliation_enabled,
     );
+    let embedding =
+        embedding::follow_synchronization(&project.runtime, &state, input.cancellation.clone());
     if state.watch_policy.is_some() {
-        // A parked watcher finishes both admitted operations before releasing storage.
-        tokio::join!(run_watch_sync(&project.runtime, input), maintenance);
+        // A parked watcher finishes every admitted operation before releasing storage.
+        tokio::join!(
+            run_watch_sync(&project.runtime, input),
+            maintenance,
+            embedding
+        );
     } else {
         tokio::select! {
             () = run_watch_sync(&project.runtime, input) => {},
             () = maintenance => {},
+            () = embedding => {},
         }
     }
     state.active.store(false, Ordering::Release);
@@ -794,6 +810,8 @@ async fn run_watch_sync(runtime: &Arc<dyn SyncProject>, input: AutoSyncTask) {
             () = &mut startup_reconciliation, if startup_reconciliation_pending => {
                 startup_reconciliation_pending = false;
                 reconcile(runtime, &state).await;
+                // Also catch up semantic coverage left incomplete before this watcher.
+                state.embedding.request();
                 drop(startup_work.take());
             }
             () = tokio::time::sleep(retry_delay), if retry_at.is_some() => {
@@ -914,6 +932,8 @@ fn record_sync_success(state: &AutoSyncState, report: runtime::SyncIndexReport, 
         .last_success_unix_millis
         .store(unix_millis(), Ordering::Release);
     state.record_index_success();
+    // Another writer may have published this revision; the catch-up checks either way.
+    state.embedding.request();
 }
 
 /// Without a known event revision, a project found fresh after the failure
