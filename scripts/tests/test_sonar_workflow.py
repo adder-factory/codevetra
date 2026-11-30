@@ -42,6 +42,10 @@ if name == 'python3':
             if os.environ.get('SONAR_TEST_FAIL') == 'clean-warning':
                 print('warning: underlying Cargo clean failed', file=sys.stderr)
                 sys.exit(1)
+            report = pathlib.Path(os.environ['CODEVETRA_SONAR_OUTPUT_ROOT'], 'llvm-cov', 'lcov.info')
+            if os.environ.get('SONAR_TEST_FAIL') == 'clean-after-report' and report.exists():
+                print('warning: underlying Cargo clean failed', file=sys.stderr)
+                sys.exit(1)
         if stage == 'report':
             pathlib.Path(args[args.index('--output-path') + 1]).write_text('end_of_record\n')
     else:
@@ -117,6 +121,34 @@ class SonarWorkflowTests(unittest.TestCase):
     def test_failed_coverage_never_reaches_scanner(self):
         result, calls = self.run_workflow("test")
         self.assertEqual(result.returncode, 42)
+        self.assertFalse(any(call[0] == "sonar" for call in calls))
+
+    def test_instrumented_artifacts_never_outlive_the_coverage_run(self):
+        # Cargo does not fingerprint the llvm-cov wrapper's flags, so an
+        # ordinary build in the shared target would reuse any instrumented
+        # workspace artifact left behind, including the binary soaks run.
+        for fail, status in (("", 0), ("test", 42), ("report", 42)):
+            with self.subTest(fail=fail):
+                self.calls.unlink(missing_ok=True)
+                result, calls = self.run_workflow(fail)
+                self.assertEqual(result.returncode, status, result.stderr)
+                stages = [call[2:] for call in calls if call[0] == "python3" and call[1] != "-c"]
+                instrumented = [index for index, stage in enumerate(stages)
+                                if stage[0] == "test" or stage[:2] == ["llvm-cov", "report"]]
+                cleaned = [index for index, stage in enumerate(stages)
+                           if stage[:3] == ["llvm-cov", "clean", "--workspace"]]
+                self.assertTrue(instrumented)
+                self.assertGreater(max(cleaned), max(instrumented))
+                if not fail:
+                    # The scanner reads only the finished report.
+                    self.assertEqual(calls[-1][:2], ["sonar", "scan"])
+                    self.assertEqual(calls[-2][2:5], ["llvm-cov", "clean", "--workspace"])
+
+    def test_failed_final_cleanup_fails_the_run_and_names_the_target(self):
+        result, calls = self.run_workflow("clean-after-report")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("coverage-instrumented workspace artifacts remain", result.stderr)
+        self.assertIn(str(self.root / "target"), result.stderr)
         self.assertFalse(any(call[0] == "sonar" for call in calls))
 
     def test_underlying_cleanup_warning_stops_before_tests_or_scanner(self):
