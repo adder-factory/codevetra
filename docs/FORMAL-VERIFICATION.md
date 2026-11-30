@@ -112,9 +112,9 @@ This is a contract inventory, not a whole-program correctness claim.
 
 ## Randomized async schedules
 
-`scripts/verify-formal.sh shuttle` runs eight production-bound scenarios through
+`scripts/verify-formal.sh shuttle` runs nine production-bound scenarios through
 Shuttle's randomized and depth-three PCT schedulers: 1,000 executions per
-scheduler per scenario, or 16,000 required schedules. Each execution has a
+scheduler per scenario, or 18,000 required schedules. Each execution has a
 10,000-step fail limit; early termination cannot count as a passing run.
 
 The harness compiles the storage request/cancellation definitions from
@@ -127,7 +127,8 @@ dependency policy remains in the repository root.
 Tests cover multiple cancellation waiters, independent and racing parent/owner
 cancellation, watch cancellation,
 completion versus drain, registration versus closure, failed work, cancelled
-drain retries, and abandoned wait retries. Two disposable mutations must expose
+drain retries, abandoned wait retries, and an operation's cancellation and
+per-call bound reaching the storage calls it starts. Two disposable mutations must expose
 a replayable lost notification and a premature drain; compilation errors,
 timeouts and missing scenario summaries cannot satisfy those controls.
 

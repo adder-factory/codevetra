@@ -301,7 +301,8 @@ def parse_args(argv=None):
         'cancellation_wakes_all', 'parent_and_owner_cancellation',
         'stage_watch_cancellation', 'drain_waits_for_completion',
         'registration_races_close', 'failed_worker_is_retained',
-        'cancelled_drain_can_be_retried', 'abandoned_wait_can_be_retried'))
+        'cancelled_drain_can_be_retried', 'abandoned_wait_can_be_retried',
+        'operation_cancellation_reaches_storage_calls'))
     shuttle.add_argument('--replay', help='Replay one hexadecimal failing schedule for the selected case.')
     kani = commands.add_parser('kani', help='Run exactly one experimental harness under the same limits.')
     kani.add_argument('source')

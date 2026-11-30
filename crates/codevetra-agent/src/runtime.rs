@@ -208,29 +208,9 @@ impl ProjectRuntime {
             .map_err(|_| ProjectError::RequestCancelled)?;
         let writer_wait = tokio::time::Instant::now() + INDEX_WRITER_WAIT;
         for attempt in 0..SOURCE_REBUILD_ATTEMPTS {
-            let result = loop {
-                match self
-                    .index_once(options.clone(), cancellation.clone(), &request)
-                    .await
-                {
-                    Err(failure) if matches!(failure.error(), ProjectError::IndexLeaseBusy) => {
-                        // A watcher can have published before completing its
-                        // maintenance. Wait within the original request rather
-                        // than failing an explicit no-op reconciliation.
-                        // The operation budget does not extend this wait.
-                        if tokio::time::Instant::now() >= writer_wait {
-                            return Err(failure);
-                        }
-                        tokio::select! {
-                            biased;
-                            () = cancellation.cancelled() => return Err(ProjectError::RequestCancelled.into()),
-                            error = request.stopped() => return Err(native_storage_error(error).into()),
-                            () = tokio::time::sleep_until(writer_wait.min(tokio::time::Instant::now() + INDEX_ADMISSION_POLL_INTERVAL)) => {},
-                        }
-                    }
-                    result => break result,
-                }
-            };
+            let result = self
+                .index_once_admitted(&options, &cancellation, &request, writer_wait)
+                .await;
             match result {
                 Ok(mut report) => {
                     if options.refresh_history {
@@ -249,6 +229,40 @@ impl ProjectRuntime {
             }
         }
         Err(ProjectError::SourceChangedDuringIndex.into())
+    }
+
+    /// Run one index attempt, waiting until `writer_wait` while another
+    /// project writer holds the index lease.
+    async fn index_once_admitted(
+        &self,
+        options: &IndexOptions,
+        cancellation: &ProjectCancellation,
+        request: &StorageRequest,
+        writer_wait: tokio::time::Instant,
+    ) -> Result<IndexReport, IndexFailure> {
+        loop {
+            match self
+                .index_once(options.clone(), cancellation.clone(), request)
+                .await
+            {
+                Err(failure) if matches!(failure.error(), ProjectError::IndexLeaseBusy) => {
+                    // A watcher can have published before completing its
+                    // maintenance. Wait within the original request rather
+                    // than failing an explicit no-op reconciliation.
+                    // The operation budget does not extend this wait.
+                    if tokio::time::Instant::now() >= writer_wait {
+                        return Err(failure);
+                    }
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => return Err(ProjectError::RequestCancelled.into()),
+                        error = request.stopped() => return Err(native_storage_error(error).into()),
+                        () = tokio::time::sleep_until(writer_wait.min(tokio::time::Instant::now() + INDEX_ADMISSION_POLL_INTERVAL)) => {},
+                    }
+                }
+                result => return result,
+            }
+        }
     }
 
     async fn index_once(

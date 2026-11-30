@@ -11,6 +11,7 @@ CASES = (
     'stage_watch_cancellation', 'drain_waits_for_completion',
     'registration_races_close', 'failed_worker_is_retained',
     'cancelled_drain_can_be_retried', 'abandoned_wait_can_be_retried',
+    'operation_cancellation_reaches_storage_calls',
 )
 MANIFEST = Path('/work/verification/shuttle/Cargo.toml')
 BINARY = MANIFEST.parent / 'target/debug/codevetra-shuttle-checks'
@@ -75,7 +76,7 @@ def main(args):
         schedule = failure_schedule(negative, expected)
         failure_schedule(execute([case, schedule]), expected)
         print(f'Shuttle negative control detected: {mutation}', flush=True)
-    print('Shuttle suite passed: 8 scenarios, 16000 schedules, 2 negative controls.', flush=True)
+    print('Shuttle suite passed: 9 scenarios, 18000 schedules, 2 negative controls.', flush=True)
 
 
 if __name__ == '__main__':
