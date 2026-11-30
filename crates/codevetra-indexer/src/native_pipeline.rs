@@ -63,6 +63,7 @@ mod rust_local_types;
 mod rust_path_guards;
 mod rust_path_resolution;
 mod rust_path_visibility;
+mod rust_reexport_chains;
 mod rust_root_ownership;
 mod rust_scoped_modules;
 mod rust_uniform_paths;
@@ -11374,12 +11375,14 @@ fn reference_kind_candidate(
     reference_kind: ReferenceKind,
     candidate: &ResolutionCandidate,
 ) -> bool {
-    if candidate.augmentation {
-        return false;
-    }
+    !candidate.augmentation && reference_kind_admits(reference_kind, candidate.kind)
+}
+
+/// Whether a reference of this kind can name a declaration of `kind`.
+fn reference_kind_admits(reference_kind: ReferenceKind, kind: SymbolKind) -> bool {
     if reference_kind == ReferenceKind::Inherits {
         return matches!(
-            candidate.kind,
+            kind,
             SymbolKind::Class | SymbolKind::Interface | SymbolKind::Struct | SymbolKind::Trait
         );
     }
@@ -11388,7 +11391,7 @@ fn reference_kind_candidate(
         ReferenceKind::TypeOf | ReferenceKind::Returns
     ) {
         return matches!(
-            candidate.kind,
+            kind,
             SymbolKind::Class
                 | SymbolKind::Struct
                 | SymbolKind::Union
@@ -11402,7 +11405,7 @@ fn reference_kind_candidate(
     !(matches!(
         reference_kind,
         ReferenceKind::Calls | ReferenceKind::Instantiates
-    ) && candidate.kind == SymbolKind::Module)
+    ) && kind == SymbolKind::Module)
 }
 
 enum ImportResolution {
@@ -14920,6 +14923,7 @@ mod tests {
     mod rust_file_attributes;
     mod rust_module_paths;
     mod rust_receivers;
+    mod rust_reexport_chains;
     mod rust_review_regressions;
     mod rust_use_bindings;
     mod rust_use_regressions;
@@ -15006,15 +15010,15 @@ mod tests {
 
     const FULL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::FULL;
     const STRUCTURAL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::STRUCTURAL;
-    // V37 changes only the domain for these frozen fixtures.
-    // Independent encoding reproduces each V36 digest before deriving its V37 pin.
+    // V38 changes only the domain for these frozen fixtures: each V37 pin still
+    // held with the V38 resolver before its V38 pin was derived.
     const PARSER_ONLY_FILE_COUNT: usize = 6;
     const EXPECTED_PARSER_ONLY_DIGEST: &str =
-        "66809e8ad76f4cf172d691122f073bdc87d9f044c536d18e0ee590aa0b586874";
+        "34ba01d01ff5035a5cf4a76de83ced95776b1604a7f7260e3ce87c55b992021b";
     const EXPECTED_PARSER_ONLY_PROJECTION: (usize, usize, usize, usize, usize) = (6, 6, 0, 0, 6);
     const ADMITTED_FAMILY_FILE_COUNT: usize = 14;
     const EXPECTED_ADMITTED_FAMILY_DIGEST: &str =
-        "57ced02e33a4f0408bee359c59078924673b43058187d0ebad98cabcb0810374";
+        "b281d3bb11cb091d4ba62e054712351a6b5e687e73d92e3c9a8e9731ff6747d4";
     const EXPECTED_ADMITTED_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =
         (14, 33, 19, 6, 33);
     const GENERIC_FAMILY_FILE_COUNT: usize = 28;
@@ -15041,7 +15045,7 @@ mod tests {
     // references and centrality; bridge_digest_proof then removes six alias
     // links to recover 04a9f9b9... exactly under the V23 domain.
     const EXPECTED_GENERIC_FAMILY_DIGEST: &str =
-        "8ee9bb0d9af1fd7b0920679ca9feaec6053f29223551a0128253db9690717d5e";
+        "28a5ca75bfa5623ee1594aa41c984d29544fc0819ee1ea269630bc44ecffb08d";
     const EXPECTED_GENERIC_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =
         (28, 260, 292, 135, 260);
     const CUSTOM_FAMILY_FILE_COUNT: usize = 13;
@@ -15052,7 +15056,7 @@ mod tests {
     // frameworks::routes::mybatis_local_sql_roles_preserve_the_frozen_custom_digest
     // regression removes the hint and compares every fact table and digest.
     const EXPECTED_CUSTOM_FAMILY_DIGEST: &str =
-        "d63b4b1608f4ba0626664f55461672bf12af0377d6ab649b15ca4d44ca440792";
+        "5af333bd916582b7ec91652fad3ac6fa10a1493bc031635f223fa8a9aa181fb4";
     // A Liquid `{% render %}` partner is a Component as well as an Import
     // (+1 symbol and its containment).
     const EXPECTED_CUSTOM_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =

@@ -10,11 +10,11 @@ use super::{
     generation_validation_limits, validate_generation_facts,
 };
 
-// V37 changes only the domain for this unchanged frozen corpus.
-// Independent encoding reproduces the V36 pin before deriving the V37 pin.
+// V38 changes only the domain for this unchanged frozen corpus: the V37 pin
+// still held with the V38 resolver before the V38 pin was derived.
 const PREVIOUS_RECEIVER_DIGEST: &str =
-    "c216d14145dca434b9525676050e1cf3392304370aaa7c90511d3393881776f3";
-const BRIDGE_ONLY_DIGEST: &str = "94a0ff9609a6fdd7c5fe49c98bbfb93f3730872dbe2520eda55d67de89d69e37";
+    "fc790d726d22643524cb79b84f9beca0cbf5a0e9b50ab35c698e7e85c2b69e63";
+const BRIDGE_ONLY_DIGEST: &str = "3cd5f2ab905d9bf2adff353397216dcb43d757f704775f079690e2f2496ec017";
 const EXPECTED_RECEIVER_CONFIDENCE: f32 = 0.95;
 const RECEIVER_DELTA: &[(&str, u64, u64, &str)] = &[
     ("generic/fixture.rb", 293, 296, "native-unresolved"),

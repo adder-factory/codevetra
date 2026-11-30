@@ -12,10 +12,10 @@ const INFERRED_RESOURCE_CONFIDENCE: f32 = 0.70;
 const DIRECTORY_ROUTE_CONFIDENCE: f32 = 0.80;
 const UNSUPPORTED_NAMESPACE_BYTES: usize = 1_025;
 const RESOURCE_LIMIT: usize = 256;
-// V37 changes only the domain for this unchanged frozen corpus.
-// Independent encoding reproduces the V36 pin before deriving the V37 pin.
+// V38 changes only the domain for this unchanged frozen corpus: the V37 pin
+// still held with the V38 resolver before the V38 pin was derived.
 const PREVIOUS_CUSTOM_FAMILY_DIGEST: &str =
-    "d63b4b1608f4ba0626664f55461672bf12af0377d6ab649b15ca4d44ca440792";
+    "5af333bd916582b7ec91652fad3ac6fa10a1493bc031635f223fa8a9aa181fb4";
 
 #[test]
 fn flutter_route_widgets_bind_to_the_explicit_import_and_keep_ambiguity() {
