@@ -63,6 +63,7 @@ enum Reply {
 pub(crate) struct OwnerClient {
     stream: UnixStream,
     project: String,
+    pub(super) peer: super::OwnerPeer,
 }
 
 impl OwnerClient {
@@ -88,10 +89,21 @@ impl OwnerClient {
             }
             _ => return Err(unavailable()),
         };
-        if stream.peer_cred().map_err(|_| unavailable())?.uid() != uid {
+        let credentials = stream.peer_cred().map_err(|_| unavailable())?;
+        if credentials.uid() != uid {
             return Err("native project owner identity could not be verified".to_owned());
         }
-        Ok(Some(Self { stream, project }))
+        let peer = super::OwnerPeer {
+            pid: credentials
+                .pid()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .and_then(std::num::NonZeroU32::new),
+        };
+        Ok(Some(Self {
+            stream,
+            project,
+            peer,
+        }))
     }
 
     pub(crate) async fn call_owned(

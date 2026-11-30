@@ -211,11 +211,29 @@ async fn run_watch(
     policy: &crate::watch_policy::WatchPolicy,
 ) -> Result<ExitCode, (&'static str, String)> {
     let shutdown = owner::Shutdown::new().map_err(|error| ("signal_setup_failed", error))?;
-    if owner::OwnerClient::connect(root)
+    if let Some(client) = owner::OwnerClient::connect(root)
         .await
         .map_err(|error| ("owner_probe_failed", error))?
-        .is_some()
     {
+        let peer = client.peer();
+        // Identity is best effort. A busy or restricted owner still receives
+        // the hand-off when it cannot answer status within this short budget.
+        let budget = Duration::from_secs(1);
+        let status = tokio::time::timeout(budget, client.status(serde_json::Map::new(), budget))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let status = status
+            .filter(|result| !result.is_error())
+            .and_then(|result| owner::status_fields(result).ok());
+        let version = status
+            .as_ref()
+            .and_then(|status| status.get("version"))
+            .and_then(crate::upgrade::reported_version);
+        eprintln!(
+            "The {} is already serving this project and handles its sync requests.",
+            peer.description(version)
+        );
         policy.record("owner_already_serving", None).await;
         return Ok(ExitCode::SUCCESS);
     }

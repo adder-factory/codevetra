@@ -47,7 +47,13 @@ the libraries now compiled into the executable.
 ## Native owner upgrades
 
 For an owned macOS or Linux watcher, `codevetra upgrade --apply --project-path .`
-repins its registration and restarts it if running. A foreground or externally
+verifies an existing owner before repinning its registration. A running,
+compatible managed watcher can then restart. If the index step reports
+`owner_outdated`, the owner still serves a different generation contract or
+its binary version could not be verified against the installed release. The
+index and verification messages give the owner PID and version when available.
+Stop the indicated owner or restart its agent host with the installed binary.
+Rerun the same upgrade command to resume reconciliation. A foreground or externally
 managed owner needs a cooperative stop and relaunch with the selected
 executable. Reconnect clients after the new owner starts.
 Verify status version, source freshness, and one real query through a fresh MCP

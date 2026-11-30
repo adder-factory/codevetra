@@ -106,12 +106,20 @@ pub(crate) fn observation(_project: &Path) -> impl Future<Output = WatcherRegist
     std::future::ready(WatcherRegistration::state("unsupported"))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WatcherRepin {
+    Unchanged(Option<&'static str>),
+    /// The service manager applied the registration and may have changed the serving process.
+    Applied,
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn repin(
     project: &Path,
     executable: &Path,
-) -> Result<Option<&'static str>, String> {
-    managed::repin(project, executable).await
+    verified_pid: Option<std::num::NonZeroU32>,
+) -> Result<WatcherRepin, String> {
+    managed::repin(project, executable, verified_pid).await
 }
 
 /// Managed watchers exist only on macOS and Linux, so there is nothing to repin.
@@ -119,8 +127,9 @@ pub(crate) async fn repin(
 pub(crate) fn repin(
     _project: &Path,
     _executable: &Path,
-) -> impl Future<Output = Result<Option<&'static str>, String>> {
-    std::future::ready(Ok(None))
+    _verified_pid: Option<std::num::NonZeroU32>,
+) -> impl Future<Output = Result<WatcherRepin, String>> {
+    std::future::ready(Ok(WatcherRepin::Unchanged(None)))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

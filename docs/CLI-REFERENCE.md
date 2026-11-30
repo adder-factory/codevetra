@@ -433,12 +433,35 @@ v3 and run `codevetra db migrate --to rocksdb --project-path <PATH>`; legacy
 PostgreSQL user state is preserved separately, not imported into RocksDB.
 
 Read `completed`, `projectReconciliation`, and `restartRequired` separately.
+In `status --json`, `client.version` and `client.generationDigestVersion` come
+from the invoked CLI. The top-level `version` and
+`project.snapshot.current.digest_version` come from the process serving the
+project. For a Unix socket response, `client.owner.pid` identifies that peer
+when the operating system supplies a PID. A local response has `client.owner: null`.
+
+| Reconciliation index state | Meaning and next action |
+| --- | --- |
+| `ready` | Next-process status confirmed the installed version and generation contract. Read `verification` and `fresh` for the source result. |
+| `source_changed` | The index observed a checkout change after publication. Status confirmed the contract of the currently visible generation. |
+| `unverified` | The index returned a generation, but doctor or status could not establish the contract. Inspect the blocked or timed-out step. |
+| `owner_outdated` | The serving owner reported an older contract or version, or its version or contract was unknown. Verification is blocked and reconciliation is retryable. Stop the owner or restart its agent host with the installed binary, then rerun the same upgrade command. |
+| `owner_mismatch` | The serving version or generation contract is newer than the upgrade target. Check the intended binary, align the owner and rerun. |
+| `generation_contract_mismatch` | Local status could not confirm the required generation contract. Rerun the upgrade to refresh and verify the generation. |
+
+If an earlier upgrade client reports “The next-process version/freshness proof
+did not pass,” invoke the newly installed binary's `upgrade --apply` command
+to obtain the owner diagnosis.
+
 On macOS and Linux, `upgrade --apply` repins the selected project's owned
-watcher before verifying its graph. A project with no registration skips this
+watcher. It checks an existing owner before a service change and verifies the
+graph again if the manager applied the registration. This second check uses
+doctor and status with the first index result. A project with no registration skips this
 step. If the unit directory cannot be inspected and no registration was found,
 the upgrade includes a warning in `nextSteps` and continues. An existing
 registration must pass the unit directory and file ownership checks.
-A running managed watcher restarts. An
+A running managed watcher restarts only when the service manager's PID matches
+the verified socket peer. If its identity is pending during startup, wait for
+the watcher to begin serving and rerun the upgrade. An
 idle or disabled watcher keeps its registration and stays parked. Upgrade a
 manually managed owner with a cooperative stop and start through its service
 manager. When the upgrade was launched by v4.0.9 or earlier, run the newly
@@ -636,7 +659,10 @@ synchronizes source independently of MCP stdin. Relevant source events and
 client calls renew the idle timer. An attached MCP proxy keeps its owner
 available until that session disconnects. After the idle window, the watcher drains
 admitted work, releases the primary and exits successfully. If an MCP primary
-already serves the project, `watch` exits successfully on startup. A new MCP
+already serves the project, `watch` writes one line to stderr identifying the
+owner responsible for synchronization and exits with status 0. The line includes
+the peer PID when available and the version when the owner answers its bounded
+status request. A new MCP
 session starts its own source catch-up when it becomes primary.
 
 | Service command | Effect on this user's project watcher |

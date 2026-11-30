@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{
-    Action, Configure, Project,
+    Action, Configure, Project, WatcherRepin,
     manager::{Manager, Operation, State},
     registration::{self, Registration},
 };
@@ -17,7 +17,8 @@ pub(super) enum Intent {
     Remove,
     Disable,
     Status,
-    Upgrade,
+    /// Only a verified socket peer may be restarted by a registration repair.
+    Upgrade(Option<std::num::NonZeroU32>),
 }
 
 pub(super) async fn run(action: Action) -> Result<ExitCode, String> {
@@ -47,28 +48,29 @@ pub(super) async fn run(action: Action) -> Result<ExitCode, String> {
 pub(super) async fn repin(
     project: &Path,
     executable: &Path,
-) -> Result<Option<&'static str>, String> {
+    verified_pid: Option<std::num::NonZeroU32>,
+) -> Result<WatcherRepin, String> {
     let root = project.to_owned();
     match tokio::task::spawn_blocking(move || Registration::repin_presence(&root))
         .await
         .map_err(|_| worker())??
     {
-        registration::RegistrationPresence::Absent => return Ok(None),
+        registration::RegistrationPresence::Absent => return Ok(WatcherRepin::Unchanged(None)),
         registration::RegistrationPresence::Uninspectable => {
-            return Ok(Some(
+            return Ok(WatcherRepin::Unchanged(Some(
                 "The watcher registration directory could not be inspected. Check `codevetra service status` if a watcher was installed.",
-            ));
+            )));
         }
         registration::RegistrationPresence::Present => {}
     }
     change(
         project.to_owned(),
         Some(executable.to_owned()),
-        Intent::Upgrade,
+        Intent::Upgrade(verified_pid),
         None,
     )
     .await
-    .map(|_| None)
+    .map(|_| WatcherRepin::Applied)
 }
 
 fn worker() -> String {
@@ -94,7 +96,7 @@ async fn change(
             return Ok(report(&registration, manager.inspect(&registration).await.ok()).await);
         }
     }
-    if intent == Intent::Upgrade && !registration.installed() {
+    if matches!(intent, Intent::Upgrade(_)) && !registration.installed() {
         return Ok(serde_json::Value::Null);
     }
     let state = manager.inspect(&registration).await;
@@ -102,7 +104,7 @@ async fn change(
         return Ok(report(&registration, state.ok()).await);
     }
     registration = apply_intent(registration, &manager, state?, intent).await?;
-    if intent == Intent::Upgrade {
+    if matches!(intent, Intent::Upgrade(_)) {
         return Ok(serde_json::Value::Null);
     }
     Ok(report(&registration, manager.inspect(&registration).await.ok()).await)
@@ -159,7 +161,7 @@ async fn apply_intent(
                 remove(registration, manager, state).await
             }
         }
-        Intent::Install | Intent::Start | Intent::Upgrade => {
+        Intent::Install | Intent::Start | Intent::Upgrade(_) => {
             configure(registration, manager, state, intent).await
         }
     }
@@ -230,8 +232,19 @@ async fn configure(
     state: State,
     intent: Intent,
 ) -> Result<Registration, String> {
+    if let Intent::Upgrade(verified_pid) = intent
+        && state.running
+        && (verified_pid.is_none() || verified_pid != state.pid)
+    {
+        let pid = state
+            .pid
+            .map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
+        return Err(format!(
+            "The managed watcher (PID {pid}) is running and its version is unverified. Wait for it to finish starting, or restart it with the installed binary, then rerun `codevetra upgrade --apply --project-path <path>` to resume."
+        ));
+    }
     let changed = r.changed()?;
-    let restart = state.running && (changed || intent == Intent::Upgrade);
+    let restart = state.running && (changed || matches!(intent, Intent::Upgrade(_)));
     let unload = state.loaded && (changed || restart);
     if restart {
         r = write(r, Registration::mark_resume).await?;
@@ -289,9 +302,9 @@ shift
 printf '%s\n' "$*" >> "$0.calls"
 case "$1" in
   show)
-    test "$2" = "--property=LoadState,ActiveState,FragmentPath"
+    test "$2" = "--property=LoadState,ActiveState,FragmentPath,MainPID"
     test "$3" = "$(cat "$0.unit")"
-    printf 'LoadState=loaded\nActiveState=%s\nFragmentPath=%s/%s\n' "$(cat "$0.state")" "$(dirname "$0")" "$3"
+    printf 'LoadState=loaded\nActiveState=%s\nFragmentPath=%s/%s\nMainPID=42\n' "$(cat "$0.state")" "$(dirname "$0")" "$3"
     ;;
   daemon-reload) test "$#" = 1 && test ! -e "$0.fail-reload" ;;
   start|stop)
@@ -306,6 +319,37 @@ esac
         )?;
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
         Ok(Manager::fixture(Backend::Systemd, program))
+    }
+
+    #[tokio::test]
+    async fn upgrade_leaves_a_running_watcher_with_unverified_identity_alone() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let manager = create_systemctl_fixture(dir.path())?;
+        let installed = install_watcher(&manager, dir.path()).await?;
+        start_installed_watcher(&manager, installed).await?;
+        let watcher = project_registration(dir.path(), "/opt/example/current/bin/codevetra")?;
+        let state = manager.inspect(&watcher).await?;
+        assert!(state.running);
+        let calls = dir.path().join("systemctl.calls");
+        let before = fs::read_to_string(&calls)?;
+        assert!(
+            configure(watcher, &manager, state, Intent::Upgrade(None))
+                .await
+                .is_err()
+        );
+        let watcher = project_registration(dir.path(), "/opt/example/current/bin/codevetra")?;
+        assert!(
+            configure(
+                watcher,
+                &manager,
+                state,
+                Intent::Upgrade(std::num::NonZeroU32::new(43))
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(calls)?, before);
+        Ok(())
     }
 
     fn project_registration(dir: &Path, executable: &str) -> Result<Registration, String> {
@@ -347,6 +391,7 @@ esac
             State {
                 loaded: true,
                 running: false,
+                pid: None,
             },
             Intent::Start,
         )
@@ -364,15 +409,20 @@ esac
         let state = manager.inspect(&running).await?;
         fs::write(dir.join("systemctl.fail-start"), "")?;
         assert!(
-            configure(running, manager, state, Intent::Upgrade)
-                .await
-                .is_err()
+            configure(
+                running,
+                manager,
+                state,
+                Intent::Upgrade(std::num::NonZeroU32::new(42))
+            )
+            .await
+            .is_err()
         );
         fs::remove_file(dir.join("systemctl.fail-start"))?;
         let retry = project_registration(dir, executable)?;
         assert!(retry.resume_pending);
         let state = manager.inspect(&retry).await?;
-        let running = configure(retry, manager, state, Intent::Upgrade).await?;
+        let running = configure(retry, manager, state, Intent::Upgrade(None)).await?;
         assert!(manager.inspect(&running).await?.running);
         Ok(running)
     }
@@ -392,7 +442,7 @@ esac
         stop(manager, running, manager.inspect(running).await?).await?;
         let parked = project_registration(dir, "/opt/example/next")?;
         let state = manager.inspect(&parked).await?;
-        let parked = configure(parked, manager, state, Intent::Upgrade).await?;
+        let parked = configure(parked, manager, state, Intent::Upgrade(None)).await?;
         assert!(!manager.inspect(&parked).await?.running);
         let calls = fs::read_to_string(dir.join("systemctl.calls"))?;
         assert_eq!(calls.lines().filter(|l| l.starts_with("start ")).count(), 3);

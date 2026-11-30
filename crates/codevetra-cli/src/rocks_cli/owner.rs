@@ -14,9 +14,44 @@ use codevetra_mcp::{
     ToolError, ToolErrorCode, ToolHandler, ToolResult,
 };
 use std::{
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
+    time::Duration,
 };
+
+/// Identity of the authenticated socket peer that answered this request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OwnerPeer {
+    pid: Option<NonZeroU32>,
+}
+
+impl OwnerPeer {
+    pub(crate) const fn pid(self) -> Option<NonZeroU32> {
+        self.pid
+    }
+
+    pub(crate) fn description(self, version: Option<&str>) -> String {
+        let version = version.unwrap_or("unknown");
+        match self.pid {
+            Some(pid) => format!("CodeVetra project owner (PID {pid}, version {version})"),
+            None => format!("CodeVetra project owner (version {version})"),
+        }
+    }
+}
+
+pub(crate) fn status_fields(
+    mut result: ToolResult,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if let Some(fields) = result.structured_content_mut() {
+        return Ok(std::mem::take(fields));
+    }
+    let text = result
+        .primary_text()
+        .ok_or("status returned no structured payload")?;
+    serde_json::from_str(text)
+        .map_err(|_| "status returned malformed structured payload".to_owned())
+}
 
 pub(crate) struct OwnerClient {
     #[cfg(unix)]
@@ -26,6 +61,32 @@ pub(crate) struct OwnerClient {
 }
 
 impl OwnerClient {
+    pub(crate) const fn peer(&self) -> OwnerPeer {
+        #[cfg(unix)]
+        {
+            self.inner.peer
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+            OwnerPeer { pid: None }
+        }
+    }
+
+    pub(crate) async fn status(
+        self,
+        arguments: serde_json::Map<String, serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<ToolResult, ToolError> {
+        let call = ToolCall {
+            name: "codevetra_status".to_owned(),
+            arguments,
+        };
+        self.call_owned(call, ToolCallContext::local(timeout), None)
+            .await
+            .map(|(_, result)| result)
+    }
+
     pub(crate) fn connect(root: &Path) -> impl Future<Output = Result<Option<Self>, String>> {
         #[cfg(unix)]
         let connection = unix::OwnerClient::connect(root);

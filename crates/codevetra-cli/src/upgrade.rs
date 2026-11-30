@@ -26,6 +26,10 @@ use crate::host::{
 use crate::install::{
     self, InstallLocation, InstallRequest, InstallRequestInput, InstallTarget, ProjectRegistrations,
 };
+use crate::rocks_cli::{
+    owner::{OwnerClient, OwnerPeer},
+    service::WatcherRepin,
+};
 use index_child::{
     ChildStop, DEFAULT_INDEX_CHILD_POLICY, IndexChildOutcome, IndexChildPolicy, IndexChildReport,
     IndexChildTimeout,
@@ -150,10 +154,7 @@ struct ProjectReconciliation {
     /// `ready`, `source_changed` (complete, but edits continued after
     /// publication), or `blocked`.
     state: &'static str,
-    /// Rerunning the same upgrade command, without another action, is the
-    /// next step: a bounded wait or timeout ended without a failure verdict,
-    /// or another writer replaced the generation this upgrade published
-    /// before verification could prove it fresh.
+    /// The same command can resume after the reported ownership, contention or timeout condition clears.
     retryable: bool,
     database: UpgradeStep,
     index: UpgradeStep,
@@ -162,6 +163,14 @@ struct ProjectReconciliation {
     fresh: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     generation_id: Option<String>,
+    #[serde(skip)]
+    verified_index: Option<VerifiedIndex>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedIndex {
+    index: IndexChildReport,
+    owner: Option<OwnerPeer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +220,9 @@ const RECONCILED_SOURCE_CHANGED: &str = "source_changed";
 /// process's PostgreSQL locks kept the pending schema migration from applying
 /// for its whole lock-contention budget.
 const ANOTHER_WRITER_ACTIVE: &str = "another_writer_active";
+const OWNER_OUTDATED: &str = "owner_outdated";
+const OWNER_MISMATCH: &str = "owner_mismatch";
+const CONTRACT_MISMATCH: &str = "generation_contract_mismatch";
 /// Index child failure code for a project that stayed busy.
 const LEASE_BUSY_CODE: &str = "lease_busy";
 /// The next step after the database or index step reported
@@ -618,20 +630,14 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
         .ok()
         .and_then(Result::ok);
     let remote_only = inventory == Some(ProjectRegistrations::SshOnly);
-    let watcher = repin_local_watcher(inventory, project_path, &path).await;
-    let project_reconciliation = match inventory {
-        Some(scope)
-            if watcher.is_ok()
-                && project_upgrade_is_configured(scope, project_path, &registrations_before) =>
-        {
-            Some(reconcile_project(&path, project_path, &installed_version).await)
-        }
-        Some(_) => None,
-        None => Some(blocked_project_reconciliation(
-            "Project MCP registrations could not be inspected. Repair the unreadable or invalid host configuration and retry the upgrade.",
-            None,
-        )),
-    };
+    let (project_reconciliation, watcher) = reconcile_project_and_watcher(
+        inventory,
+        project_path,
+        &path,
+        &installed_version,
+        &registrations_before,
+    )
+    .await;
     let project_ready = watcher.is_ok()
         && project_reconciliation
             .as_ref()
@@ -695,25 +701,69 @@ async fn complete_upgrade(input: CompletionInput<'_>) -> UpgradeReport {
     }
 }
 
+async fn reconcile_project_and_watcher(
+    inventory: Option<ProjectRegistrations>,
+    project: &Path,
+    executable: &Path,
+    installed: &str,
+    registrations: &[InstallTargetDetection],
+) -> (Option<ProjectReconciliation>, Result<WatcherRepin, String>) {
+    let Some(scope) = inventory else {
+        return (
+            Some(blocked_project_reconciliation(
+                "Project MCP registrations could not be inspected. Repair the unreadable or invalid host configuration and retry the upgrade.",
+                None,
+            )),
+            Ok(WatcherRepin::Unchanged(None)),
+        );
+    };
+    let configured = project_upgrade_is_configured(scope, project, registrations);
+    let reconcile = |previous| reconcile_project(executable, project, installed, previous);
+    // Repinning can stop a managed owner. Verify an existing owner's generation
+    // before permitting that operation. A failed socket check also fails closed.
+    let mut proof = None;
+    if configured && !matches!(OwnerClient::connect(project).await, Ok(None)) {
+        let report = reconcile(None).await;
+        if !report.upgrade_completed() {
+            return (Some(report), Ok(WatcherRepin::Unchanged(None)));
+        }
+        proof = Some(report);
+    }
+    let verified_pid = proof
+        .as_ref()
+        .and_then(|report| report.verified_index.as_ref()?.owner?.pid());
+    let watcher = repin_local_watcher(inventory, project, executable, verified_pid).await;
+    if watcher.is_err() {
+        return (None, watcher);
+    }
+    if configured && (proof.is_none() || watcher == Ok(WatcherRepin::Applied)) {
+        // A service change invalidates evidence from the former owner.
+        let previous = proof.and_then(|report| report.verified_index.map(|proof| proof.index));
+        proof = Some(reconcile(previous).await);
+    }
+    (proof, watcher)
+}
+
 async fn repin_local_watcher(
     inventory: Option<ProjectRegistrations>,
     project_path: &Path,
     executable: &Path,
-) -> Result<Option<&'static str>, String> {
+    verified_pid: Option<std::num::NonZeroU32>,
+) -> Result<WatcherRepin, String> {
     if matches!(
         inventory,
         Some(ProjectRegistrations::Local | ProjectRegistrations::HomeUnavailable { .. })
     ) {
-        crate::rocks_cli::service::repin(project_path, executable).await
+        crate::rocks_cli::service::repin(project_path, executable, verified_pid).await
     } else {
-        Ok(None)
+        Ok(WatcherRepin::Unchanged(None))
     }
 }
 
 fn add_watcher_steps(
     steps: &mut Vec<String>,
     inventory: Option<ProjectRegistrations>,
-    watcher: Result<Option<&str>, String>,
+    watcher: Result<WatcherRepin, String>,
 ) {
     if matches!(
         inventory,
@@ -722,8 +772,8 @@ fn add_watcher_steps(
         steps.push("Home-scoped MCP registrations could not be inspected. CodeVetra checked for a local watcher. Set HOME or USERPROFILE to the host home directory and retry the upgrade.".to_owned());
     }
     match watcher {
-        Ok(Some(warning)) => steps.push(warning.to_owned()),
-        Ok(None) => {}
+        Ok(WatcherRepin::Unchanged(Some(warning))) => steps.push(warning.to_owned()),
+        Ok(WatcherRepin::Unchanged(None) | WatcherRepin::Applied) => {}
         Err(reason) => steps.push(format!("Watcher registration repair failed ({reason}). Inspect `codevetra service status` for this project, then retry the upgrade.")),
     }
 }
@@ -879,17 +929,21 @@ async fn reconcile_project(
     executable: &Path,
     project_path: &Path,
     installed_version: &str,
+    previous: Option<IndexChildReport>,
 ) -> ProjectReconciliation {
     let project_path = match fs::canonicalize(project_path) {
         Ok(path) if path.is_dir() => path,
         _ => return invalid_project_reconciliation(),
     };
-    reconcile_project_with(CompletionProjectInput {
-        executable,
-        project_path: &project_path,
-        installed_version,
-        index_policy: DEFAULT_INDEX_CHILD_POLICY,
-    })
+    reconcile_project_with(
+        CompletionProjectInput {
+            executable,
+            project_path: &project_path,
+            installed_version,
+            index_policy: DEFAULT_INDEX_CHILD_POLICY,
+        },
+        previous,
+    )
     .await
 }
 
@@ -919,18 +973,37 @@ impl ProjectReconciliation {
     }
 }
 
-async fn reconcile_project_with(input: CompletionProjectInput<'_>) -> ProjectReconciliation {
+async fn reconcile_project_with(
+    input: CompletionProjectInput<'_>,
+    previous: Option<IndexChildReport>,
+) -> ProjectReconciliation {
     let mut report = started_project_reconciliation(ProjectDatabaseMode::Native);
-    if !reconcile_database(&input, &mut report).await {
-        return report;
+    if reconcile_database(&input, &mut report).await {
+        let index = if let Some(index) = previous {
+            report.index = unverified_index();
+            Some(index)
+        } else {
+            reconcile_index(&input, &mut report).await
+        };
+        if let Some(index) = index
+            && reconcile_doctor(&input, &mut report).await
+        {
+            reconcile_status(&input, &mut report, index).await;
+            return report;
+        }
     }
-    let Some(index) = reconcile_index(&input, &mut report).await else {
-        return report;
-    };
-    if !reconcile_doctor(&input, &mut report).await {
-        return report;
+    // A read-only or restricted owner may reject admin index/doctor while
+    // still serving its version. Preserve the original failure for a compatible owner.
+    if matches!(OwnerClient::connect(input.project_path).await, Ok(Some(_)))
+        && let Err(failure) = run_status_probe(
+            input.process(ProjectCommand::Status),
+            input.installed_version,
+        )
+        .await
+        && matches!(&failure, ProbeFailure::Incompatible { owner: Some(_), version, .. } if version.as_deref() != Some(input.installed_version) || report.index.state == "unverified")
+    {
+        failure.record(&mut report, input.installed_version);
     }
-    reconcile_status(&input, &mut report, &index).await;
     report
 }
 
@@ -944,6 +1017,7 @@ fn started_project_reconciliation(_database_mode: ProjectDatabaseMode) -> Projec
         verification: upgrade_step("not_run", "Freshness verification did not run."),
         fresh: false,
         generation_id: None,
+        verified_index: None,
     }
 }
 
@@ -1019,20 +1093,7 @@ async fn reconcile_index(
 /// next action.
 fn index_step(outcome: &IndexChildOutcome) -> (UpgradeStep, bool) {
     match outcome {
-        IndexChildOutcome::Completed(index) if index.changed_after_publication => (
-            upgrade_step(
-                RECONCILED_SOURCE_CHANGED,
-                "The new binary published a complete current generation, but the checkout changed again before the index finished; it reported that instead of rebuilding in a loop.",
-            ),
-            false,
-        ),
-        IndexChildOutcome::Completed(_) => (
-            upgrade_step(
-                "ready",
-                "The new binary completed schema and current-generation reconciliation.",
-            ),
-            false,
-        ),
+        IndexChildOutcome::Completed(_) => (unverified_index(), false),
         IndexChildOutcome::Failed { code } if code.as_deref() == Some(LEASE_BUSY_CODE) => (
             reasoned_step(
                 ANOTHER_WRITER_ACTIVE,
@@ -1065,6 +1126,13 @@ fn index_step(outcome: &IndexChildOutcome) -> (UpgradeStep, bool) {
             true,
         ),
     }
+}
+
+fn unverified_index() -> UpgradeStep {
+    upgrade_step(
+        "unverified",
+        "The index request returned a generation. Verification must confirm the installed binary's generation contract.",
+    )
 }
 
 fn timed_out_message(timeout: IndexChildTimeout) -> String {
@@ -1109,6 +1177,7 @@ const SECONDS_PER_MINUTE: u64 = 60;
 /// a code (the child crashed or never reported one) leaves the step to doctor.
 fn index_next_step(index: &UpgradeStep) -> Option<String> {
     match (index.state, index.reason.as_deref()) {
+        (OWNER_OUTDATED | OWNER_MISMATCH | CONTRACT_MISMATCH, _) => Some(index.message.clone()),
         (ANOTHER_WRITER_ACTIVE, Some(SCHEMA_BUSY_CODE)) => Some(SCHEMA_BUSY_NEXT_STEP.to_owned()),
         (ANOTHER_WRITER_ACTIVE, _) => Some(
             "Another CodeVetra operation kept this project busy; nothing is broken. Rerun `codevetra upgrade --apply --project-path <path>` after it finishes; the installed binary resumes the remaining steps."
@@ -1151,18 +1220,32 @@ async fn reconcile_doctor(
 async fn reconcile_status(
     input: &CompletionProjectInput<'_>,
     report: &mut ProjectReconciliation,
-    index: &IndexChildReport,
+    index: IndexChildReport,
 ) {
-    let probe = run_status_probe(
+    let probe = match run_status_probe(
         input.process(ProjectCommand::Status),
         input.installed_version,
     )
-    .await;
-    let verdict = match &probe {
-        Ok(probe) => status_verdict(probe, index),
-        Err(ProbeFailure::TimedOut) => StatusVerdict::TimedOut,
-        Err(ProbeFailure::Failed) => StatusVerdict::Unproven,
+    .await
+    {
+        Ok(probe) => probe,
+        Err(failure) => {
+            failure.record(report, input.installed_version);
+            return;
+        }
     };
+    report.index = if index.changed_after_publication {
+        upgrade_step(
+            RECONCILED_SOURCE_CHANGED,
+            "The index observed a checkout change after publication. Status confirmed the contract of the currently visible generation.",
+        )
+    } else {
+        upgrade_step(
+            "ready",
+            "The index returned a generation and status confirmed the installed generation contract.",
+        )
+    };
+    let verdict = status_verdict(&probe, &index);
     let (state, message) = match verdict {
         StatusVerdict::Fresh => (
             RECONCILED_FRESH,
@@ -1176,21 +1259,25 @@ async fn reconcile_status(
             "blocked",
             "Another writer replaced the generation this upgrade published and the checkout is not fresh; rerun the same upgrade command once that writer finishes.",
         ),
+        StatusVerdict::Unproven if probe.live_source_revision.is_none() => (
+            "blocked",
+            "Status reported a stale generation and could not establish the live source revision.",
+        ),
         StatusVerdict::Unproven => (
             "blocked",
-            "The next-process version/freshness proof did not pass.",
-        ),
-        StatusVerdict::TimedOut => (
-            "timed_out",
-            "The next-process status exceeded its source-scan budget without a verdict; rerun the same upgrade command to retry it.",
+            "Status reported a stale generation without a verified checkout change since the index request.",
         ),
     };
     report.verification = upgrade_step(state, message);
-    report.retryable = matches!(verdict, StatusVerdict::Superseded | StatusVerdict::TimedOut);
-    if let (Ok(probe), StatusVerdict::Fresh | StatusVerdict::SourceChanged) = (probe, verdict) {
+    report.retryable = verdict == StatusVerdict::Superseded;
+    if matches!(verdict, StatusVerdict::Fresh | StatusVerdict::SourceChanged) {
         report.state = state;
         report.fresh = verdict == StatusVerdict::Fresh;
         report.generation_id = Some(probe.generation_id);
+        report.verified_index = Some(VerifiedIndex {
+            index,
+            owner: probe.owner,
+        });
     }
 }
 
@@ -1207,8 +1294,6 @@ enum StatusVerdict {
     Superseded,
     /// No version/generation proof.
     Unproven,
-    /// The probe ran out of time before it could prove anything.
-    TimedOut,
 }
 
 fn status_verdict(probe: &StatusProbe, index: &IndexChildReport) -> StatusVerdict {
@@ -1244,6 +1329,7 @@ fn blocked_project_reconciliation(message: &str, _port: Option<u16>) -> ProjectR
         verification: upgrade_step("not_run", "Freshness verification did not run."),
         fresh: false,
         generation_id: None,
+        verified_index: None,
     }
 }
 
@@ -1278,12 +1364,78 @@ async fn run_project_process(input: ProjectProcessInput<'_>) -> ProjectProcessOu
 }
 
 /// Why a JSON probe produced no usable document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum ProbeFailure {
     /// The probe exceeded its command budget and was stopped.
     TimedOut,
-    /// It failed to start, exited nonzero, overflowed, or was malformed.
-    Failed,
+    Invalid(&'static str),
+    Incompatible {
+        owner: Option<OwnerPeer>,
+        version: Option<String>,
+        current: Option<u16>,
+        required: u16,
+    },
+}
+
+impl ProbeFailure {
+    fn record(self, report: &mut ProjectReconciliation, installed: &str) {
+        match self {
+            Self::TimedOut => {
+                report.retryable = true;
+                report.verification = upgrade_step(
+                    "timed_out",
+                    "The next-process status exceeded its source-scan budget. Rerun the same upgrade command to retry it.",
+                );
+            }
+            Self::Invalid(cause) => report.verification = upgrade_step("blocked", cause),
+            Self::Incompatible {
+                owner,
+                version,
+                current,
+                required,
+            } => {
+                let observed = current.map_or_else(|| "unknown".to_owned(), |n| format!("V{n}"));
+                let (state, message) = if let Some(owner) = owner {
+                    let newer = version
+                        .as_deref()
+                        .and_then(parse_version)
+                        .zip(parse_version(installed))
+                        .is_some_and(|(serving, target)| serving > target)
+                        || current.is_some_and(|n| n > required);
+                    let owner = owner.description(Some(
+                        version.as_deref().unwrap_or("unknown, possibly older"),
+                    ));
+                    let (state, action) = if newer {
+                        (
+                            OWNER_MISMATCH,
+                            "Check the intended release and align the CLI and serving owner on that release",
+                        )
+                    } else {
+                        (
+                            OWNER_OUTDATED,
+                            "Stop the owner or restart it with the installed binary (for example, restart the agent host that runs it)",
+                        )
+                    };
+                    (
+                        state,
+                        format!(
+                            "The {owner} reports generation contract {observed}. This upgrade requires CodeVetra {installed} and contract V{required}. Nothing is broken. {action}, then rerun `codevetra upgrade --apply --project-path <path>` to resume."
+                        ),
+                    )
+                } else {
+                    (
+                        CONTRACT_MISMATCH,
+                        format!(
+                            "Status reports generation contract {observed}. The installed binary requires V{required}. Rerun `codevetra upgrade --apply --project-path <path>` to refresh the generation and resume."
+                        ),
+                    )
+                };
+                report.index = reasoned_step(state, message.clone(), state);
+                report.verification = reasoned_step("blocked", message, state);
+                report.retryable = true;
+            }
+        }
+    }
 }
 
 async fn run_status_probe(
@@ -1291,13 +1443,14 @@ async fn run_status_probe(
     installed_version: &str,
 ) -> Result<StatusProbe, ProbeFailure> {
     let value = run_project_json(input).await?;
-    decode_status_probe(&value, installed_version).map_err(|()| ProbeFailure::Failed)
+    decode_status_probe(&value, installed_version)
 }
 
 /// A next-process status that reports the installed version and a valid
 /// current generation, with its freshness evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StatusProbe {
+    owner: Option<OwnerPeer>,
     generation_id: String,
     current_source_revision: String,
     live_source_revision: Option<String>,
@@ -1307,9 +1460,35 @@ struct StatusProbe {
 fn decode_status_probe(
     value: &serde_json::Value,
     installed_version: &str,
-) -> Result<StatusProbe, ()> {
-    if value.get("version").and_then(serde_json::Value::as_str) != Some(installed_version) {
-        return Err(());
+) -> Result<StatusProbe, ProbeFailure> {
+    let client = &value["client"];
+    if client["version"].as_str() != Some(installed_version) {
+        return Err(ProbeFailure::Invalid(
+            "The status CLI did not report the installed binary version.",
+        ));
+    }
+    let owner: Option<OwnerPeer> =
+        serde_json::from_value(client["owner"].clone()).map_err(|_| {
+            ProbeFailure::Invalid("The status CLI returned malformed owner credentials.")
+        })?;
+    let required = contract_number(&client["generationDigestVersion"]).ok_or(
+        ProbeFailure::Invalid("The status CLI did not report its generation contract."),
+    )?;
+    let version = reported_version(&value["version"]);
+    if owner.is_none() && version != Some(installed_version) {
+        return Err(ProbeFailure::Invalid(
+            "Local status did not report the installed binary version.",
+        ));
+    }
+    let current = &value["project"]["snapshot"]["current"];
+    let contract = contract_number(&current["digest_version"]);
+    if version != Some(installed_version) || (current.is_object() && contract != Some(required)) {
+        return Err(ProbeFailure::Incompatible {
+            owner,
+            version: version.map(str::to_owned),
+            current: contract,
+            required,
+        });
     }
     let text = |pointer| {
         value
@@ -1319,16 +1498,44 @@ fn decode_status_probe(
     };
     let generation_id = text("/project/snapshot/current/generation_id")
         .and_then(|value| GenerationId::parse(&value).ok())
-        .ok_or(())?;
+        .ok_or(ProbeFailure::Invalid(
+            "Status did not report a valid current generation.",
+        ))?;
     Ok(StatusProbe {
+        owner,
         generation_id: generation_id.as_str().to_owned(),
-        current_source_revision: text("/project/snapshot/current/source_revision").ok_or(())?,
+        current_source_revision: text("/project/snapshot/current/source_revision").ok_or(
+            ProbeFailure::Invalid(
+                "Status did not report the current generation's source revision.",
+            ),
+        )?,
         live_source_revision: text("/project/live_source_revision"),
         fresh: value
             .pointer("/project/fresh")
             .and_then(serde_json::Value::as_bool)
-            .ok_or(())?,
+            .ok_or(ProbeFailure::Invalid(
+                "Status did not report source freshness.",
+            ))?,
     })
+}
+
+/// Read the installed child's contract even when it is newer than the binary
+/// that launched the upgrade. Both sides use the stable `V<number>` wire form.
+fn contract_number(value: &serde_json::Value) -> Option<u16> {
+    let digits = value.as_str()?.strip_prefix('V')?;
+    let number = digits.parse::<std::num::NonZeroU16>().ok()?;
+    (digits == number.to_string()).then_some(number.get())
+}
+
+/// Only bounded version labels can enter terminal messages.
+pub(super) fn reported_version(value: &serde_json::Value) -> Option<&str> {
+    let version = value.as_str()?;
+    (version.len() <= 128
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        && parse_version(version).is_some())
+    .then_some(version)
 }
 
 async fn run_project_json(
@@ -1337,30 +1544,41 @@ async fn run_project_json(
     let budget = input.command.timeout();
     let mut command = configured_project_command(&input);
     command.stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = command.spawn().map_err(|_| ProbeFailure::Failed)?;
-    let stdout = child.stdout.take().ok_or(ProbeFailure::Failed)?;
+    let mut child = command
+        .spawn()
+        .map_err(|_| ProbeFailure::Invalid("The installed status command could not start."))?;
+    let stdout = child.stdout.take().ok_or(ProbeFailure::Invalid(
+        "The status command's output was unavailable.",
+    ))?;
     let probe = async move {
         let mut bytes = Vec::with_capacity(MAXIMUM_STATUS_PROBE_BYTES.min(64 * 1024));
         stdout
             .take((MAXIMUM_STATUS_PROBE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .await
-            .map_err(|_| ProbeFailure::Failed)?;
+            .map_err(|_| ProbeFailure::Invalid("The status command's output could not be read."))?;
         if bytes.len() > MAXIMUM_STATUS_PROBE_BYTES {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            return Err(ProbeFailure::Failed);
+            return Err(ProbeFailure::Invalid(
+                "The status report exceeded the verification output limit.",
+            ));
         }
-        let status = child.wait().await.map_err(|_| ProbeFailure::Failed)?;
+        let status = child.wait().await.map_err(|_| {
+            ProbeFailure::Invalid("The status command's exit could not be verified.")
+        })?;
         Ok((status, bytes))
     };
     let (status, stdout) = tokio::time::timeout(budget, probe)
         .await
         .map_err(|_| ProbeFailure::TimedOut)??;
     if !status.success() {
-        return Err(ProbeFailure::Failed);
+        return Err(ProbeFailure::Invalid(
+            "The installed status command exited unsuccessfully.",
+        ));
     }
-    serde_json::from_slice(&stdout).map_err(|_| ProbeFailure::Failed)
+    serde_json::from_slice(&stdout)
+        .map_err(|_| ProbeFailure::Invalid("The status command returned malformed JSON."))
 }
 
 fn configured_project_command(input: &ProjectProcessInput<'_>) -> Command {
@@ -2331,22 +2549,27 @@ mod tests {
         let project = tempfile::tempdir()?;
         let missing_executable = project.path().join("missing-codevetra");
         let missing_project = project.path().join("missing-project");
-        let repin =
-            |remote_only| repin_local_watcher(remote_only, &missing_project, &missing_executable);
+        let repin = |remote_only| {
+            repin_local_watcher(remote_only, &missing_project, &missing_executable, None)
+        };
         assert!(repin(Some(ProjectRegistrations::Local)).await.is_err());
         assert!(
             repin(Some(ProjectRegistrations::HomeUnavailable { local: false }))
                 .await
                 .is_err()
         );
-        assert_eq!(repin(Some(ProjectRegistrations::SshOnly)).await, Ok(None));
-        assert_eq!(repin(None).await, Ok(None));
+        assert_eq!(
+            repin(Some(ProjectRegistrations::SshOnly)).await,
+            Ok(WatcherRepin::Unchanged(None))
+        );
+        assert_eq!(repin(None).await, Ok(WatcherRepin::Unchanged(None)));
         // No local registration needs a new executable pin for this project.
         assert!(
             repin_local_watcher(
                 Some(ProjectRegistrations::Local),
                 project.path(),
-                &missing_executable
+                &missing_executable,
+                None
             )
             .await
             .is_ok()
@@ -2440,12 +2663,14 @@ mod tests {
     fn fixture_status(fresh: bool, live_source_revision: &str) -> serde_json::Value {
         serde_json::json!({
             "version": "2.1.7",
+            "client": {"version":"2.1.7","generationDigestVersion":"V99","owner":null},
             "project": {
                 "fresh": fresh,
                 "live_source_revision": live_source_revision,
                 "snapshot": {"current": {
                     "generation_id": FIXTURE_GENERATION,
-                    "source_revision": "published-revision"
+                    "source_revision": "published-revision",
+                    "digest_version": "V99"
                 }}
             }
         })
@@ -2465,6 +2690,7 @@ mod tests {
         assert_eq!(
             decode_status_probe(&status, "2.1.7"),
             Ok(StatusProbe {
+                owner: None,
                 generation_id: FIXTURE_GENERATION.to_owned(),
                 current_source_revision: "published-revision".to_owned(),
                 live_source_revision: Some("published-revision".to_owned()),
@@ -2474,24 +2700,36 @@ mod tests {
 
         let mut wrong_version = status.clone();
         wrong_version["version"] = serde_json::json!("2.1.6");
-        assert_eq!(decode_status_probe(&wrong_version, "2.1.7"), Err(()));
+        assert!(matches!(
+            decode_status_probe(&wrong_version, "2.1.7"),
+            Err(ProbeFailure::Invalid(_))
+        ));
         let mut missing_freshness = status.clone();
         missing_freshness["project"]["fresh"] = serde_json::Value::Null;
-        assert_eq!(decode_status_probe(&missing_freshness, "2.1.7"), Err(()));
+        assert!(matches!(
+            decode_status_probe(&missing_freshness, "2.1.7"),
+            Err(ProbeFailure::Invalid(_))
+        ));
         let mut missing_generation = status.clone();
         missing_generation["project"]["snapshot"]["current"] = serde_json::Value::Null;
-        assert_eq!(decode_status_probe(&missing_generation, "2.1.7"), Err(()));
+        assert!(matches!(
+            decode_status_probe(&missing_generation, "2.1.7"),
+            Err(ProbeFailure::Invalid(_))
+        ));
         let mut malformed_generation = status;
         malformed_generation["project"]["snapshot"]["current"]["generation_id"] =
             serde_json::json!("not-a-generation");
-        assert_eq!(decode_status_probe(&malformed_generation, "2.1.7"), Err(()));
+        assert!(matches!(
+            decode_status_probe(&malformed_generation, "2.1.7"),
+            Err(ProbeFailure::Invalid(_))
+        ));
     }
 
     #[test]
     fn stale_status_completes_only_with_proof_that_only_the_checkout_moved() {
         let decode = |value: &serde_json::Value| {
             decode_status_probe(value, "2.1.7")
-                .unwrap_or_else(|()| panic!("fixture status did not decode: {value}"))
+                .unwrap_or_else(|error| panic!("fixture status did not decode: {error:?}"))
         };
         let index = fixture_index_report();
         assert_eq!(
@@ -2527,6 +2765,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn contract_verification_uses_the_installed_cli_and_preserves_the_reported_cause() {
+        let mut status = fixture_status(true, "published-revision");
+        status["project"]["snapshot"]["current"]["digest_version"] = serde_json::json!("V98");
+        let failure = |value: &serde_json::Value| {
+            let mut report = started_project_reconciliation(ProjectDatabaseMode::Native);
+            let Err(failure) = decode_status_probe(value, "2.1.7") else {
+                panic!("an incompatible status certified the generation");
+            };
+            failure.record(&mut report, "2.1.7");
+            report
+        };
+        let local = failure(&status);
+        assert_eq!(local.index.state, CONTRACT_MISMATCH);
+        assert!(local.retryable && local.verification.message.contains("V99"));
+
+        status["client"]["owner"] = serde_json::json!({"pid":42});
+        status["version"] = serde_json::json!("2.1.8");
+        let newer = failure(&status);
+        assert_eq!(newer.index.state, OWNER_MISMATCH);
+        assert!(newer.verification.message.contains("PID 42, version 2.1.8"));
+        status["project"]["snapshot"]["current"]["digest_version"] = serde_json::json!("V99");
+        status["version"] = serde_json::json!("2.1.6-private\nline");
+        let unknown = failure(&status);
+        assert_eq!(unknown.index.state, OWNER_OUTDATED);
+        assert!(
+            unknown
+                .verification
+                .message
+                .contains("version unknown, possibly older")
+        );
+        assert!(!unknown.verification.message.contains("private"));
+
+        status["version"] = serde_json::json!("2.1.7");
+        status["client"]["generationDigestVersion"] = serde_json::json!("V099");
+        let malformed = failure(&status);
+        assert_eq!(
+            malformed.verification.message,
+            "The status CLI did not report its generation contract."
+        );
+        assert!(!malformed.upgrade_completed());
+    }
+
     /// Write an executable fake `codevetra` that dispatches on its subcommand.
     #[cfg(unix)]
     fn fixture_codevetra(
@@ -2548,13 +2829,16 @@ mod tests {
         let project = tempfile::tempdir()?;
         let script = script.replacen("case \"$1\" in", "if [ \"$1\" = doctor ] && [ \"$3\" = --no-project-checks ]; then exit 0; fi\ncase \"$1\" in", 1);
         let executable = fixture_codevetra(project.path(), &script)?;
-        Ok(reconcile_project_with(CompletionProjectInput {
-            executable: &executable,
-            project_path: project.path(),
-            installed_version: "2.1.7",
+        Ok(reconcile_project_with(
+            CompletionProjectInput {
+                executable: &executable,
+                project_path: project.path(),
+                installed_version: "2.1.7",
 
-            index_policy: DEFAULT_INDEX_CHILD_POLICY,
-        })
+                index_policy: DEFAULT_INDEX_CHILD_POLICY,
+            },
+            None,
+        )
         .await)
     }
 
@@ -2605,7 +2889,7 @@ case "$1" in
     ;;
   status)
     test -f "$PWD/.upgrade-doctored" || exit 22
-    printf '%s\n' '{"version":"2.1.7","project":{"fresh":true,"live_source_revision":"rev-1","snapshot":{"current":{"generation_id":"11111111-1111-4111-8111-111111111111","source_revision":"rev-1"}}}}'
+    printf '%s\n' '{"version":"2.1.7","client":{"version":"2.1.7","generationDigestVersion":"V99","owner":null},"project":{"fresh":true,"live_source_revision":"rev-1","snapshot":{"current":{"generation_id":"11111111-1111-4111-8111-111111111111","source_revision":"rev-1","digest_version":"V99"}}}}'
     ;;
   *)
     exit 23
@@ -2631,6 +2915,44 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn verifying_a_repaired_watcher_checks_the_current_generation_without_indexing_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempfile::tempdir()?;
+        let status = {
+            let mut status = fixture_status(true, "later-revision");
+            status["project"]["snapshot"]["current"]["generation_id"] =
+                serde_json::json!(OTHER_GENERATION);
+            status["project"]["snapshot"]["current"]["source_revision"] =
+                serde_json::json!("later-revision");
+            status
+        };
+        let executable = fixture_codevetra(
+            project.path(),
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n index) : > duplicate-index; exit 1;;\n doctor) exit 0;;\n status) printf '%s\\n' '{status}';;\n *) exit 1;;\nesac\n"
+            ),
+        )?;
+        let report = reconcile_project(
+            &executable,
+            project.path(),
+            "2.1.7",
+            Some(fixture_index_report()),
+        )
+        .await;
+        assert_eq!(report.state, "ready");
+        assert_eq!(report.generation_id.as_deref(), Some(OTHER_GENERATION));
+        assert!(
+            report
+                .index
+                .message
+                .contains("currently visible generation")
+        );
+        assert!(!project.path().join("duplicate-index").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_checkout_edited_after_publication_completes_the_upgrade_as_source_changed()
     -> Result<(), Box<dyn std::error::Error>> {
         let report = reconcile_with_fixture(
@@ -2642,7 +2964,7 @@ case "$1" in
   doctor)
     ;;
   status)
-    printf '%s\n' '{"version":"2.1.7","project":{"fresh":false,"live_source_revision":"rev-2","snapshot":{"current":{"generation_id":"11111111-1111-4111-8111-111111111111","source_revision":"rev-1"}}}}'
+    printf '%s\n' '{"version":"2.1.7","client":{"version":"2.1.7","generationDigestVersion":"V99","owner":null},"project":{"fresh":false,"live_source_revision":"rev-2","snapshot":{"current":{"generation_id":"11111111-1111-4111-8111-111111111111","source_revision":"rev-1","digest_version":"V99"}}}}'
     ;;
   *)
     exit 23

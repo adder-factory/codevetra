@@ -1603,6 +1603,35 @@ async fn execute_tool(invocation: GeneratedToolInvocation) -> Result<ToolResult,
             )
             .await;
     }
+    execute_local_tool(invocation).await
+}
+
+/// Keep the peer credentials and status from the same connection, even if
+/// another owner takes over immediately after the reply.
+pub(super) async fn cli_status(
+    project_path: PathBuf,
+    arguments: Map<String, Value>,
+) -> Result<(ToolResult, Option<crate::rocks_cli::owner::OwnerPeer>), String> {
+    crate::rocks_cli::validate_project_storage(&project_path).await?;
+    if let Some(client) = crate::rocks_cli::owner::OwnerClient::connect(&project_path).await? {
+        let peer = client.peer();
+        let result = client
+            .status(arguments, LOCAL_TOOL_TIMEOUT)
+            .await
+            .map_err(|error| error.wire_message().to_owned())?;
+        return Ok((result, Some(peer)));
+    }
+    let result = execute_local_tool(GeneratedToolInvocation {
+        tool_name: "codevetra_status".to_owned(),
+        project_path,
+        arguments,
+        render_mode: CliRenderMode::Standard,
+    })
+    .await?;
+    Ok((result, None))
+}
+
+async fn execute_local_tool(invocation: GeneratedToolInvocation) -> Result<ToolResult, String> {
     let runtime = std::sync::Arc::new(crate::open_runtime(&invocation.project_path).await?);
     let handler = mcp_handler::CodeVetraMcpHandler::new(runtime)
         .map_err(|_| "generated CLI handler contract is invalid".to_owned())?;

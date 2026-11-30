@@ -1,5 +1,6 @@
 use std::{
     ffi::OsString,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -31,6 +32,7 @@ pub(super) struct Manager {
 pub(super) struct State {
     pub(super) loaded: bool,
     pub(super) running: bool,
+    pub(super) pid: Option<NonZeroU32>,
 }
 
 impl Manager {
@@ -59,7 +61,7 @@ impl Manager {
             (Backend::Systemd, Operation::Inspect) => vec![
                 "--user".as_ref(),
                 "show".as_ref(),
-                "--property=LoadState,ActiveState,FragmentPath".as_ref(),
+                "--property=LoadState,ActiveState,FragmentPath,MainPID".as_ref(),
                 unit.as_ref(),
             ],
             (Backend::Systemd, Operation::Stop) => {
@@ -150,6 +152,7 @@ fn systemd_state(code: Option<i32>, text: &str, path: &Path) -> Result<State, St
     Ok(State {
         loaded: true,
         running,
+        pid: property("MainPID=").and_then(|pid| pid.parse().ok()),
     })
 }
 
@@ -165,6 +168,7 @@ fn launchd_state(text: &str, path: &Path) -> Result<State, String> {
     Ok(State {
         loaded: true,
         running: !matches!(state, "not running" | "waiting" | "exited"),
+        pid: field("pid = ").and_then(|pid| pid.parse().ok()),
     })
 }
 
@@ -209,6 +213,18 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launchd_reports_the_serving_pid_only_after_it_has_one() -> Result<(), String> {
+        let path = Path::new("/srv/example.plist");
+        let starting = "\tpath = /srv/example.plist\n\tstate = running\n";
+        assert_eq!(launchd_state(starting, path)?.pid, None);
+        assert_eq!(
+            launchd_state(&format!("{starting}\tpid = 42\n"), path)?.pid,
+            NonZeroU32::new(42)
+        );
+        Ok(())
+    }
 
     #[test]
     fn systemctl_show_distinguishes_parked_missing_running_and_foreign_units() -> Result<(), String>

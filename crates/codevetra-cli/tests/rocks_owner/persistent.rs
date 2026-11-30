@@ -295,9 +295,10 @@ async fn managed_watcher_logs_idle_exit_and_releases_the_owner() -> Result<(), B
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watch_exits_successfully_when_an_mcp_primary_is_serving() -> Result<(), Box<dyn Error>> {
+async fn watch_names_the_syncing_owner_and_exits_successfully() -> Result<(), Box<dyn Error>> {
     let project = tempfile::tempdir()?;
-    let host = McpProcess::open(project.path(), &["serve", "--mcp", "--no-auto-sync"]).await?;
+    let (mut host, stdin) = owner(project.path(), &["serve", "--mcp", "--no-startup-sync"]).await?;
+    let pid = host.id().ok_or("missing owner pid")?;
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         command(project.path(), &["watch"]).output(),
@@ -308,7 +309,20 @@ async fn watch_exits_successfully_when_an_mcp_primary_is_serving() -> Result<(),
         "watch failed: {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    host.close().await
+    let stderr = std::str::from_utf8(&result.stderr)?;
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    for detail in ["owner", "sync", env!("CARGO_PKG_VERSION"), &pid.to_string()] {
+        assert!(stderr.contains(detail), "{stderr:?}");
+    }
+    assert_eq!(result.stdout.as_slice(), b"");
+    assert!(host.try_wait()?.is_none());
+    drop(stdin);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(20), host.wait())
+            .await??
+            .success()
+    );
+    Ok(())
 }
 
 async fn wait_fresh(root: &Path, name: &str) -> Result<(), Box<dyn Error>> {

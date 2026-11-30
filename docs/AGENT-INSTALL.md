@@ -42,6 +42,15 @@ its migration marker. It preserves legacy PostgreSQL resources and does not
 copy legacy-only notes, sessions, embeddings, or artifacts. See
 [migration](v2/ROCKSDB-MIGRATION.md) and [storage](STORAGE-BACKENDS.md).
 
+## Upgrade an existing installation
+
+Run `codevetra upgrade --apply --project-path . --json` from the project.
+If `projectReconciliation.index.state` is `owner_outdated`, use the PID and
+version in the verification message to identify the serving process. Stop it
+or restart its agent host with the installed binary. Rerun the same upgrade
+command and check `completed` and `projectReconciliation.fresh`.
+See the [CLI upgrade reference](CLI-REFERENCE.md#upgrade) for the other states.
+
 ## Register an agent host
 
 ```sh
