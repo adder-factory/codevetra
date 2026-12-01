@@ -7578,6 +7578,12 @@ where
     work.completed(1);
     rust_facade_resolution::index(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
     work.completed(1);
+    rust_use_bindings::macro_exports::finalize(
+        &mut ResolutionIndexTarget { index, budget },
+        (files, work),
+        cancelled,
+    )?;
+    work.completed(1);
     let mut order = Vec::new();
     order
         .try_reserve_exact(index.candidates.len())
@@ -15123,6 +15129,7 @@ mod tests {
     mod rust_cargo_reach;
     mod rust_file_attributes;
     mod rust_module_paths;
+    mod rust_parent_imports;
     mod rust_receivers;
     mod rust_reexport_chains;
     mod rust_review_regressions;

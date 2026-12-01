@@ -1,6 +1,8 @@
 //! Rust use paths cannot bypass the verified scope and shadow evidence used by
 //! nominal lookup. Plain impl spans establish the lexical module of a method
 //! independently of the nominal type declaration.
+pub(super) mod macro_exports;
+
 use std::collections::HashSet;
 
 use super::{
@@ -14,6 +16,7 @@ use super::{
 pub(super) struct ImplScopes {
     pub(super) has_trait_receivers: bool,
     test_items: HashMap<FileId, Vec<(u64, u64)>>,
+    exported_macros: HashMap<String, macro_exports::MacroRoots>,
     files: HashMap<FileId, FileScopes>,
 }
 
@@ -32,14 +35,23 @@ struct FileScopes {
     item_macros: Vec<(u64, u64)>,
     /// Unknown statement macros can introduce items throughout their block.
     block_macros: Vec<(u64, u64)>,
-    standard_blocks: Vec<(u64, u64)>,
-    standard_items: Vec<(u64, u64)>,
-    /// Standard spellings whose only uncertainty is a declared `super::*`.
-    super_macros: LocalSpans,
+    standard_blocks: LocalSpans,
+    standard_items: LocalSpans,
+    extern_qualifiers: [ExternQualifier; 2],
+    /// Block-effect and argument guards whose macro identity depends on imports.
+    guarded_blocks: LocalSpans,
+    assertion_arguments: LocalSpans,
+    guarded_qualified_assertions: LocalSpans,
     defined_macros: LocalSpans,
     locals: LocalSpans,
     root_macro: bool,
     macro_import: bool,
+}
+
+#[derive(Default)]
+struct ExternQualifier {
+    file: bool,
+    scopes: Vec<(u64, u64)>,
 }
 
 type LocalSpans = HashMap<String, Vec<(u64, u64)>>;
@@ -48,7 +60,6 @@ type LocalSpans = HashMap<String, Vec<(u64, u64)>>;
 struct MacroImports<'file> {
     overrides: HashSet<&'file str>,
     unknown: Vec<(u64, u64)>,
-    super_globs: bool,
 }
 
 pub(super) fn metadata_binding(language: &str, binding: &ExtractedImportBinding) -> bool {
@@ -69,9 +80,11 @@ pub(super) fn metadata_binding(language: &str, binding: &ExtractedImportBinding)
                 | "<rust-standard-macro-definition>"
                 | "<rust-unrepresented-locals>"
                 | "<rust-opaque-macro>"
+                | "<rust-assert-expression-arguments>"
                 | "<rust-opaque-root-macro>"
                 | "<rust-opaque-block-macro>"
                 | "<rust-opaque-macro-import>"
+                | "<rust-extern-qualifier>"
         )
 }
 
@@ -119,6 +132,7 @@ where
     Cancel: FnMut() -> bool,
 {
     let mut scopes = FileScopes::default();
+    let mut expansion = macro_exports::Expansion::None;
     let imports = macro_imports(target, file, cancelled)?;
     for binding in &file.import_bindings {
         if cancelled() {
@@ -142,29 +156,66 @@ where
                 continue;
             }
         }
+        if binding.module_specifier == "<rust-standard-macro-definition>"
+            && binding.imported_name == "<possible-crate-export>"
+        {
+            macro_exports::record_macro_export(target, &file.file.file_id, &binding.local_name)?;
+        }
+        expansion.observe(binding, &imports);
         retain_binding(target.budget, (&mut scopes, binding), &imports)?;
     }
+    macro_exports::record_expansion_scope(target, (file, &scopes, expansion))?;
     if scopes_empty(&scopes) {
         return Ok(());
     }
-    scopes.impls.sort_unstable();
-    scopes.inline_impls.sort_unstable();
-    scopes.receiver_methods.sort_unstable();
-    scopes.trait_receivers.sort_unstable();
     target
         .index
         .languages
         .rust_paths
         .use_scopes
         .has_trait_receivers |= !scopes.trait_receivers.is_empty();
+    sort_scopes(&mut scopes, cancelled)?;
+    target.budget.charge(
+        RESOLUTION_MAP_NODE_ALLOWANCE
+            + usize_to_u64(size_of::<(FileId, FileScopes)>() + file.file.file_id.as_str().len()),
+    )?;
+    let files = &mut target.index.languages.rust_paths.use_scopes.files;
+    files.try_reserve(1).map_err(|_| StageItemFailure)?;
+    files.insert(file.file.file_id.clone(), scopes);
+    Ok(())
+}
+
+fn sort_scopes<Cancel>(
+    scopes: &mut FileScopes,
+    cancelled: &mut Cancel,
+) -> Result<(), StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    scopes.impls.sort_unstable();
+    scopes.inline_impls.sort_unstable();
+    scopes.receiver_methods.sort_unstable();
+    scopes.trait_receivers.sort_unstable();
     scopes.lifetime_functions.sort_unstable();
     scopes.macros.sort_unstable();
     merge_block_scopes(&mut scopes.opaque_qualified_arguments, cancelled)?;
     scopes.item_macros.sort_unstable();
     merge_block_scopes(&mut scopes.block_macros, cancelled)?;
-    merge_block_scopes(&mut scopes.standard_blocks, cancelled)?;
-    scopes.standard_items.sort_unstable();
-    for spans in scopes.super_macros.values_mut() {
+    for spans in scopes.standard_blocks.values_mut() {
+        merge_block_scopes(spans, cancelled)?;
+    }
+    for spans in scopes.standard_items.values_mut() {
+        spans.sort_unstable();
+    }
+    for qualifier in &mut scopes.extern_qualifiers {
+        merge_block_scopes(&mut qualifier.scopes, cancelled)?;
+    }
+    for spans in scopes
+        .guarded_blocks
+        .values_mut()
+        .chain(scopes.assertion_arguments.values_mut())
+        .chain(scopes.guarded_qualified_assertions.values_mut())
+    {
         merge_block_scopes(spans, cancelled)?;
     }
     for spans in scopes.locals.values_mut() {
@@ -176,13 +227,6 @@ where
     if cancelled() {
         return Err(StageItemFailure);
     }
-    target.budget.charge(
-        RESOLUTION_MAP_NODE_ALLOWANCE
-            + usize_to_u64(size_of::<(FileId, FileScopes)>() + file.file.file_id.as_str().len()),
-    )?;
-    let files = &mut target.index.languages.rust_paths.use_scopes.files;
-    files.try_reserve(1).map_err(|_| StageItemFailure)?;
-    files.insert(file.file.file_id.clone(), scopes);
     Ok(())
 }
 
@@ -230,7 +274,13 @@ fn scopes_empty(scopes: &FileScopes) -> bool {
         scopes.block_macros.is_empty(),
         scopes.standard_blocks.is_empty(),
         scopes.standard_items.is_empty(),
-        scopes.super_macros.is_empty(),
+        scopes
+            .extern_qualifiers
+            .iter()
+            .all(|alias| !alias.file && alias.scopes.is_empty()),
+        scopes.guarded_blocks.is_empty(),
+        scopes.assertion_arguments.is_empty(),
+        scopes.guarded_qualified_assertions.is_empty(),
         scopes.defined_macros.is_empty(),
         scopes.locals.is_empty(),
         !scopes.macro_import,
@@ -247,10 +297,7 @@ fn macro_imports<'file, Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    let mut imports = MacroImports {
-        super_globs: only_super_globs(target.index, file, cancelled)?,
-        ..MacroImports::default()
-    };
+    let mut imports = MacroImports::default();
     cargo_macro_overrides(target, (file, &mut imports), cancelled)?;
     for symbol in &file.symbols {
         if cancelled() {
@@ -310,32 +357,6 @@ where
         }
     }
     Ok(())
-}
-
-fn only_super_globs<Cancel>(
-    index: &ResolutionIndex,
-    file: &NativeFileFacts,
-    cancelled: &mut Cancel,
-) -> Result<bool, StageItemFailure>
-where
-    Cancel: FnMut() -> bool,
-{
-    let mut found = false;
-    for binding in &file.import_bindings {
-        if cancelled() {
-            return Err(StageItemFailure);
-        }
-        if metadata_binding("rust", binding) || binding.local_name != "*" {
-            continue;
-        }
-        if binding.module_specifier != "super::*"
-            || !super::rust_local_types::root_declaration(index, (&file.file.file_id, binding.span))
-        {
-            return Ok(false);
-        }
-        found = true;
-    }
-    Ok(found)
 }
 
 fn retain_override<'file>(
@@ -437,22 +458,15 @@ fn retain_binding(
         "<rust-lifetime-root-function>" => {
             push_scope(budget, (&mut scopes.lifetime_functions, binding))
         }
-        "<rust-opaque-root-macro>" => {
-            push_scope(budget, (&mut scopes.opaque_qualified_arguments, binding))?;
-            if matches!(binding.local_name.as_str(), "std" | "core") {
-                push_scope(budget, (&mut scopes.standard_items, binding))?;
-            }
-            if uncertain_macro(binding, imports) {
-                scopes.root_macro = true;
-                push_scope(budget, (&mut scopes.item_macros, binding))?;
-            }
-            push_scope(budget, (&mut scopes.macros, binding))
+        "<rust-opaque-root-macro>" => retain_root_macro(budget, (scopes, binding), imports),
+        "<rust-opaque-macro>" | "<rust-assert-expression-arguments>" => {
+            retain_macro_arguments(budget, (scopes, binding), imports)
         }
-        "<rust-opaque-macro>" => retain_macro_arguments(budget, (scopes, binding), imports),
         "<rust-opaque-block-macro>" => retain_macro_block(budget, (scopes, binding), imports),
         "<rust-standard-macro-definition>" => {
             retain_local(budget, (&mut scopes.defined_macros, binding))
         }
+        "<rust-extern-qualifier>" => retain_extern_qualifier(budget, (scopes, binding)),
         "<rust-opaque-macro-import>" => {
             scopes.macro_import = true;
             Ok(())
@@ -466,14 +480,65 @@ fn retain_binding(
     }
 }
 
+fn retain_extern_qualifier(
+    budget: &mut super::ResolveBudget,
+    (scopes, binding): (&mut FileScopes, &ExtractedImportBinding),
+) -> Result<(), StageItemFailure> {
+    let key = super::rust_dependency_paths::qualifier_index(&binding.local_name)
+        .ok_or(StageItemFailure)?;
+    let alias = &mut scopes.extern_qualifiers[key];
+    if binding.imported_name == "file" {
+        alias.file = true;
+        return Ok(());
+    }
+    push_scope(budget, (&mut alias.scopes, binding))
+}
+
+fn retain_root_macro(
+    budget: &mut super::ResolveBudget,
+    (scopes, binding): (&mut FileScopes, &ExtractedImportBinding),
+    imports: &MacroImports<'_>,
+) -> Result<(), StageItemFailure> {
+    push_scope(budget, (&mut scopes.opaque_qualified_arguments, binding))?;
+    if matches!(binding.local_name.as_str(), "std" | "core") {
+        retain_local(budget, (&mut scopes.standard_items, binding))?;
+    }
+    if uncertain_macro(binding, imports) {
+        scopes.root_macro = true;
+        push_scope(budget, (&mut scopes.item_macros, binding))?;
+    }
+    push_scope(budget, (&mut scopes.macros, binding))
+}
 fn retain_macro_arguments(
     budget: &mut super::ResolveBudget,
     (scopes, binding): (&mut FileScopes, &ExtractedImportBinding),
     imports: &MacroImports<'_>,
 ) -> Result<(), StageItemFailure> {
+    if binding.module_specifier == "<rust-assert-expression-arguments>"
+        && matches!(
+            binding.local_name.as_str(),
+            "std"
+                | "core"
+                | "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "debug_assert"
+                | "debug_assert_eq"
+                | "debug_assert_ne"
+        )
+        && may_be_standard(binding, imports)
+    {
+        if matches!(binding.local_name.as_str(), "std" | "core") {
+            retain_local(budget, (&mut scopes.standard_blocks, binding))?;
+        }
+        if uncertain_macro(binding, imports) {
+            retain_local(budget, (&mut scopes.guarded_qualified_assertions, binding))?;
+        }
+        return retain_local(budget, (&mut scopes.assertion_arguments, binding));
+    }
     push_scope(budget, (&mut scopes.macros, binding))?;
     if matches!(binding.local_name.as_str(), "std" | "core") {
-        push_scope(budget, (&mut scopes.standard_blocks, binding))?;
+        retain_local(budget, (&mut scopes.standard_blocks, binding))?;
     }
     if uncertain_macro(binding, imports) {
         push_scope(budget, (&mut scopes.opaque_qualified_arguments, binding))?;
@@ -487,7 +552,7 @@ fn retain_macro_block(
     imports: &MacroImports<'_>,
 ) -> Result<(), StageItemFailure> {
     if matches!(query.1.local_name.as_str(), "std" | "core") {
-        push_scope(budget, (&mut query.0.standard_blocks, query.1))?;
+        retain_local(budget, (&mut query.0.standard_blocks, query.1))?;
     }
     if uncertain_macro(query.1, imports) {
         return retain_block_macro(budget, query, imports);
@@ -504,13 +569,20 @@ fn retain_block_macro(
     let name = binding.local_name.as_str();
     // Extraction emits at most 23 standard spellings. Keep even malformed
     // metadata bounded, so reference checks cannot grow with file size.
-    let supported = imports.super_globs && name != "*";
-    let unshadowed = !imports.overrides.contains(name) && imports.unknown.is_empty();
-    let within_bound = scopes.super_macros.contains_key(name) || scopes.super_macros.len() < 32;
-    if supported && unshadowed && within_bound {
-        return retain_local(budget, (&mut scopes.super_macros, binding));
+    let within_bound = scopes.guarded_blocks.contains_key(name) || scopes.guarded_blocks.len() < 32;
+    if within_bound && may_be_standard(binding, imports) {
+        return retain_local(budget, (&mut scopes.guarded_blocks, binding));
     }
     push_scope(budget, (&mut scopes.block_macros, binding))
+}
+
+fn may_be_standard(binding: &ExtractedImportBinding, imports: &MacroImports<'_>) -> bool {
+    let name = binding.local_name.as_str();
+    if matches!(name, "std" | "core") {
+        !imports.overrides.contains(name)
+    } else {
+        name != "*" && imports.unknown.is_empty()
+    }
 }
 
 fn merge_block_scopes<Cancel>(
@@ -707,24 +779,119 @@ pub(super) fn lifetime_function(
     scopes.lifetime_functions.get(position) == Some(&(*start, *end))
 }
 
-pub(super) fn opaque_macro(index: &ResolutionIndex, request: &ResolutionRequest<'_>) -> bool {
+pub(super) fn opaque_macro<Cancel>(
+    index: &ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
     let Some(file) = file_scopes(index, request.file_id) else {
-        return false;
+        return Ok(false);
     };
-    let scopes = if request.name.contains("::") {
-        &file.opaque_qualified_arguments
+    let (scopes, guarded) = if request.name.contains("::") {
+        (
+            &file.opaque_qualified_arguments,
+            &file.guarded_qualified_assertions,
+        )
     } else {
-        &file.macros
+        (&file.macros, &file.assertion_arguments)
     };
-    contains_span(scopes, (request.span.start_byte(), request.span.end_byte()))
+    if contains_span(scopes, (request.span.start_byte(), request.span.end_byte())) {
+        return Ok(true);
+    }
+    unproven_standard(index, (request, guarded), cancelled)
+}
+
+fn unproven_standard<Cancel>(
+    index: &ResolutionIndex,
+    (request, macros): (&ResolutionRequest<'_>, &LocalSpans),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    for (name, spans) in macros {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if contains_span(spans, (request.span.start_byte(), request.span.end_byte()))
+            && !super::rust_reexport_chains::standard_macro(
+                index,
+                (
+                    request,
+                    name,
+                    &mut super::rust_reexport_chains::Walk::default(),
+                ),
+                cancelled,
+            )?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn root_macro(index: &ResolutionIndex, file: &FileId) -> bool {
     file_scopes(index, file).is_some_and(|scopes| {
         scopes.root_macro
-            || !scopes.standard_items.is_empty()
-                && super::rust_path_guards::namespace_overridden(index, file)
+            || scopes
+                .standard_items
+                .keys()
+                .any(|name| qualifier_overridden(index, (file, None, name), None))
     })
+}
+
+pub(super) fn qualifier_overridden(
+    index: &ResolutionIndex,
+    (file, span, name): (&FileId, Option<super::SourceSpan>, &str),
+    test_root: Option<u64>,
+) -> bool {
+    let Some(key) = super::rust_dependency_paths::qualifier_index(name) else {
+        return true;
+    };
+    if super::rust_path_guards::namespace_overridden(index, file)
+        || super::rust_dependency_paths::scoped_qualifier_override(
+            index,
+            (file, span, name),
+            test_root,
+        )
+    {
+        return true;
+    }
+    if super::rust_root_ownership::root(index, file)
+        .and_then(|root| file_scopes(index, root))
+        .is_some_and(|scopes| scopes.extern_qualifiers[key].file)
+    {
+        return true;
+    }
+    file_scopes(index, file).is_some_and(|scopes| {
+        let alias = &scopes.extern_qualifiers[key];
+        alias.file
+            || span.map_or(!alias.scopes.is_empty(), |site| {
+                contains_span(&alias.scopes, (site.start_byte(), site.end_byte()))
+            })
+    })
+}
+
+pub(super) fn module_qualifier(
+    index: &ResolutionIndex,
+    (scope, name): (super::rust_inline_modules::ModuleScope<'_>, &str),
+) -> bool {
+    let Some(key) = super::rust_dependency_paths::qualifier_index(name) else {
+        return false;
+    };
+    let Some(file) = file_scopes(index, scope.file) else {
+        return false;
+    };
+    let alias = &file.extern_qualifiers[key];
+    alias.file
+        || scope
+            .module
+            .and_then(|id| index.qualtype.owners.get(id))
+            .and_then(|owner| owner.source_scope.as_ref())
+            .is_some_and(|(_, _, end)| contains_span(&alias.scopes, (end.saturating_sub(1), *end)))
 }
 
 pub(super) fn macro_scope_uncertain(index: &ResolutionIndex, query: (&FileId, &str)) -> bool {
@@ -773,19 +940,8 @@ where
     {
         return Ok(true);
     }
-    for (name, spans) in &file.super_macros {
-        if cancelled() {
-            return Err(StageItemFailure);
-        }
-        if contains_span(spans, (request.span.start_byte(), request.span.end_byte()))
-            && !super::rust_scoped_modules::standard_macro(
-                index,
-                (request.file_id, name),
-                cancelled,
-            )?
-        {
-            return Ok(true);
-        }
+    if unproven_standard(index, (request, &file.guarded_blocks), cancelled)? {
+        return Ok(true);
     }
     local_value_uncertain(file, (request, scope, block), cancelled)
 }
@@ -855,27 +1011,29 @@ fn standard_namespace_uncertain(
     query: (&ResolutionRequest<'_>, (u64, u64), &FileScopes),
 ) -> bool {
     let (request, scope, file) = query;
-    super::rust_path_guards::namespace_overridden(index, request.file_id)
-        && (starts_in_scope(&file.standard_items, scope)
-            || contains_span(
-                &file.standard_blocks,
-                (request.span.start_byte(), request.span.end_byte()),
-            ))
+    file.standard_items.iter().any(|(name, spans)| {
+        starts_in_scope(spans, scope)
+            && qualifier_overridden(index, (request.file_id, Some(request.span), name), None)
+    }) || standard_block_fenced(index, (request, file))
 }
 
 pub(super) fn standard_namespace_fenced(
     index: &ResolutionIndex,
     request: &ResolutionRequest<'_>,
 ) -> bool {
-    if !super::rust_path_guards::namespace_overridden(index, request.file_id) {
-        return false;
-    }
     file_scopes(index, request.file_id).is_some_and(|file| {
-        !file.standard_items.is_empty()
-            || contains_span(
-                &file.standard_blocks,
-                (request.span.start_byte(), request.span.end_byte()),
-            )
+        file.standard_items.keys().any(|name| {
+            qualifier_overridden(index, (request.file_id, Some(request.span), name), None)
+        }) || standard_block_fenced(index, (request, file))
+    })
+}
+fn standard_block_fenced(
+    index: &ResolutionIndex,
+    (request, file): (&ResolutionRequest<'_>, &FileScopes),
+) -> bool {
+    file.standard_blocks.iter().any(|(name, spans)| {
+        contains_span(spans, (request.span.start_byte(), request.span.end_byte()))
+            && qualifier_overridden(index, (request.file_id, Some(request.span), name), None)
     })
 }
 

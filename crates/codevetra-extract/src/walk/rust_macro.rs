@@ -49,7 +49,7 @@ use super::{
 
 mod local_macros;
 
-pub(super) use local_macros::{LocalExpressionMacros, has_macro_use, record_definition};
+pub(super) use local_macros::{LocalExpressionMacros, may_have_macro_use, record_definition};
 
 /// Most references one invocation's token tree may add; more fails the file's output bound.
 /// A sweep of 55,866 crates.io sources peaked at 2,204 (generated FFI declarations), and
@@ -212,6 +212,11 @@ fn pattern_scope(macro_name: &str) -> PatternScope {
     } else {
         PatternScope::None
     }
+}
+
+/// A raw identifier and its ordinary spelling name the same macro.
+pub(in crate::walk) fn macro_identifier(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
 }
 
 fn last_path_segment(path: &str) -> &str {

@@ -102,7 +102,10 @@ impl LocalExpressionMacros {
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Option<ScopedDefinition>, ExtractError> {
         let (macro_name, offset) = invocation;
-        let Some(definitions) = self.definitions.get_mut(macro_name) else {
+        let Some(definitions) = self
+            .definitions
+            .get_mut(super::macro_identifier(macro_name))
+        else {
             return Ok(None);
         };
         while let Some(definition) = definitions.last().copied() {
@@ -138,7 +141,9 @@ pub(in crate::walk) fn record_definition(
         return Ok(());
     }
     let takes_expressions = definition_takes_expressions(builder, definition)?;
-    let name = builder.context.owned_text(name_node)?;
+    let name = builder
+        .context
+        .copy_text(super::macro_identifier(builder.context.text(name_node)))?;
     builder
         .rust_macros
         .current_definition((&name, definition.start_byte()), builder.context.cancelled)?;
@@ -181,10 +186,7 @@ fn definition_scope<'tree>(
 }
 
 /// Whether a module carries an outer `#[macro_use]` attribute.
-pub(in crate::walk) fn has_macro_use(
-    builder: &ExtractionBuilder<'_, '_>,
-    module: Node<'_>,
-) -> bool {
+fn has_macro_use(builder: &ExtractionBuilder<'_, '_>, module: Node<'_>) -> bool {
     let mut sibling = module.prev_named_sibling();
     for _ in 0..MAX_MODULE_ATTRIBUTES {
         let Some(candidate) = sibling else {
@@ -200,12 +202,80 @@ pub(in crate::walk) fn has_macro_use(
         let names_macro_use = named_children(candidate)
             .find(|attribute| attribute.kind() == "attribute")
             .and_then(|attribute| named_children(attribute).find(|path| !path.is_extra()))
-            .is_some_and(|path| builder.context.text(path).trim() == MACRO_USE_ATTRIBUTE);
+            .is_some_and(|path| {
+                super::macro_identifier(builder.context.text(path).trim()) == MACRO_USE_ATTRIBUTE
+            });
         if names_macro_use {
             return true;
         }
     }
     false
+}
+
+/// Conditional imports can shadow the macro prelude. Only an unconditional
+/// attribute extends a local definition's proven textual scope.
+pub(in crate::walk) fn may_have_macro_use(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    module: Node<'_>,
+) -> Result<bool, ExtractError> {
+    if has_macro_use(builder, module) {
+        return Ok(true);
+    }
+    let mut previous = module.prev_named_sibling();
+    for _ in 0..MAX_MODULE_ATTRIBUTES {
+        builder.context.ensure_active()?;
+        let Some(candidate) = previous else {
+            return Ok(false);
+        };
+        previous = candidate.prev_named_sibling();
+        if candidate.is_extra() {
+            continue;
+        }
+        if candidate.kind() != "attribute_item" {
+            return Ok(false);
+        }
+        if candidate.has_error() {
+            return Ok(true);
+        }
+        if let Some(attribute) = named_children(candidate).find(|node| node.kind() == "attribute")
+            && named_children(attribute)
+                .find(|node| !node.is_extra())
+                .is_some_and(|path| {
+                    super::macro_identifier(builder.context.text(path).trim()) == "cfg_attr"
+                })
+            && conditional_macro_use(builder, attribute)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(true)
+}
+
+fn conditional_macro_use(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    attribute: Node<'_>,
+) -> Result<bool, ExtractError> {
+    if attribute.descendant_count() > MAX_DEFINITION_MATCHER_NODES {
+        return Ok(true);
+    }
+    let Some(arguments) = named_children(attribute).find(|node| node.kind() == "token_tree") else {
+        return Ok(true);
+    };
+    let mut attributes = children(arguments).skip_while(|node| node.kind() != ",");
+    if attributes.next().is_none() {
+        return Ok(true);
+    }
+    for argument in attributes {
+        for part in crate::walk::syntax::descendants_including_root(argument) {
+            builder.context.ensure_active()?;
+            if part.kind() == "identifier"
+                && super::macro_identifier(builder.context.text(part)) == MACRO_USE_ATTRIBUTE
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the definition has rules and every rule's matcher takes

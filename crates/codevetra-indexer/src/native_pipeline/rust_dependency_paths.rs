@@ -20,9 +20,26 @@ pub(super) struct DependencyIndex {
     auto_bins: HashSet<String>,
 }
 
+#[derive(Default)]
+struct QualifierClasses {
+    normal: bool,
+    development: bool,
+    build: bool,
+}
+
+pub(super) fn qualifier_index(name: &str) -> Option<usize> {
+    match name {
+        "std" => Some(0),
+        "core" => Some(1),
+        _ => None,
+    }
+}
+
 struct Manifest {
     file: FileId,
     opaque: bool,
+    edition_2015: bool,
+    qualifiers: [QualifierClasses; 2],
 }
 
 #[derive(PartialEq, Eq)]
@@ -136,6 +153,9 @@ fn index_binding(
         register_library(target, (directory, manifest), binding)?;
         return Ok(());
     }
+    if binding.local_name == "<cargo-standard-qualifier>" {
+        return register_qualifier(target.index, directory, binding);
+    }
     if binding.local_name.starts_with("<cargo-") {
         register_target(target, (directory, manifest), binding)?;
         return Ok(());
@@ -163,6 +183,29 @@ fn index_binding(
     Ok(())
 }
 
+fn register_qualifier(
+    index: &mut ResolutionIndex,
+    directory: &str,
+    binding: &super::ExtractedImportBinding,
+) -> Result<(), StageItemFailure> {
+    let key = qualifier_index(&binding.module_specifier).ok_or(StageItemFailure)?;
+    let manifest = index
+        .languages
+        .rust_paths
+        .dependencies
+        .manifests
+        .get_mut(directory)
+        .ok_or(StageItemFailure)?;
+    let classes = &mut manifest.qualifiers[key];
+    match binding.imported_name.as_str() {
+        name if name == CargoDependencyKind::Normal.marker() => classes.normal = true,
+        name if name == CargoDependencyKind::Development.marker() => classes.development = true,
+        name if name == CargoDependencyKind::Build.marker() => classes.build = true,
+        _ => return Err(StageItemFailure),
+    }
+    Ok(())
+}
+
 fn register_manifest(
     target: &mut ResolutionIndexTarget<'_>,
     directory: &str,
@@ -184,6 +227,11 @@ fn register_manifest(
         Manifest {
             file: id.clone(),
             opaque,
+            qualifiers: Default::default(),
+            edition_2015: file
+                .import_bindings
+                .iter()
+                .any(|binding| binding.local_name == "<cargo-package-2015-edition>"),
         },
     );
     Ok(())
@@ -254,6 +302,36 @@ pub(super) fn opaque_manifest(index: &ResolutionIndex, directory: &str) -> bool 
         .manifests
         .get(directory)
         .is_some_and(|manifest| manifest.opaque)
+}
+
+pub(super) fn inherit_2015_edition(
+    index: &mut ResolutionIndex,
+    directory: &str,
+) -> Result<(), StageItemFailure> {
+    let manifest = index
+        .languages
+        .rust_paths
+        .dependencies
+        .manifests
+        .get_mut(directory)
+        .ok_or(StageItemFailure)?;
+    manifest.edition_2015 = true;
+    Ok(())
+}
+
+pub(super) fn edition_2015(index: &ResolutionIndex, source: &FileId) -> bool {
+    super::rust_root_ownership::root(index, source)
+        .and_then(|root| index.modules.files.get(root))
+        .and_then(|file| root_manifest(index, &file.path))
+        .and_then(|directory| {
+            index
+                .languages
+                .rust_paths
+                .dependencies
+                .manifests
+                .get(directory)
+        })
+        .is_some_and(|manifest| manifest.edition_2015)
 }
 
 /// A proven package exposes only its library. A withheld manifest can identify
@@ -346,6 +424,56 @@ pub(super) fn namespace_override(index: &ResolutionIndex, query: (&str, &str)) -
             .get(&directory)
             .is_some_and(|dependencies| dependencies.contains_key(name))
     })
+}
+
+pub(super) fn scoped_qualifier_override(
+    index: &ResolutionIndex,
+    (file, site, name): (&FileId, Option<super::SourceSpan>, &str),
+    test_root: Option<u64>,
+) -> bool {
+    let Some(key) = qualifier_index(name) else {
+        return true;
+    };
+    let Some(context) = index.modules.files.get(file) else {
+        return true;
+    };
+    let root = super::rust_root_ownership::root(index, file);
+    let target = root
+        .and_then(|id| index.modules.files.get(id))
+        .unwrap_or(context);
+    let Some(directory) = root_manifest(index, &target.path) else {
+        return namespace_override(index, (&context.path, name));
+    };
+    let Some(manifest) = index
+        .languages
+        .rust_paths
+        .dependencies
+        .manifests
+        .get(directory)
+    else {
+        return true;
+    };
+    let classes = &manifest.qualifiers[key];
+    if manifest.opaque {
+        return true;
+    }
+    let Some((_, kind)) = compilation_target(index, &target.path) else {
+        return classes.normal
+            || classes.development
+            || classes.build
+            || namespace_override(index, (&context.path, name));
+    };
+    if kind == CargoDependencyKind::Build {
+        return classes.build;
+    }
+    let development = kind == CargoDependencyKind::Development
+        || super::rust_root_ownership::test_only(index, file)
+        || site.is_some_and(|span| super::rust_use_bindings::test_site(index, file, span))
+        || test_root.is_some()
+            && root.and_then(|id| index.file_ordinals.get(id)).copied() == test_root;
+    classes.normal
+        || classes.development && development
+        || namespace_override(index, (&context.path, name))
 }
 
 /// A virtual workspace's unowned source may still use the legacy package
