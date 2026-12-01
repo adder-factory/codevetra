@@ -785,10 +785,12 @@ fn record_pending_watcher(report: &mut ProjectReconciliation, identity: WatcherI
     };
     report.state = WATCHER_PENDING;
     report.retryable = true;
+    report.fresh = false;
     report.verification = reasoned_step(
         WATCHER_PENDING,
         format!(
-            "Watcher registration repair is pending. The service manager PID is {} and the authenticated project socket PID is {}. Wait for the registered watcher to serve the installed binary or finish its idle exit, then rerun `codevetra upgrade --apply --project-path <path>` to resume.",
+            "{} Watcher registration repair is pending. The service manager PID is {} and the authenticated project socket PID is {}. Wait for the registered watcher to serve the installed binary or finish its idle exit, then rerun `codevetra upgrade --apply --project-path <path>` to resume.",
+            report.verification.message,
             pid(identity.manager_pid),
             pid(identity.socket_pid)
         ),

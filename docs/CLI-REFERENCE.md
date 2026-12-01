@@ -457,6 +457,14 @@ to obtain the owner diagnosis.
 On macOS and Linux, `upgrade --apply` repins the selected project's owned
 watcher before indexing. When the manager's running PID matches the authenticated
 project socket PID, upgrade checks the serving version and generation contract.
+For managed owners from before v4.0.13, the installed CLI falls back to a full
+`status --format json`. Its live-source scan on a large project can use the
+ten-minute source-verification budget. Upgrade holds the watcher registration
+directory lock during this check. Competing `codevetra service` changes return
+`another service registration operation is active` and can be retried after
+the lock is released. `service status` and `service list` can still inspect
+registrations.
+
 An older managed watcher restarts on the installed executable, even if it
 reported a fresh graph. A newer managed watcher reports `owner_mismatch`
 and keeps serving. A correctly pinned watcher already running the target
@@ -472,6 +480,9 @@ The database and index steps
 report why they were deferred. Rerun the same command when the watcher begins
 serving or finishes its idle exit. A replacement that is ready on retry keeps
 its PID. An idle or disabled watcher keeps its registration and stays parked.
+If an external owner passes graph verification while watcher repair is pending,
+the report retains the verified index step, generation ID, and verification
+message. Overall freshness is `false` until reconciliation finishes.
 Upgrade a manually managed owner with a cooperative stop and start through its service
 manager. When the upgrade was launched by v4.0.9 or earlier, run the newly
 installed executable once to migrate an existing watcher registration:

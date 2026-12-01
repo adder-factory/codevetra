@@ -5,12 +5,14 @@ use super::tests::{OTHER_GENERATION, fixture_codevetra, fixture_status};
 use super::*;
 use crate::rocks_cli::service::FixtureWatcher;
 use clap::Parser as _;
+use rustix::process::{Pid, WaitOptions, waitpid};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::UnixListener;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const CHILD_ROOT: &str = "CODEVETRA_TEST_MANAGED_REPLACEMENT";
 const TARGET: &str = env!("CARGO_PKG_VERSION");
+const CI_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -117,8 +119,8 @@ esac
     }
 }
 
-async fn wait_until(mut ready: impl FnMut() -> bool) -> TestResult {
-    tokio::time::timeout(Duration::from_secs(15), async {
+async fn wait_until(timeout: Duration, mut ready: impl FnMut() -> bool) -> TestResult {
+    tokio::time::timeout(timeout, async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -130,7 +132,11 @@ async fn wait_until(mut ready: impl FnMut() -> bool) -> TestResult {
 async fn check_managed_restart(delayed: bool) -> TestResult {
     let fixture = Fixture::new("4.0.11", "V37")?;
     let old_socket = UnixListener::bind(fixture.socket())?;
-    let watcher = FixtureWatcher::running(fixture.root(), fixture.root(), std::process::id())?;
+    let mut watcher = FixtureWatcher::running(fixture.root(), fixture.root(), std::process::id())?;
+    if !delayed {
+        // This case exercises a successful hand-off, including a real RocksDB open.
+        watcher.replacement_timeout = CI_STARTUP_TIMEOUT;
+    }
     let mut child = Command::new(env::current_exe()?)
         .args([
             "--exact",
@@ -149,7 +155,7 @@ async fn check_managed_restart(delayed: bool) -> TestResult {
     let result: TestResult = async {
         let handoff = async {
             let stopped = fixture.root().join("systemctl.calls");
-            wait_until(|| {
+            wait_until(Duration::from_secs(15), || {
                 fs::read_to_string(&stopped)
                     .is_ok_and(|calls| calls.lines().any(|line| line.starts_with("stop ")))
             })
@@ -166,7 +172,7 @@ async fn check_managed_restart(delayed: bool) -> TestResult {
             assert_eq!(report.state, "watcher_pending", "{report:?}");
             assert!(report.retryable && !fixture.root().join("operations").exists());
             input.write_all(b"S").await?;
-            wait_until(|| fixture.socket().exists()).await?;
+            wait_until(CI_STARTUP_TIMEOUT, || fixture.socket().exists()).await?;
             report = fixture
                 .upgrade(FixtureWatcher::reopen(fixture.root())?)
                 .await?;
@@ -241,6 +247,50 @@ async fn outdated_external_owner_is_preserved_when_a_watcher_is_registered() -> 
 }
 
 #[tokio::test]
+async fn pending_watcher_preserves_external_graph_verification_and_clears_freshness() -> TestResult
+{
+    let contract = format!("{:?}", codevetra_domain::GenerationDigestVersion::CURRENT);
+    for (fresh, live, state) in [
+        (true, "published-revision", RECONCILED_FRESH),
+        (false, "edited-revision", RECONCILED_SOURCE_CHANGED),
+    ] {
+        let fixture = Fixture::new(TARGET, &contract)?;
+        let _external = UnixListener::bind(fixture.socket())?;
+        let watcher = FixtureWatcher::running(
+            fixture.root(),
+            fixture.root(),
+            std::process::id().checked_add(1).ok_or("PID overflow")?,
+        )?;
+        let file = fixture.root().join("old-status.json");
+        let mut status: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        status["project"]["fresh"] = serde_json::json!(fresh);
+        status["project"]["live_source_revision"] = serde_json::json!(live);
+        fs::write(file, serde_json::to_vec(&status)?)?;
+        let graph = reconcile_project(&fixture.executable, fixture.root(), TARGET).await;
+        assert_eq!(graph.state, state);
+        assert!(graph.generation_id.is_some());
+
+        let report = fixture.upgrade(watcher).await?;
+        assert_eq!(report.state, WATCHER_PENDING);
+        assert!(report.retryable);
+        assert_eq!(report.index, graph.index);
+        assert_eq!(report.generation_id, graph.generation_id);
+        assert_eq!(report.verification.reason.as_deref(), Some(WATCHER_PENDING));
+        assert!(!report.fresh, "{report:?}");
+        let guidance = report
+            .verification
+            .message
+            .strip_prefix(&graph.verification.message)
+            .ok_or("watcher repair lost the graph verification message")?;
+        assert!(
+            guidance.starts_with(" Watcher registration repair is pending."),
+            "{guidance}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn newer_managed_watcher_is_preserved() -> TestResult {
     for (version, contract) in [("99.0.0", "V37"), (TARGET, "V32000")] {
         let fixture = Fixture::new(version, contract)?;
@@ -297,14 +347,16 @@ async fn check_replacement_probe_timeout(slow: &str) -> TestResult {
         "elapsed {:?}",
         started.elapsed()
     );
-    let pid = fs::read_to_string(fixture.root().join("systemctl.probe-pid"))?;
+    let raw_pid: u32 = fs::read_to_string(fixture.root().join("systemctl.probe-pid"))?
+        .trim()
+        .parse()?;
+    let pid = Pid::from_raw(i32::try_from(raw_pid)?).ok_or("fixture wrote PID zero")?;
+    // The fixture execs the sleeper in the direct child. NOHANG distinguishes
+    // a running or waitable child from one the timeout handler already reaped.
+    let child = waitpid(Some(pid), WaitOptions::NOHANG);
     assert!(
-        !Command::new("/bin/kill")
-            .args(["-0", pid.trim()])
-            .stderr(Stdio::null())
-            .status()
-            .await?
-            .success()
+        matches!(child, Err(rustix::io::Errno::CHILD)),
+        "timed-out probe {pid:?} was still a child: {child:?}"
     );
     assert!(!fixture.root().join("operations").exists());
     Ok(())

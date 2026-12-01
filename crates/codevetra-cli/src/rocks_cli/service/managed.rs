@@ -11,6 +11,8 @@ use super::{
 };
 use serde_json::json;
 
+const REPLACEMENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Intent {
     Install,
@@ -71,7 +73,14 @@ pub(super) async fn repin(
     )
     .await?;
     let manager = Manager::new(registration.backend);
-    repin_registered(registration, &manager, executable, installed).await
+    repin_registered(
+        registration,
+        &manager,
+        executable,
+        installed,
+        REPLACEMENT_STARTUP_TIMEOUT,
+    )
+    .await
 }
 
 /// A running unit can be repinned while its old binary still owns the store.
@@ -81,6 +90,7 @@ async fn repin_registered(
     manager: &Manager,
     executable: &Path,
     installed: &str,
+    replacement_timeout: Duration,
 ) -> Result<WatcherRepin, String> {
     let mut target = crate::upgrade::ManagedTarget::new(executable, installed);
     if registration.removal_pending() {
@@ -150,7 +160,8 @@ async fn repin_registered(
     let starting = state.running || registration.resume_pending;
     let registration = configure(registration, manager, state, Intent::Upgrade).await?;
     if starting {
-        return wait_for_replacement(&registration, manager, target).await;
+        let deadline = tokio::time::Instant::now() + replacement_timeout;
+        return wait_for_replacement(&registration, manager, target, deadline).await;
     }
     Ok(WatcherRepin::Ready(None))
 }
@@ -161,8 +172,8 @@ async fn wait_for_replacement(
     registration: &Registration,
     manager: &Manager,
     target: crate::upgrade::ManagedTarget<'_>,
+    deadline: tokio::time::Instant,
 ) -> Result<WatcherRepin, String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut last = WatcherIdentity {
         manager_pid: None,
         socket_pid: None,
@@ -505,6 +516,7 @@ esac
     pub(crate) struct FixtureWatcher {
         manager: Manager,
         registration: Registration,
+        pub(crate) replacement_timeout: Duration,
     }
 
     impl FixtureWatcher {
@@ -514,6 +526,7 @@ esac
 
         pub(crate) fn reopen(root: &Path) -> TestResult<Self> {
             Ok(Self {
+                replacement_timeout: REPLACEMENT_STARTUP_TIMEOUT,
                 manager: Manager::fixture(Backend::Systemd, root.join("systemctl")),
                 registration: Registration::at(
                     root.to_owned(),
@@ -542,6 +555,7 @@ esac
             Ok(Self {
                 manager,
                 registration: registration("/opt/example/current/bin/codevetra")?,
+                replacement_timeout: REPLACEMENT_STARTUP_TIMEOUT,
             })
         }
 
@@ -550,7 +564,14 @@ esac
             executable: &Path,
             installed: &str,
         ) -> Result<WatcherRepin, String> {
-            repin_registered(self.registration, &self.manager, executable, installed).await
+            repin_registered(
+                self.registration,
+                &self.manager,
+                executable,
+                installed,
+                self.replacement_timeout,
+            )
+            .await
         }
     }
 
