@@ -6250,6 +6250,7 @@ struct FrameworkEdgeInput<'context> {
 }
 
 struct ManifestWorkspaceExclusion<'context, Cancel> {
+    source: &'context ResolutionCandidate,
     index: &'context ResolutionIndex,
     workspace: ManifestWorkspaceTag<'context>,
     package_directory: &'context str,
@@ -6778,6 +6779,9 @@ where
     let Some(workspace) = manifest_workspace_tag(qualified_name, false) else {
         return Ok(());
     };
+    if workspace.ecosystem == "cargo" && cargo_workspace_needs_expansion(workspace.pattern) {
+        return Ok(());
+    }
     let Ok(glob) = GlobBuilder::new(workspace.pattern)
         .literal_separator(true)
         .build()
@@ -6837,10 +6841,14 @@ where
         let Some(package) = manifest_package_tag(qualified_name) else {
             continue;
         };
-        if workspace.ecosystem != package.ecosystem || !matcher.is_match(package.directory) {
+        if workspace.ecosystem != package.ecosystem
+            || package.directory.is_empty()
+            || !matcher.is_match(package.directory)
+        {
             continue;
         }
         if manifest_workspace_excludes(ManifestWorkspaceExclusion {
+            source,
             index,
             workspace,
             package_directory: package.directory,
@@ -6932,7 +6940,7 @@ fn manifest_workspace_tag(
 fn manifest_package_tag(qualified_name: &str) -> Option<ManifestPackageTag<'_>> {
     for ecosystem in ["npm", "cargo"] {
         let marker = format!("::manifest-package-{ecosystem}::");
-        let Some((_, suffix)) = qualified_name.split_once(&marker) else {
+        let Some((manifest, suffix)) = qualified_name.split_once(&marker) else {
             continue;
         };
         let (name, directory) = suffix.split_once("::manifest-dir::")?;
@@ -6940,11 +6948,80 @@ fn manifest_package_tag(qualified_name: &str) -> Option<ManifestPackageTag<'_>> 
             return Some(ManifestPackageTag {
                 ecosystem,
                 name,
-                directory,
+                directory: if ecosystem == "cargo" {
+                    rust_dependency_paths::cargo_manifest_directory(manifest)?
+                } else {
+                    directory
+                },
             });
         }
     }
     None
+}
+
+/// Directory membership uses a whole-path glob. Only an exact non-glob
+/// entry may independently admit a package inside an excluded subtree.
+fn literal_workspace_path(pattern: &str) -> bool {
+    !pattern.contains(['*', '?', '[', '{'])
+}
+
+fn cargo_workspace_literal_member(pattern: &str, directory: &str) -> bool {
+    pattern == directory && literal_workspace_path(pattern)
+}
+
+// Extraction preserves a parent component only when it follows a glob.
+fn cargo_workspace_needs_expansion(pattern: &str) -> bool {
+    pattern.split('/').any(|part| part == "..")
+}
+
+fn cargo_workspace_exclusion_matches(matcher: &globset::GlobMatcher, directory: &str) -> bool {
+    let pattern = matcher.glob().glob();
+    if cargo_workspace_needs_expansion(pattern) {
+        // The traversed prefix is unknown. A differing literal suffix still
+        // proves a package falls outside every possible expansion.
+        let mut directories = directory.rsplit('/');
+        return pattern
+            .rsplit('/')
+            .take_while(|part| *part != ".." && literal_workspace_path(part))
+            .filter(|part| !matches!(*part, "" | "."))
+            .all(|part| directories.next() == Some(part));
+    }
+    if literal_workspace_path(pattern) {
+        return std::path::Path::new(directory).starts_with(pattern);
+    }
+    matcher.is_match(directory)
+}
+
+/// A separate literal members entry can admit a package also matched by a glob.
+/// Probe the manifest's exact resource identity using the existing candidate index.
+fn cargo_manifest_lists_directory<Cancel>(
+    index: &ResolutionIndex,
+    (source, pattern, directory): (&ResolutionCandidate, &str, &str),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if !literal_workspace_path(directory) {
+        return Ok(false);
+    }
+    if pattern == directory {
+        return Ok(true);
+    }
+    let prefix = source
+        .qualified_name
+        .strip_suffix(pattern)
+        .ok_or(StageItemFailure)?;
+    let exact = suffixed_name(prefix, "", directory)?;
+    for candidate in resolution_candidates_for_file(index, &exact, &source.file_id) {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if candidate.kind == SymbolKind::Resource && candidate.qualified_name == exact {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn manifest_workspace_excludes<Cancel>(
@@ -6954,6 +7031,7 @@ where
     Cancel: FnMut() -> bool,
 {
     let ManifestWorkspaceExclusion {
+        source,
         index,
         workspace,
         package_directory,
@@ -6975,7 +7053,16 @@ where
         else {
             continue;
         };
-        if glob.compile_matcher().is_match(package_directory) {
+        let matcher = glob.compile_matcher();
+        if workspace.ecosystem == "cargo" {
+            if cargo_workspace_exclusion_matches(&matcher, package_directory) {
+                return Ok(!cargo_manifest_lists_directory(
+                    index,
+                    (source, workspace.pattern, package_directory),
+                    cancelled,
+                )?);
+            }
+        } else if matcher.is_match(package_directory) {
             return Ok(true);
         }
     }

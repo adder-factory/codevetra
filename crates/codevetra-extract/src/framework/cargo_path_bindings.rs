@@ -273,7 +273,11 @@ fn workspace_bindings(
         for item in entries {
             builder.bridge.check_cancelled()?;
             let pattern = item.as_str().and_then(|value| {
-                crate::framework_manifest::normalized_workspace_pattern(builder.path(), value)
+                crate::framework_manifest::normalized_workspace_pattern(
+                    builder.path(),
+                    value,
+                    "cargo",
+                )
             });
             if let Some(pattern) = pattern.filter(|pattern| {
                 pattern.len() <= MAXIMUM_BINDING_BYTES && !pattern.contains(['{', '}'])

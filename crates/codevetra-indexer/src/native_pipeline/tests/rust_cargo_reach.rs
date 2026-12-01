@@ -1062,3 +1062,256 @@ mod client {
         Some(("src/lib.rs", "engine::pick")),
     );
 }
+
+#[test]
+fn a_literal_workspace_member_does_not_admit_its_excluded_vendored_dependency_to_peers() {
+    let facts = generation(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['crates/foo','crates/peer']\nexclude=['crates/foo/vendored']\ndefault-members=['crates/foo']\n",
+        ),
+        (
+            "crates/foo/Cargo.toml",
+            "[package]\nname='foo'\nversion='0.1.0'\n[dependencies]\nengine={path='vendored'}\n",
+        ),
+        (
+            "crates/foo/src/lib.rs",
+            "fn run() { let v=obtain(); v.ordinary(); v.peer(); }",
+        ),
+        ("crates/foo/vendored/Cargo.toml", ENGINE),
+        ("crates/foo/vendored/src/lib.rs", ENGINE_LIB),
+        ("crates/peer/Cargo.toml", PEER),
+        (
+            "crates/peer/src/lib.rs",
+            "pub struct Peer; impl Peer { pub fn peer(&self) {} } fn run() { let v=obtain(); v.ordinary(); }",
+        ),
+    ]);
+    target(
+        &facts,
+        ("crates/foo/src/lib.rs", "run", "v.ordinary"),
+        Some(("crates/foo/vendored/src/lib.rs", "Engine::ordinary")),
+    );
+    target(
+        &facts,
+        ("crates/foo/src/lib.rs", "run", "v.peer"),
+        Some(("crates/peer/src/lib.rs", "Peer::peer")),
+    );
+    target(
+        &facts,
+        ("crates/peer/src/lib.rs", "run", "v.ordinary"),
+        None,
+    );
+}
+
+#[test]
+fn cargo_manifest_member_edges_honor_excluded_subtrees_and_exact_member_overrides() {
+    let facts = generation(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['crates/*','crates/foo/bundled/*','crates/foo/bundled/allowed','crates/skip1/*']\nexclude=['crates/foo/bundled','crates/foo/bundled/allowed','crates/skip?']\n",
+        ),
+        ("crates/foo/Cargo.toml", APP),
+        ("crates/skip1/Cargo.toml", DEV),
+        ("crates/skip1/kept/Cargo.toml", BUILD),
+        ("crates/foo/bundled/hidden/Cargo.toml", ENGINE),
+        ("crates/foo/bundled/allowed/Cargo.toml", PEER),
+        ("crates/foo/src/lib.rs", LIB),
+        ("crates/foo/bundled/hidden/src/lib.rs", ENGINE_LIB),
+        (
+            "crates/foo/bundled/allowed/src/lib.rs",
+            "pub fn exported() {}",
+        ),
+    ]);
+    let member = |pattern| {
+        capability_symbol(
+            &facts,
+            "Cargo.toml",
+            &format!("Cargo.toml::manifest-workspace-member-cargo::.::pattern::{pattern}"),
+        )
+    };
+    let package = |directory, name| {
+        capability_symbol(
+            &facts,
+            &format!("{directory}/Cargo.toml"),
+            &format!(
+                "{directory}/Cargo.toml::manifest-package-cargo::{name}::manifest-dir::{directory}"
+            ),
+        )
+    };
+    let linked = |pattern, directory, name| {
+        let source = member(pattern);
+        let target = package(directory, name);
+        facts.edges().iter().any(|edge| {
+            edge.source_symbol_id == source.symbol_id
+                && edge.target_symbol_id == target.symbol_id
+                && edge.provenance == super::MANIFEST_WORKSPACE_PROVENANCE
+        })
+    };
+    assert!(linked("crates/*", "crates/foo", "app"));
+    assert!(!linked("crates/*", "crates/skip1", "testing"));
+    assert!(linked("crates/skip1/*", "crates/skip1/kept", "tools"));
+    assert!(!linked("crates/*", "crates/foo/bundled/hidden", "engine"));
+    assert!(!linked(
+        "crates/foo/bundled/*",
+        "crates/foo/bundled/hidden",
+        "engine"
+    ));
+    for pattern in ["crates/foo/bundled/*", "crates/foo/bundled/allowed"] {
+        assert!(linked(pattern, "crates/foo/bundled/allowed", "peer"));
+    }
+}
+
+#[test]
+fn an_exactly_listed_package_can_also_be_named_in_exclude() {
+    let facts = generation(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['app','peer']\nexclude=['app']\n",
+        ),
+        ("app/Cargo.toml", ENGINE),
+        ("app/src/lib.rs", ENGINE_LIB),
+        ("peer/Cargo.toml", PEER),
+        ("peer/src/lib.rs", RUN),
+    ]);
+    target(
+        &facts,
+        ("peer/src/lib.rs", "run", "v.ordinary"),
+        Some(("app/src/lib.rs", "Engine::ordinary")),
+    );
+}
+
+#[test]
+fn a_literal_member_directory_cannot_match_the_root_manifest_identity_marker() {
+    let manifest = format!("{APP}[workspace]\nmembers=['__root__']\n");
+    let facts = generation(&[("Cargo.toml", &manifest), ("__root__/Cargo.toml", ENGINE)]);
+    let member = capability_symbol(
+        &facts,
+        "Cargo.toml",
+        "Cargo.toml::manifest-workspace-member-cargo::.::pattern::__root__",
+    );
+    let root = capability_symbol(
+        &facts,
+        "Cargo.toml",
+        "Cargo.toml::manifest-package-cargo::app::manifest-dir::__root__",
+    );
+    let child = capability_symbol(
+        &facts,
+        "__root__/Cargo.toml",
+        "__root__/Cargo.toml::manifest-package-cargo::engine::manifest-dir::__root__",
+    );
+    let destinations = facts
+        .edges()
+        .iter()
+        .filter(|edge| {
+            edge.source_symbol_id == member.symbol_id
+                && edge.provenance == super::MANIFEST_WORKSPACE_PROVENANCE
+        })
+        .map(|edge| &edge.target_symbol_id)
+        .collect::<Vec<_>>();
+    assert!(destinations.contains(&&child.symbol_id));
+    assert!(!destinations.contains(&&root.symbol_id));
+}
+
+#[test]
+fn path_dependency_globs_follow_external_reexports_and_fence_project_namesakes() {
+    let app = format!("{APP}[dependencies]\nfacade={{path='../provider'}}\n");
+    let provider = "[package]\nname='facade'\nversion='0.1.0'\n[dependencies]\nengine={path='../engine'}\nregistry_only='1'\n";
+    let facts = generation(&[
+        ("app/Cargo.toml", &app),
+        (
+            "app/src/lib.rs",
+            "#[cfg(test)] mod checks { use facade::*; fn run() { exported(); unavailable(); absent(); } }",
+        ),
+        ("provider/Cargo.toml", provider),
+        (
+            "provider/src/lib.rs",
+            "pub use engine::api::exported; pub use registry_only::unavailable;",
+        ),
+        ("engine/Cargo.toml", ENGINE),
+        ("engine/src/lib.rs", "pub mod api { pub fn exported() {} }"),
+        ("decoy/Cargo.toml", PEER),
+        (
+            "decoy/src/lib.rs",
+            "pub fn exported() {} pub fn unavailable() {} pub fn absent() {}",
+        ),
+    ]);
+    let call = target(
+        &facts,
+        ("app/src/lib.rs", "checks::run", "exported"),
+        Some(("engine/src/lib.rs", "api::exported")),
+    );
+    assert_eq!(call.resolution_provenance, "native-import-binding");
+    assert_eq!(call.confidence, 1.0);
+    for name in ["unavailable", "absent"] {
+        target(&facts, ("app/src/lib.rs", "checks::run", name), None);
+    }
+}
+
+#[test]
+fn a_parent_traversal_across_a_glob_cannot_create_a_literal_workspace_override() {
+    assert_glob_keeps_dependency_direct(
+        "crates/*/../vendored",
+        "crates/vendored",
+        "crates/vendored",
+    );
+}
+
+#[test]
+fn an_exclusion_that_traverses_a_recursive_glob_keeps_uncertain_packages_out() {
+    assert_glob_keeps_dependency_direct(
+        "crates/**/vendored",
+        "crates/**/../vendored",
+        "crates/nested/vendored",
+    );
+}
+
+fn assert_glob_keeps_dependency_direct(member: &str, exclusion: &str, directory: &str) {
+    let workspace = format!(
+        "[workspace]\nmembers=['app','peer','helpers/*','{member}']\nexclude=['{exclusion}']\n"
+    );
+    let app = format!("{APP}[dependencies]\nengine={{path='../{directory}'}}\n");
+    let manifest = format!("{directory}/Cargo.toml");
+    let library = format!("{directory}/src/lib.rs");
+    let facts = generation(&[
+        ("Cargo.toml", &workspace),
+        ("app/Cargo.toml", &app),
+        (
+            "app/src/lib.rs",
+            "fn run() { let v=obtain(); v.ordinary(); v.peer(); v.generate(); }",
+        ),
+        ("peer/Cargo.toml", PEER),
+        (
+            "peer/src/lib.rs",
+            "pub struct Peer; impl Peer { pub fn peer(&self) {} } fn run() { let v=obtain(); v.ordinary(); }",
+        ),
+        ("helpers/kept/Cargo.toml", BUILD),
+        ("helpers/kept/src/lib.rs", BUILD_LIB),
+        (&manifest, ENGINE),
+        (&library, ENGINE_LIB),
+    ]);
+    target(
+        &facts,
+        ("app/src/lib.rs", "run", "v.ordinary"),
+        Some((&library, "Engine::ordinary")),
+    );
+    target(
+        &facts,
+        ("app/src/lib.rs", "run", "v.peer"),
+        Some(("peer/src/lib.rs", "Peer::peer")),
+    );
+    target(
+        &facts,
+        ("app/src/lib.rs", "run", "v.generate"),
+        Some(("helpers/kept/src/lib.rs", "Tool::generate")),
+    );
+    target(&facts, ("peer/src/lib.rs", "run", "v.ordinary"), None);
+    let package = capability_symbol(
+        &facts,
+        &manifest,
+        &format!("{manifest}::manifest-package-cargo::engine::manifest-dir::{directory}"),
+    );
+    assert!(!facts.edges().iter().any(|edge| {
+        edge.provenance == super::MANIFEST_WORKSPACE_PROVENANCE
+            && edge.target_symbol_id == package.symbol_id
+    }));
+}

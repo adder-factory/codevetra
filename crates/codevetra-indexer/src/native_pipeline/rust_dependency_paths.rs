@@ -50,9 +50,15 @@ struct Dependency {
 }
 
 pub(super) fn manifest_directory(file: &NativeFileFacts) -> Option<&str> {
-    let path = file.file.normalized_path.as_str();
+    if file.file.language != "toml" {
+        return None;
+    }
+    cargo_manifest_directory(&file.file.normalized_path)
+}
+
+pub(super) fn cargo_manifest_directory(path: &str) -> Option<&str> {
     let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
-    (file.file.language == "toml" && name == "Cargo.toml").then_some(directory)
+    (name == "Cargo.toml").then_some(directory)
 }
 
 pub(super) fn index_file<Cancel>(

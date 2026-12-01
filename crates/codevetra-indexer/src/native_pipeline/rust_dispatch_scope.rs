@@ -55,7 +55,7 @@ struct Member<'a> {
     directory: &'a str,
     included: bool,
     excluded: bool,
-    literal_member_prefix: bool,
+    listed_literally: bool,
 }
 
 pub(super) fn index<Cancel>(
@@ -124,7 +124,7 @@ where
                 directory,
                 included: file.file.file_id == workspace.manifest.file.file_id,
                 excluded: false,
-                literal_member_prefix: false,
+                listed_literally: false,
             });
         }
     }
@@ -241,6 +241,9 @@ where
             "<cargo-workspace-member>" => false,
             _ => continue,
         };
+        if !exclude && super::cargo_workspace_needs_expansion(&binding.module_specifier) {
+            continue;
+        }
         let Ok(glob) = GlobBuilder::new(&binding.module_specifier)
             .literal_separator(true)
             .build()
@@ -252,13 +255,15 @@ where
             if cancelled() {
                 return Err(StageItemFailure);
             }
-            let literal_prefix =
-                std::path::Path::new(member.directory).starts_with(&binding.module_specifier);
             if exclude {
-                member.excluded |= literal_prefix || matcher.is_match(member.directory);
+                member.excluded |=
+                    super::cargo_workspace_exclusion_matches(&matcher, member.directory);
             } else {
                 member.included |= matcher.is_match(member.directory);
-                member.literal_member_prefix |= literal_prefix;
+                member.listed_literally |= super::cargo_workspace_literal_member(
+                    &binding.module_specifier,
+                    member.directory,
+                );
             }
         }
     }
@@ -295,7 +300,7 @@ where
         if cancelled() {
             return Err(StageItemFailure);
         }
-        if member.excluded && !member.literal_member_prefix {
+        if member.excluded && !member.listed_literally {
             continue;
         }
         if member.included {

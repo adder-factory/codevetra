@@ -439,8 +439,15 @@ Implemented language-level behavior includes:
   development targets. Eligible local path dependencies underneath the
   workspace directory become implicit members, including dependencies of
   newly admitted members. An outside path dependency can opt into the same
-  workspace with an explicit `package.workspace` pointer. Excluded directory
-  subtrees and nested workspace boundaries apply throughout the traversal.
+  workspace with an explicit `package.workspace` pointer. A literal exclusion
+  covers its directory and descendants. Only a literal `members` entry naming
+  the exact package directory overrides that exclusion. Member and exclusion
+  globs match whole directory paths. When `..` follows a wildcard, proving the
+  resulting directory requires filesystem expansion. Such a member entry cannot
+  establish membership. Such an exclusion withholds packages that match its
+  trailing literal components unless they are listed exactly. `default-members`
+  selects packages for Cargo commands and has no effect on resolver membership.
+  Nested workspace boundaries apply throughout the traversal.
   A dependency outside that member set must be declared directly by the caller.
   Without Cargo metadata, files connected to one proven module root can still
   share method evidence.
