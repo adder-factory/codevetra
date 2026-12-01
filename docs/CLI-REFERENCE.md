@@ -553,11 +553,8 @@ replaces it.
 | State | Meaning |
 | --- | --- |
 | `featureReadiness.biomarkers` `state: pending`, `reason: not_computed` | Before the first computation. `codevetra biomarkers` returns the same typed state without mutation, and requested status rollups return `biomarkers: []` plus `biomarkerRollupState: not_computed` instead of failing |
-| `state: unavailable` with `reason: timeout` or `reason: database_error` | Remains reserved for a storage read that genuinely failed |
-
-If source changes during the layer check, `featureReadiness.biomarkers.projectLayerAnalysis`
-reports `state: unavailable` and `reason: source_changed`. Status still returns the indexed
-biomarker data and the other readiness fields.
+| `featureReadiness.biomarkers` `state: unavailable` with `reason: timeout` or `reason: database_error` | Remains reserved for a storage read that genuinely failed |
+| `featureReadiness.biomarkers.projectLayerAnalysis` `state: unavailable`, `reason: source_changed` | Source changed during the layer check. Status still returns the indexed biomarker data and the other readiness fields |
 
 When a CLI biomarker query needs an index or a refresh, its hint includes a
 shell-quoted `--project-path` for the selected project. The `admin` command
