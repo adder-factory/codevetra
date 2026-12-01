@@ -40,10 +40,11 @@ struct Counts {
 }
 
 impl NativeDatabase {
-    /// Count digest-compatible roles and policy-eligible summaries in one snapshot.
+    /// Count digest-compatible roles and policy-eligible summaries in one snapshot
+    /// of the generation that was current at admission.
     /// Scope and record lookups use native batches of at most thirty-two keys.
     /// # Errors
-    /// Rejects a changed generation, corrupt scope indexes, or exhausted read bounds.
+    /// Rejects a generation replaced before admission, corrupt scope indexes, or exhausted read bounds.
     pub async fn current_agent_readiness(
         &self,
         project: &ProjectId,
@@ -152,7 +153,7 @@ fn counts_with_declarations(
     let snapshot = tx.graph_snapshot()?;
     let graph = snapshot.graph(budget)?;
     let counts = ReadinessReader { tx, graph: &graph }.counts(policy, budget, observe)?;
-    snapshot.verify_current(budget)?;
+    budget.checkpoint()?;
     Ok(counts)
 }
 

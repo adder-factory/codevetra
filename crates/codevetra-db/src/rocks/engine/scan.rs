@@ -101,6 +101,8 @@ impl ScanReader<'_, '_> {
                 .map_err(|_| operation("scan_reader_lock"))?
                 .replace(range);
             drop(displaced);
+            #[cfg(test)]
+            self.snapshot.wait_after_continued_page()?;
         }
         Ok(page)
     }
@@ -176,8 +178,8 @@ impl NativeRange<'_> {
             // keys that share its raw logical-byte prefix.
             budget.checkpoint()?;
             if sequence == 1 {
-                // No older reservation exists. A step avoids re-seeking the LSM
-                // for each row in the initial publication.
+                // Stored-key decoding rejects sequence zero. The next physical
+                // row can therefore be a binary child or another logical key.
                 iterator.next();
             } else {
                 iterator.seek(logical_key.after_versions());

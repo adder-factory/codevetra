@@ -96,6 +96,11 @@ pub(super) fn decode(encoded: &[u8]) -> Result<(RecordKey, u64)> {
         field: "record_key",
     };
     let (bytes, sequence) = encoding::decode(encoded).ok_or_else(invalid)?;
+    // Zero can be encoded as a seek boundary. Stored versions come from
+    // reservations, which start at one.
+    if sequence == 0 {
+        return Err(invalid());
+    }
     let key = RecordKey::new(bytes).map_err(|_| invalid())?;
     Ok((key, sequence))
 }

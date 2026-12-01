@@ -182,6 +182,8 @@ struct Inner {
     /// Synced WAL writes, so tests can prove how many durable syncs work takes.
     #[cfg(test)]
     durable_writes: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    continued_page_gate: Mutex<Option<tests::ContinuedPageGate>>,
 }
 
 /// The sole writable owner of one project's `RocksDB` directory.

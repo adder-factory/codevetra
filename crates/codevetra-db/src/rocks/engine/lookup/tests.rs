@@ -87,6 +87,57 @@ fn scan_pages_continue_across_tombstones_and_unpublished_only_keys() -> TestResu
 }
 
 #[test]
+fn sequence_one_scan_keeps_binary_children_and_rejects_a_stored_sequence_zero() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let store = ProjectStore::open(
+        root.path(),
+        &ContentDigest::from_bytes([7; 32]),
+        StorePolicy::default(),
+    )?;
+    let collection = Collection::Graph;
+    publish(
+        &store,
+        1,
+        &[
+            row(collection, b"a", b"parent")?,
+            row(collection, b"a\0b", b"child")?,
+            row(collection, b"b", b"sibling")?,
+        ],
+    )?;
+    {
+        let snapshot = store.current_snapshot(None)?;
+        assert_eq!(snapshot.revision().sequence, 1);
+        let page = snapshot
+            .scan_prefix(collection, b"")
+            .page(None, 4, &mut budget()?)?;
+        assert_eq!(
+            page.rows
+                .iter()
+                .map(|(key, _)| key.as_bytes())
+                .collect::<Vec<_>>(),
+            [b"a".as_slice(), b"a\0b", b"b"]
+        );
+        assert!(page.next_after.is_none());
+    }
+    let key = RecordKey::new(b"a".to_vec())?;
+    store
+        .inner
+        .database
+        .put_cf(&store.family(collection)?, key.at_sequence(0), [1, 42])?;
+    let snapshot = store.current_snapshot(None)?;
+    let result = snapshot
+        .scan_prefix(collection, b"")
+        .page(None, 4, &mut budget()?);
+    assert!(matches!(
+        result,
+        Err(RocksError::Corrupt {
+            field: "record_key"
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn interleaved_scans_reseek_the_exclusive_key_in_the_right_range() -> TestResult {
     let root = tempfile::tempdir()?;
     let store = ProjectStore::open(

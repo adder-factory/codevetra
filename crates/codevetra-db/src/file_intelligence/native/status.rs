@@ -31,15 +31,19 @@ impl NativeDatabase {
     }
 }
 
-/// One file ID and count per owning file, bounded by the existing
-/// inventory's minimum charge per file.
+/// The status join can retain a declaration count per owning file alongside
+/// the 32 MiB file workspace. At 256 modeled bytes per count entry,
+/// 131,072 entries add another 32 MiB, or 64 MiB across these two workspaces.
+const MAXIMUM_COUNT_FILES: usize = FILE_WORKSPACE_BYTES / FILE_ENTRY_BYTES;
+
+/// Non-file declarations per owning file during the readiness scan.
 #[derive(Default)]
 pub(crate) struct FileSymbolCounts(HashMap<FileId, u64>);
 
 impl FileSymbolCounts {
     pub(crate) fn observe(&mut self, file: FileId, kind: &str) -> Result<(), RocksError> {
         if kind != "file" {
-            let full = self.0.len() >= FILE_WORKSPACE_BYTES / FILE_ENTRY_BYTES;
+            let full = self.0.len() >= MAXIMUM_COUNT_FILES;
             let entry = self.0.entry(file);
             if full && matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
                 return Err(RocksError::Limit {

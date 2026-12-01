@@ -51,7 +51,9 @@ impl<'database> GraphRead<'database> {
                 .with_request(&self.request)
                 .read(Some(self.expected), self.budget, move |snapshot, budget| {
                     let evidence = read(&snapshot.graph(budget)?, budget)?;
-                    snapshot.verify_current(budget)?;
+                    // The expected generation was checked when this snapshot was acquired.
+                    // Joins across admissions and dataset commits own their live fences.
+                    budget.checkpoint()?;
                     Ok(evidence)
                 })
                 .await

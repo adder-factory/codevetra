@@ -163,63 +163,188 @@ async fn database(
     Ok((runtime, store, db))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn current_graph_read_rejects_publication_between_declaration_pages() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let (runtime, store, db) = database(root.path()).await?;
-    let control = request()?;
-    publish(&store, 1, facts()).await?;
-    let expected = GenerationId::from_uuid_v8([1; 16]);
-    let (content, version) = store
-        .with_request(&control)
+// Publish both fixtures normally, then stage the first fixture's graph records
+// again. The keys and search documents are identical in both fixtures. Only
+// the small final commit has to overlap the reader under the default budget.
+async fn seal_replacement(
+    store: &AsyncProjectStore,
+    control: &StorageRequest,
+) -> TestResult<crate::rocks::AsyncRevisionWriter> {
+    use crate::rocks::{Collection, RecordChange};
+
+    let mut before = facts();
+    before.documents[256].natural_text.clear();
+    let mut after = before.clone();
+    after.symbols[256].end_line = 1;
+    publish(store, 1, after).await?;
+    let (content, version, records) = store
+        .with_request(control)
         .read(
-            Some(expected.clone()),
-            ReadBudget::new(8, 4096, Duration::from_secs(10))?,
-            |snapshot, _| {
+            Some(GenerationId::from_uuid_v8([1; 16])),
+            ReadBudget::new(4096, 2 * 1_048_576, Duration::from_secs(10))?,
+            |snapshot, budget| {
+                let page = snapshot
+                    .scan_prefix(Collection::Graph, b"")
+                    .page(None, 4096, budget)?;
+                assert!(
+                    page.next_after.is_none(),
+                    "fixture must fit in one graph page"
+                );
+                let records = page
+                    .rows
+                    .into_iter()
+                    .map(|(key, value)| RecordChange::put(Collection::Graph, key, value))
+                    .collect();
                 let revision = snapshot.revision();
                 Ok((
                     revision.content_digest.clone().ok_or(RocksError::Format)?,
                     revision.digest_version.ok_or(RocksError::Format)?,
+                    records,
                 ))
             },
         )
         .await?;
+    publish(store, 2, before).await?;
     let writer = store
-        .with_request(&control)
+        .with_request(control)
         .begin_revision(
-            GenerationId::from_uuid_v8([2; 16]),
+            GenerationId::from_uuid_v8([3; 16]),
             digest(9),
             Duration::from_secs(30),
         )
         .await?;
+    store.with_request(control).stage(&writer, records).await?;
     store
-        .with_request(&control)
+        .with_request(control)
         .seal(&writer, content, version)
         .await?;
+    Ok(writer)
+}
+
+async fn publish_between_pages<T, E>(
+    store: &AsyncProjectStore,
+    expected: &GenerationId,
+    read: impl Future<Output = Result<T, E>>,
+) -> TestResult<Result<T, E>> {
+    let control = request()?;
+    let writer = seal_replacement(store, &control).await?;
     let (entered, first_page) = tokio::sync::oneshot::channel();
     let (release, published) = std::sync::mpsc::sync_channel(1);
-    let read = db.graph(&expected, Duration::from_secs(20), move |graph, budget| {
-        let (_, next) = graph.declarations(None, 4, budget)?;
-        let after = next.ok_or(RocksError::Format)?;
-        entered.send(()).map_err(|()| RocksError::Cancelled)?;
-        published
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| RocksError::Cancelled)?;
-        Ok(graph.declarations(Some(&after), 4, budget)?.0.len())
-    });
+    store
+        .with_request(&control)
+        .read(
+            Some(expected.clone()),
+            ReadBudget::new(8, 4096, Duration::from_secs(10))?,
+            move |snapshot, _| snapshot.pause_after_next_continued_page(entered, published),
+        )
+        .await?;
     let replace = async {
-        first_page.await?;
+        tokio::time::timeout(Duration::from_secs(10), first_page).await??;
         store.with_request(&control).publish(&writer).await?;
         release.send(())?;
         TestResult::Ok(())
     };
     let (result, replaced) = tokio::join!(read, replace);
     replaced?;
-    runtime.shutdown(&control).await?;
-    assert!(
-        matches!(result, Err(StorageError::CurrentGenerationChanged)),
-        "{result:?}"
-    );
+    Ok(result)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symbol_lookup_finishes_on_its_snapshot_when_publication_lands_between_pages() -> TestResult
+{
+    let root = tempfile::tempdir()?;
+    let (runtime, store, db) = database(root.path()).await?;
+    let expected = GenerationId::from_uuid_v8([2; 16]);
+    let file = FileId::from_uuid_v8([1; 16]);
+    let updated = GenerationId::from_uuid_v8([3; 16]);
+    let lookup = |generation| {
+        crate::CurrentFileSymbolsLookup::new(
+            crate::CurrentGenerationLookup::new(db.project_id(), generation),
+            &file,
+            257,
+        )
+    };
+    let rows = publish_between_pages(
+        &store,
+        &expected,
+        db.current_symbols_by_file(lookup(&expected)),
+    )
+    .await??;
+    assert!(rows.iter().all(|row| row.generation_id() == &expected));
+    let ids: std::collections::BTreeSet<_> = rows
+        .iter()
+        .map(crate::CurrentSymbolRecord::symbol_id)
+        .cloned()
+        .collect();
+    let last_symbol = symbol(257);
+    let last_line = |rows: &[crate::CurrentSymbolRecord]| {
+        rows.iter()
+            .find(|row| row.symbol_id() == &last_symbol)
+            .map(crate::CurrentSymbolRecord::end_line)
+    };
+    assert_eq!(last_line(&rows), Some(5));
+    let fresh = db.current_symbols_by_file(lookup(&updated)).await?;
+    assert!(fresh.iter().all(|row| row.generation_id() == &updated));
+    assert_eq!(last_line(&fresh), Some(1));
+    assert_eq!(rows.len(), 257);
+    assert_eq!(ids, (1..=257).map(symbol).collect());
+    assert!(matches!(
+        db.current_symbols_by_file(lookup(&expected)).await,
+        Err(StorageError::CurrentGenerationChanged)
+    ));
+    runtime.shutdown(&request()?).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn combined_status_rejects_publication_between_pages() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (runtime, store, db) = database(root.path()).await?;
+    let expected = GenerationId::from_uuid_v8([2; 16]);
+    let policy = SummaryCandidatePolicy::default();
+    let result = publish_between_pages(
+        &store,
+        &expected,
+        Box::pin(db.current_status_inventory_and_readiness(db.project_id(), &expected, &policy)),
+    )
+    .await?;
+    runtime.shutdown(&request()?).await?;
+    assert!(matches!(
+        result,
+        Err(
+            StatusInventoryReadinessError::Inventory(StorageError::CurrentGenerationChanged)
+                | StatusInventoryReadinessError::Readiness(StorageError::CurrentGenerationChanged)
+        )
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_readiness_finishes_on_its_snapshot_when_publication_lands_between_pages()
+-> TestResult {
+    let root = tempfile::tempdir()?;
+    let (runtime, store, db) = database(root.path()).await?;
+    let expected = GenerationId::from_uuid_v8([2; 16]);
+    let policy = SummaryCandidatePolicy::default();
+    let (coverage, roles) = publish_between_pages(
+        &store,
+        &expected,
+        db.current_agent_readiness(db.project_id(), &expected, &policy),
+    )
+    .await??;
+    assert_eq!(coverage.eligible_symbols, 257);
+    assert_eq!(coverage.pending_symbols, 257);
+    assert_eq!(roles, Vec::<AgentRoleCount>::new());
+    let (fresh, _) = db
+        .current_agent_readiness(
+            db.project_id(),
+            &GenerationId::from_uuid_v8([3; 16]),
+            &policy,
+        )
+        .await?;
+    assert_eq!(fresh.eligible_symbols, 256);
+    assert_eq!(fresh.pending_symbols, 256);
+    runtime.shutdown(&request()?).await?;
     Ok(())
 }
 

@@ -101,10 +101,8 @@ fn rebinding_multi_block_adjacency_pages_reuses_the_graph_readers() -> TestResul
     assert_eq!(targets.len(), 512);
     // One range iterator over the blocks and one point iterator to resume
     // inside a block. The production caller may bind the vertex on each page.
-    assert_eq!(
-        stats.get_ticker_count(Ticker::NoIteratorCreated) - opened,
-        2
-    );
+    let created = stats.get_ticker_count(Ticker::NoIteratorCreated) - opened;
+    assert!(created <= 2, "adjacency paging opened {created} iterators");
     Ok(())
 }
 

@@ -102,6 +102,8 @@ impl ProjectOpening {
                 policy,
                 #[cfg(test)]
                 durable_writes: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                continued_page_gate: Mutex::new(None),
             }),
             control,
         };
