@@ -102,6 +102,12 @@ reloads Git, repository, parent and project ignore rules and the Git tracked
 set. The cache holds names and source-policy decisions made independently of
 those rules. Replacing the project policy or its limits starts a new observation.
 
+Each full or query walk validates inherited ignore rules. When an entry needs
+standard matching, directories share the repository's loaded rules for that
+observation. Local rules are released when the walk leaves a sibling. A
+CodeVetra rule that re-includes a directory can start a matcher there.
+Closing freshness checks reload the rules from disk.
+
 Directory reuse relies on POSIX directory timestamp behavior. Creating, deleting
 or renaming an entry must update its parent's modification or status-change time.
 Some overlayfs, FUSE and network mounts can expose unchanged or cached directory

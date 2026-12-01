@@ -324,8 +324,9 @@ struct SourceCollector<'a> {
     alternate_limit: usize,
     alternate_exhausted: bool,
     retained_bytes: u64,
-    /// One compiled matcher per directory carrying a pattern `.codevetraignore`.
-    marker_matchers: BTreeMap<PathBuf, Option<Arc<Gitignore>>>,
+    // Canonical marker rules for exactly one project-relative parent chain.
+    marker_parent: Option<PathBuf>,
+    marker_matchers: Vec<Arc<Gitignore>>,
     excluded_paths: u64,
     excluded_trees: Arc<AtomicU64>,
 }
@@ -350,7 +351,8 @@ impl<'a> SourceCollector<'a> {
             alternate_limit: query::CACHE_BYTES,
             alternate_exhausted: false,
             retained_bytes: 0,
-            marker_matchers: BTreeMap::new(),
+            marker_parent: None,
+            marker_matchers: Vec::new(),
             excluded_paths: 0,
             excluded_trees: Arc::new(AtomicU64::new(0)),
         }
@@ -362,28 +364,37 @@ impl<'a> SourceCollector<'a> {
     /// not go through the walker, so both paths must agree or an exclusion
     /// silently stops holding for tracked files.
     fn ignored_by_marker_patterns(&mut self, relative: &Path) -> bool {
-        let absolute = self.project_root.join(relative);
+        let project_root = self.project_root;
         let parent = relative.parent().unwrap_or(Path::new(""));
-        self.marker_patterns(parent).iter().any(|matcher| {
+        let rules = self.marker_patterns(parent);
+        if rules.is_empty() {
+            return false;
+        }
+        let absolute = project_root.join(relative);
+        rules.iter().any(|matcher| {
             matcher
                 .matched_path_or_any_parents(&absolute, false)
                 .is_ignore()
         })
     }
 
-    fn marker_patterns(&mut self, parent: &Path) -> Vec<Arc<Gitignore>> {
-        let mut rules = Vec::new();
-        for ancestor in parent.ancestors() {
-            let directory = self.project_root.join(ancestor);
-            let matcher = self
-                .marker_matchers
-                .entry(directory.clone())
-                .or_insert_with(|| compile_ignore_marker(&directory).map(Arc::new));
-            if let Some(matcher) = matcher {
-                rules.push(matcher.clone());
+    fn marker_patterns(&mut self, parent: &Path) -> &[Arc<Gitignore>] {
+        if self.marker_parent.as_deref() != Some(parent) {
+            let absolute = self.project_root.join(parent);
+            self.marker_matchers
+                .retain(|rules| absolute.starts_with(rules.path()));
+            for ancestor in parent.ancestors().take_while(|ancestor| {
+                self.marker_parent
+                    .as_ref()
+                    .is_none_or(|previous| !previous.starts_with(ancestor))
+            }) {
+                if let Some(matcher) = compile_ignore_marker(&self.project_root.join(ancestor)) {
+                    self.marker_matchers.push(Arc::new(matcher));
+                }
             }
+            parent.clone_into(self.marker_parent.get_or_insert_with(PathBuf::new));
         }
-        rules
+        &self.marker_matchers
     }
 
     fn walk_filter(&self, input: WalkRequest<'_>) -> WalkFilter {
@@ -441,6 +452,7 @@ impl<'a> SourceCollector<'a> {
         self.retained_bytes = before.0;
         self.excluded_paths = before.1;
         self.excluded_trees.store(before.2, Ordering::Relaxed);
+        self.marker_parent = None;
         self.marker_matchers.clear();
     }
 
@@ -492,7 +504,7 @@ impl<'a> SourceCollector<'a> {
                 .map_err(|_| SourceDiscoveryError::Walk)?;
             let raw = prefixed_path(prefix, local)?;
             let metadata = entry.metadata().map_err(|_| SourceDiscoveryError::Walk)?;
-            self.add(raw.as_str(), metadata.len())?;
+            self.add(raw, metadata.len())?;
         }
         if known.is_some_and(|dirs| visited != dirs.len()) {
             return Err(SourceDiscoveryError::Changed);
@@ -553,13 +565,12 @@ impl<'a> SourceCollector<'a> {
             if under_ignore_marker(self.project_root, Path::new(raw.as_str())) {
                 continue;
             }
-            self.add(raw.as_str(), metadata.len())?;
+            self.add(raw, metadata.len())?;
         }
         Ok(())
     }
 
-    fn add(&mut self, raw: &str, byte_size: u64) -> Result<(), SourceDiscoveryError> {
-        let path = NormalizedPath::parse(raw).map_err(|_| SourceDiscoveryError::InvalidPath)?;
+    fn add(&mut self, path: NormalizedPath, byte_size: u64) -> Result<(), SourceDiscoveryError> {
         if is_internal_path(&path) || self.sources.contains_key(&path) {
             return Ok(());
         }
@@ -742,13 +753,9 @@ where
         let mut children = if let Some(query) = query.as_deref_mut() {
             query.child_directories(&directory, cancelled)?
         } else {
-            let mut entries = fs::read_dir(&directory)
-                .map_err(|_| SourceDiscoveryError::Walk)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| SourceDiscoveryError::Walk)?;
-            entries.sort_unstable_by_key(fs::DirEntry::file_name);
             let mut children = Vec::new();
-            for entry in entries {
+            for entry in fs::read_dir(&directory).map_err(|_| SourceDiscoveryError::Walk)? {
+                let entry = entry.map_err(|_| SourceDiscoveryError::Walk)?;
                 if cancelled() {
                     return Err(SourceDiscoveryError::Cancelled);
                 }
@@ -1016,6 +1023,29 @@ mod tests {
 
     use super::*;
     use crate::NestedRepositoryPolicy;
+
+    #[test]
+    fn tracked_marker_rules_are_reloaded_after_leaving_their_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempdir()?;
+        for sibling in ["a", "b"] {
+            let dir = fixture.path().join(sibling);
+            fs::create_dir(&dir)?;
+            fs::write(dir.join(CODEVETRA_IGNORE_MARKER), "hidden.rs\n")?;
+        }
+        let source = SourceRoot::open(fixture.path())?;
+        let mut collector =
+            SourceCollector::new(source.canonical_path(), source.discovery_policy(), limits());
+        assert!(collector.ignored_by_marker_patterns(Path::new("a/hidden.rs")));
+        assert!(collector.ignored_by_marker_patterns(Path::new("b/hidden.rs")));
+        fs::write(
+            fixture.path().join("a").join(CODEVETRA_IGNORE_MARKER),
+            "other.rs\n",
+        )?;
+        assert!(!collector.ignored_by_marker_patterns(Path::new("a/hidden.rs")));
+        assert!(collector.ignored_by_marker_patterns(Path::new("a/other.rs")));
+        Ok(())
+    }
 
     #[test]
     fn a_marker_that_grows_past_its_reported_size_cannot_admit_patterns()

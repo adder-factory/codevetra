@@ -138,22 +138,82 @@ fn standard(root: &Path) -> WalkBuilder {
     builder
 }
 
+#[cfg(test)]
+thread_local! {
+    static STANDARD_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn matcher(root: &Path) -> Result<IncrementalIgnore, SourceDiscoveryError> {
-    standard(root)
+    #[cfg(test)]
+    STANDARD_BUILDS.update(|count| count + 1);
+    let mut matcher = standard(root)
         .build_matchers()
         .pop()
-        .ok_or(SourceDiscoveryError::Walk)
+        .ok_or(SourceDiscoveryError::Walk)?;
+    // Load global, parent and root rules before cloning. A single component
+    // loads the root without adding any descendant to the incremental cache.
+    matcher.matched(".ignore", false);
+    Ok(matcher)
+}
+
+struct WhitelistedDirectory {
+    path: PathBuf,
+    standard_excludes: Option<bool>,
+}
+
+fn base_at<'a>(
+    cached: &'a mut Option<IncrementalIgnore>,
+    root: &Path,
+) -> Result<&'a IncrementalIgnore, SourceDiscoveryError> {
+    if cached.as_ref().is_none_or(|base| base.root() != root) {
+        return Ok(cached.insert(matcher(root)?));
+    }
+    cached.as_ref().ok_or(SourceDiscoveryError::Walk)
+}
+
+// Standard matching is lazy, including checks of directory negations. A walk
+// decided entirely by custom rules must never open local standard ignore files.
+fn standard_base<'a>(
+    cached: &'a mut Option<IncrementalIgnore>,
+    root: &Path,
+    whitelists: &mut [WhitelistedDirectory],
+) -> Result<&'a IncrementalIgnore, SourceDiscoveryError> {
+    let mut root = root;
+    for directory in whitelists {
+        let excluded = if let Some(excluded) = directory.standard_excludes {
+            excluded
+        } else {
+            let mut probe = base_at(cached, root)?.clone();
+            let path = directory
+                .path
+                .strip_prefix(root)
+                .map_err(|_| SourceDiscoveryError::Walk)?;
+            let excluded = probe.matched(path, true).is_ignore();
+            directory.standard_excludes = Some(excluded);
+            excluded
+        };
+        if excluded {
+            root = &directory.path;
+        }
+    }
+    base_at(cached, root)
 }
 
 /// Nearest custom match wins, ahead of .ignore, Git and repository/global
-/// excludes. Each standard matcher sees only immediate children. The walk
-/// itself decides descent, and leaving a directory releases its compiled rules.
+/// excludes. The base contains only the rules at its root and its ancestors.
+/// The active matcher extends along one directory chain and releases departed
+/// siblings when it returns to the base.
 pub(super) struct WalkIgnores {
     root: PathBuf,
     directory: PathBuf,
     // Only the current ancestry owns compiled rules.
     markers: Vec<Gitignore>,
-    standard: IncrementalIgnore,
+    // A custom directory whitelist can rescue a subtree pruned by standard
+    // rules. Such a subtree becomes an explicit walk root for its descendants.
+    whitelisted_directories: Vec<WhitelistedDirectory>,
+    base: Option<IncrementalIgnore>,
+    standard: Option<IncrementalIgnore>,
+    standard_directory: PathBuf,
 }
 
 impl WalkIgnores {
@@ -169,7 +229,10 @@ impl WalkIgnores {
         let mut rules = Self {
             root: root.to_owned(),
             directory: PathBuf::new(),
-            standard: matcher(root)?,
+            standard: None,
+            base: None,
+            standard_directory: PathBuf::new(),
+            whitelisted_directories: Vec::new(),
             markers: Vec::new(),
         };
         rules.enter(root)?;
@@ -183,20 +246,36 @@ impl WalkIgnores {
         })
     }
 
-    fn enter(&mut self, directory: &Path) -> Result<(), SourceDiscoveryError> {
+    pub(super) fn enter(&mut self, directory: &Path) -> Result<(), SourceDiscoveryError> {
         if self.directory == directory {
             return Ok(());
         }
         self.markers
             .retain(|rules| directory.starts_with(rules.path()));
-        if self.standard.root() != directory {
-            self.standard = matcher(directory)?;
+        self.standard = None;
+        if self
+            .base
+            .as_ref()
+            .is_some_and(|base| !directory.starts_with(base.root()))
+        {
+            self.base = None;
         }
+        self.whitelisted_directories
+            .retain(|entry| directory.starts_with(&entry.path));
         let missing: Vec<_> = directory
             .ancestors()
             .take_while(|dir| !self.directory.starts_with(dir))
             .collect();
         for ancestor in missing.into_iter().rev() {
+            if ancestor != self.root
+                && ancestor.starts_with(&self.root)
+                && self.custom_ignores(ancestor, true) == Some(false)
+            {
+                self.whitelisted_directories.push(WhitelistedDirectory {
+                    path: ancestor.to_owned(),
+                    standard_excludes: None,
+                });
+            }
             if let Some(rules) = walk_markers(ancestor, !ancestor.starts_with(&self.root))? {
                 self.markers.push(rules);
             }
@@ -211,11 +290,39 @@ impl WalkIgnores {
         is_dir: bool,
     ) -> Result<bool, SourceDiscoveryError> {
         self.enter(path.parent().ok_or(SourceDiscoveryError::Walk)?)?;
+        self.ignores_entry(path, is_dir)
+    }
+
+    pub(super) fn ignores_entry(
+        &mut self,
+        path: &Path,
+        is_dir: bool,
+    ) -> Result<bool, SourceDiscoveryError> {
         if let Some(ignored) = self.custom_ignores(path, is_dir) {
             return Ok(ignored);
         }
+        let standard = match &mut self.standard {
+            Some(standard) => standard,
+            slot @ None => {
+                let base = standard_base(
+                    &mut self.base,
+                    &self.root,
+                    &mut self.whitelisted_directories,
+                )?;
+                self.directory
+                    .strip_prefix(base.root())
+                    .map_err(|_| SourceDiscoveryError::Walk)?
+                    .clone_into(&mut self.standard_directory);
+                slot.insert(base.clone())
+            }
+        };
         let name = path.file_name().ok_or(SourceDiscoveryError::Walk)?;
-        Ok(self.standard.matched(name, is_dir).is_ignore())
+        self.standard_directory.push(name);
+        let ignored = standard
+            .matched(&self.standard_directory, is_dir)
+            .is_ignore();
+        self.standard_directory.pop();
+        Ok(ignored)
     }
 }
 
@@ -223,6 +330,107 @@ impl WalkIgnores {
 mod tests {
     use super::*;
     use crate::{DiscoveryLimits, QueryDiscovery, SourceRoot};
+
+    #[test]
+    fn fully_custom_filtered_trees_never_load_local_standard_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join("allowed"))?;
+        fs::write(root.join(".ignore"), "allowed/\n")?;
+        fs::write(root.join(CODEVETRA_IGNORE_MARKER), "*\n!allowed/\n")?;
+        fs::write(root.join("allowed/lib.rs"), "fn example() {}\n")?;
+        let source = SourceRoot::open(root)?;
+        let limits = DiscoveryLimits::new(16, 65_536)?;
+        let empty: [crate::DiscoveredSource; 0] = [];
+        STANDARD_BUILDS.set(0);
+        assert_eq!(source.discover(limits)?, empty);
+        let (files, _, next, witness) = QueryDiscovery::new(source, limits).observe(|| false)?;
+        assert_eq!(files, empty);
+        assert_eq!(next.verify(&witness, || false)?.0, empty);
+        assert_eq!(STANDARD_BUILDS.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_siblings_share_one_inherited_standard_matcher_per_observation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::write(root.join(".ignore"), "hidden.rs\n")?;
+        fs::write(root.join(CODEVETRA_IGNORE_MARKER), "!*/\n!kept.rs\n")?;
+        for index in 0..8 {
+            let sibling = root.join(format!("part_{index}"));
+            fs::create_dir(&sibling)?;
+            for name in ["hidden.rs", "kept.rs"] {
+                fs::write(sibling.join(name), "fn example() {}\n")?;
+            }
+        }
+        let source = SourceRoot::open(root)?;
+        let limits = DiscoveryLimits::new(16, 65_536)?;
+        STANDARD_BUILDS.set(0);
+        let full = source.discover(limits)?;
+        let full_builds = STANDARD_BUILDS.replace(0);
+        let (cached, _, next, witness) = QueryDiscovery::new(source, limits).observe(|| false)?;
+        let opening_builds = STANDARD_BUILDS.replace(0);
+        let (closing, _, _) = next.verify(&witness, || false)?;
+        let closing_builds = STANDARD_BUILDS.replace(0);
+        assert_eq!(full.len(), 8);
+        assert!(
+            full.iter()
+                .all(|file| file.path().as_str().ends_with("/kept.rs"))
+        );
+        assert_eq!(cached, full);
+        assert_eq!(closing, full);
+        assert_eq!((full_builds, opening_builds, closing_builds), (1, 1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_directory_whitelists_preserve_standard_rules_in_each_subtree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        for directory in ["allowed/deep", "excluded", "other"] {
+            fs::create_dir_all(root.join(directory))?;
+        }
+        fs::write(
+            root.join(".ignore"),
+            "/allowed/\n/excluded/\nroot_hidden.rs\n",
+        )?;
+        fs::write(root.join(CODEVETRA_IGNORE_MARKER), "!/allowed/\n")?;
+        fs::write(root.join("allowed/.ignore"), "deep/\n")?;
+        let marker = root.join("allowed").join(CODEVETRA_IGNORE_MARKER);
+        fs::write(&marker, "!deep/\n")?;
+        fs::write(root.join("allowed/deep/.ignore"), "local_hidden.rs\n")?;
+        for path in [
+            "allowed/deep/keep.rs",
+            "allowed/deep/local_hidden.rs",
+            "allowed/deep/root_hidden.rs",
+            "excluded/keep.rs",
+            "other/keep.rs",
+        ] {
+            fs::write(root.join(path), "fn example() {}\n")?;
+        }
+        let source = SourceRoot::open(root)?;
+        let limits = DiscoveryLimits::new(16, 65_536)?;
+        let full = source.discover(limits)?;
+        assert_eq!(
+            full.iter()
+                .map(|file| file.path().as_str())
+                .collect::<Vec<_>>(),
+            ["allowed/deep/keep.rs", "other/keep.rs"]
+        );
+        let (opening, _, next, witness) = QueryDiscovery::new(source, limits).observe(|| false)?;
+        assert_eq!(opening, full);
+        assert_eq!(next.verify(&witness, || false)?.0, full);
+        fs::write(marker, "deep/\n")?;
+        assert!(matches!(
+            next.verify(&witness, || false),
+            Err(SourceDiscoveryError::Changed)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn a_full_walk_drops_standard_rules_when_it_leaves_a_sibling()

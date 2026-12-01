@@ -371,12 +371,20 @@ impl DirectoryScan<'_> {
         let parent = directory
             .strip_prefix(collector.project_root)
             .map_err(|_| SourceDiscoveryError::Walk)?;
-        let patterns = collector.marker_patterns(parent);
+        let patterns = collector.marker_patterns(parent).to_vec();
+        let mut entering = Some(directory);
+        let mut physical = directory.to_path_buf();
         self.visit(directory, false, cancelled, |entry| {
+            // visit first verifies the directory and every in-project ancestor.
+            if let Some(dir) = entering.take() {
+                matcher.enter(dir)?;
+            }
             match entry {
                 Entry::Directory(name) => {
                     let child = directory.join(name);
-                    if !matcher.ignores(&child, true)? && filter.includes_path(&child, name, true) {
+                    if !matcher.ignores_entry(&child, true)?
+                        && filter.includes_path(&child, name, true)
+                    {
                         child_directory(child)?;
                     }
                 }
@@ -385,8 +393,8 @@ impl DirectoryScan<'_> {
                     path,
                     supported,
                 } => {
-                    let physical = directory.join(name);
-                    if !matcher.ignores(&physical, false)? {
+                    physical.push(name);
+                    if !matcher.ignores_entry(&physical, false)? {
                         let path = path.as_ref().map_err(|error| *error)?;
                         let alias =
                             cfg!(unix) && physical.as_os_str().as_encoded_bytes().contains(&b'\\');
@@ -405,6 +413,7 @@ impl DirectoryScan<'_> {
                             collector.insert_walk_file(path, &physical)?;
                         }
                     }
+                    physical.pop();
                 }
             }
             Ok(())
