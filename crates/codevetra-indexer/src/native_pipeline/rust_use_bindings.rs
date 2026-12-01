@@ -149,23 +149,10 @@ where
         if cancelled() {
             return Err(StageItemFailure);
         }
-        if !metadata_binding("rust", binding) {
+        if !metadata_binding("rust", binding)
+            || record_local_item_extent(target.budget, &mut scopes, binding)?
+        {
             continue;
-        }
-        if let Some(LocalItemExtent { start, range }) = local_item_extent(binding)? {
-            if !scopes.item_blocks.contains_key(&start) {
-                target.budget.charge(
-                    RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<(u64, (u64, u64))>()),
-                )?;
-                scopes
-                    .item_blocks
-                    .try_reserve(1)
-                    .map_err(|_| StageItemFailure)?;
-            }
-            scopes.item_blocks.insert(start, range);
-            if binding.module_specifier == "<rust-block-item>" {
-                continue;
-            }
         }
         if binding.module_specifier == "<rust-standard-macro-definition>"
             && binding.imported_name == "<possible-crate-export>"
@@ -195,6 +182,27 @@ where
     files.try_reserve(1).map_err(|_| StageItemFailure)?;
     files.insert(file.file.file_id.clone(), scopes);
     Ok(())
+}
+
+/// Return true when the block extent is the binding's only scope metadata.
+fn record_local_item_extent(
+    budget: &mut super::ResolveBudget,
+    scopes: &mut FileScopes,
+    binding: &ExtractedImportBinding,
+) -> Result<bool, StageItemFailure> {
+    let Some(LocalItemExtent { start, range }) = local_item_extent(binding)? else {
+        return Ok(false);
+    };
+    if !scopes.item_blocks.contains_key(&start) {
+        budget
+            .charge(RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<(u64, (u64, u64))>()))?;
+        scopes
+            .item_blocks
+            .try_reserve(1)
+            .map_err(|_| StageItemFailure)?;
+    }
+    scopes.item_blocks.insert(start, range);
+    Ok(binding.module_specifier == "<rust-block-item>")
 }
 
 fn sort_scopes<Cancel>(
@@ -934,25 +942,7 @@ impl ShadowedAssertions {
         if input.identity.language != "rust" || !shadowed.contains(&true) {
             return Ok(result);
         }
-        let file = &input.identity.file_id;
-        let scope = super::rust_inline_modules::ModuleScope {
-            file,
-            inline: "",
-            module: None,
-        };
-        // Without a proven declaring parent, any indexed textual provider is
-        // possible. An owned file can narrow this to its own ancestor chain.
-        if let Some(root) = super::rust_root_ownership::root(index, file) {
-            for (possible, name) in shadowed.iter_mut().zip(ASSERTIONS) {
-                if *possible {
-                    *possible = !super::rust_reexport_chains::textual_macro_clear(
-                        index,
-                        (scope, root, name),
-                        cancelled,
-                    )?;
-                }
-            }
-        }
+        narrow_shadowed_assertions(index, (&input.identity.file_id, &mut shadowed), cancelled)?;
         if !shadowed.contains(&true) {
             return Ok(result);
         }
@@ -983,6 +973,36 @@ impl ShadowedAssertions {
     pub(super) fn contains(&self, span: super::SourceSpan) -> bool {
         contains_span(&self.0, (span.start_byte(), span.end_byte()))
     }
+}
+
+/// Without a proven declaring parent, any indexed textual provider is
+/// possible. An owned file can narrow this to its own ancestor chain.
+fn narrow_shadowed_assertions<Cancel>(
+    index: &ResolutionIndex,
+    (file, shadowed): (&FileId, &mut [bool; ASSERTIONS.len()]),
+    cancelled: &mut Cancel,
+) -> Result<(), StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let Some(root) = super::rust_root_ownership::root(index, file) else {
+        return Ok(());
+    };
+    let scope = super::rust_inline_modules::ModuleScope {
+        file,
+        inline: "",
+        module: None,
+    };
+    for (possible, name) in shadowed.iter_mut().zip(ASSERTIONS) {
+        if *possible {
+            *possible = !super::rust_reexport_chains::textual_macro_clear(
+                index,
+                (scope, root, name),
+                cancelled,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn contains_span(scopes: &[(u64, u64)], span: (u64, u64)) -> bool {

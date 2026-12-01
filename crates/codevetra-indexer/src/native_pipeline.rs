@@ -11226,9 +11226,10 @@ where
         request,
         candidates,
     } = query;
-    let module = end.map(|limit| match limit {
-        LexicalEnd::Before(id, _) | LexicalEnd::Through(id) => id,
-    });
+    let module = match end {
+        Some(LexicalEnd::Before(id, _) | LexicalEnd::Through(id)) => Some(id),
+        None => None,
+    };
     let mut scope = request.owner;
     // There can be one more lexical scope than parent-map entries: an
     // uncontained owner must still advance once to the file's top-level scope.
@@ -11250,39 +11251,50 @@ where
             },
             cancelled,
         )? {
-            let (confidence, provenance) = if candidate.parent_symbol_id.is_some() {
-                (EXACT_LEXICAL_CONFIDENCE, EXACT_LEXICAL_PROVENANCE)
-            } else {
-                (EXACT_SAME_FILE_CONFIDENCE, EXACT_SAME_FILE_PROVENANCE)
-            };
-            return Ok(Some(ResolvedTarget {
-                symbol_id: candidate.symbol_id.clone(),
-                kind: candidate.kind,
-                confidence,
-                provenance,
-            }));
+            return Ok(Some(lexical_scope_target(candidate)));
         }
         let Some(symbol_id) = scope else {
             return Ok(None);
         };
-        if let Some(module) = module {
-            if symbol_id == module {
-                return Ok(None);
-            }
-            if index
-                .qualtype
-                .owners
-                .get(symbol_id)
-                .is_some_and(|owner| owner.kind == SymbolKind::Method)
-                && rust_use_bindings::inline_impl_module(index, request) == Some(module)
-            {
-                scope = Some(module);
-                continue;
-            }
+        if Some(symbol_id) == module {
+            return Ok(None);
         }
-        scope = index.parents.get(symbol_id);
+        scope = lexical_parent_scope(index, request, symbol_id, module);
     }
     Ok(None)
+}
+
+fn lexical_scope_target(candidate: &ResolutionCandidate) -> ResolvedTarget {
+    let (confidence, provenance) = if candidate.parent_symbol_id.is_some() {
+        (EXACT_LEXICAL_CONFIDENCE, EXACT_LEXICAL_PROVENANCE)
+    } else {
+        (EXACT_SAME_FILE_CONFIDENCE, EXACT_SAME_FILE_PROVENANCE)
+    };
+    ResolvedTarget {
+        symbol_id: candidate.symbol_id.clone(),
+        kind: candidate.kind,
+        confidence,
+        provenance,
+    }
+}
+
+fn lexical_parent_scope<'a>(
+    index: &'a ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    symbol_id: &SymbolId,
+    module: Option<&'a SymbolId>,
+) -> Option<&'a SymbolId> {
+    if let Some(module) = module
+        && index
+            .qualtype
+            .owners
+            .get(symbol_id)
+            .is_some_and(|owner| owner.kind == SymbolKind::Method)
+        && rust_use_bindings::inline_impl_module(index, request) == Some(module)
+    {
+        return Some(module);
+    }
+    index.parents.get(symbol_id)
 }
 
 /// Check same-file lexical eligibility, including the proof needed for recursion.

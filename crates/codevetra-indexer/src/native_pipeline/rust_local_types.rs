@@ -283,26 +283,34 @@ where
         {
             return Ok(false);
         }
-        if evidence.kind == SymbolKind::Method {
-            return Ok(allow_impl
-                && match module {
-                    Some(module) => {
-                        super::rust_use_bindings::inline_impl_module(index, request) == Some(module)
-                    }
-                    None => super::rust_use_bindings::plain_impl(index, request),
-                });
-        }
-        if evidence.kind == SymbolKind::Module
-            || (matches!(evidence.kind, SymbolKind::TypeAlias | SymbolKind::Constant)
-                && evidence.name.contains("::"))
-        {
-            return Ok(false);
-        }
         // The declaration owner may be a type in another file. Only a syntax
         // proof of the actual impl can stop before that unrelated source scope.
+        match evidence.kind {
+            SymbolKind::Method => {
+                return Ok(allow_impl && impl_matches_module(index, request, module));
+            }
+            SymbolKind::Module => return Ok(false),
+            SymbolKind::TypeAlias | SymbolKind::Constant if evidence.name.contains("::") => {
+                return Ok(false);
+            }
+            _ => {}
+        }
         owner = index.parents.get(id);
     }
     Ok(false)
+}
+
+fn impl_matches_module(
+    index: &ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    module: Option<&super::SymbolId>,
+) -> bool {
+    match module {
+        Some(module) => {
+            super::rust_use_bindings::inline_impl_module(index, request) == Some(module)
+        }
+        None => super::rust_use_bindings::plain_impl(index, request),
+    }
 }
 
 fn invalid_source_scope(

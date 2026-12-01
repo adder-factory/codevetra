@@ -45,27 +45,18 @@ where
         if index.file_symbols.get(request.file_id) == Some(id) {
             return Ok(child_module.is_none().then_some(nearest.unwrap_or(root)));
         }
-        let Some((id, evidence)) = index.qualtype.owners.get_key_value(id) else {
+        let Some((id, evidence)) = index
+            .qualtype
+            .owners
+            .get_key_value(id)
+            .filter(|(_, owner)| valid_owner(owner, (request, child_module)))
+        else {
             return Ok(None);
         };
-        if !valid_owner(evidence, (request, child_module)) {
-            return Ok(None);
-        }
-        if evidence.kind == SymbolKind::Method {
-            if super::rust_use_bindings::plain_impl(index, request) {
-                return Ok(Some(root));
-            }
-            if let Some(module) = super::rust_use_bindings::inline_impl_module(index, request)
-                && let Some(owner) = index.qualtype.owners.get(module)
-                && owner.kind == SymbolKind::Module
-                && valid_owner(owner, (request, None))
-            {
-                return Ok(Some(ModuleScope {
-                    file,
-                    inline: &owner.name,
-                    module: Some(module),
-                }));
-            }
+        if evidence.kind == SymbolKind::Method
+            && let Some(scope) = impl_scope(index, request, root)
+        {
+            return Ok(Some(scope));
         }
         if evidence.kind == SymbolKind::Module {
             nearest.get_or_insert(ModuleScope {
@@ -81,6 +72,25 @@ where
         }
     }
     Ok(None)
+}
+
+fn impl_scope<'a>(
+    index: &'a ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    root: ModuleScope<'a>,
+) -> Option<ModuleScope<'a>> {
+    if super::rust_use_bindings::plain_impl(index, request) {
+        return Some(root);
+    }
+    let module = super::rust_use_bindings::inline_impl_module(index, request)?;
+    let owner = index.qualtype.owners.get(module)?;
+    (owner.kind == SymbolKind::Module && valid_owner(owner, (request, None))).then_some(
+        ModuleScope {
+            file: root.file,
+            inline: &owner.name,
+            module: Some(module),
+        },
+    )
 }
 
 /// A file-level `use` declaration belongs to the file's root module.
