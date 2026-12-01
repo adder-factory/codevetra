@@ -296,30 +296,9 @@ where
         walk,
         graph,
     } = proof;
-    let mut sites = HashMap::new();
-    for binding in &file.import_bindings {
-        if cancelled() {
-            return Err(StageItemFailure);
-        }
-        if !matches!(
-            binding.module_specifier.as_str(),
-            "<rust-opaque-root-macro>"
-                | "<rust-opaque-macro>"
-                | "<rust-assert-expression-arguments>"
-        ) {
-            continue;
-        }
-        let Ok(offset) = binding.imported_name.parse::<u64>() else {
-            return Ok(false);
-        };
-        target
-            .budget
-            .charge(RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<(u64, &str)>()))?;
-        sites.try_reserve(1).map_err(|_| StageItemFailure)?;
-        if sites.insert(offset, binding.local_name.as_str()).is_some() {
-            return Ok(false);
-        }
-    }
+    let Some(mut sites) = expansion_sites(target.budget, &file.import_bindings, cancelled)? else {
+        return Ok(false);
+    };
     for site in &file.references {
         if cancelled() {
             return Err(StageItemFailure);
@@ -360,4 +339,37 @@ where
         }
     }
     Ok(sites.is_empty())
+}
+
+fn expansion_sites<'file, Cancel>(
+    budget: &mut ResolveBudget,
+    bindings: &'file [ExtractedImportBinding],
+    cancelled: &mut Cancel,
+) -> Result<Option<HashMap<u64, &'file str>>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let mut sites = HashMap::new();
+    for binding in bindings {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if !matches!(
+            binding.module_specifier.as_str(),
+            "<rust-opaque-root-macro>"
+                | "<rust-opaque-macro>"
+                | "<rust-assert-expression-arguments>"
+        ) {
+            continue;
+        }
+        let Ok(offset) = binding.imported_name.parse::<u64>() else {
+            return Ok(None);
+        };
+        budget.charge(RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<(u64, &str)>()))?;
+        sites.try_reserve(1).map_err(|_| StageItemFailure)?;
+        if sites.insert(offset, binding.local_name.as_str()).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(sites))
 }

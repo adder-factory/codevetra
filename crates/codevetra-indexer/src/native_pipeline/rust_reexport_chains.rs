@@ -179,42 +179,58 @@ where
         let Some(declaration) = enclosing_declaration(&declarations, binding.span) else {
             continue;
         };
-        let owner = target.index.parents.get(declaration.id);
-        let uses = if let Some(range) = declaration.block {
-            let Some(owner) = owner else {
-                continue;
-            };
-            block_uses(&mut blocks, (range, owner), target.budget)?
-        } else {
-            let key = match owner {
-                Some(id)
-                    if target
-                        .index
-                        .qualtype
-                        .owners
-                        .get(id)
-                        .is_some_and(|owner| owner.kind == SymbolKind::Module) =>
-                {
-                    id
-                }
-                Some(_) => continue,
-                None => target
-                    .index
-                    .file_symbols
-                    .get(&file.file.file_id)
-                    .ok_or(StageItemFailure)?,
-            };
-            let modules = &mut target.index.languages.rust_paths.reexports.modules;
-            module_entry(modules, key, target.budget)?
-        };
-        let reach = binding_reach(target.budget, binding, declaration)?;
-        if binding.local_name == "*" {
-            retain_glob(target.budget, (uses, binding, declaration, reach))?;
-        } else {
-            retain_named(target.budget, (uses, binding, reach))?;
-        }
+        index_reexport_binding(
+            target,
+            &mut blocks,
+            (&file.file.file_id, binding, declaration),
+        )?;
     }
     index_blocks(target, blocks, cancelled)
+}
+
+fn index_reexport_binding(
+    target: &mut ResolutionIndexTarget<'_>,
+    blocks: &mut FileBlocks,
+    (file, binding, declaration): (
+        &super::FileId,
+        &super::ExtractedImportBinding,
+        &Declaration<'_>,
+    ),
+) -> Result<(), StageItemFailure> {
+    let owner = target.index.parents.get(declaration.id);
+    let uses = if let Some(range) = declaration.block {
+        let Some(owner) = owner else {
+            return Ok(());
+        };
+        block_uses(blocks, (range, owner), target.budget)?
+    } else {
+        let key = match owner {
+            Some(id)
+                if target
+                    .index
+                    .qualtype
+                    .owners
+                    .get(id)
+                    .is_some_and(|owner| owner.kind == SymbolKind::Module) =>
+            {
+                id
+            }
+            Some(_) => return Ok(()),
+            None => target
+                .index
+                .file_symbols
+                .get(file)
+                .ok_or(StageItemFailure)?,
+        };
+        let modules = &mut target.index.languages.rust_paths.reexports.modules;
+        module_entry(modules, key, target.budget)?
+    };
+    let reach = binding_reach(target.budget, binding, declaration)?;
+    if binding.local_name == "*" {
+        retain_glob(target.budget, (uses, binding, declaration, reach))
+    } else {
+        retain_named(target.budget, (uses, binding, reach))
+    }
 }
 
 fn module_entry<'a>(
@@ -365,21 +381,7 @@ where
             return Err(StageItemFailure);
         }
         if binding.module_specifier == "<rust-block-use>" {
-            let start = binding
-                .imported_name
-                .parse::<u64>()
-                .map_err(|_| StageItemFailure)?;
-            if let Ok(pos) = declarations.binary_search_by_key(&start, |item| item.start) {
-                let item = &mut declarations[pos];
-                let range = (binding.span.start_byte(), binding.span.end_byte());
-                if range.0 > item.start
-                    || range.1 < item.end
-                    || item.block.is_some_and(|old| old != range)
-                {
-                    return Err(StageItemFailure);
-                }
-                item.block = Some(range);
-            }
+            record_declaration_block(&mut declarations, binding)?;
         }
         if binding.module_specifier == "<rust-use-visibility>"
             && let Ok(position) = declarations.binary_search_by_key(
@@ -391,6 +393,26 @@ where
         }
     }
     Ok(declarations)
+}
+
+fn record_declaration_block(
+    declarations: &mut [Declaration<'_>],
+    binding: &super::ExtractedImportBinding,
+) -> Result<(), StageItemFailure> {
+    let start = binding
+        .imported_name
+        .parse::<u64>()
+        .map_err(|_| StageItemFailure)?;
+    let Ok(position) = declarations.binary_search_by_key(&start, |item| item.start) else {
+        return Ok(());
+    };
+    let item = &mut declarations[position];
+    let range = (binding.span.start_byte(), binding.span.end_byte());
+    if range.0 > item.start || range.1 < item.end || item.block.is_some_and(|old| old != range) {
+        return Err(StageItemFailure);
+    }
+    item.block = Some(range);
+    Ok(())
 }
 
 fn enclosing_declaration<'a, 'file>(
@@ -978,19 +1000,7 @@ where
     let Some(scope) = super::rust_inline_modules::enclosing(index, request, cancelled)? else {
         return Ok(false);
     };
-    let is_test = super::rust_root_ownership::test_only(index, request.file_id)
-        || super::rust_use_bindings::test_site(index, request.file_id, request.span)
-        || index
-            .modules
-            .files
-            .get(root)
-            .and_then(|file| super::rust_dependency_paths::compilation_target(index, &file.path))
-            .is_some_and(|(_, kind)| kind == codevetra_extract::CargoDependencyKind::Development);
-    walk.test_root = if is_test {
-        index.file_ordinals.get(root).copied()
-    } else {
-        None
-    };
+    walk.test_root = macro_test_root(index, request, root);
     let namespace = if matches!(name, "std" | "core") {
         if super::rust_use_bindings::qualifier_overridden(
             index,
@@ -1004,23 +1014,21 @@ where
         LookupNamespace::Macro
     };
     walk.restart();
-    if let Some(blocks) = request
+    let blocks = request
         .owner
-        .and_then(|id| index.languages.rust_paths.reexports.blocks.get(id))
-    {
-        for block in blocks {
-            if cancelled() {
-                return Err(StageItemFailure);
-            }
-            if block.contains(request)
-                && !bindings_lack_head(
-                    index,
-                    (scope, name, &block.uses, &mut *walk, namespace),
-                    cancelled,
-                )?
-            {
-                return Ok(false);
-            }
+        .and_then(|id| index.languages.rust_paths.reexports.blocks.get(id));
+    for block in blocks.into_iter().flatten() {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if block.contains(request)
+            && !bindings_lack_head(
+                index,
+                (scope, name, &block.uses, &mut *walk, namespace),
+                cancelled,
+            )?
+        {
+            return Ok(false);
         }
     }
     if !globs_lack_head(index, (scope, name, &mut *walk, namespace), cancelled)? {
@@ -1032,6 +1040,26 @@ where
         return Ok(true);
     }
     textual_macro_clear(index, (scope, root, name), cancelled)
+}
+
+fn macro_test_root(
+    index: &ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    root: &super::FileId,
+) -> Option<u64> {
+    let is_test = super::rust_root_ownership::test_only(index, request.file_id)
+        || super::rust_use_bindings::test_site(index, request.file_id, request.span)
+        || index
+            .modules
+            .files
+            .get(root)
+            .and_then(|file| super::rust_dependency_paths::compilation_target(index, &file.path))
+            .is_some_and(|(_, kind)| kind == codevetra_extract::CargoDependencyKind::Development);
+    if is_test {
+        index.file_ordinals.get(root).copied()
+    } else {
+        None
+    }
 }
 
 pub(super) fn textual_macro_clear<Cancel>(
@@ -1114,6 +1142,17 @@ where
     {
         return Ok(Some(target));
     }
+    resolve_glob_providers(index, (hop, edges, walk), cancelled)
+}
+
+fn resolve_glob_providers<Cancel>(
+    index: &ResolutionIndex,
+    (hop, edges, walk): (Hop<'_, '_>, &[UseEdge], &mut Walk),
+    cancelled: &mut Cancel,
+) -> Result<Option<ResolvedTarget>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
     let mut selected: Option<(&UseEdge, ResolvedTarget)> = None;
     for edge in edges {
         if cancelled() {

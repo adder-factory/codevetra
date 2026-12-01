@@ -34,58 +34,7 @@ pub(super) fn extract(builder: &mut FrameworkBuilder<'_, '_>) -> Result<(), Extr
         return opaque_manifest(builder);
     };
     builder.bridge.check_cancelled()?;
-    if let Some(package) = document.get("package").and_then(Item::as_table)
-        && let Some(name) = package
-            .get("name")
-            .and_then(Item::as_str)
-            .filter(|name| crate_name(name))
-        && let Some(range) = package.key("name").and_then(toml_edit::Key::span)
-    {
-        let span = builder.lines.span(SourceByteRange::new(
-            range.start,
-            range.end,
-            snapshot.source().len(),
-        ))?;
-        if conventional_library(&document) {
-            append_binding(
-                builder,
-                ExtractedImportBinding {
-                    kind: ImportBindingKind::Namespace,
-                    module_specifier: "<cargo-conventional-library>".to_owned(),
-                    imported_name: name.to_owned(),
-                    local_name: "<cargo-library>".to_owned(),
-                    span,
-                },
-            )?;
-        } else if let Some(library) = document.get("lib")
-            && let Some(path) = library
-                .get("path")
-                .map_or(Some("src/lib.rs"), Item::as_str)
-                .filter(|path| safe_binding_path(path))
-        {
-            append_binding(
-                builder,
-                ExtractedImportBinding {
-                    kind: ImportBindingKind::Namespace,
-                    module_specifier: path.to_owned(),
-                    imported_name: name.to_owned(),
-                    local_name: "<cargo-explicit-library>".to_owned(),
-                    span,
-                },
-            )?;
-        } else {
-            append_binding(
-                builder,
-                ExtractedImportBinding {
-                    kind: ImportBindingKind::Namespace,
-                    module_specifier: "<cargo-package-only>".to_owned(),
-                    imported_name: name.to_owned(),
-                    local_name: "<cargo-package>".to_owned(),
-                    span,
-                },
-            )?;
-        }
-    }
+    package_library_binding(builder, &document)?;
     workspace_bindings(builder, &document)?;
     target_roots(builder, &document)?;
     if let Some(dependencies) = document
@@ -108,6 +57,52 @@ pub(super) fn extract(builder: &mut FrameworkBuilder<'_, '_>) -> Result<(), Extr
         }
     }
     Ok(())
+}
+
+fn package_library_binding(
+    builder: &mut FrameworkBuilder<'_, '_>,
+    document: &Document<&str>,
+) -> Result<(), ExtractError> {
+    let Some(package) = document.get("package").and_then(Item::as_table) else {
+        return Ok(());
+    };
+    let Some(name) = package
+        .get("name")
+        .and_then(Item::as_str)
+        .filter(|name| crate_name(name))
+    else {
+        return Ok(());
+    };
+    let Some(range) = package.key("name").and_then(toml_edit::Key::span) else {
+        return Ok(());
+    };
+    let span = builder.lines.span(SourceByteRange::new(
+        range.start,
+        range.end,
+        builder.snapshot.source().len(),
+    ))?;
+    let (specifier, local_name) = if conventional_library(document) {
+        ("<cargo-conventional-library>", "<cargo-library>")
+    } else if let Some(library) = document.get("lib")
+        && let Some(path) = library
+            .get("path")
+            .map_or(Some("src/lib.rs"), Item::as_str)
+            .filter(|path| safe_binding_path(path))
+    {
+        (path, "<cargo-explicit-library>")
+    } else {
+        ("<cargo-package-only>", "<cargo-package>")
+    };
+    append_binding(
+        builder,
+        ExtractedImportBinding {
+            kind: ImportBindingKind::Namespace,
+            module_specifier: specifier.to_owned(),
+            imported_name: name.to_owned(),
+            local_name: local_name.to_owned(),
+            span,
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -275,7 +270,7 @@ fn workspace_bindings(
         }
     }
     let mut complete = workspace.is_table();
-    for (key, marker, kind) in [
+    for group in [
         (
             "members",
             "<cargo-workspace-member>",
@@ -287,33 +282,8 @@ fn workspace_bindings(
             WorkspaceEntryKind::Exclusion,
         ),
     ] {
-        let Some(entries) = workspace.get(key) else {
-            continue;
-        };
-        let Some(entries) = entries
-            .as_array()
-            .filter(|entries| entries.len() <= crate::framework_manifest::MAX_MANIFEST_ENTRIES)
-        else {
+        if !workspace_entry_bindings(builder, (workspace, span), group)? {
             complete = false;
-            continue;
-        };
-        for item in entries {
-            builder.bridge.check_cancelled()?;
-            let pattern = item.as_str().and_then(|value| {
-                crate::framework_manifest::normalized_workspace_pattern(
-                    builder.path(),
-                    value,
-                    Some(kind),
-                )
-            });
-            if let Some(pattern) = pattern.filter(|pattern| {
-                pattern.len() <= MAXIMUM_BINDING_BYTES
-                    && (kind == WorkspaceEntryKind::Exclusion || !pattern.contains(['{', '}']))
-            }) {
-                target_binding(builder, (marker, &pattern), span)?;
-            } else if item.as_str() != Some(".") || key != "members" {
-                complete = false;
-            }
         }
     }
     target_binding(
@@ -324,6 +294,42 @@ fn workspace_bindings(
         ),
         span,
     )
+}
+
+fn workspace_entry_bindings(
+    builder: &mut FrameworkBuilder<'_, '_>,
+    (workspace, span): (&Item, SourceSpan),
+    (key, marker, kind): (&str, &str, WorkspaceEntryKind),
+) -> Result<bool, ExtractError> {
+    let Some(entries) = workspace.get(key) else {
+        return Ok(true);
+    };
+    let Some(entries) = entries
+        .as_array()
+        .filter(|entries| entries.len() <= crate::framework_manifest::MAX_MANIFEST_ENTRIES)
+    else {
+        return Ok(false);
+    };
+    let mut complete = true;
+    for item in entries {
+        builder.bridge.check_cancelled()?;
+        let pattern = item.as_str().and_then(|value| {
+            crate::framework_manifest::normalized_workspace_pattern(
+                builder.path(),
+                value,
+                Some(kind),
+            )
+        });
+        if let Some(pattern) = pattern.filter(|pattern| {
+            pattern.len() <= MAXIMUM_BINDING_BYTES
+                && (kind == WorkspaceEntryKind::Exclusion || !pattern.contains(['{', '}']))
+        }) {
+            target_binding(builder, (marker, &pattern), span)?;
+        } else if item.as_str() != Some(".") || key != "members" {
+            complete = false;
+        }
+    }
+    Ok(complete)
 }
 
 fn package_workspace_binding(
@@ -496,19 +502,28 @@ fn declared_targets(
         } else {
             "<cargo-bin-target>"
         };
-        if let Some(path) = target.get("path") {
-            target_binding(builder, ("<cargo-overridden-stem>", &stem), span)?;
-            if main_bin {
-                target_binding(builder, ("<cargo-overridden-stem>", "src/main"), span)?;
-            }
-            if let Some(path) = path.as_str() {
-                target_binding_kind(builder, ("<cargo-target-root>", path, role), span)?;
-            }
-        } else {
+        let Some(path) = target.get("path") else {
             target_binding_kind(builder, ("<cargo-target-convention>", &stem, role), span)?;
+            continue;
+        };
+        bind_overridden_stems(builder, (&stem, main_bin), span)?;
+        if let Some(path) = path.as_str() {
+            target_binding_kind(builder, ("<cargo-target-root>", path, role), span)?;
         }
     }
     Ok(true)
+}
+
+fn bind_overridden_stems(
+    builder: &mut FrameworkBuilder<'_, '_>,
+    (stem, main_bin): (&str, bool),
+    span: SourceSpan,
+) -> Result<(), ExtractError> {
+    target_binding(builder, ("<cargo-overridden-stem>", stem), span)?;
+    if main_bin {
+        target_binding(builder, ("<cargo-overridden-stem>", "src/main"), span)?;
+    }
+    Ok(())
 }
 
 /// The unread manifest might define a workspace, a target or a dependency.
