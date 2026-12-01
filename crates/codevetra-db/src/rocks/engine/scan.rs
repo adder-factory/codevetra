@@ -125,8 +125,10 @@ impl NativeRange<'_> {
         budget: &mut ReadBudget,
     ) -> Result<RecordPage> {
         let meta = snapshot.store.meta()?;
-        let mut rows = Vec::new();
-        let mut bytes = 0_usize;
+        let mut rows = PageRows {
+            records: Vec::new(),
+            bytes: 0,
+        };
         let mut keys = ScanKeys {
             limit,
             examined: 0,
@@ -147,7 +149,7 @@ impl NativeRange<'_> {
             let (logical_key, sequence) = key::decode(encoded_key)?;
             if keys.at_boundary(&logical_key) {
                 return Ok(RecordPage {
-                    rows,
+                    rows: rows.records,
                     next_after: keys.previous,
                 });
             }
@@ -161,35 +163,51 @@ impl NativeRange<'_> {
                 iterator.next();
                 continue;
             }
-            if let Some(value) = decode_value(value)? {
-                bytes = bytes
-                    .saturating_add(logical_key.as_bytes().len())
-                    .saturating_add(value.len());
-                rows.push((logical_key.clone(), value.to_vec()));
-                if rows.len() == usize::from(limit) || bytes >= 4 * 1_048_576 {
-                    return Ok(RecordPage {
-                        rows,
-                        next_after: Some(logical_key),
-                    });
-                }
+            if rows.push_reaches_limit(&logical_key, value, limit)? {
+                return Ok(RecordPage {
+                    rows: rows.records,
+                    next_after: Some(logical_key),
+                });
             }
-            // A published value or tombstone shadows every older version.
-            // Advance past this exact terminated key, retaining binary child
-            // keys that share its raw logical-byte prefix.
             budget.checkpoint()?;
-            if sequence == 1 {
-                // Stored-key decoding rejects sequence zero. The next physical
-                // row can therefore be a binary child or another logical key.
-                iterator.next();
-            } else {
-                iterator.seek(logical_key.after_versions());
-            }
+            advance_past_published_key(iterator, &logical_key, sequence);
         }
         iterator.status().map_err(|_| operation("scan_records"))?;
         Ok(RecordPage {
-            rows,
+            rows: rows.records,
             next_after: None,
         })
+    }
+}
+
+struct PageRows {
+    records: Vec<(RecordKey, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl PageRows {
+    fn push_reaches_limit(&mut self, key: &RecordKey, encoded: &[u8], limit: u16) -> Result<bool> {
+        let Some(value) = decode_value(encoded)? else {
+            return Ok(false);
+        };
+        self.bytes = self
+            .bytes
+            .saturating_add(key.as_bytes().len())
+            .saturating_add(value.len());
+        self.records.push((key.clone(), value.to_vec()));
+        Ok(self.records.len() == usize::from(limit) || self.bytes >= 4 * 1_048_576)
+    }
+}
+
+// A published value or tombstone shadows every older version. Advance past
+// this exact terminated key, retaining binary children that share its prefix.
+fn advance_past_published_key(iterator: &mut DBRawIterator<'_>, key: &RecordKey, sequence: u64) {
+    if sequence == 1 {
+        // Stored-key decoding rejects sequence zero. The next physical
+        // row can therefore be a binary child or another logical key.
+        iterator.next();
+    } else {
+        iterator.seek(key.after_versions());
     }
 }
 
