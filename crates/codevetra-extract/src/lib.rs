@@ -54,8 +54,8 @@ mod operation_sites;
 pub use operation_sites::HealthOperationSites;
 
 pub use model::{
-    CallScopeKind, CloneTokenCount, CloneTokenProfile, Containment, DRUPAL_CLASS_MODULE,
-    DYNAMIC_DISPATCH_RESOLUTION_PREFIX, DeclarationSyntax, DiagnosticCode,
+    CallScopeKind, CargoDependencyKind, CloneTokenCount, CloneTokenProfile, Containment,
+    DRUPAL_CLASS_MODULE, DYNAMIC_DISPATCH_RESOLUTION_PREFIX, DeclarationSyntax, DiagnosticCode,
     EMBEDDED_SQL_RESOLUTION_PREFIX, EXPLICIT_RECEIVER_IMPORT_PREFIX,
     EXPLICIT_RECEIVER_RESOLUTION_PREFIX, ExtractedCallScopeSite, ExtractedFile,
     ExtractedImportBinding, ExtractedNumericalSite, ExtractedReceiverBinding,

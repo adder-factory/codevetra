@@ -173,7 +173,7 @@ pub(super) fn import_scope_proven<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    scope_proven(index, (request, false, None), cancelled)
+    scope_proven(index, (request, false, None, None), cancelled)
 }
 
 /// Use lookups can also consume the exact AST proof of a plain root impl.
@@ -197,18 +197,38 @@ pub(super) fn scoped_use_proven<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    scope_proven(index, (request, true, module), cancelled)
+    scope_proven(index, (request, true, module, None), cancelled)
 }
 
-fn scope_proven<Cancel>(
+pub(super) fn block_use_proven<Cancel>(
     index: &ResolutionIndex,
-    query: (&ResolutionRequest<'_>, bool, Option<&super::SymbolId>),
+    (request, module, block): (
+        &ResolutionRequest<'_>,
+        &super::SymbolId,
+        super::rust_use_bindings::ImportBlock,
+    ),
     cancelled: &mut Cancel,
 ) -> Result<bool, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
-    let (request, _, _) = query;
+    scope_proven(index, (request, true, Some(module), Some(block)), cancelled)
+}
+
+fn scope_proven<Cancel>(
+    index: &ResolutionIndex,
+    query: (
+        &ResolutionRequest<'_>,
+        bool,
+        Option<&super::SymbolId>,
+        Option<super::rust_use_bindings::ImportBlock>,
+    ),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let (request, _, _, _) = query;
     Ok(index.qualtype.rust.files.contains_key(request.file_id)
         && !super::rust_use_bindings::root_macro(index, request.file_id)
         && !super::rust_use_bindings::opaque_macro(index, request)
@@ -225,13 +245,18 @@ where
 
 fn file_module_scope<Cancel>(
     index: &ResolutionIndex,
-    query: (&ResolutionRequest<'_>, bool, Option<&super::SymbolId>),
+    query: (
+        &ResolutionRequest<'_>,
+        bool,
+        Option<&super::SymbolId>,
+        Option<super::rust_use_bindings::ImportBlock>,
+    ),
     cancelled: &mut Cancel,
 ) -> Result<bool, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
-    let (request, allow_impl, module) = query;
+    let (request, allow_impl, module, block) = query;
     let mut owner = request.owner;
     for _ in 0..=index.parents.len().saturating_add(1) {
         if cancelled() {
@@ -252,7 +277,7 @@ where
         if let Some((_, start, end)) = evidence.source_scope.as_ref()
             && super::rust_use_bindings::uncertain_scope(
                 index,
-                (request, (*start, *end)),
+                (request, (*start, *end), block),
                 cancelled,
             )?
         {

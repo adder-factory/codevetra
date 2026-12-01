@@ -1075,7 +1075,7 @@ fn visit_rust_use(
     };
     let raw = builder.context.owned_text(argument)?;
     let re_export = rust_visibility(builder, node) == Some(Visibility::Public);
-    rust_module_scopes::use_restriction(builder, node)?;
+    rust_module_scopes::use_declaration(builder, node)?;
     let wildcard_specifier = (raw.ends_with("::*") && builder.owners.is_empty())
         .then(|| builder.context.copy_text(&raw))
         .transpose()?;

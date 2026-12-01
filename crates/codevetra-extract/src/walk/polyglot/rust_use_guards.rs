@@ -36,6 +36,8 @@ pub(super) fn unrepresented_bindings(
     builder: &mut ExtractionBuilder<'_, '_>,
     node: Node<'_>,
 ) -> Result<(), ExtractError> {
+    super::rust_module_scopes::local_item(builder, node)?;
+    super::rust_module_scopes::test_context(builder, node)?;
     super::rust_module_scopes::file_module(builder, node)?;
     super::rust_module_scopes::module_glob(builder, node)?;
     if node.kind() == "macro_definition" {
@@ -72,13 +74,31 @@ pub(super) fn unrepresented_binding(
         name.clear();
         name.push('*');
     }
+    // The declaration span still fences the original file-scope tiers.
+    // Block imports additionally need the interval in which the local binds.
+    let visibility = local_visibility(node)
+        .map_or_else(|| "*".to_owned(), |(start, end)| format!("{start}:{end}"));
     builder.emit_import_binding(ExtractedImportBinding {
         kind: ImportBindingKind::Namespace,
         module_specifier: "<rust-unrepresented-locals>".to_owned(),
-        imported_name: "*".to_owned(),
+        imported_name: visibility,
         local_name: name,
         span: crate::walk::syntax::span_for(node)?,
     })
+}
+
+fn local_visibility(node: Node<'_>) -> Option<(usize, usize)> {
+    let scope = match node.kind() {
+        "let_declaration" => {
+            let parent = node.parent().filter(|parent| parent.kind() == "block")?;
+            return Some((node.end_byte(), parent.end_byte()));
+        }
+        "parameter" => node.parent()?.parent()?.child_by_field_name("body")?,
+        "closure_expression" | "for_expression" => node.child_by_field_name("body")?,
+        "match_arm" => node,
+        _ => return None,
+    };
+    Some((scope.start_byte(), scope.end_byte()))
 }
 
 fn standard_macro_definition(

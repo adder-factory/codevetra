@@ -1,8 +1,8 @@
-//! Only unconditional, literal Cargo path dependencies supply local crate edges.
+//! Bounded Cargo manifest evidence for target ownership and local path dependencies.
 use super::FrameworkBuilder;
 use crate::{
-    ExtractError, ExtractedImportBinding, ImportBindingKind, budget::import_binding_budget_bytes,
-    source_lines::SourceByteRange,
+    CargoDependencyKind, ExtractError, ExtractedImportBinding, ImportBindingKind,
+    budget::import_binding_budget_bytes, source_lines::SourceByteRange,
 };
 use codevetra_domain::{SourceLanguage, SourceSpan};
 use toml_edit::{Document, Item, Value};
@@ -70,6 +70,17 @@ pub(super) fn extract(builder: &mut FrameworkBuilder<'_, '_>) -> Result<(), Extr
                     span,
                 },
             )?;
+        } else {
+            append_binding(
+                builder,
+                ExtractedImportBinding {
+                    kind: ImportBindingKind::Namespace,
+                    module_specifier: "<cargo-package-only>".to_owned(),
+                    imported_name: name.to_owned(),
+                    local_name: "<cargo-package>".to_owned(),
+                    span,
+                },
+            )?;
         }
     }
     workspace_bindings(builder, &document)?;
@@ -79,10 +90,48 @@ pub(super) fn extract(builder: &mut FrameworkBuilder<'_, '_>) -> Result<(), Extr
         .and_then(|workspace| workspace.get("dependencies"))
         .and_then(Item::as_table)
     {
-        dependency_bindings(builder, dependencies, true)?;
+        dependency_bindings(builder, dependencies, DependencyTable::Workspace)?;
     }
-    if let Some(dependencies) = document.get("dependencies").and_then(Item::as_table) {
-        dependency_bindings(builder, dependencies, false)?;
+    package_dependencies(builder, document.as_table(), true)?;
+    if let Some(targets) = document.get("target").and_then(Item::as_table) {
+        if targets.len() > crate::framework_manifest::MAX_MANIFEST_ENTRIES {
+            return Err(ExtractError::OutputLimit);
+        }
+        for (_, target) in targets {
+            builder.bridge.check_cancelled()?;
+            if let Some(table) = target.as_table() {
+                package_dependencies(builder, table, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum DependencyTable {
+    Static,
+    Workspace,
+    Scoped(CargoDependencyKind),
+}
+
+fn package_dependencies(
+    builder: &mut FrameworkBuilder<'_, '_>,
+    table: &toml_edit::Table,
+    unconditional: bool,
+) -> Result<(), ExtractError> {
+    for (key, kind) in [
+        ("dependencies", CargoDependencyKind::Normal),
+        ("dev-dependencies", CargoDependencyKind::Development),
+        ("build-dependencies", CargoDependencyKind::Build),
+    ] {
+        if let Some(entries) = table.get(key).and_then(Item::as_table) {
+            let role = if unconditional && kind == CargoDependencyKind::Normal {
+                DependencyTable::Static
+            } else {
+                DependencyTable::Scoped(kind)
+            };
+            dependency_bindings(builder, entries, role)?;
+        }
     }
     Ok(())
 }
@@ -90,7 +139,7 @@ pub(super) fn extract(builder: &mut FrameworkBuilder<'_, '_>) -> Result<(), Extr
 fn dependency_bindings(
     builder: &mut FrameworkBuilder<'_, '_>,
     dependencies: &toml_edit::Table,
-    workspace_definition: bool,
+    table: DependencyTable,
 ) -> Result<(), ExtractError> {
     for (alias, item) in dependencies {
         builder.bridge.check_cancelled()?;
@@ -105,7 +154,7 @@ fn dependency_bindings(
         let Some(mut binding) = path_binding((alias, item), span) else {
             continue;
         };
-        if workspace_definition {
+        if matches!(table, DependencyTable::Workspace) {
             if !binding.module_specifier.starts_with('.') {
                 continue;
             }
@@ -113,6 +162,14 @@ fn dependency_bindings(
         } else if item.get("workspace").and_then(Item::as_bool) == Some(true) {
             "<cargo-inherited-dependency>".clone_into(&mut binding.module_specifier);
             alias.clone_into(&mut binding.imported_name);
+        }
+        if let DependencyTable::Scoped(kind) = table {
+            if !binding.module_specifier.starts_with('.')
+                && binding.module_specifier != "<cargo-inherited-dependency>"
+            {
+                continue;
+            }
+            kind.marker().clone_into(&mut binding.local_name);
         }
         append_binding(builder, binding)?;
     }
@@ -190,6 +247,14 @@ fn workspace_bindings(
     let Some(workspace) = document.get("workspace") else {
         return Ok(());
     };
+    if workspace
+        .get("package")
+        .and_then(|package| package.get("edition"))
+        .and_then(Item::as_str)
+        .is_some_and(modern_edition)
+    {
+        target_binding(builder, ("<cargo-workspace-modern-edition>", "."), span)?;
+    }
     let mut complete = workspace.is_table();
     for (key, marker) in [
         ("members", "<cargo-workspace-member>"),
@@ -244,8 +309,13 @@ fn target_roots(
         range.end,
         builder.snapshot.source().len(),
     ))?;
-    if package.get("autobins").and_then(Item::as_bool) != Some(false) {
-        target_binding(builder, ("<cargo-auto-bins>", "."), span)?;
+    let build_path = match package.get("build") {
+        None => Some("build.rs"),
+        Some(item) if item.as_bool() == Some(true) => Some("build.rs"),
+        Some(item) => item.as_str(),
+    };
+    if let Some(path) = build_path {
+        target_binding(builder, ("<cargo-build-script>", path), span)?;
     }
     if let Some(library) = document.get("lib") {
         let path = library
@@ -254,46 +324,55 @@ fn target_roots(
             .unwrap_or("src/lib.rs");
         target_binding(builder, ("<cargo-target-root>", path), span)?;
     }
-    for (kind, directory) in [
-        ("bench", "benches"),
-        ("test", "tests"),
-        ("example", "examples"),
+    let modern = package
+        .get("edition")
+        .and_then(Item::as_str)
+        .is_some_and(modern_edition);
+    let inherited_edition = package
+        .get("edition")
+        .and_then(|edition| edition.get("workspace"))
+        .and_then(Item::as_bool)
+        == Some(true);
+    for (kind, directory, auto_key) in [
+        ("bench", "benches", "autobenches"),
+        ("test", "tests", "autotests"),
+        ("example", "examples", "autoexamples"),
+        ("bin", "src/bin", "autobins"),
     ] {
-        declared_targets(builder, (document, kind, directory), span)?;
-    }
-    let Some(binaries) = document.get("bin").and_then(Item::as_array_of_tables) else {
-        return Ok(());
-    };
-    for binary in binaries {
-        builder.bridge.check_cancelled()?;
-        if let Some(path) = binary.get("path").and_then(Item::as_str) {
-            target_binding(builder, ("<cargo-target-root>", path), span)?;
-        } else if let Some(name) = binary
-            .get("name")
-            .and_then(Item::as_str)
-            .filter(|name| crate_name(name))
-        {
-            for path in [
-                format!("src/bin/{name}.rs"),
-                format!("src/bin/{name}/main.rs"),
-            ] {
-                target_binding(builder, ("<cargo-target-root>", &path), span)?;
-            }
+        let complete = declared_targets(builder, (document, kind, directory), span)?;
+        let auto = package
+            .get(auto_key)
+            .map_or(modern || document.get(kind).is_none(), |item| {
+                item.as_bool() == Some(true)
+            });
+        if complete && auto {
+            let marker = if kind == "bin" {
+                ("<cargo-auto-bins>", ".")
+            } else {
+                ("<cargo-auto-dev>", directory)
+            };
+            target_binding(builder, marker, span)?;
+        } else if complete && inherited_edition && package.get(auto_key).is_none() {
+            target_binding(builder, ("<cargo-inherit-auto>", directory), span)?;
         }
     }
     Ok(())
+}
+
+fn modern_edition(edition: &str) -> bool {
+    matches!(edition, "2018" | "2021" | "2024")
 }
 
 fn declared_targets(
     builder: &mut FrameworkBuilder<'_, '_>,
     (document, kind, directory): (&Document<&str>, &str, &str),
     span: SourceSpan,
-) -> Result<(), ExtractError> {
+) -> Result<bool, ExtractError> {
     let Some(targets) = document.get(kind).and_then(Item::as_array_of_tables) else {
-        return Ok(());
+        return Ok(document.get(kind).is_none());
     };
     if targets.len() > MAXIMUM_DECLARED_TARGETS {
-        return Ok(());
+        return Ok(false);
     }
     builder.bridge.reserve_working_bytes(
         u64::try_from(targets.len())
@@ -311,24 +390,44 @@ fn declared_targets(
             .and_then(Item::as_str)
             .filter(|name| crate_name(name))
         else {
-            return Ok(());
+            return Ok(false);
         };
         if !names.insert(name) {
-            return Ok(());
+            return Ok(false);
         }
     }
     for target in targets {
         builder.bridge.check_cancelled()?;
+        let Some(name) = target.get("name").and_then(Item::as_str) else {
+            return Ok(false);
+        };
+        let stem = format!("{directory}/{name}");
+        let main_bin = kind == "bin"
+            && document
+                .get("package")
+                .and_then(|pkg| pkg.get("name"))
+                .and_then(Item::as_str)
+                == Some(name);
+        let role = if kind != "bin" {
+            "<cargo-dev-target>"
+        } else if main_bin {
+            "<cargo-package-bin>"
+        } else {
+            "<cargo-bin-target>"
+        };
         if let Some(path) = target.get("path") {
-            if let Some(path) = path.as_str() {
-                target_binding(builder, ("<cargo-target-root>", path), span)?;
+            target_binding(builder, ("<cargo-overridden-stem>", &stem), span)?;
+            if main_bin {
+                target_binding(builder, ("<cargo-overridden-stem>", "src/main"), span)?;
             }
-        } else if let Some(name) = target.get("name").and_then(Item::as_str) {
-            let stem = format!("{directory}/{name}");
-            target_binding(builder, ("<cargo-target-convention>", &stem), span)?;
+            if let Some(path) = path.as_str() {
+                target_binding_kind(builder, ("<cargo-target-root>", path, role), span)?;
+            }
+        } else {
+            target_binding_kind(builder, ("<cargo-target-convention>", &stem, role), span)?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn target_binding(
@@ -336,7 +435,14 @@ fn target_binding(
     target: (&str, &str),
     span: SourceSpan,
 ) -> Result<(), ExtractError> {
-    let (marker, path) = target;
+    target_binding_kind(builder, (target.0, target.1, target.0), span)
+}
+
+fn target_binding_kind(
+    builder: &mut FrameworkBuilder<'_, '_>,
+    (marker, path, kind): (&str, &str, &str),
+    span: SourceSpan,
+) -> Result<(), ExtractError> {
     if !safe_binding_path(path) {
         return Ok(());
     }
@@ -346,7 +452,7 @@ fn target_binding(
             kind: ImportBindingKind::Namespace,
             module_specifier: path.to_owned(),
             local_name: marker.to_owned(),
-            imported_name: marker.to_owned(),
+            imported_name: kind.to_owned(),
             span,
         },
     )

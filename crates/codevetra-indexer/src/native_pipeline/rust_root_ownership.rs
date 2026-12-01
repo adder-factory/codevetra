@@ -12,6 +12,7 @@ pub(super) struct RootIndex {
 }
 
 struct Owner {
+    test_only: bool,
     root: FileId,
     parent: Option<FileId>,
     parent_module: Option<super::SymbolId>,
@@ -32,22 +33,23 @@ where
         if cancelled() {
             return Err(StageItemFailure);
         }
-        merge(target, (&file, None), Some(&file))?;
+        merge(target, (&file, None), (Some(&file), false))?;
         enqueue(target, &mut queue, &file)?;
     }
     while let Some(file) = queue.pop_front() {
         if cancelled() {
             return Err(StageItemFailure);
         }
-        let root = target
+        let owner = target
             .index
             .languages
             .rust_paths
             .roots
             .owners
             .get(&file)
-            .and_then(Option::as_ref)
-            .map(|owner| owner.root.clone());
+            .and_then(Option::as_ref);
+        let test_only = owner.is_some_and(|owner| owner.test_only);
+        let root = owner.map(|owner| owner.root.clone());
         target.budget.charge(
             root.as_ref()
                 .map_or(0, |file| usize_to_u64(file.as_str().len())),
@@ -58,6 +60,7 @@ where
         walk_edges(
             target,
             RootWalk {
+                test_only,
                 file: &file,
                 root: root.as_ref(),
                 edges: &edges,
@@ -76,6 +79,7 @@ where
 }
 
 struct RootWalk<'a> {
+    test_only: bool,
     file: &'a FileId,
     root: Option<&'a FileId>,
     edges: &'a HashMap<String, Option<super::rust_path_resolution::ModuleEdge>>,
@@ -91,6 +95,7 @@ where
     Cancel: FnMut() -> bool,
 {
     let RootWalk {
+        test_only,
         file,
         root,
         edges,
@@ -108,7 +113,11 @@ where
             inline: "",
             module: edge.parent_module.as_ref(),
         };
-        if merge(target, (child, Some(scope)), root)? {
+        if merge(
+            target,
+            (child, Some(scope)),
+            (root, test_only || edge.test_only),
+        )? {
             enqueue(target, queue, child)?;
         }
     }
@@ -191,7 +200,7 @@ where
 fn merge(
     target: &mut ResolutionIndexTarget<'_>,
     location: (&FileId, Option<ModuleScope<'_>>),
-    root: Option<&FileId>,
+    (root, test_only): (Option<&FileId>, bool),
 ) -> Result<bool, StageItemFailure> {
     let (file, parent) = location;
     let owners = &mut target.index.languages.rust_paths.roots.owners;
@@ -209,7 +218,9 @@ fn merge(
             owner.parent = None;
             owner.parent_module = None;
         }
-        return Ok(false);
+        let withdrew_test_scope = owner.test_only && !test_only;
+        owner.test_only &= test_only;
+        return Ok(withdrew_test_scope);
     }
     target.budget.charge(
         RESOLUTION_MAP_NODE_ALLOWANCE
@@ -226,6 +237,7 @@ fn merge(
     owners.insert(
         file.clone(),
         root.map(|root| Owner {
+            test_only,
             root: root.clone(),
             parent: parent.map(|scope| scope.file.clone()),
             parent_module: parent.and_then(|scope| scope.module.cloned()),
@@ -245,6 +257,24 @@ fn enqueue(
     queue.try_reserve(1).map_err(|_| StageItemFailure)?;
     queue.push_back(file.clone());
     Ok(())
+}
+
+pub(super) fn test_only(index: &ResolutionIndex, file: &FileId) -> bool {
+    index
+        .languages
+        .rust_paths
+        .roots
+        .owners
+        .get(file)
+        .and_then(Option::as_ref)
+        .is_some_and(|owner| owner.test_only)
+}
+
+pub(super) fn ambiguous(index: &ResolutionIndex, file: &FileId) -> bool {
+    matches!(
+        index.languages.rust_paths.roots.owners.get(file),
+        Some(None)
+    )
 }
 
 pub(super) fn root<'a>(index: &'a ResolutionIndex, file: &FileId) -> Option<&'a FileId> {

@@ -5,15 +5,37 @@ use super::{
     normalize_joined_project_path, rust_crate_identifier, rust_crate_module_directory, size_of,
     try_clone_text, usize_to_u64,
 };
+use codevetra_extract::CargoDependencyKind;
 use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct DependencyIndex {
     by_source: HashMap<String, HashMap<String, Option<Dependency>>>,
     libraries: HashMap<String, Library>,
-    manifests: HashSet<String>,
-    target_paths: HashMap<String, Option<String>>,
+    manifests: HashMap<String, FileId>,
+    auto_dev: HashSet<String>,
+    overridden_stems: HashSet<String>,
+    target_paths: HashMap<String, Option<DeclaredTarget>>,
     auto_bins: HashSet<String>,
+}
+
+#[derive(PartialEq, Eq)]
+struct DeclaredTarget {
+    directory: String,
+    kind: CargoDependencyKind,
+}
+
+fn common_compilation(
+    first: CargoDependencyKind,
+    second: CargoDependencyKind,
+) -> Option<CargoDependencyKind> {
+    if first == second {
+        return Some(first);
+    }
+    if [first, second].contains(&CargoDependencyKind::Build) {
+        return None;
+    }
+    Some(CargoDependencyKind::Normal)
 }
 
 struct Library {
@@ -27,6 +49,12 @@ struct Dependency {
     package: String,
 }
 
+pub(super) fn manifest_directory(file: &NativeFileFacts) -> Option<&str> {
+    let path = file.file.normalized_path.as_str();
+    let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+    (file.file.language == "toml" && name == "Cargo.toml").then_some(directory)
+}
+
 pub(super) fn index_file<Cancel>(
     target: &mut ResolutionIndexTarget<'_>,
     file: &NativeFileFacts,
@@ -35,18 +63,11 @@ pub(super) fn index_file<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    if file.file.language != "toml"
-        || file.file.normalized_path.rsplit('/').next() != Some("Cargo.toml")
-    {
+    let Some(directory) = manifest_directory(file) else {
         return Ok(());
-    }
-    let directory = file
-        .file
-        .normalized_path
-        .rsplit_once('/')
-        .map_or("", |(directory, _)| directory);
+    };
     let source = joined_path(directory, "src")?;
-    register_manifest(target, directory)?;
+    register_manifest(target, directory, &file.file.file_id)?;
     let mut dependencies = HashMap::<String, Option<Dependency>>::new();
     for binding in &file.import_bindings {
         if cancelled() {
@@ -95,8 +116,10 @@ fn index_binding(
     if binding.kind != ImportBindingKind::Namespace {
         return Ok(());
     }
-    if binding.module_specifier == "<cargo-conventional-library>"
-        || binding.local_name == "<cargo-explicit-library>"
+    if matches!(
+        binding.module_specifier.as_str(),
+        "<cargo-conventional-library>" | "<cargo-package-only>"
+    ) || binding.local_name == "<cargo-explicit-library>"
     {
         register_library(target, (directory, manifest), binding)?;
         return Ok(());
@@ -109,37 +132,37 @@ fn index_binding(
         *existing = None;
         return Ok(());
     }
-    let Some(directory) = normalize_joined_project_path(manifest, &binding.module_specifier) else {
-        return Ok(());
-    };
-    let Some(package) = rust_crate_identifier(&binding.imported_name) else {
-        return Ok(());
-    };
+    let dependency =
+        dependency_directory(manifest, &binding.module_specifier).and_then(|directory| {
+            rust_crate_identifier(&binding.imported_name)
+                .map(|package| Dependency { directory, package })
+        });
+    let bytes = dependency
+        .as_ref()
+        .map_or(0, |dep| dep.directory.len() + dep.package.len());
     target.budget.charge(
         RESOLUTION_MAP_NODE_ALLOWANCE
-            .saturating_add(usize_to_u64(size_of::<(String, Option<Dependency>)>()))
-            .saturating_add(usize_to_u64(
-                directory.len() + package.len() + binding.local_name.len(),
-            )),
+            + usize_to_u64(
+                size_of::<(String, Option<Dependency>)>() + binding.local_name.len() + bytes,
+            ),
     )?;
     dependencies.try_reserve(1).map_err(|_| StageItemFailure)?;
-    dependencies.insert(
-        try_clone_text(&binding.local_name)?,
-        Some(Dependency { directory, package }),
-    );
+    dependencies.insert(try_clone_text(&binding.local_name)?, dependency);
     Ok(())
 }
 
 fn register_manifest(
     target: &mut ResolutionIndexTarget<'_>,
     directory: &str,
+    id: &FileId,
 ) -> Result<(), StageItemFailure> {
     target.budget.charge(
-        RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(directory.len() + size_of::<String>()),
+        RESOLUTION_MAP_NODE_ALLOWANCE
+            + usize_to_u64(directory.len() + id.as_str().len() + size_of::<(String, FileId)>()),
     )?;
     let manifests = &mut target.index.languages.rust_paths.dependencies.manifests;
     manifests.try_reserve(1).map_err(|_| StageItemFailure)?;
-    manifests.insert(try_clone_text(directory)?);
+    manifests.insert(try_clone_text(directory)?, id.clone());
     Ok(())
 }
 
@@ -154,9 +177,13 @@ fn register_library(
     } else {
         &binding.module_specifier
     };
-    let root = normalize_joined_project_path(manifest, path)
-        .and_then(|path| super::unique_file_for_path(target.index, &path))
-        .cloned();
+    let root = if binding.module_specifier == "<cargo-package-only>" {
+        None
+    } else {
+        normalize_joined_project_path(manifest, path)
+            .and_then(|path| super::unique_file_for_path(target.index, &path))
+            .cloned()
+    };
     target.budget.charge(
         RESOLUTION_MAP_NODE_ALLOWANCE
             + usize_to_u64(
@@ -181,26 +208,52 @@ fn register_library(
 
 /// A literal dependency identifies one manifest, even when package names are
 /// repeated in unrelated workspaces. A registry name alone supplies no path.
-pub(super) fn dependency_library<'a>(
+pub(super) fn dependency_manifest<'a>(
     index: &'a ResolutionIndex,
     manifest: &str,
     binding: &super::ExtractedImportBinding,
 ) -> Option<&'a FileId> {
-    if !binding.module_specifier.starts_with('.') {
-        return None;
-    }
-    let relative = joined_path(&binding.module_specifier, "Cargo.toml").ok()?;
-    let destination = normalize_joined_project_path(manifest, &relative)?;
-    let directory = destination.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let directory = dependency_directory(manifest, &binding.module_specifier)?;
     let library = index
         .languages
         .rust_paths
         .dependencies
         .libraries
-        .get(directory)?;
-    (library.package == binding.imported_name)
-        .then_some(library.root.as_ref())
-        .flatten()
+        .get(&directory)?;
+    if library.package != binding.imported_name {
+        return None;
+    }
+    index
+        .languages
+        .rust_paths
+        .dependencies
+        .manifests
+        .get(&directory)
+}
+
+/// A dependency or workspace peer exposes its library target to other crates.
+pub(super) fn library_manifest<'a>(
+    index: &'a ResolutionIndex,
+    directory: &str,
+    root: &FileId,
+) -> Option<&'a FileId> {
+    let deps = &index.languages.rust_paths.dependencies;
+    if deps.libraries.get(directory)?.root.as_ref() != Some(root) {
+        return None;
+    }
+    deps.manifests.get(directory)
+}
+
+/// Normalize the manifest file itself so a dependency pointing at the project
+/// root has the same empty directory key as the registered package.
+fn dependency_directory(manifest: &str, specifier: &str) -> Option<String> {
+    if !specifier.starts_with('.') {
+        return None;
+    }
+    let mut destination =
+        normalize_joined_project_path(manifest, &joined_path(specifier, "Cargo.toml").ok()?)?;
+    destination.truncate(destination.rfind('/').unwrap_or(0));
+    Some(destination)
 }
 
 pub(super) fn entry<'a>(index: &'a ResolutionIndex, query: (&str, &str)) -> Option<&'a FileId> {
@@ -226,10 +279,16 @@ pub(super) fn entry<'a>(index: &'a ResolutionIndex, query: (&str, &str)) -> Opti
         if directory != joined_path(&package.directory, "src").ok()? {
             return None;
         }
-        let tests = joined_path(&package.directory, "tests").ok()?;
-        source
-            .strip_prefix(&tests)
-            .filter(|suffix| suffix.starts_with('/'))?;
+        let file = super::unique_file_for_path(index, source)?;
+        let root = super::rust_root_ownership::root(index, file)?;
+        let path = &index.modules.files.get(root)?.path;
+        let (owner, kind) = compilation_target(index, path)?;
+        if owner != package.directory
+            || kind == CargoDependencyKind::Build
+            || root == &package.entry_file_id
+        {
+            return None;
+        }
         package
     };
     index
@@ -255,11 +314,47 @@ pub(super) fn namespace_override(index: &ResolutionIndex, query: (&str, &str)) -
     })
 }
 
+/// A virtual workspace's unowned source may still use the legacy package
+/// lookup. An owned or multiply claimed target must honor its manifest.
+pub(super) fn package_claim(index: &ResolutionIndex, file: &FileId) -> bool {
+    if super::rust_root_ownership::ambiguous(index, file) {
+        return true;
+    }
+    super::rust_root_ownership::root(index, file)
+        .and_then(|root| index.modules.files.get(root))
+        .is_some_and(|root| {
+            nearest_manifest(index, &root.path).is_some()
+                || index
+                    .languages
+                    .rust_paths
+                    .dependencies
+                    .target_paths
+                    .contains_key(&root.path)
+        })
+}
+
 fn source_directory(index: &ResolutionIndex, source: &str) -> Option<String> {
-    nearest_manifest(index, source).map_or_else(
-        || rust_crate_module_directory(&index.modules, source),
-        |directory| joined_path(directory, "src").ok(),
-    )
+    let file = super::unique_file_for_path(index, source);
+    if file.is_some_and(|file| super::rust_root_ownership::ambiguous(index, file)) {
+        return None;
+    }
+    let path = file
+        .and_then(|file| super::rust_root_ownership::root(index, file))
+        .and_then(|root| index.modules.files.get(root))
+        .map_or(source, |root| root.path.as_str());
+    if let Some(directory) = root_manifest(index, path) {
+        return joined_path(directory, "src").ok();
+    }
+    if index
+        .languages
+        .rust_paths
+        .dependencies
+        .target_paths
+        .contains_key(path)
+    {
+        return None;
+    }
+    rust_crate_module_directory(&index.modules, path)
 }
 
 fn nearest_manifest<'a>(index: &ResolutionIndex, source: &'a str) -> Option<&'a str> {
@@ -272,7 +367,7 @@ fn nearest_manifest<'a>(index: &ResolutionIndex, source: &'a str) -> Option<&'a 
             .rust_paths
             .dependencies
             .manifests
-            .contains(directory)
+            .contains_key(directory)
         {
             return Some(directory);
         }
@@ -289,22 +384,69 @@ pub(super) fn metadata_binding(language: &str, binding: &super::ExtractedImportB
     language == "toml" && binding.kind == ImportBindingKind::Namespace
 }
 
+fn retain_path(
+    budget: &mut super::ResolveBudget,
+    set: &mut HashSet<String>,
+    key: String,
+) -> Result<(), StageItemFailure> {
+    if !set.contains(&key) {
+        budget.charge(
+            RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<String>() + key.len()),
+        )?;
+        set.try_reserve(1).map_err(|_| StageItemFailure)?;
+        set.insert(key);
+    }
+    Ok(())
+}
+
+pub(super) fn enable_auto(
+    target: &mut ResolutionIndexTarget<'_>,
+    directory: &str,
+    category: &str,
+) -> Result<(), StageItemFailure> {
+    let deps = &mut target.index.languages.rust_paths.dependencies;
+    match category {
+        "src/bin" => retain_path(
+            target.budget,
+            &mut deps.auto_bins,
+            try_clone_text(directory)?,
+        ),
+        "examples" | "tests" | "benches" => retain_path(
+            target.budget,
+            &mut deps.auto_dev,
+            joined_path(directory, category)?,
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn register_target(
     target: &mut ResolutionIndexTarget<'_>,
     source: (&str, &str),
     binding: &super::ExtractedImportBinding,
 ) -> Result<(), StageItemFailure> {
     let (directory, manifest) = source;
-    if binding.local_name == "<cargo-auto-bins>" {
-        target.budget.charge(
-            RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<String>() + directory.len()),
-        )?;
-        let bins = &mut target.index.languages.rust_paths.dependencies.auto_bins;
-        bins.try_reserve(1).map_err(|_| StageItemFailure)?;
-        bins.insert(try_clone_text(directory)?);
-        return Ok(());
+    match binding.local_name.as_str() {
+        "<cargo-auto-bins>" => return enable_auto(target, directory, "src/bin"),
+        "<cargo-auto-dev>" => return enable_auto(target, directory, &binding.module_specifier),
+        "<cargo-overridden-stem>" => {
+            return retain_path(
+                target.budget,
+                &mut target
+                    .index
+                    .languages
+                    .rust_paths
+                    .dependencies
+                    .overridden_stems,
+                joined_path(directory, &binding.module_specifier)?,
+            );
+        }
+        _ => {}
     }
-    let path = if binding.local_name == "<cargo-target-root>" {
+    let path = if matches!(
+        binding.local_name.as_str(),
+        "<cargo-target-root>" | "<cargo-build-script>"
+    ) {
         let Some(path) = normalize_joined_project_path(manifest, &binding.module_specifier) else {
             return Ok(());
         };
@@ -313,27 +455,46 @@ fn register_target(
         let Some(stem) = normalize_joined_project_path(manifest, &binding.module_specifier) else {
             return Ok(());
         };
-        let Some(path) = conventional_target(target, &stem)? else {
+        let main = (binding.imported_name == "<cargo-package-bin>")
+            .then(|| joined_path(directory, "src/main.rs"))
+            .transpose()?;
+        let Some(path) = conventional_target(target, &stem, main)? else {
             return Ok(());
         };
         path
     } else {
         return Ok(());
     };
+    let kind = match (binding.local_name.as_str(), binding.imported_name.as_str()) {
+        ("<cargo-build-script>", _) => CargoDependencyKind::Build,
+        (_, "<cargo-dev-target>") => CargoDependencyKind::Development,
+        _ => CargoDependencyKind::Normal,
+    };
     let paths = &mut target.index.languages.rust_paths.dependencies.target_paths;
-    if let Some(owner) = paths.get_mut(&path) {
-        if owner.as_deref() != Some(directory) {
-            *owner = None;
+    if let Some(claim) = paths.get_mut(&path) {
+        if let Some(owner) = claim
+            && owner.directory == directory
+            && let Some(common) = common_compilation(owner.kind, kind)
+        {
+            owner.kind = common;
+        } else {
+            *claim = None;
         }
     } else {
         target.budget.charge(
             RESOLUTION_MAP_NODE_ALLOWANCE
                 + usize_to_u64(
-                    size_of::<(String, Option<String>)>() + path.len() + directory.len(),
+                    size_of::<(String, Option<DeclaredTarget>)>() + path.len() + directory.len(),
                 ),
         )?;
         paths.try_reserve(1).map_err(|_| StageItemFailure)?;
-        paths.insert(path, Some(try_clone_text(directory)?));
+        paths.insert(
+            path,
+            Some(DeclaredTarget {
+                directory: try_clone_text(directory)?,
+                kind,
+            }),
+        );
     }
     Ok(())
 }
@@ -341,24 +502,26 @@ fn register_target(
 fn conventional_target(
     target: &mut ResolutionIndexTarget<'_>,
     stem: &str,
+    main: Option<String>,
 ) -> Result<Option<String>, StageItemFailure> {
     let mut flat = try_clone_text(stem)?;
     flat.try_reserve(3).map_err(|_| StageItemFailure)?;
     flat.push_str(".rs");
     let nested = joined_path(stem, "main.rs")?;
-    target
-        .budget
-        .charge(usize_to_u64(flat.capacity() + nested.capacity()))?;
+    target.budget.charge(usize_to_u64(
+        flat.capacity() + nested.capacity() + main.as_ref().map_or(0, String::capacity),
+    ))?;
     let exists = |path: &str| {
         super::unique_file_for_path(target.index, path)
             .and_then(|id| target.index.modules.files.get(id))
             .is_some_and(|file| file.language == "rust")
     };
-    Ok(match (exists(&flat), exists(&nested)) {
-        (true, false) => Some(flat),
-        (false, true) => Some(nested),
-        (true, true) | (false, false) => None,
-    })
+    let mut files = [Some(flat), Some(nested), main]
+        .into_iter()
+        .flatten()
+        .filter(|candidate| exists(candidate));
+    let result = files.next();
+    Ok(if files.next().is_none() { result } else { None })
 }
 
 pub(super) fn target_root(index: &ResolutionIndex, path: &str) -> bool {
@@ -367,7 +530,8 @@ pub(super) fn target_root(index: &ResolutionIndex, path: &str) -> bool {
         return true;
     }
     if let Some(manifest) = nearest_manifest(index, path) {
-        return conventional_root(dependencies, manifest, path);
+        return conventional_root(index, manifest, path)
+            || automatic_dev_entry(index, manifest, path);
     }
     let filename = path.rsplit('/').next().unwrap_or(path);
     matches!(filename, "lib.rs" | "main.rs") || binary_root(path)
@@ -381,35 +545,128 @@ pub(super) fn root_manifest<'a>(index: &'a ResolutionIndex, path: &'a str) -> Op
     let Some(declared) = dependencies.target_paths.get(path) else {
         return nearest;
     };
-    let owner = declared.as_deref()?;
-    if nearest.is_some_and(|dir| dir != owner && conventional_root(dependencies, dir, path)) {
+    let owner = &declared.as_ref()?.directory;
+    if nearest.is_some_and(|dir| {
+        dir != owner
+            && (conventional_root(index, dir, path) || automatic_dev_entry(index, dir, path))
+    }) {
         return None;
     }
     Some(owner)
 }
 
-fn conventional_root(dependencies: &DependencyIndex, manifest: &str, path: &str) -> bool {
-    let relative = if manifest.is_empty() {
-        path
-    } else {
-        let Some(relative) = path
-            .strip_prefix(manifest)
-            .and_then(|suffix| suffix.strip_prefix('/'))
-        else {
-            return false;
-        };
-        relative
-    };
-    let Some(relative) = relative.strip_prefix("src/") else {
+/// A conventional dev target has either a single Rust file or a directory
+/// containing main.rs. Two candidate layouts for one name are ambiguous.
+fn automatic_dev_entry(index: &ResolutionIndex, directory: &str, path: &str) -> bool {
+    let Some((category, rest)) = package_relative(directory, path).and_then(|p| p.split_once('/'))
+    else {
         return false;
     };
-    relative == "lib.rs"
-        && dependencies
+    if !matches!(category, "tests" | "benches" | "examples") {
+        return false;
+    }
+    let Some(folder) = path.strip_suffix(rest).and_then(|p| p.strip_suffix('/')) else {
+        return false;
+    };
+    index
+        .languages
+        .rust_paths
+        .dependencies
+        .auto_dev
+        .contains(folder)
+        && unique_layout(index, path, rest)
+}
+
+fn package_relative<'a>(directory: &str, path: &'a str) -> Option<&'a str> {
+    if directory.is_empty() {
+        Some(path)
+    } else {
+        path.strip_prefix(directory)?.strip_prefix('/')
+    }
+}
+
+fn unique_layout(index: &ResolutionIndex, path: &str, relative: &str) -> bool {
+    let suffix = if relative
+        .strip_suffix("/main.rs")
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+    {
+        "/main.rs"
+    } else if relative
+        .strip_suffix(".rs")
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+    {
+        ".rs"
+    } else {
+        return false;
+    };
+    let Some(stem) = path.strip_suffix(suffix) else {
+        return false;
+    };
+    if index
+        .languages
+        .rust_paths
+        .dependencies
+        .overridden_stems
+        .contains(stem)
+    {
+        return false;
+    }
+    let other = if suffix == ".rs" {
+        format!("{stem}/main.rs")
+    } else {
+        format!("{stem}.rs")
+    };
+    !index.modules.exact.contains_key(&other)
+}
+
+pub(super) fn compilation_target<'a>(
+    index: &'a ResolutionIndex,
+    path: &'a str,
+) -> Option<(&'a str, CargoDependencyKind)> {
+    let directory = root_manifest(index, path)?;
+    let deps = &index.languages.rust_paths.dependencies;
+    let inferred = if conventional_root(index, directory, path) {
+        Some(CargoDependencyKind::Normal)
+    } else if automatic_dev_entry(index, directory, path) {
+        Some(CargoDependencyKind::Development)
+    } else {
+        None
+    };
+    let declared = deps
+        .target_paths
+        .get(path)
+        .and_then(Option::as_ref)
+        .map(|target| target.kind);
+    let kind = match (declared, inferred) {
+        (Some(explicit), Some(auto)) => common_compilation(explicit, auto)?,
+        _ => declared.or(inferred)?,
+    };
+    Some((directory, kind))
+}
+
+fn conventional_root(index: &ResolutionIndex, manifest: &str, path: &str) -> bool {
+    let deps = &index.languages.rust_paths.dependencies;
+    let Some(relative) = package_relative(manifest, path).and_then(|p| p.strip_prefix("src/"))
+    else {
+        return false;
+    };
+    if relative == "lib.rs" {
+        return deps
             .libraries
             .get(manifest)
-            .is_some_and(|library| library.conventional)
-        || (relative == "main.rs" || binary_root(relative))
-            && dependencies.auto_bins.contains(manifest)
+            .is_some_and(|library| library.conventional);
+    }
+    if !deps.auto_bins.contains(manifest) {
+        return false;
+    }
+    if relative == "main.rs" {
+        return path
+            .strip_suffix(".rs")
+            .is_some_and(|stem| !deps.overridden_stems.contains(stem));
+    }
+    relative
+        .strip_prefix("bin/")
+        .is_some_and(|rest| unique_layout(index, path, rest))
 }
 
 fn binary_root(path: &str) -> bool {

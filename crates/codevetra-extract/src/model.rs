@@ -611,6 +611,46 @@ pub struct ExtractedImportBinding {
     pub span: SourceSpan,
 }
 
+/// Cargo dependency tables that contribute indexed Rust libraries to a caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CargoDependencyKind {
+    /// Available to ordinary Rust targets.
+    Normal,
+    /// Also available to test, benchmark and example code.
+    Development,
+    /// Available to the package's build script.
+    Build,
+}
+
+impl CargoDependencyKind {
+    /// Resolution-only binding marker for a scoped manifest entry.
+    #[must_use]
+    pub const fn marker(self) -> &'static str {
+        match self {
+            Self::Normal => "<cargo-target-dependency>",
+            Self::Development => "<cargo-dev-dependency>",
+            Self::Build => "<cargo-build-dependency>",
+        }
+    }
+
+    /// Classify a literal or inherited path dependency from an indexed manifest.
+    #[must_use]
+    pub fn for_binding(binding: &ExtractedImportBinding) -> Option<Self> {
+        if binding.kind != ImportBindingKind::Namespace
+            || !(binding.module_specifier.starts_with('.')
+                || binding.module_specifier == "<cargo-inherited-dependency>")
+        {
+            return None;
+        }
+        if !binding.local_name.starts_with("<cargo-") {
+            return Some(Self::Normal);
+        }
+        [Self::Normal, Self::Development, Self::Build]
+            .into_iter()
+            .find(|kind| kind.marker() == binding.local_name)
+    }
+}
+
 /// Stable category for a recoverable extraction diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

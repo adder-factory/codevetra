@@ -98,6 +98,8 @@ fn file_edge(
                     + child.as_ref().map_or(0, |id| id.as_str().len()),
             ),
     )?;
+    let test_only =
+        super::rust_use_bindings::test_site(target.index, &file.file.file_id, binding.span);
     let edges = edge_map(target, &file.file.file_id)?;
     if let Some(existing) = edges.get_mut(&name) {
         *existing = None;
@@ -107,6 +109,7 @@ fn file_edge(
     edges.insert(
         name,
         Some(ModuleEdge {
+            test_only,
             file: child,
             visibility: super::rust_path_resolution::ModuleVisibility::Private,
             parent_module: Some(parent_id),

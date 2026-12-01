@@ -28,6 +28,7 @@ const MAXIMUM_PATH_BYTES: usize = 1_024;
 #[derive(Default)]
 pub(super) struct ReexportIndex {
     modules: HashMap<SymbolId, ModuleUses>,
+    blocks: HashMap<SymbolId, Vec<BlockUses>>,
 }
 
 #[derive(Default)]
@@ -36,6 +37,14 @@ struct ModuleUses {
     named: HashMap<String, Option<UseEdge>>,
     globs: Vec<UseEdge>,
     opaque_glob: bool,
+}
+
+type BlockRange = (u64, u64);
+type FileBlocks = HashMap<BlockRange, (SymbolId, ModuleUses)>;
+
+struct BlockUses {
+    range: BlockRange,
+    uses: ModuleUses,
 }
 
 struct UseEdge {
@@ -85,6 +94,7 @@ impl Walk {
 /// An import symbol and its matching visibility marker share a declaration span.
 struct Declaration<'file> {
     id: &'file SymbolId,
+    block: Option<BlockRange>,
     start: u64,
     end: u64,
     argument: &'file str,
@@ -103,6 +113,7 @@ where
         return Ok(());
     }
     let declarations = declarations(target, file, cancelled)?;
+    let mut blocks = FileBlocks::new();
     for binding in &file.import_bindings {
         if cancelled() {
             return Err(StageItemFailure);
@@ -113,40 +124,123 @@ where
         let Some(declaration) = enclosing_declaration(&declarations, binding.span) else {
             continue;
         };
-        let key = match target.index.parents.get(declaration.id) {
-            Some(id)
-                if target
+        let owner = target.index.parents.get(declaration.id);
+        let uses = if let Some(range) = declaration.block {
+            let Some(owner) = owner else {
+                continue;
+            };
+            block_uses(&mut blocks, (range, owner), target.budget)?
+        } else {
+            let key = match owner {
+                Some(id)
+                    if target
+                        .index
+                        .qualtype
+                        .owners
+                        .get(id)
+                        .is_some_and(|owner| owner.kind == SymbolKind::Module) =>
+                {
+                    id
+                }
+                Some(_) => continue,
+                None => target
                     .index
-                    .qualtype
-                    .owners
-                    .get(id)
-                    .is_some_and(|owner| owner.kind == SymbolKind::Module) =>
-            {
-                id
-            }
-            Some(_) => continue,
-            None => target
-                .index
-                .file_symbols
-                .get(&file.file.file_id)
-                .ok_or(StageItemFailure)?,
+                    .file_symbols
+                    .get(&file.file.file_id)
+                    .ok_or(StageItemFailure)?,
+            };
+            let modules = &mut target.index.languages.rust_paths.reexports.modules;
+            module_entry(modules, key, target.budget)?
         };
-        let modules = &mut target.index.languages.rust_paths.reexports.modules;
-        if !modules.contains_key(key) {
-            target.budget.charge(
-                RESOLUTION_MAP_NODE_ALLOWANCE
-                    + usize_to_u64(size_of::<(SymbolId, ModuleUses)>() + key.as_str().len()),
-            )?;
-            modules.try_reserve(1).map_err(|_| StageItemFailure)?;
-            modules.insert(key.clone(), ModuleUses::default());
-        }
-        let uses = modules.get_mut(key).ok_or(StageItemFailure)?;
         let reach = binding_reach(target.budget, binding, declaration)?;
         if binding.local_name == "*" {
             retain_glob(target.budget, (uses, binding, declaration, reach))?;
         } else {
             retain_named(target.budget, (uses, binding, reach))?;
         }
+    }
+    index_blocks(target, blocks, cancelled)
+}
+
+fn module_entry<'a>(
+    modules: &'a mut HashMap<SymbolId, ModuleUses>,
+    key: &SymbolId,
+    budget: &mut super::ResolveBudget,
+) -> Result<&'a mut ModuleUses, StageItemFailure> {
+    if !modules.contains_key(key) {
+        budget.charge(
+            RESOLUTION_MAP_NODE_ALLOWANCE
+                + usize_to_u64(size_of::<(SymbolId, ModuleUses)>() + key.as_str().len()),
+        )?;
+        modules.try_reserve(1).map_err(|_| StageItemFailure)?;
+        modules.insert(key.clone(), ModuleUses::default());
+    }
+    modules.get_mut(key).ok_or(StageItemFailure)
+}
+
+fn block_uses<'a>(
+    blocks: &'a mut FileBlocks,
+    (range, owner): (BlockRange, &SymbolId),
+    budget: &mut super::ResolveBudget,
+) -> Result<&'a mut ModuleUses, StageItemFailure> {
+    if !blocks.contains_key(&range) {
+        budget.charge(
+            RESOLUTION_MAP_NODE_ALLOWANCE
+                + usize_to_u64(
+                    size_of::<(BlockRange, (SymbolId, ModuleUses))>() + owner.as_str().len(),
+                ),
+        )?;
+        blocks.try_reserve(1).map_err(|_| StageItemFailure)?;
+        blocks.insert(range, (owner.clone(), ModuleUses::default()));
+    }
+    let (stored, uses) = blocks.get_mut(&range).ok_or(StageItemFailure)?;
+    if stored != owner {
+        return Err(StageItemFailure);
+    }
+    Ok(uses)
+}
+
+fn index_blocks<Cancel>(
+    target: &mut ResolutionIndexTarget<'_>,
+    blocks: FileBlocks,
+    cancelled: &mut Cancel,
+) -> Result<(), StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let mut sorted = Vec::new();
+    target.budget.charge(
+        usize_to_u64(blocks.len())
+            .saturating_mul(usize_to_u64(
+                size_of::<(BlockRange, (SymbolId, ModuleUses))>(),
+            )),
+    )?;
+    sorted
+        .try_reserve_exact(blocks.len())
+        .map_err(|_| StageItemFailure)?;
+    sorted.extend(blocks);
+    sorted.sort_unstable_by_key(|(range, _)| *range);
+    let by_owner = &mut target.index.languages.rust_paths.reexports.blocks;
+    for (range, (owner, uses)) in sorted {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if !by_owner.contains_key(&owner) {
+            target.budget.charge(
+                RESOLUTION_MAP_NODE_ALLOWANCE
+                    + usize_to_u64(size_of::<(SymbolId, Vec<BlockUses>)>() + owner.as_str().len()),
+            )?;
+            by_owner.try_reserve(1).map_err(|_| StageItemFailure)?;
+            by_owner.insert(owner.clone(), Vec::new());
+        }
+        let scopes = by_owner.get_mut(&owner).ok_or(StageItemFailure)?;
+        let cap = scopes.capacity();
+        scopes.try_reserve(1).map_err(|_| StageItemFailure)?;
+        target.budget.charge(
+            usize_to_u64(scopes.capacity() - cap)
+                .saturating_mul(usize_to_u64(size_of::<BlockUses>())),
+        )?;
+        scopes.push(BlockUses { range, uses });
     }
     Ok(())
 }
@@ -202,6 +296,7 @@ where
         declarations.try_reserve(1).map_err(|_| StageItemFailure)?;
         declarations.push(Declaration {
             id: &symbol.input.symbol_id,
+            block: None,
             start: symbol.input.start_byte,
             end: symbol.input.end_byte,
             argument: &symbol.name,
@@ -213,6 +308,23 @@ where
     for binding in &file.import_bindings {
         if cancelled() {
             return Err(StageItemFailure);
+        }
+        if binding.module_specifier == "<rust-block-use>" {
+            let start = binding
+                .imported_name
+                .parse::<u64>()
+                .map_err(|_| StageItemFailure)?;
+            if let Ok(pos) = declarations.binary_search_by_key(&start, |item| item.start) {
+                let item = &mut declarations[pos];
+                let range = (binding.span.start_byte(), binding.span.end_byte());
+                if range.0 > item.start
+                    || range.1 < item.end
+                    || item.block.is_some_and(|old| old != range)
+                {
+                    return Err(StageItemFailure);
+                }
+                item.block = Some(range);
+            }
         }
         if binding.module_specifier == "<rust-use-visibility>"
             && let Ok(position) = declarations.binary_search_by_key(
@@ -389,11 +501,9 @@ where
     } else {
         walk.abstain()
     };
-    if target.is_none()
-        && !walk.blocked
-        && !uses.named.contains_key(head)
-        && super::rust_dependency_paths::entry(index, (request.file_path, head)).is_some()
-    {
+    // An unbound name in proven glob modules leaves later resolver tiers
+    // available, including the Rust prelude. Conflicts stay authoritative.
+    if target.is_none() && !walk.blocked && !uses.named.contains_key(head) {
         return Ok(None);
     }
     let target = target
@@ -405,6 +515,161 @@ where
             super::ReferenceResolution::resolved(target)
         },
     )))
+}
+
+/// A clean miss yields to the remaining language and exact import/path
+/// tiers. A unique declaration elsewhere is insufficient scope evidence.
+pub(super) fn permits_name_guess<Cancel>(
+    index: &ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if request.language != "rust"
+        || request.dispatch != ReferenceDispatch::Static
+        || request.owner.is_none()
+        || super::rust_path_resolution::local_path(request.name)
+    {
+        return Ok(true);
+    }
+    let Some(module) = super::rust_inline_modules::enclosing(index, request, cancelled)?
+        .and_then(|scope| scope.module)
+    else {
+        return Ok(true);
+    };
+    let imports = &index.languages.rust_paths.reexports;
+    if imports
+        .modules
+        .get(module)
+        .is_some_and(ModuleUses::has_globs)
+    {
+        return Ok(false);
+    }
+    if let Some(blocks) = request.owner.and_then(|owner| imports.blocks.get(owner)) {
+        for block in blocks {
+            if cancelled() {
+                return Err(StageItemFailure);
+            }
+            if block.contains(request) && block.uses.has_globs() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Check the callable's actual blocks from the call site outward. Callable
+/// locals and parameters are checked before reaching the enclosing module.
+pub(super) fn block_reference<Cancel>(
+    index: &ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    cancelled: &mut Cancel,
+) -> Result<Option<super::ReferenceResolution>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if request.language != "rust"
+        || request.dispatch != ReferenceDispatch::Static
+        || request.name.len() > MAXIMUM_PATH_BYTES
+        || request.name.starts_with("::")
+        || super::rust_path_resolution::local_path(request.name)
+    {
+        return Ok(None);
+    }
+    let Some(blocks) = request
+        .owner
+        .and_then(|id| index.languages.rust_paths.reexports.blocks.get(id))
+    else {
+        return Ok(None);
+    };
+    let Some(scope) = super::rust_inline_modules::enclosing(index, request, cancelled)? else {
+        return Ok(None);
+    };
+    if scope.module.is_none() {
+        return Ok(None);
+    }
+    let mut hop = Hop::new(request, scope, request.name);
+    hop.lexical = true;
+    let mut walk = Walk::default();
+    for block in blocks.iter().rev() {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if !block.applies(request, hop.head) {
+            continue;
+        }
+        if let Some(resolution) = from_block(index, (hop, block, &mut walk), cancelled)? {
+            return Ok(Some(resolution));
+        }
+    }
+    Ok(None)
+}
+
+fn from_block<Cancel>(
+    index: &ResolutionIndex,
+    (hop, block, walk): (Hop<'_, '_>, &BlockUses, &mut Walk),
+    cancelled: &mut Cancel,
+) -> Result<Option<super::ReferenceResolution>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let request = hop.request;
+    let scope = hop.facade;
+    let module = scope.module.ok_or(StageItemFailure)?;
+    let relation = super::rust_use_bindings::ImportBlock {
+        range: block.range,
+        named: block.uses.named.contains_key(hop.head),
+    };
+    if let Some(local) =
+        super::lexical_before_module(index, (request, module, relation), cancelled)?
+    {
+        return super::declaration_resolution::prefer_definition(
+            index,
+            (request, local),
+            cancelled,
+        )
+        .map(Some);
+    }
+    if !super::rust_local_types::block_use_proven(index, (request, module, relation), cancelled)?
+        || !super::rust_use_bindings::unshadowed_at(
+            index,
+            (request, Some(scope), Some(relation)),
+            cancelled,
+        )?
+    {
+        return Ok(Some(super::ReferenceResolution::unresolved(
+            super::UNRESOLVED_IMPORT_PROVENANCE,
+        )));
+    }
+    if let Some(mut target) = follow_bindings(index, (hop, &block.uses, &mut *walk), cancelled)?
+        .filter(|target| !walk.blocked && super::reference_kind_admits(request.kind, target.kind))
+    {
+        target.provenance = super::IMPORT_BINDING_PROVENANCE;
+        return Ok(Some(super::ReferenceResolution::resolved(target)));
+    }
+    if walk.blocked || block.uses.named.contains_key(hop.head) {
+        return Ok(Some(super::ReferenceResolution::unresolved(
+            super::UNRESOLVED_IMPORT_PROVENANCE,
+        )));
+    }
+    Ok(None)
+}
+
+impl ModuleUses {
+    fn has_globs(&self) -> bool {
+        !self.globs.is_empty() || self.opaque_glob
+    }
+}
+
+impl BlockUses {
+    fn contains(&self, request: &ResolutionRequest<'_>) -> bool {
+        self.range.0 <= request.span.start_byte() && request.span.end_byte() <= self.range.1
+    }
+    fn applies(&self, request: &ResolutionRequest<'_>, head: &str) -> bool {
+        self.contains(request) && (self.uses.named.contains_key(head) || self.uses.has_globs())
+    }
 }
 
 /// The longest module prefix of `path` proven for the requester, and the rest.
@@ -478,6 +743,17 @@ where
     if super::rust_uniform_paths::declared_head(index, (scope, hop.head), cancelled)? {
         return Ok(walk.abstain());
     }
+    follow_bindings(index, (hop, uses, walk), cancelled)
+}
+
+fn follow_bindings<Cancel>(
+    index: &ResolutionIndex,
+    (hop, uses, walk): (Hop<'_, '_>, &ModuleUses, &mut Walk),
+    cancelled: &mut Cancel,
+) -> Result<Option<ResolvedTarget>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
     match uses.named.get(hop.head) {
         Some(Some(edge)) => named(index, (hop, edge, walk), cancelled),
         Some(None) => Ok(walk.abstain()),
@@ -606,9 +882,7 @@ where
             return Ok(walk.abstain());
         }
         let Some(target) = target else {
-            if !hop.tail.is_empty()
-                && !globs_lack_head(index, (provider, hop.head, walk), cancelled)?
-            {
+            if !globs_lack_head(index, (provider, hop.head, walk), cancelled)? {
                 return Ok(walk.abstain());
             }
             continue;

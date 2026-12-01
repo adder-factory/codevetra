@@ -409,24 +409,41 @@ Implemented language-level behavior includes:
   plain impl use the module containing the impl declaration. An explicit
   local binding shadows globs. For a qualified call through globs, each provider
   must agree on the imported module or type before the resolver follows its
-  member. Conflicting bindings (including `#[cfg]` alternatives), unproved
-  glob targets, or a chain beyond eight facade hops
-  or 32 expansions leave the call unresolved.
+  member. Inside callable blocks, the innermost applicable binding takes
+  precedence. A named import shadows globs in its own block and expires at the
+  end of that block. If proven glob providers lack the name, lookup continues
+  to exact path and import evidence and Rust prelude classification. A unique
+  spelling elsewhere in the project cannot establish lexical visibility.
+  Conflicting bindings (including `#[cfg]` alternatives), opaque globs, or a
+  chain beyond eight facade hops or 32 expansions leave the call unresolved.
 - A facade's private and `pub(self)` imports are visible in its own subtree.
   `pub(super)` admits the parent and its descendants, `pub(in path)` admits
   the named ancestor and its descendants, and `pub(crate)` admits the crate.
   Access follows declared module identities, including `#[path]` declarations.
+- Static Cargo imports use the package's physical manifest directory, including
+  at the repository root. A relocated target and files loaded through its
+  module tree use the declaring package's dependency map, including macro
+  namespace overrides and the package library exposed to sibling targets.
+  Conflicting owners withhold package-based proof.
 - An unknown Rust receiver can acquire a `native-dynamic-dispatch` call at
-  confidence 0.65 when one eligible method remains in its own crate, a proven
-  Cargo workspace member, or an indexed library identified by a local path in
-  `[dependencies]`. With `workspace = true`, the resolver uses the calling
-  package's declaration and its `[workspace.dependencies]` path and package name. Explicit Cargo targets
-  belong to their declaring manifest. Conflicting target owners abstain.
-  Workspace member patterns and exclusions apply before name matching. Without
-  established workspace membership, the resolver uses the proven crate root
-  and direct dependency evidence. Without Cargo metadata,
-  it can use the same file or files connected to the same root by `mod`
-  declarations. An orphan file alone establishes only same-file reach.
+  confidence 0.65 when one eligible method remains. Binaries, integration
+  tests, examples and benches can call their package's library. Ordinary
+  targets can reach local library path dependencies in `[dependencies]`.
+  Tests, benches, examples and items gated on test compilation can also use
+  `[dev-dependencies]`. A build script and its modules use
+  `[build-dependencies]`. Target-specific tables contribute possible
+  candidates in the same dependency class. Competing platform alternatives
+  abstain. Inherited entries use the declared `[workspace.dependencies]`
+  package name and path.
+- A proven workspace also supplies its member libraries to ordinary and
+  development targets. Eligible local path dependencies underneath the
+  workspace directory become implicit members, including dependencies of
+  newly admitted members. An outside path dependency can opt into the same
+  workspace with an explicit `package.workspace` pointer. Excluded directory
+  subtrees and nested workspace boundaries apply throughout the traversal.
+  A dependency outside that member set must be declared directly by the caller.
+  Without Cargo metadata, files connected to one proven module root can still
+  share method evidence.
 - Rust macro arguments, which the grammar keeps as an unexpanded token tree:
   calls, receiver calls, and paths inside them publish the same references as
   direct code, and nested invocations are macro calls. Inside std formatting

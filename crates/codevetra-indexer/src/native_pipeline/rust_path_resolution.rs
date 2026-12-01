@@ -42,6 +42,7 @@ pub(super) struct PathIndex {
 }
 
 pub(super) struct ModuleEdge {
+    pub(super) test_only: bool,
     pub(super) file: Option<FileId>,
     pub(super) visibility: ModuleVisibility,
     pub(super) parent_module: Option<super::SymbolId>,
@@ -88,7 +89,7 @@ where
     if file.file.language != "rust" {
         return Ok(());
     }
-    super::rust_use_bindings::index_file(target, file, cancelled)?;
+    super::rust_use_bindings::index_test_items(target, file, cancelled)?;
     super::rust_reexport_chains::index_file(target, file, cancelled)?;
     let visibility = collect_module_visibility(target, file, cancelled)?;
     let mut edges = HashMap::<String, Option<ModuleEdge>>::new();
@@ -122,6 +123,11 @@ where
         edges.insert(
             try_clone_text(&binding.local_name)?,
             Some(ModuleEdge {
+                test_only: super::rust_use_bindings::test_site(
+                    target.index,
+                    &file.file.file_id,
+                    binding.span,
+                ),
                 file: module.cloned(),
                 visibility: visibility
                     .get(binding.local_name.as_str())

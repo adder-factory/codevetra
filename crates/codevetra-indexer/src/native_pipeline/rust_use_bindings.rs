@@ -12,11 +12,13 @@ use super::{
 
 #[derive(Default)]
 pub(super) struct ImplScopes {
+    test_items: HashMap<FileId, Vec<(u64, u64)>>,
     files: HashMap<FileId, FileScopes>,
 }
 
 #[derive(Default)]
 struct FileScopes {
+    item_blocks: HashMap<u64, (u64, u64)>,
     impls: Vec<(u64, u64)>,
     inline_impls: Vec<(u64, u64, super::SymbolId)>,
     receiver_methods: Vec<(u64, u64)>,
@@ -52,12 +54,15 @@ pub(super) fn metadata_binding(language: &str, binding: &ExtractedImportBinding)
         && matches!(
             binding.module_specifier.as_str(),
             "<rust-plain-root-impl>"
+                | "<rust-test-compilation>"
                 | "<rust-plain-inline-impl>"
                 | "<rust-inherent-receiver-method>"
                 | "<rust-lifetime-root-function>"
                 | "<rust-inline-file-module>"
                 | "<rust-scoped-module-glob>"
                 | "<rust-use-visibility>"
+                | "<rust-block-use>"
+                | "<rust-block-item>"
                 | "<rust-standard-macro-definition>"
                 | "<rust-unrepresented-locals>"
                 | "<rust-opaque-macro>"
@@ -65,6 +70,41 @@ pub(super) fn metadata_binding(language: &str, binding: &ExtractedImportBinding)
                 | "<rust-opaque-block-macro>"
                 | "<rust-opaque-macro-import>"
         )
+}
+
+/// Test-gated module edges are needed to build ownership. Cargo-dependent
+/// macro shadowing is indexed after those roots are known.
+pub(super) fn index_test_items<Cancel>(
+    target: &mut ResolutionIndexTarget<'_>,
+    file: &NativeFileFacts,
+    cancelled: &mut Cancel,
+) -> Result<(), StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let mut items = Vec::new();
+    for binding in &file.import_bindings {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if binding.module_specifier == "<rust-test-compilation>" {
+            push_scope(target.budget, (&mut items, binding))?;
+        }
+    }
+    if items.is_empty() {
+        return Ok(());
+    }
+    merge_block_scopes(&mut items, cancelled)?;
+    target.budget.charge(
+        RESOLUTION_MAP_NODE_ALLOWANCE
+            + usize_to_u64(
+                size_of::<(FileId, Vec<(u64, u64)>)>() + file.file.file_id.as_str().len(),
+            ),
+    )?;
+    let files = &mut target.index.languages.rust_paths.use_scopes.test_items;
+    files.try_reserve(1).map_err(|_| StageItemFailure)?;
+    files.insert(file.file.file_id.clone(), items);
+    Ok(())
 }
 
 pub(super) fn index_file<Cancel>(
@@ -83,6 +123,21 @@ where
         }
         if !metadata_binding("rust", binding) {
             continue;
+        }
+        if let Some(LocalItemExtent { start, range }) = local_item_extent(binding)? {
+            if !scopes.item_blocks.contains_key(&start) {
+                target.budget.charge(
+                    RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<(u64, (u64, u64))>()),
+                )?;
+                scopes
+                    .item_blocks
+                    .try_reserve(1)
+                    .map_err(|_| StageItemFailure)?;
+            }
+            scopes.item_blocks.insert(start, range);
+            if binding.module_specifier == "<rust-block-item>" {
+                continue;
+            }
         }
         retain_binding(target.budget, (&mut scopes, binding), &imports)?;
     }
@@ -121,10 +176,43 @@ where
     Ok(())
 }
 
+struct LocalItemExtent {
+    start: u64,
+    range: (u64, u64),
+}
+
+fn local_item_extent(
+    binding: &ExtractedImportBinding,
+) -> Result<Option<LocalItemExtent>, StageItemFailure> {
+    let number = |text: &str| text.parse::<u64>().map_err(|_| StageItemFailure);
+    match binding.module_specifier.as_str() {
+        "<rust-block-item>" => Ok(Some(LocalItemExtent {
+            start: number(&binding.imported_name)?,
+            range: (binding.span.start_byte(), binding.span.end_byte()),
+        })),
+        "<rust-unrepresented-locals>" if binding.imported_name != "*" => {
+            let (start, end) = binding
+                .imported_name
+                .split_once(':')
+                .ok_or(StageItemFailure)?;
+            let (start, end) = (number(start)?, number(end)?);
+            if start > end {
+                return Err(StageItemFailure);
+            }
+            Ok(Some(LocalItemExtent {
+                start: binding.span.start_byte(),
+                range: (start, end),
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn scopes_empty(scopes: &FileScopes) -> bool {
     [
         scopes.impls.is_empty(),
         scopes.inline_impls.is_empty(),
+        scopes.item_blocks.is_empty(),
         scopes.lifetime_functions.is_empty(),
         scopes.macros.is_empty(),
         scopes.opaque_qualified_arguments.is_empty(),
@@ -355,9 +443,11 @@ fn retain_binding(
             scopes.macro_import = true;
             Ok(())
         }
-        "<rust-inline-file-module>" | "<rust-scoped-module-glob>" | "<rust-use-visibility>" => {
-            Ok(())
-        }
+        "<rust-test-compilation>"
+        | "<rust-block-use>"
+        | "<rust-inline-file-module>"
+        | "<rust-scoped-module-glob>"
+        | "<rust-use-visibility>" => Ok(()),
         _ => retain_local(budget, (&mut scopes.locals, binding)),
     }
 }
@@ -466,6 +556,20 @@ fn push_scope(
     )?;
     scopes.push((binding.span.start_byte(), binding.span.end_byte()));
     Ok(())
+}
+
+pub(super) fn test_site(index: &ResolutionIndex, file: &FileId, span: super::SourceSpan) -> bool {
+    test_bytes(index, file, (span.start_byte(), span.end_byte()))
+}
+
+pub(super) fn test_bytes(index: &ResolutionIndex, file: &FileId, bytes: (u64, u64)) -> bool {
+    index
+        .languages
+        .rust_paths
+        .use_scopes
+        .test_items
+        .get(file)
+        .is_some_and(|items| contains_span(items, bytes))
 }
 
 pub(super) fn plain_impl(index: &ResolutionIndex, request: &ResolutionRequest<'_>) -> bool {
@@ -627,13 +731,13 @@ fn contains_span(scopes: &[(u64, u64)], span: (u64, u64)) -> bool {
 
 pub(super) fn uncertain_scope<Cancel>(
     index: &ResolutionIndex,
-    query: (&ResolutionRequest<'_>, (u64, u64)),
+    query: (&ResolutionRequest<'_>, (u64, u64), Option<ImportBlock>),
     cancelled: &mut Cancel,
 ) -> Result<bool, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
-    let (request, scope) = query;
+    let (request, scope, block) = query;
     let Some(file) = file_scopes(index, request.file_id) else {
         return Ok(false);
     };
@@ -664,6 +768,17 @@ where
             return Ok(true);
         }
     }
+    local_value_uncertain(file, (request, scope, block), cancelled)
+}
+
+fn local_value_uncertain<Cancel>(
+    file: &FileScopes,
+    (request, scope, block): (&ResolutionRequest<'_>, (u64, u64), Option<ImportBlock>),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
     // Patterns bind values; they do not shadow names in Rust's type namespace,
     // and a path head (`module::item`) resolves in that namespace too.
     if super::qualtype_resolution::nominal(request.kind) || request.name.contains("::") {
@@ -675,11 +790,45 @@ where
         // shadow a differently spelled Unicode reference (Kelvin sign).
         return Ok(true);
     }
-    Ok([name, "*"].into_iter().any(|name| {
-        file.locals
-            .get(name)
-            .is_some_and(|spans| starts_in_scope(spans, scope))
-    }))
+    for key in [name, "*"] {
+        if let Some(spans) = file.locals.get(key) {
+            if let Some(block) = block {
+                if local_in_block(file, (spans, block, request.span), cancelled)? {
+                    return Ok(true);
+                }
+            } else if starts_in_scope(spans, scope) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn local_in_block<Cancel>(
+    file: &FileScopes,
+    (spans, block, site): (&[(u64, u64)], ImportBlock, super::SourceSpan),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let first = spans.partition_point(|span| span.0 < block.range.0);
+    for &(start, _) in &spans[first..] {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if start >= block.range.1 {
+            break;
+        }
+        if file
+            .item_blocks
+            .get(&start)
+            .is_none_or(|range| range.0 <= site.start_byte() && site.end_byte() <= range.1)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn standard_namespace_uncertain(
@@ -746,6 +895,55 @@ where
     unshadowed(index, (request, None), cancelled)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ImportBlock {
+    pub(super) range: (u64, u64),
+    pub(super) named: bool,
+}
+
+impl ImportBlock {
+    fn encloses(self, range: (u64, u64)) -> bool {
+        self.range.0 <= range.0 && range.1 <= self.range.1
+    }
+
+    /// A parameter or declaration in an outer block cannot shadow an import
+    /// in the inner block. Unknown local declaration depths remain fenced.
+    pub(super) fn prefers_local(
+        self,
+        index: &ResolutionIndex,
+        (request, candidate): (&ResolutionRequest<'_>, &ResolutionCandidate),
+    ) -> bool {
+        if !self.encloses(candidate.declaration_span) {
+            return false;
+        }
+        let Some(block) = file_scopes(index, request.file_id)
+            .and_then(|file| file.item_blocks.get(&candidate.declaration_span.0))
+        else {
+            return false;
+        };
+        let visible = block.0 <= request.span.start_byte() && request.span.end_byte() <= block.1;
+        if !visible || !self.encloses(*block) {
+            return false;
+        }
+        if candidate.kind == SymbolKind::Variable {
+            return candidate.declaration_span.1 <= request.span.start_byte();
+        }
+        self.range != *block || !self.named
+    }
+
+    fn can_shadow(
+        self,
+        file: Option<&FileScopes>,
+        (candidate, site): (&ResolutionCandidate, super::SourceSpan),
+    ) -> bool {
+        if !self.encloses(candidate.declaration_span) {
+            return false;
+        }
+        file.and_then(|file| file.item_blocks.get(&candidate.declaration_span.0))
+            .is_none_or(|block| block.0 <= site.start_byte() && site.end_byte() <= block.1)
+    }
+}
+
 pub(super) fn unshadowed<Cancel>(
     index: &ResolutionIndex,
     query: (
@@ -757,7 +955,21 @@ pub(super) fn unshadowed<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    let (request, module) = query;
+    unshadowed_at(index, (query.0, query.1, None), cancelled)
+}
+
+pub(super) fn unshadowed_at<Cancel>(
+    index: &ResolutionIndex,
+    (request, module, block): (
+        &ResolutionRequest<'_>,
+        Option<super::rust_inline_modules::ModuleScope<'_>>,
+        Option<ImportBlock>,
+    ),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
     let name = request.name.split("::").next().unwrap_or(request.name);
     let candidates = resolution_candidates_for_file(index, name, request.file_id);
     let mut scope = request.owner;
@@ -768,7 +980,18 @@ where
         if module.is_some_and(|module| scope == module.module) {
             return Ok(true);
         }
-        if scope_shadows_name(candidates, (request.name, scope), cancelled)? {
+        if scope_shadows_name(
+            candidates,
+            (
+                request,
+                scope,
+                block.map(|rule| BlockShadow {
+                    rule,
+                    file: file_scopes(index, request.file_id),
+                }),
+            ),
+            cancelled,
+        )? {
             return Ok(false);
         }
         let Some(owner) = scope else {
@@ -789,9 +1012,19 @@ where
     Ok(false)
 }
 
+#[derive(Clone, Copy)]
+struct BlockShadow<'a> {
+    rule: ImportBlock,
+    file: Option<&'a FileScopes>,
+}
+
 fn scope_shadows_name<Cancel>(
     candidates: &[ResolutionCandidate],
-    (name, scope): (&str, Option<&super::SymbolId>),
+    (request, scope, block): (
+        &ResolutionRequest<'_>,
+        Option<&super::SymbolId>,
+        Option<BlockShadow<'_>>,
+    ),
     cancelled: &mut Cancel,
 ) -> Result<bool, StageItemFailure>
 where
@@ -803,10 +1036,16 @@ where
         }
         // Qualified heads use the type namespace; an associated method names
         // a callable through its type and cannot shadow a module import.
-        if name.contains("::") && candidate.kind == SymbolKind::Method {
+        if request.name.contains("::") && candidate.kind == SymbolKind::Method {
             continue;
         }
-        if candidate.parent_symbol_id.as_ref() == scope {
+        if candidate.parent_symbol_id.as_ref() == scope
+            && block.is_none_or(|shadow| {
+                shadow
+                    .rule
+                    .can_shadow(shadow.file, (candidate, request.span))
+            })
+        {
             return Ok(true);
         }
     }

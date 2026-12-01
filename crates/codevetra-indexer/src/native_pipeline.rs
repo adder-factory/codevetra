@@ -7464,7 +7464,7 @@ where
         context.work.completed(1);
     }
     finalize_resolution_candidate_order(
-        &mut index,
+        (&mut index, &extracted.files),
         context.budget,
         context.cancelled,
         context.work,
@@ -7474,7 +7474,7 @@ where
 }
 
 fn finalize_resolution_candidate_order<Cancel>(
-    index: &mut ResolutionIndex,
+    (index, files): (&mut ResolutionIndex, &[NativeFileFacts]),
     budget: &mut ResolveBudget,
     cancelled: &mut Cancel,
     work: &crate::WorkProgress,
@@ -7489,6 +7489,18 @@ where
     shell_resolution::finalize(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
     work.completed(1);
     rust_root_ownership::index(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
+    for file in files {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if file.file.language == "rust" {
+            rust_use_bindings::index_file(
+                &mut ResolutionIndexTarget { index, budget },
+                file,
+                cancelled,
+            )?;
+        }
+    }
     work.completed(1);
     rust_path_guards::finalize(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
     work.completed(1);
@@ -7923,13 +7935,16 @@ fn index_rust_workspace_package_file<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
+    let Some(directory) = rust_dependency_paths::manifest_directory(file) else {
+        return Ok(());
+    };
     let ResolutionIndexTarget { index, budget } = target;
     for symbol in &file.symbols {
         if cancelled() {
             return Err(StageItemFailure);
         }
         let Some((crate_name, root)) =
-            rust_workspace_package_root(&index.modules, &symbol.input.qualified_name)?
+            rust_workspace_package_root(&index.modules, (directory, &symbol.input.qualified_name))?
         else {
             continue;
         };
@@ -7945,7 +7960,7 @@ where
 
 fn rust_workspace_package_root(
     modules: &ModulePathIndex,
-    qualified_name: &str,
+    (directory, qualified_name): (&str, &str),
 ) -> Result<Option<(String, RustPackageRoot)>, StageItemFailure> {
     let Some(package) =
         manifest_package_tag(qualified_name).filter(|package| package.ecosystem == "cargo")
@@ -7954,11 +7969,6 @@ fn rust_workspace_package_root(
     };
     let Some(crate_name) = rust_crate_identifier(package.name) else {
         return Ok(None);
-    };
-    let directory = if package.directory == "." {
-        ""
-    } else {
-        package.directory
     };
     let entry_path = joined_path(directory, "src/lib.rs")?;
     let ModuleFileMatch::Unique(entry_file_id) = module_file_match(
@@ -8719,7 +8729,7 @@ impl<'reference> ReferenceLookup<'reference> {
     fn apply_dispatch(
         &self,
         index: &ResolutionIndex,
-        source: &FileDocumentIdentity,
+        (source, site): (&FileDocumentIdentity, SourceSpan),
         mut resolution: ReferenceResolution,
     ) -> ReferenceResolution {
         // Earlier import and lexical tiers can also supply a candidate. Apply
@@ -8733,8 +8743,9 @@ impl<'reference> ReferenceLookup<'reference> {
                     .owners
                     .get(&target.symbol_id)
                     .and_then(|owner| owner.source_scope.as_ref())
-                    .is_none_or(|(file, _, _)| {
-                        !rust_dispatch_scope::reachable(index, &source.file_id, file)
+                    .is_none_or(|(file, start, end)| {
+                        !rust_dispatch_scope::Caller::at(index, (&source.file_id, site))
+                            .reaches((file, (*start, *end)))
                     }))
         {
             resolution = ReferenceResolution::unresolved(DYNAMIC_DISPATCH_UNRESOLVED_PROVENANCE);
@@ -8875,7 +8886,7 @@ where
         ),
         cancelled,
     )?;
-    let resolution = lookup.apply_dispatch(index, context.identity, resolution);
+    let resolution = lookup.apply_dispatch(index, (context.identity, reference.span), resolution);
     let resolution = go_module_paths::prefer(
         index,
         (
@@ -10588,12 +10599,12 @@ where
     )?) {
         return Ok(resolution);
     }
-    if project_fallback_allowed(index, request)
-        && let Some(target) = resolve_project(index, request, cancelled)?
-    {
+    let permit_names = project_fallback_allowed(index, request)
+        && rust_reexport_chains::permits_name_guess(index, request, cancelled)?;
+    if permit_names && let Some(target) = resolve_project(index, request, cancelled)? {
         return Ok(ReferenceResolution::resolved(target));
     }
-    if project_fallback_allowed(index, request)
+    if permit_names
         && let Some(target) = generic_resolution::resolve_name_fallback(index, request, cancelled)?
     {
         return Ok(ReferenceResolution::resolved(target));
@@ -10943,7 +10954,7 @@ where
                     request,
                     candidates,
                 },
-                Some(module),
+                Some(LexicalEnd::Through(module)),
             ),
             cancelled,
         );
@@ -11048,9 +11059,41 @@ where
     resolve_lexical_scope_until(index, (query, None), cancelled)
 }
 
+#[derive(Clone, Copy)]
+enum LexicalEnd<'a> {
+    Before(&'a SymbolId, rust_use_bindings::ImportBlock),
+    Through(&'a SymbolId),
+}
+
+fn lexical_before_module<Cancel>(
+    index: &ResolutionIndex,
+    (request, module, block): (
+        &ResolutionRequest<'_>,
+        &SymbolId,
+        rust_use_bindings::ImportBlock,
+    ),
+    cancelled: &mut Cancel,
+) -> Result<Option<ResolvedTarget>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let candidates = resolution_candidates_for_file(index, request.name, request.file_id);
+    resolve_lexical_scope_until(
+        index,
+        (
+            LexicalScopeQuery {
+                request,
+                candidates,
+            },
+            Some(LexicalEnd::Before(module, block)),
+        ),
+        cancelled,
+    )
+}
+
 fn resolve_lexical_scope_until<Cancel>(
     index: &ResolutionIndex,
-    (query, module): (LexicalScopeQuery<'_, '_>, Option<&SymbolId>),
+    (query, end): (LexicalScopeQuery<'_, '_>, Option<LexicalEnd<'_>>),
     cancelled: &mut Cancel,
 ) -> Result<Option<ResolvedTarget>, StageItemFailure>
 where
@@ -11060,6 +11103,9 @@ where
         request,
         candidates,
     } = query;
+    let module = end.map(|limit| match limit {
+        LexicalEnd::Before(id, _) | LexicalEnd::Through(id) => id,
+    });
     let mut scope = request.owner;
     // There can be one more lexical scope than parent-map entries: an
     // uncontained owner must still advance once to the file's top-level scope.
@@ -11067,7 +11113,9 @@ where
         if cancelled() {
             return Err(StageItemFailure);
         }
-        if scope.is_none() && module.is_some() {
+        if scope.is_none() && module.is_some()
+            || matches!(end, Some(LexicalEnd::Before(id, _)) if scope == Some(id))
+        {
             return Ok(None);
         }
         if let Some(candidate) = select_candidate(
@@ -11075,6 +11123,7 @@ where
             |candidate| {
                 lexical_candidate_matches(index, request, candidate)
                     && candidate.parent_symbol_id.as_ref() == scope
+                    && !matches!(end,Some(LexicalEnd::Before(_,block)) if !block.prefers_local(index,(request,candidate)))
             },
             cancelled,
         )? {
@@ -12172,6 +12221,14 @@ where
     let Some(Some(package)) = index.modules.rust_packages.get(crate_name) else {
         return Ok(None);
     };
+    // This compatibility tier must respect the same declaring target and
+    // dependency identity as the qualified path tier.
+    if rust_dependency_paths::package_claim(index, reference.file_id)
+        && rust_dependency_paths::entry(index, (reference.file_path, crate_name))
+            != Some(&package.entry_file_id)
+    {
+        return Ok(None);
+    }
     let mut re_export_target: Option<&str> = None;
     for re_export in &index.rust_named_re_exports {
         if cancelled() {
@@ -13291,31 +13348,31 @@ where
         rust_local_import,
         cancelled,
     } = query;
-    let rust_receiver =
-        request.language == "rust" && request.dispatch == ReferenceDispatch::Dynamic;
+    let rust_receiver = (request.language == "rust"
+        && request.dispatch == ReferenceDispatch::Dynamic)
+        .then(|| rust_dispatch_scope::Caller::at(index, (request.file_id, request.span)));
     let candidate = select_candidate(
         ProjectResolutionCandidates::new(candidate_bucket, source, request.name)?,
         |candidate| {
-            (!rust_receiver
-                || candidate.kind == SymbolKind::Method
-                    && rust_dispatch_scope::reachable(index, request.file_id, &candidate.file_id))
-                && is_project_candidate(ProjectCandidateInput {
-                    modules: &index.modules,
-                    source,
-                    source_file_id: request.file_id,
-                    reference_name: request.name,
-                    dynamic_dispatch: request.dispatch == ReferenceDispatch::Dynamic,
-                    rust_local_import,
-                    candidate,
-                })
-                && reference_kind_candidate(request.kind, candidate)
+            rust_receiver.as_ref().is_none_or(|caller| {
+                candidate.kind == SymbolKind::Method
+                    && caller.reaches((&candidate.file_id, candidate.declaration_span))
+            }) && is_project_candidate(ProjectCandidateInput {
+                modules: &index.modules,
+                source,
+                source_file_id: request.file_id,
+                reference_name: request.name,
+                dynamic_dispatch: request.dispatch == ReferenceDispatch::Dynamic,
+                rust_local_import,
+                candidate,
+            }) && reference_kind_candidate(request.kind, candidate)
         },
         cancelled,
     )?;
     if let Some(candidate) = candidate {
         return Ok(Some(project_resolved_target(candidate)));
     }
-    if rust_receiver {
+    if rust_receiver.is_some() {
         return Ok(None);
     }
     let candidate = select_framework_candidate(FrameworkSelection {
@@ -14991,6 +15048,7 @@ mod tests {
     mod receiver_types;
     mod repr;
     mod resolve_progress;
+    mod rust_cargo_reach;
     mod rust_file_attributes;
     mod rust_module_paths;
     mod rust_receivers;
