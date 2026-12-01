@@ -16,10 +16,11 @@ OpenSSH and exchanges MCP messages on the SSH process's standard input and outpu
    and sockets. Keep the server's project configuration in the mirror.
 3. On the server run `codevetra index /srv/mirror/app`, then
    `codevetra status /srv/mirror/app --format json`. For continuous indexing between agent
-   sessions, run `codevetra watch --project-path /srv/mirror/app --idle-exit 7d` under the
+   sessions, run `codevetra watch --project-path /srv/mirror/app --idle-exit 168h` under the
    SSH account from a service manager that restarts it after any exit, for example a
    systemd unit with `Restart=always`. A watcher exits successfully once its idle window
-   passes without source events or client calls: 30 minutes by default, at most 7 days.
+   passes without source events or client calls: 30 minutes by default, at most 7 days
+   (`168h`; the value takes `s`, `m` or `h`).
    A watcher registered with `codevetra service install` stays parked after such an exit.
    On Unix, SSH-launched MCP processes reuse that watcher through private same-user IPC.
 
