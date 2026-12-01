@@ -527,6 +527,27 @@ impl OwnerConnection {
                     .await;
             return;
         }
+        if request.tool == super::VERSION_PROBE {
+            if request.arguments.is_empty() && request.tool_ceiling.is_none() {
+                let reply = Reply::Ok {
+                    owner_instance,
+                    result: ToolResult::text(env!("CARGO_PKG_VERSION")).with_structured_content(
+                        Map::from_iter([(
+                            "generationDigestVersion".to_owned(),
+                            Value::from(
+                                codevetra_domain::GenerationDigestVersion::CURRENT.database_value(),
+                            ),
+                        )]),
+                    ),
+                };
+                let _ = tokio::time::timeout(
+                    IO_TIMEOUT,
+                    write_frame(&mut stream, &reply, RESPONSE_BYTES),
+                )
+                .await;
+            }
+            return;
+        }
         let Some((call, context)) = request.admit(handler.as_ref()) else {
             return;
         };

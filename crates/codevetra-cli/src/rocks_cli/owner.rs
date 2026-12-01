@@ -20,10 +20,20 @@ use std::{
     time::Duration,
 };
 
+// Reserved on the authenticated owner socket. Older listeners reject this
+// unregistered name before dispatching any tool.
+const VERSION_PROBE: &str = "__codevetra_owner_version";
+
 /// Identity of the authenticated socket peer that answered this request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct OwnerPeer {
     pid: Option<NonZeroU32>,
+}
+
+/// Build identity served without opening the project or renewing its idle timer.
+pub(crate) struct OwnerBinary {
+    pub(crate) version: String,
+    pub(crate) contract: u16,
 }
 
 impl OwnerPeer {
@@ -33,7 +43,7 @@ impl OwnerPeer {
 
     pub(crate) fn description(self, version: Option<&str>) -> String {
         let version = version.unwrap_or("unknown");
-        match self.pid {
+        match self.pid() {
             Some(pid) => format!("CodeVetra project owner (PID {pid}, version {version})"),
             None => format!("CodeVetra project owner (version {version})"),
         }
@@ -61,6 +71,34 @@ pub(crate) struct OwnerClient {
 }
 
 impl OwnerClient {
+    pub(crate) async fn binary(self) -> Option<OwnerBinary> {
+        let budget = Duration::from_secs(1);
+        let call = ToolCall {
+            name: VERSION_PROBE.to_owned(),
+            arguments: serde_json::Map::new(),
+        };
+        let (_, reply) = tokio::time::timeout(
+            budget,
+            self.call_owned(call, ToolCallContext::local(budget), None),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if reply.is_error() {
+            return None;
+        }
+        let version = crate::upgrade::reported_version(reply.primary_text()?)?.to_owned();
+        let contract = reply
+            .structured_content()?
+            .get("generationDigestVersion")?
+            .as_u64()?;
+        let binary = OwnerBinary {
+            version,
+            contract: u16::try_from(contract).ok()?,
+        };
+        (binary.contract > 0).then_some(binary)
+    }
+
     pub(crate) const fn peer(&self) -> OwnerPeer {
         #[cfg(unix)]
         {

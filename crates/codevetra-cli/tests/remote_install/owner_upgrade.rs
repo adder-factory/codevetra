@@ -16,7 +16,6 @@ type TestResult = Result<(), Box<dyn Error>>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Setup {
     Serving,
-    Registered,
     ReadOnly,
 }
 
@@ -64,7 +63,7 @@ async fn serve_older_generation(
             }),
             _ => return Err("unexpected owner request".into()),
         };
-        let result = ToolResult::text(payload.to_string())
+        let result = ToolResult::text(serde_json::to_string_pretty(&payload)?)
             .with_structured_content(payload.as_object().ok_or("fixture object missing")?.clone());
         let reply = serde_json::to_vec(
             &json!({"status":"ok","owner_instance":"older-owner","result":result}),
@@ -79,11 +78,6 @@ async fn check_owner_upgrade(version: Option<&str>, setup: Setup) -> TestResult 
     let root = project.path().canonicalize()?;
     let home = tempfile::tempdir()?;
     let bin = tempfile::tempdir()?;
-    let unit = super::watcher_unit(home.path(), &root)?;
-    if setup == Setup::Registered {
-        // A repin attempt would fail validation before reaching the host's service manager.
-        fs::write(&unit, "preserve this registration")?;
-    }
     fs::write(root.join("lib.rs"), "pub fn example() {}\n")?;
     let runtime =
         RocksProjectRuntime::open(&root, &StorageRequest::new(Duration::from_secs(30))?).await?;
@@ -124,10 +118,6 @@ async fn check_owner_upgrade(version: Option<&str>, setup: Setup) -> TestResult 
     drop(listener);
     fs::remove_file(socket)?;
     runtime.shutdown().await?;
-    if setup == Setup::Registered {
-        assert_eq!(fs::read_to_string(&unit)?, "preserve this registration");
-        fs::remove_file(unit)?;
-    }
     let resumed = tokio::time::timeout(Duration::from_secs(30), upgrade.output()).await??;
     let report: Value = serde_json::from_slice(&resumed.stdout)?;
     assert!(
@@ -154,11 +144,56 @@ async fn matching_owner_version_cannot_certify_an_older_generation_contract() ->
 }
 
 #[tokio::test]
-async fn outdated_owner_is_reported_before_watcher_registration_repair() -> TestResult {
-    check_owner_upgrade(Some("4.0.11"), Setup::Registered).await
+async fn older_owner_that_denies_indexing_still_reports_its_version() -> TestResult {
+    check_owner_upgrade(Some("4.0.11"), Setup::ReadOnly).await
 }
 
 #[tokio::test]
-async fn older_owner_that_denies_indexing_still_reports_its_version() -> TestResult {
-    check_owner_upgrade(Some("4.0.11"), Setup::ReadOnly).await
+async fn cli_status_json_adds_client_evidence_to_the_native_pretty_output() -> TestResult {
+    let project = tempfile::tempdir_in("/tmp")?;
+    let root = project.path().canonicalize()?;
+    fs::create_dir(root.join(".codevetra"))?;
+    let listener = UnixListener::bind(root.join(".codevetra/owner.sock"))?;
+    let expected = format!(
+        r#"{{
+  "client": {{
+    "generationDigestVersion": "{:?}",
+    "owner": {{
+      "pid": {}
+    }},
+    "version": "{}"
+  }},
+  "project": {{
+    "fresh": true,
+    "live_source_revision": "published-revision",
+    "snapshot": {{
+      "current": {{
+        "digest_version": "V37",
+        "generation_id": "11111111-1111-4111-8111-111111111111",
+        "source_revision": "published-revision"
+      }}
+    }}
+  }},
+  "version": "4.0.11"
+}}
+"#,
+        codevetra_domain::GenerationDigestVersion::CURRENT,
+        std::process::id(),
+        env!("CARGO_PKG_VERSION")
+    );
+    for flags in [&["--json"][..], &["--format", "json"][..]] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codevetra"));
+        command
+            .current_dir(&root)
+            .arg("status")
+            .args(flags)
+            .kill_on_drop(true);
+        let output = tokio::select! {
+            served = serve_older_generation(&listener, Some("4.0.11"), Setup::Serving) => return served,
+            result = tokio::time::timeout(Duration::from_secs(10), command.output()) => result??,
+        };
+        assert!(output.status.success());
+        assert_eq!(std::str::from_utf8(&output.stdout)?, expected);
+    }
+    Ok(())
 }

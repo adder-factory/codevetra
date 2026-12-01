@@ -18,6 +18,8 @@ mod managed;
 mod manager;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod registration;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) use managed::tests::FixtureWatcher;
 
 #[derive(Debug, Args)]
 pub(crate) struct ServiceArguments {
@@ -108,18 +110,46 @@ pub(crate) fn observation(_project: &Path) -> impl Future<Output = WatcherRegist
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WatcherRepin {
-    Unchanged(Option<&'static str>),
-    /// The service manager applied the registration and may have changed the serving process.
-    Applied,
+    Ready(Option<&'static str>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Pending(WatcherIdentity),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ExternalOwner(WatcherIdentity),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Newer(ManagedOwnerConflict),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ManagedOwnerConflict {
+    pub(crate) peer: super::owner::OwnerPeer,
+    pub(crate) version: Option<String>,
+    pub(crate) observed: Option<u16>,
+    pub(crate) required: u16,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) enum ManagedBinary {
+    /// The installed binary's required generation contract.
+    Current(u16),
+    NeedsUpgrade(u16),
+    Unverified,
+    Newer(ManagedOwnerConflict),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WatcherIdentity {
+    pub(crate) manager_pid: Option<std::num::NonZeroU32>,
+    pub(crate) socket_pid: Option<std::num::NonZeroU32>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn repin(
     project: &Path,
     executable: &Path,
-    verified_pid: Option<std::num::NonZeroU32>,
+    installed: &str,
 ) -> Result<WatcherRepin, String> {
-    managed::repin(project, executable, verified_pid).await
+    managed::repin(project, executable, installed).await
 }
 
 /// Managed watchers exist only on macOS and Linux, so there is nothing to repin.
@@ -127,9 +157,9 @@ pub(crate) async fn repin(
 pub(crate) fn repin(
     _project: &Path,
     _executable: &Path,
-    _verified_pid: Option<std::num::NonZeroU32>,
+    _installed: &str,
 ) -> impl Future<Output = Result<WatcherRepin, String>> {
-    std::future::ready(Ok(WatcherRepin::Unchanged(None)))
+    std::future::ready(Ok(WatcherRepin::Ready(None)))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

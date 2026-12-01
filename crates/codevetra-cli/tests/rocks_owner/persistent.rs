@@ -297,7 +297,17 @@ async fn managed_watcher_logs_idle_exit_and_releases_the_owner() -> Result<(), B
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_names_the_syncing_owner_and_exits_successfully() -> Result<(), Box<dyn Error>> {
     let project = tempfile::tempdir()?;
-    let (mut host, stdin) = owner(project.path(), &["serve", "--mcp", "--no-startup-sync"]).await?;
+    let (mut host, stdin) = owner(
+        project.path(),
+        &[
+            "serve",
+            "--mcp",
+            "--no-startup-sync",
+            "--disable-tool",
+            "codevetra_status",
+        ],
+    )
+    .await?;
     let pid = host.id().ok_or("missing owner pid")?;
     let result = tokio::time::timeout(
         Duration::from_secs(5),
@@ -322,6 +332,51 @@ async fn watch_names_the_syncing_owner_and_exits_successfully() -> Result<(), Bo
             .await??
             .success()
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_watch_handoffs_let_the_serving_watcher_exit_when_idle()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    let mut primary = command(root, &["watch", "--idle-exit", "2s"])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut ready = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        BufReader::new(primary.stdout.take().ok_or("missing readiness pipe")?)
+            .read_line(&mut ready),
+    )
+    .await??;
+    assert_eq!(serde_json::from_str::<Value>(&ready)?["owner"], "ready");
+    let mut handoffs = 0;
+    let while_probed = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let mut probe = command(root, &["watch", "--idle-exit", "1s"]);
+            tokio::select! {
+                biased;
+                status = primary.wait() => return status,
+                output = probe.output() => {
+                    let output = output?;
+                    assert!(output.status.success());
+                    if output.stdout.is_empty() {
+                        handoffs += 1;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await;
+    // Reap the original owner even when a regression kept renewing its timer.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), primary.wait())
+            .await??
+            .success()
+    );
+    assert!(while_probed?.is_ok_and(|status| status.success()) && handoffs >= 2);
     Ok(())
 }
 

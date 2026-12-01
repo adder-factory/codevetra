@@ -47,10 +47,16 @@ the libraries now compiled into the executable.
 ## Native owner upgrades
 
 For an owned macOS or Linux watcher, `codevetra upgrade --apply --project-path .`
-verifies an existing owner before repinning its registration. A running,
-compatible managed watcher can then restart. If the index step reports
-`owner_outdated`, the owner still serves a different generation contract or
-its binary version could not be verified against the installed release. The
+compares the service manager's running PID with the authenticated project
+socket PID. A match lets upgrade restart the registered watcher on the new
+binary before re-indexing and verifying the generation. If the watcher is
+starting or parking and its identity is unavailable, `watcher_pending` is
+retryable. Rerun the same command once it is serving or parked. A replacement
+already running the target continues reconciliation without another restart.
+A newer managed owner keeps serving and reports `owner_mismatch`.
+If the index step reports `owner_outdated`, an external owner still serves a
+different generation contract or its binary version could not be verified
+against the installed release. The
 index and verification messages give the owner PID and version when available.
 Stop the indicated owner or restart its agent host with the installed binary.
 Rerun the same upgrade command to resume reconciliation. A foreground or externally

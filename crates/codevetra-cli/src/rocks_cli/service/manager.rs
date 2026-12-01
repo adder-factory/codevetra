@@ -5,6 +5,7 @@ use std::{
     process::{ExitStatus, Stdio},
     time::Duration,
 };
+use tokio::time::Instant;
 use tokio::{io::AsyncReadExt as _, process::Command};
 
 use super::registration::{Backend, Registration};
@@ -89,12 +90,26 @@ impl Manager {
     }
 
     pub(super) async fn inspect(&self, r: &Registration) -> Result<State, String> {
-        let (status, bytes) = execute(
+        self.inspect_until(r, Instant::now() + COMMAND_TIMEOUT)
+            .await?
+            .ok_or_else(|| "service manager exceeded its deadline".to_owned())
+    }
+
+    /// None means the observation expired and any spawned manager command was reaped.
+    pub(super) async fn inspect_until(
+        &self,
+        r: &Registration,
+        deadline: Instant,
+    ) -> Result<Option<State>, String> {
+        let Some((status, bytes)) = execute(
             &self.program,
             &self.arguments(Operation::Inspect, r),
-            COMMAND_TIMEOUT,
+            deadline.min(Instant::now() + COMMAND_TIMEOUT),
         )
-        .await?;
+        .await?
+        else {
+            return Ok(None);
+        };
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
         match self.backend {
             Backend::Systemd => systemd_state(status.code(), text, &r.path),
@@ -108,6 +123,7 @@ impl Manager {
             }
             Backend::Launchd => launchd_state(text, &r.path),
         }
+        .map(Some)
     }
 
     pub(super) async fn apply(&self, op: Operation, r: &Registration) -> Result<(), String> {
@@ -120,7 +136,9 @@ impl Manager {
         } else {
             COMMAND_TIMEOUT
         };
-        let (status, _) = execute(&self.program, &args, timeout).await?;
+        let (status, _) = execute(&self.program, &args, Instant::now() + timeout)
+            .await?
+            .ok_or_else(|| "service manager exceeded its deadline".to_owned())?;
         if status.success() {
             Ok(())
         } else {
@@ -175,8 +193,11 @@ fn launchd_state(text: &str, path: &Path) -> Result<State, String> {
 async fn execute(
     program: &Path,
     args: &[OsString],
-    timeout: Duration,
-) -> Result<(ExitStatus, Vec<u8>), String> {
+    deadline: Instant,
+) -> Result<Option<(ExitStatus, Vec<u8>)>, String> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -185,8 +206,8 @@ async fn execute(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| "user service manager is unavailable")?;
-    let stdout = child.stdout.take().ok_or_else(invalid)?;
-    let result = tokio::time::timeout(timeout, async {
+    let result = tokio::time::timeout_at(deadline, async {
+        let stdout = child.stdout.take().ok_or_else(invalid)?;
         let mut output = Vec::new();
         let size = stdout
             .take(MAX_OUTPUT + 1)
@@ -200,14 +221,14 @@ async fn execute(
     })
     .await;
     if let Ok(Ok(output)) = result {
-        return Ok(output);
+        return Ok(Some(output));
     }
     let _ = child.start_kill();
     child
         .wait()
         .await
         .map_err(|_| "service manager could not be reaped")?;
-    result.map_err(|_| "service manager exceeded its deadline".to_owned())?
+    result.map_or(Ok(None), |output| output.map(Some))
 }
 
 #[cfg(test)]

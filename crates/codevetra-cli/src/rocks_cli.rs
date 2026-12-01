@@ -216,23 +216,10 @@ async fn run_watch(
         .map_err(|error| ("owner_probe_failed", error))?
     {
         let peer = client.peer();
-        // Identity is best effort. A busy or restricted owner still receives
-        // the hand-off when it cannot answer status within this short budget.
-        let budget = Duration::from_secs(1);
-        let status = tokio::time::timeout(budget, client.status(serde_json::Map::new(), budget))
-            .await
-            .ok()
-            .and_then(Result::ok);
-        let status = status
-            .filter(|result| !result.is_error())
-            .and_then(|result| owner::status_fields(result).ok());
-        let version = status
-            .as_ref()
-            .and_then(|status| status.get("version"))
-            .and_then(crate::upgrade::reported_version);
+        let binary = client.binary().await;
         eprintln!(
             "The {} is already serving this project and handles its sync requests.",
-            peer.description(version)
+            peer.description(binary.as_ref().map(|b| b.version.as_str()))
         );
         policy.record("owner_already_serving", None).await;
         return Ok(ExitCode::SUCCESS);
