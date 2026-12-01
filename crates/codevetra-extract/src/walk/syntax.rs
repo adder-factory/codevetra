@@ -916,6 +916,25 @@ pub(super) fn rust_function_has_self_parameter(function: Node<'_>) -> bool {
         })
 }
 
+/// An explicit typed receiver can accept a method call. Its wrapper may own
+/// methods distinct from the nominal type examined by the self-call resolver.
+pub(super) fn rust_method_takes_receiver(function: Node<'_>) -> bool {
+    function
+        .child_by_field_name("parameters")
+        .is_some_and(|parameters| {
+            named_children(parameters)
+                .find(|parameter| {
+                    !matches!(
+                        parameter.kind(),
+                        "attribute_item" | "line_comment" | "block_comment"
+                    )
+                })
+                .is_some_and(|parameter| {
+                    parameter.kind() == "self_parameter" || rust_self_parameter(parameter)
+                })
+        })
+}
+
 fn rust_self_parameter(parameter: Node<'_>) -> bool {
     let Some(pattern) = parameter.child_by_field_name("pattern") else {
         return false;

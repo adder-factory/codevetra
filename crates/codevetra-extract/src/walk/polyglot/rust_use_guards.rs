@@ -396,6 +396,25 @@ pub(super) fn plain_impl(
     emit_impl_scope(builder, node, "<rust-plain-root-impl>")
 }
 
+pub(super) fn trait_receiver(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    method: Node<'_>,
+) -> Result<(), ExtractError> {
+    if method
+        .parent()
+        .and_then(|body| body.parent())
+        .is_some_and(|owner| {
+            (owner.kind() == "impl_item" && owner.child_by_field_name("trait").is_some())
+                || (owner.kind() == "trait_item"
+                    && super::rust_visibility(builder, owner)
+                        == Some(codevetra_domain::Visibility::Public))
+        })
+    {
+        emit_impl_scope(builder, method, "<rust-trait-receiver-method>")?;
+    }
+    Ok(())
+}
+
 fn emit_impl_scope(
     builder: &mut ExtractionBuilder<'_, '_>,
     node: Node<'_>,

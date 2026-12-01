@@ -1,7 +1,9 @@
 //! Cargo evidence for name-only Rust receiver calls. Resolve membership once
 //! from admitted manifests, then filter method candidates before uniqueness.
 use codevetra_extract::CargoDependencyKind;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
+
+mod uncertain;
 
 use super::{
     FileId, GlobBuilder, HashMap, NativeFileFacts, RESOLUTION_MAP_NODE_ALLOWANCE, ResolutionIndex,
@@ -10,26 +12,133 @@ use super::{
     try_clone_text, usize_to_u64,
 };
 
+type Packages = HashMap<String, Package>;
+type Workspaces<'a> = HashMap<&'a str, Workspace<'a>>;
+type Definitions<'a> = HashMap<&'a str, (FileId, Reach)>;
+
 #[derive(Default)]
 pub(super) struct DispatchIndex {
-    packages: HashMap<String, Package>,
+    packages: Packages,
+    has_uncertain_members: bool,
 }
 
 #[derive(Default)]
 struct Package {
-    workspace: Option<FileId>,
+    workspace: WorkspaceMembership,
     dependencies: Dependencies,
+    unread: UnreadInheritance,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Reach {
+    #[default]
+    Unreachable,
+    Possible,
+    Proven,
+}
+
+impl Reach {
+    const fn proven_if(condition: bool) -> Self {
+        if condition {
+            Self::Proven
+        } else {
+            Self::Unreachable
+        }
+    }
+}
+
+#[derive(Default)]
+enum WorkspaceMembership {
+    #[default]
+    Independent,
+    /// No workspace was declared along the admitted ancestor chain.
+    AtIndexBoundary,
+    /// The package explicitly relies on a workspace missing from this index.
+    External,
+    Unknown,
+    UnlocatedAtBoundary,
+    Possible(FileId),
+    Member(FileId),
+}
+
+impl WorkspaceMembership {
+    fn shared(&self, other: &Self) -> Reach {
+        if matches!(
+            (self, other),
+            (Self::Independent, _) | (_, Self::Independent)
+        ) {
+            return Reach::Unreachable;
+        }
+        if matches!(
+            (self, other),
+            (Self::UnlocatedAtBoundary, _) | (_, Self::UnlocatedAtBoundary)
+        ) {
+            return Reach::Possible;
+        }
+        match (self, other) {
+            (Self::Member(left), Self::Member(right)) => Reach::proven_if(left == right),
+            (Self::Possible(left), Self::Member(right) | Self::Possible(right))
+            | (Self::Member(left), Self::Possible(right))
+                if left == right =>
+            {
+                Reach::Possible
+            }
+            (Self::External | Self::AtIndexBoundary, Self::External | Self::AtIndexBoundary)
+            | (
+                Self::Unknown,
+                Self::Unknown | Self::External | Self::Member(_) | Self::Possible(_),
+            )
+            | (Self::External | Self::Member(_) | Self::Possible(_), Self::Unknown) => {
+                Reach::Possible
+            }
+            _ => Reach::Unreachable,
+        }
+    }
+
+    fn unlocated(&self) -> bool {
+        matches!(self, Self::Unknown | Self::UnlocatedAtBoundary)
+    }
+}
+
+#[derive(Default)]
+struct UnreadInheritance {
+    normal: bool,
+    dev: bool,
+    build: bool,
+}
+
+impl UnreadInheritance {
+    fn note(&mut self, kind: CargoDependencyKind) {
+        match kind {
+            CargoDependencyKind::Normal => self.normal = true,
+            CargoDependencyKind::Development => self.dev = true,
+            CargoDependencyKind::Build => self.build = true,
+        }
+    }
+
+    fn reach(&self, kind: CargoDependencyKind, test: bool) -> Reach {
+        let enabled = if kind == CargoDependencyKind::Build {
+            self.build
+        } else {
+            self.normal || test && self.dev
+        };
+        if enabled {
+            Reach::Possible
+        } else {
+            Reach::Unreachable
+        }
+    }
 }
 
 #[derive(Default)]
 struct Dependencies {
-    normal: HashSet<FileId>,
-    development: HashSet<FileId>,
-    build: HashSet<FileId>,
+    normal: HashMap<FileId, Reach>,
+    development: HashMap<FileId, Reach>,
+    build: HashMap<FileId, Reach>,
 }
 
 impl Dependencies {
-    fn of_kind(&mut self, kind: CargoDependencyKind) -> &mut HashSet<FileId> {
+    fn of_kind(&mut self, kind: CargoDependencyKind) -> &mut HashMap<FileId, Reach> {
         match kind {
             CargoDependencyKind::Normal => &mut self.normal,
             CargoDependencyKind::Development => &mut self.development,
@@ -37,7 +146,7 @@ impl Dependencies {
         }
     }
 
-    fn all(&self) -> impl Iterator<Item = &FileId> {
+    fn all(&self) -> impl Iterator<Item = (&FileId, &Reach)> {
         self.normal
             .iter()
             .chain(&self.development)
@@ -48,14 +157,25 @@ impl Dependencies {
 struct Workspace<'a> {
     manifest: &'a NativeFileFacts,
     candidates: Vec<Member<'a>>,
+    complete: bool,
+    opaque: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    Known,
+    Hinted,
+    Unlocated,
+    OpaqueManifest,
 }
 
 struct Member<'a> {
     manifest: &'a NativeFileFacts,
     directory: &'a str,
-    included: bool,
+    reach: Reach,
     excluded: bool,
     listed_literally: bool,
+    placement: Placement,
 }
 
 pub(super) fn index<Cancel>(
@@ -66,16 +186,187 @@ pub(super) fn index<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
+    let mut workspaces = workspace_boundaries(target, files, cancelled)?;
+    let mut packages = HashMap::new();
+    let mut opaque_files = Vec::new();
+    for file in files {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        let Some(directory) = rust_dependency_paths::manifest_directory(file) else {
+            continue;
+        };
+        register_package(
+            file,
+            directory,
+            &mut workspaces,
+            &mut packages,
+            &mut opaque_files,
+            target,
+            cancelled,
+        )?;
+    }
+    if target
+        .index
+        .languages
+        .rust_paths
+        .dispatch
+        .has_uncertain_members
+    {
+        uncertain::bind_unplaced_inheritance(
+            files,
+            (&workspaces, &mut packages),
+            target,
+            cancelled,
+        )?;
+        uncertain::seed_unplaced_dependencies(
+            &mut workspaces,
+            &packages,
+            (target.budget, cancelled),
+        )?;
+    }
+    opaque_files.sort_unstable_by(|left, right| left.directory.cmp(right.directory));
+    for mut workspace in workspaces
+        .into_values()
+        .filter(|workspace| !workspace.opaque)
+    {
+        uncertain::project_external(
+            &mut workspace,
+            &opaque_files,
+            (&packages, target),
+            cancelled,
+        )?;
+        record_members(workspace, (&mut packages, target), cancelled)?;
+    }
+    target.index.languages.rust_paths.dispatch.packages = packages;
+    Ok(())
+}
+
+fn register_package<'file, Cancel>(
+    file: &'file NativeFileFacts,
+    directory: &'file str,
+    workspaces: &mut Workspaces<'file>,
+    packages: &mut Packages,
+    opaque_files: &mut Vec<uncertain::OpaquePackage<'file>>,
+    target: &mut ResolutionIndexTarget<'_>,
+    cancelled: &mut Cancel,
+) -> Result<(), StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let dependencies = direct_dependencies(target, file, cancelled)?;
+    target.budget.charge(
+        RESOLUTION_MAP_NODE_ALLOWANCE
+            + usize_to_u64(size_of::<(String, Package)>() + directory.len()),
+    )?;
+    packages.try_reserve(1).map_err(|_| StageItemFailure)?;
+    let explicit = file
+        .import_bindings
+        .iter()
+        .find(|binding| binding.local_name == "<cargo-package-workspace>");
+    let WorkspaceLocation {
+        workspace,
+        mut evidence,
+    } = enclosing_workspace(workspaces, (file, directory), explicit)?;
+    if workspace.is_none()
+        && evidence == WorkspaceEvidence::Indexed
+        && file
+            .import_bindings
+            .iter()
+            .any(|binding| binding.module_specifier == "<cargo-inherited-dependency>")
+    {
+        evidence = WorkspaceEvidence::Missing;
+    }
+    let at_boundary = workspace.is_none();
+    let unplaced = evidence != WorkspaceEvidence::Indexed;
+    let opaque = rust_dependency_paths::opaque_manifest(target.index, directory);
+    if opaque {
+        target
+            .budget
+            .charge(usize_to_u64(size_of::<uncertain::OpaquePackage<'_>>()))?;
+        opaque_files.try_reserve(1).map_err(|_| StageItemFailure)?;
+        opaque_files.push(uncertain::OpaquePackage {
+            directory,
+            manifest: file,
+            represented_in: workspace.as_ref().map(|owner| &owner.manifest.file.file_id),
+        });
+    }
+    if let Some(workspace) = workspace {
+        target
+            .budget
+            .charge(usize_to_u64(size_of::<Member<'_>>()))?;
+        workspace
+            .candidates
+            .try_reserve(1)
+            .map_err(|_| StageItemFailure)?;
+        workspace.candidates.push(Member {
+            manifest: file,
+            directory,
+            reach: Reach::proven_if(file.file.file_id == workspace.manifest.file.file_id),
+            excluded: false,
+            listed_literally: false,
+            placement: if opaque {
+                Placement::OpaqueManifest
+            } else if evidence == WorkspaceEvidence::Hinted {
+                Placement::Hinted
+            } else if unplaced {
+                Placement::Unlocated
+            } else {
+                Placement::Known
+            },
+        });
+    }
+    let membership =
+        evidence.record_membership(&mut target.index.languages.rust_paths.dispatch, at_boundary);
+    let mut unread = UnreadInheritance::default();
+    if matches!(
+        evidence,
+        WorkspaceEvidence::Opaque
+            | WorkspaceEvidence::Missing
+            | WorkspaceEvidence::UnlocatedAtBoundary
+    ) {
+        for binding in &file.import_bindings {
+            if cancelled() {
+                return Err(StageItemFailure);
+            }
+            if binding.module_specifier == "<cargo-inherited-dependency>"
+                && let Some(kind) = CargoDependencyKind::for_binding(binding)
+            {
+                unread.note(kind);
+            }
+        }
+    }
+    packages.insert(
+        try_clone_text(directory)?,
+        Package {
+            workspace: membership,
+            dependencies,
+            unread,
+        },
+    );
+    Ok(())
+}
+
+fn workspace_boundaries<'file, Cancel>(
+    target: &mut ResolutionIndexTarget<'_>,
+    files: &'file [NativeFileFacts],
+    cancelled: &mut Cancel,
+) -> Result<Workspaces<'file>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
     let mut workspaces = HashMap::new();
     for file in files {
         if cancelled() {
             return Err(StageItemFailure);
         }
         if let Some(directory) = rust_dependency_paths::manifest_directory(file)
-            && file
-                .import_bindings
-                .iter()
-                .any(|binding| binding.local_name == "<cargo-workspace-root>")
+            && let Some(boundary) = file.import_bindings.iter().find(|binding| {
+                matches!(
+                    binding.local_name.as_str(),
+                    "<cargo-workspace-root>" | "<cargo-opaque-manifest>"
+                )
+            })
         {
             target.budget.charge(
                 RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<(&str, Workspace<'_>)>()),
@@ -86,53 +377,13 @@ where
                 Workspace {
                     manifest: file,
                     candidates: Vec::new(),
+                    complete: true,
+                    opaque: boundary.local_name == "<cargo-opaque-manifest>",
                 },
             );
         }
     }
-    let mut packages = HashMap::new();
-    for file in files {
-        if cancelled() {
-            return Err(StageItemFailure);
-        }
-        let Some(directory) = rust_dependency_paths::manifest_directory(file) else {
-            continue;
-        };
-        let dependencies = direct_dependencies(target, file, cancelled)?;
-        target.budget.charge(
-            RESOLUTION_MAP_NODE_ALLOWANCE
-                + usize_to_u64(size_of::<(String, Package)>() + directory.len()),
-        )?;
-        packages.try_reserve(1).map_err(|_| StageItemFailure)?;
-        packages.insert(
-            try_clone_text(directory)?,
-            Package {
-                workspace: None,
-                dependencies,
-            },
-        );
-        if let Some(workspace) = enclosing_workspace(&mut workspaces, file, directory)? {
-            target
-                .budget
-                .charge(usize_to_u64(size_of::<Member<'_>>()))?;
-            workspace
-                .candidates
-                .try_reserve(1)
-                .map_err(|_| StageItemFailure)?;
-            workspace.candidates.push(Member {
-                manifest: file,
-                directory,
-                included: file.file.file_id == workspace.manifest.file.file_id,
-                excluded: false,
-                listed_literally: false,
-            });
-        }
-    }
-    for workspace in workspaces.into_values() {
-        record_members(workspace, (&mut packages, target), cancelled)?;
-    }
-    target.index.languages.rust_paths.dispatch.packages = packages;
-    Ok(())
+    Ok(workspaces)
 }
 
 fn direct_dependencies<Cancel>(
@@ -163,53 +414,135 @@ where
 
 fn retain_dependency(
     budget: &mut ResolveBudget,
-    dependencies: &mut HashSet<FileId>,
-    root: &FileId,
+    dependencies: &mut HashMap<FileId, Reach>,
+    (root, reach): (&FileId, Reach),
 ) -> Result<(), StageItemFailure> {
-    if !dependencies.contains(root) {
+    if let Some(known) = dependencies.get_mut(root) {
+        *known = (*known).max(reach);
+    } else {
         budget.charge(
-            RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<FileId>() + root.as_str().len()),
+            RESOLUTION_MAP_NODE_ALLOWANCE
+                + usize_to_u64(size_of::<(FileId, Reach)>() + root.as_str().len()),
         )?;
         dependencies.try_reserve(1).map_err(|_| StageItemFailure)?;
-        dependencies.insert(root.clone());
+        dependencies.insert(root.clone(), reach);
     }
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceEvidence {
+    Indexed,
+    Hinted,
+    UnlocatedAtBoundary,
+    Opaque,
+    Missing,
+}
+
+impl WorkspaceEvidence {
+    fn record_membership(
+        self,
+        dispatch: &mut DispatchIndex,
+        at_boundary: bool,
+    ) -> WorkspaceMembership {
+        dispatch.has_uncertain_members |= at_boundary || self != Self::Indexed;
+        match self {
+            Self::Missing => WorkspaceMembership::External,
+            Self::Indexed if at_boundary => WorkspaceMembership::AtIndexBoundary,
+            Self::Indexed | Self::Hinted => WorkspaceMembership::Independent,
+            Self::UnlocatedAtBoundary => WorkspaceMembership::UnlocatedAtBoundary,
+            Self::Opaque => WorkspaceMembership::Unknown,
+        }
+    }
+}
+
+struct WorkspaceLocation<'a, 'file> {
+    workspace: Option<&'a mut Workspace<'file>>,
+    evidence: WorkspaceEvidence,
+}
+
 fn enclosing_workspace<'a, 'file>(
     workspaces: &'a mut HashMap<&str, Workspace<'file>>,
-    file: &NativeFileFacts,
-    mut directory: &str,
-) -> Result<Option<&'a mut Workspace<'file>>, StageItemFailure> {
-    if let Some(binding) = file
-        .import_bindings
-        .iter()
-        .find(|binding| binding.local_name == "<cargo-package-workspace>")
-    {
-        if binding.module_specifier == "<unknown>" {
-            return Ok(None);
+    (file, mut directory): (&NativeFileFacts, &str),
+    explicit: Option<&super::ExtractedImportBinding>,
+) -> Result<WorkspaceLocation<'a, 'file>, StageItemFailure> {
+    // An uninterpretable explicit pointer can refer outside any physical
+    // ancestor. Only a bounded pointer or an ancestor hint limits its scope.
+    let mut evidence = if explicit.is_some() {
+        WorkspaceEvidence::UnlocatedAtBoundary
+    } else {
+        WorkspaceEvidence::Indexed
+    };
+    if let Some(binding) = explicit.filter(|binding| binding.module_specifier != "<unknown>") {
+        let hint = binding.imported_name == "<cargo-possible-ancestor>";
+        let manifest;
+        let owner = if hint {
+            binding
+                .module_specifier
+                .parse::<usize>()
+                .ok()
+                .and_then(|steps| {
+                    let mut ancestor = directory;
+                    for _ in 0..steps {
+                        if ancestor.is_empty() {
+                            return None;
+                        }
+                        ancestor = ancestor.rsplit_once('/').map_or("", |(parent, _)| parent);
+                    }
+                    Some(ancestor)
+                })
+        } else {
+            let path = joined_path(&binding.module_specifier, "Cargo.toml")?;
+            manifest = normalize_joined_project_path(&file.file.normalized_path, &path);
+            manifest
+                .as_deref()
+                .map(|path| path.rsplit_once('/').map_or("", |(parent, _)| parent))
+        };
+        match owner.and_then(|directory| workspaces.get_key_value(directory)) {
+            Some((&owner, workspace)) if !workspace.opaque => {
+                return Ok(WorkspaceLocation {
+                    workspace: workspaces.get_mut(owner),
+                    evidence: if hint {
+                        WorkspaceEvidence::Hinted
+                    } else {
+                        WorkspaceEvidence::Indexed
+                    },
+                });
+            }
+            Some(_) => evidence = WorkspaceEvidence::Opaque,
+            None => {
+                return Ok(WorkspaceLocation {
+                    workspace: None,
+                    evidence: WorkspaceEvidence::Missing,
+                });
+            }
         }
-        let path = joined_path(&binding.module_specifier, "Cargo.toml")?;
-        let manifest = normalize_joined_project_path(&file.file.normalized_path, &path);
-        return Ok(manifest.and_then(|path| {
-            workspaces.get_mut(path.rsplit_once('/').map_or("", |(parent, _)| parent))
-        }));
     }
-    while !workspaces.contains_key(directory) {
+    loop {
+        if let Some(workspace) = workspaces.get(directory) {
+            if !workspace.opaque {
+                return Ok(WorkspaceLocation {
+                    workspace: workspaces.get_mut(directory),
+                    evidence,
+                });
+            }
+            if evidence == WorkspaceEvidence::Indexed {
+                evidence = WorkspaceEvidence::Opaque;
+            }
+        }
         if directory.is_empty() {
-            return Ok(None);
+            return Ok(WorkspaceLocation {
+                workspace: None,
+                evidence,
+            });
         }
         directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
     }
-    Ok(workspaces.get_mut(directory))
 }
 
 fn record_members<Cancel>(
     mut workspace: Workspace<'_>,
-    (packages, target): (
-        &mut HashMap<String, Package>,
-        &mut ResolutionIndexTarget<'_>,
-    ),
+    (packages, target): (&mut Packages, &mut ResolutionIndexTarget<'_>),
     cancelled: &mut Cancel,
 ) -> Result<(), StageItemFailure>
 where
@@ -221,7 +554,7 @@ where
             return Err(StageItemFailure);
         }
         if let Some(alias) = binding.local_name.strip_prefix("<cargo-workspace-dep>::")
-            && let Some(root) = rust_dependency_paths::dependency_manifest(
+            && let Some((root, certainty)) = rust_dependency_paths::dependency_manifest(
                 target.index,
                 &workspace.manifest.file.normalized_path,
                 binding,
@@ -229,52 +562,95 @@ where
         {
             target.budget.charge(
                 RESOLUTION_MAP_NODE_ALLOWANCE
-                    + usize_to_u64(size_of::<(&str, FileId)>() + root.as_str().len()),
+                    + usize_to_u64(size_of::<(&str, (FileId, Reach))>() + root.as_str().len()),
             )?;
             definitions.try_reserve(1).map_err(|_| StageItemFailure)?;
-            definitions.insert(alias, root.clone());
+            definitions.insert(alias, (root.clone(), certainty));
             continue;
         }
-        let exclude = match binding.local_name.as_str() {
-            "<cargo-workspace-root>" if binding.module_specifier != "." => return Ok(()),
-            "<cargo-workspace-exclude>" => true,
-            "<cargo-workspace-member>" => false,
+        let pattern = binding.module_specifier.as_str();
+        let rule = match binding.local_name.as_str() {
+            "<cargo-workspace-root>" => {
+                workspace.complete &= pattern == ".";
+                continue;
+            }
+            "<cargo-workspace-exclude>" => MemberRule::Exclude(pattern),
+            "<cargo-workspace-member>" => {
+                let Some(rule) = MemberRule::include(pattern) else {
+                    workspace.complete = false;
+                    continue;
+                };
+                rule
+            }
             _ => continue,
         };
-        if !exclude && super::cargo_workspace_needs_expansion(&binding.module_specifier) {
-            continue;
-        }
-        let Ok(glob) = GlobBuilder::new(&binding.module_specifier)
-            .literal_separator(true)
-            .build()
-        else {
-            return Ok(());
-        };
-        let matcher = glob.compile_matcher();
         for member in &mut workspace.candidates {
             if cancelled() {
                 return Err(StageItemFailure);
             }
-            if exclude {
-                member.excluded |=
-                    super::cargo_workspace_exclusion_matches(&matcher, member.directory);
-            } else {
-                member.included |= matcher.is_match(member.directory);
-                member.listed_literally |= super::cargo_workspace_literal_member(
-                    &binding.module_specifier,
-                    member.directory,
-                );
-            }
+            rule.apply(member);
         }
     }
     include_members(workspace, (&definitions, packages, target), cancelled)
 }
 
+enum MemberRule<'a> {
+    Exclude(&'a str),
+    Unexpanded(&'a str),
+    Include(globset::GlobMatcher),
+}
+
+impl<'a> MemberRule<'a> {
+    fn include(pattern: &'a str) -> Option<Self> {
+        if super::cargo_workspace_needs_expansion(pattern) {
+            return Some(Self::Unexpanded(pattern));
+        }
+        GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .ok()
+            .map(|glob| Self::Include(glob.compile_matcher()))
+    }
+
+    fn apply(&self, member: &mut Member<'_>) {
+        match self {
+            Self::Exclude(path) => {
+                member.excluded |= super::cargo_workspace_exclusion_matches(
+                    path,
+                    &member.manifest.file.normalized_path,
+                );
+            }
+            Self::Include(matcher) => {
+                if matcher.is_match(member.directory) {
+                    member.reach = Reach::Proven;
+                    member.listed_literally |= super::cargo_workspace_literal_member(
+                        matcher.glob().glob(),
+                        member.directory,
+                    );
+                }
+            }
+            Self::Unexpanded(pattern) => {
+                // A differing literal suffix rules out the package even without
+                // expanding the wildcard and walking back to its parent.
+                let mut directory = member.directory.rsplit('/');
+                if pattern
+                    .rsplit('/')
+                    .take_while(|part| *part != ".." && super::literal_workspace_path(part))
+                    .filter(|part| !matches!(*part, "" | "."))
+                    .all(|part| directory.next() == Some(part))
+                {
+                    member.reach = member.reach.max(Reach::Possible);
+                }
+            }
+        }
+    }
+}
+
 fn include_members<Cancel>(
     mut workspace: Workspace<'_>,
     (definitions, packages, target): (
-        &HashMap<&str, FileId>,
-        &mut HashMap<String, Package>,
+        &Definitions<'_>,
+        &mut Packages,
         &mut ResolutionIndexTarget<'_>,
     ),
     cancelled: &mut Cancel,
@@ -289,66 +665,165 @@ where
     ))?;
     let mut pending = VecDeque::new();
     pending.try_reserve(count).map_err(|_| StageItemFailure)?;
-    let mut implicit = HashMap::new();
-    implicit.try_reserve(count).map_err(|_| StageItemFailure)?;
+    let implicit = eligible_candidates(&mut workspace, cancelled)?;
     let modern = workspace
         .manifest
         .import_bindings
         .iter()
         .any(|binding| binding.local_name == "<cargo-workspace-modern-edition>");
-    for (position, member) in workspace.candidates.iter().enumerate() {
+    let mut expanded_opaque = false;
+    // Close proven membership first. Each admitted package enters the bounded
+    // queue once, at the strongest certainty justified by its dependency paths.
+    for reach in [Reach::Proven, Reach::Possible] {
+        for (position, member) in workspace.candidates.iter().enumerate() {
+            if cancelled() {
+                return Err(StageItemFailure);
+            }
+            if member.reach == reach {
+                pending.push_back(position);
+            }
+        }
+        while let Some(position) = pending.pop_front() {
+            if cancelled() {
+                return Err(StageItemFailure);
+            }
+            // An admitted opaque member can declare a path to any other eligible
+            // package in this workspace. Expand that upper bound once.
+            if reach == Reach::Possible
+                && workspace.candidates[position].placement == Placement::OpaqueManifest
+                && !expanded_opaque
+            {
+                expanded_opaque = true;
+                for &candidate in implicit.values() {
+                    if cancelled() {
+                        return Err(StageItemFailure);
+                    }
+                    if workspace.candidates[candidate].reach == Reach::Unreachable {
+                        workspace.candidates[candidate].reach = Reach::Possible;
+                        pending.push_back(candidate);
+                    }
+                }
+            }
+            let member = &workspace.candidates[position];
+            let package = packages.get_mut(member.directory).ok_or(StageItemFailure)?;
+            let id = &workspace.manifest.file.file_id;
+            if matches!(member.placement, Placement::Known | Placement::Hinted) {
+                target.budget.charge(usize_to_u64(id.as_str().len()))?;
+                package.workspace = if reach == Reach::Proven {
+                    WorkspaceMembership::Member(id.clone())
+                } else {
+                    target
+                        .index
+                        .languages
+                        .rust_paths
+                        .dispatch
+                        .has_uncertain_members = true;
+                    WorkspaceMembership::Possible(id.clone())
+                };
+            }
+            inherit_bindings(
+                member,
+                package,
+                target,
+                definitions,
+                (reach, modern),
+                cancelled,
+            )?;
+            for (dep, &certainty) in package.dependencies.all() {
+                let next_reach = if workspace.complete {
+                    reach.min(certainty)
+                } else {
+                    Reach::Possible
+                };
+                if cancelled() {
+                    return Err(StageItemFailure);
+                }
+                if let Some(&next) = implicit.get(dep) {
+                    let candidate = &mut workspace.candidates[next];
+                    let next_reach = if candidate.placement == Placement::Known {
+                        next_reach
+                    } else {
+                        next_reach.min(Reach::Possible)
+                    };
+                    if candidate.reach < next_reach {
+                        candidate.reach = next_reach;
+                        if next_reach == reach {
+                            pending.push_back(next);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn eligible_candidates<'file, Cancel>(
+    workspace: &mut Workspace<'file>,
+    cancelled: &mut Cancel,
+) -> Result<HashMap<&'file FileId, usize>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let mut implicit = HashMap::new();
+    implicit
+        .try_reserve(workspace.candidates.len())
+        .map_err(|_| StageItemFailure)?;
+    for (position, member) in workspace.candidates.iter_mut().enumerate() {
         if cancelled() {
             return Err(StageItemFailure);
         }
-        if member.excluded && !member.listed_literally {
+        if !workspace.complete {
+            member.reach = if member.listed_literally
+                || member.manifest.file.file_id == workspace.manifest.file.file_id
+            {
+                Reach::Proven
+            } else {
+                Reach::Possible
+            };
+        } else if member.excluded && !member.listed_literally {
+            member.reach = Reach::Unreachable;
             continue;
         }
-        if member.included {
-            pending.push_back(position);
+        if member.placement != Placement::Known {
+            member.reach = member.reach.min(Reach::Possible);
         }
-        // Each candidate has a proven ancestor workspace or an explicit
-        // package.workspace pointer, including packages outside its directory.
         implicit.insert(&member.manifest.file.file_id, position);
     }
-    while let Some(position) = pending.pop_front() {
+    Ok(implicit)
+}
+
+fn inherit_bindings<Cancel>(
+    member: &Member<'_>,
+    package: &mut Package,
+    target: &mut ResolutionIndexTarget<'_>,
+    definitions: &Definitions<'_>,
+    (reach, modern): (Reach, bool),
+    cancelled: &mut Cancel,
+) -> Result<(), StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    for binding in &member.manifest.import_bindings {
         if cancelled() {
             return Err(StageItemFailure);
         }
-        let member = &workspace.candidates[position];
-        let package = packages.get_mut(member.directory).ok_or(StageItemFailure)?;
-        let id = &workspace.manifest.file.file_id;
-        target.budget.charge(usize_to_u64(id.as_str().len()))?;
-        package.workspace = Some(id.clone());
-        for binding in &member.manifest.import_bindings {
-            if cancelled() {
-                return Err(StageItemFailure);
-            }
-            if modern && binding.local_name == "<cargo-inherit-auto>" {
-                rust_dependency_paths::enable_auto(
-                    target,
-                    member.directory,
-                    &binding.module_specifier,
-                )?;
-            }
-            if binding.module_specifier == "<cargo-inherited-dependency>"
-                && let Some(kind) = CargoDependencyKind::for_binding(binding)
-                && let Some(manifest) = definitions.get(binding.imported_name.as_str())
-            {
-                retain_dependency(target.budget, package.dependencies.of_kind(kind), manifest)?;
-            }
+        if reach == Reach::Proven && modern && binding.local_name == "<cargo-inherit-auto>" {
+            rust_dependency_paths::enable_auto(
+                target,
+                member.directory,
+                &binding.module_specifier,
+            )?;
         }
-        // Each member is queued once. The closure establishes workspace
-        // membership only; each package retains its own direct dependency sets.
-        for dep in package.dependencies.all() {
-            if cancelled() {
-                return Err(StageItemFailure);
-            }
-            if let Some(&next) = implicit.get(dep)
-                && !workspace.candidates[next].included
-            {
-                workspace.candidates[next].included = true;
-                pending.push_back(next);
-            }
+        if binding.module_specifier == "<cargo-inherited-dependency>"
+            && let Some(kind) = CargoDependencyKind::for_binding(binding)
+            && let Some((manifest, certainty)) = definitions.get(binding.imported_name.as_str())
+        {
+            retain_dependency(
+                target.budget,
+                package.dependencies.of_kind(kind),
+                (manifest, reach.min(*certainty)),
+            )?;
         }
     }
     Ok(())
@@ -385,54 +860,163 @@ impl<'index> Caller<'index> {
         }
     }
 
-    pub(super) fn reaches(&self, (target, declaration): (&FileId, (u64, u64))) -> bool {
+    pub(super) fn candidate_reach(&self, candidate: &super::ResolutionCandidate) -> Reach {
+        if candidate.kind != super::SymbolKind::Method || candidate.static_member {
+            return Reach::Unreachable;
+        }
+        self.reach(
+            (&candidate.file_id, candidate.declaration_span),
+            candidate.visibility,
+        )
+    }
+
+    fn reach(
+        &self,
+        (target, declaration): (&FileId, (u64, u64)),
+        visibility: Option<super::Visibility>,
+    ) -> Reach {
         let index = self.index;
         let target_root = rust_root_ownership::root(index, target);
         let same_crate = self.file == target || self.root.is_some() && self.root == target_root;
         if rust_root_ownership::test_only(index, target)
             || super::rust_use_bindings::test_bytes(index, target, declaration)
         {
-            return same_crate && self.test_code;
+            return Reach::proven_if(same_crate && self.test_code);
         }
         if same_crate {
-            return true;
+            return Reach::Proven;
         }
-        let (Some((source_dir, kind)), Some(target_root)) = (self.compilation, target_root) else {
-            return false;
+        let visible = match visibility {
+            Some(super::Visibility::Public) => Reach::Proven,
+            None if super::rust_use_bindings::trait_receiver(index, target, declaration) => {
+                Reach::Possible
+            }
+            _ => return Reach::Unreachable,
         };
-        let packages = &index.languages.rust_paths.dispatch.packages;
+        let Some((target_dir, manifest, library)) =
+            rust_dependency_paths::dispatch_library(index, target, target_root)
+        else {
+            return Reach::Unreachable;
+        };
+        let Some((source_dir, kind)) = self.compilation else {
+            let opaque = index
+                .modules
+                .files
+                .get(self.file)
+                .and_then(|file| rust_dependency_paths::root_manifest(index, &file.path))
+                .is_some_and(|dir| rust_dependency_paths::opaque_manifest(index, dir));
+            return if opaque {
+                Reach::Possible
+            } else {
+                Reach::Unreachable
+            };
+        };
+        self.package_reach((source_dir, kind), (target_dir, manifest))
+            .min(library)
+            .min(visible)
+    }
+
+    fn package_reach(
+        &self,
+        (source_dir, kind): (&str, CargoDependencyKind),
+        (target_dir, manifest): (&str, &FileId),
+    ) -> Reach {
+        let packages = &self.index.languages.rust_paths.dispatch.packages;
         let Some(caller) = packages.get(source_dir) else {
-            return false;
-        };
-        let Some(target_dir) = index
-            .modules
-            .files
-            .get(target_root)
-            .and_then(|file| rust_dependency_paths::root_manifest(index, &file.path))
-        else {
-            return false;
-        };
-        let Some(manifest) =
-            rust_dependency_paths::library_manifest(index, target_dir, target_root)
-        else {
-            return false;
+            return Reach::Unreachable;
         };
         let deps = &caller.dependencies;
+        let unread = caller.unread.reach(kind, self.test_code);
         if kind == CargoDependencyKind::Build {
-            return deps.build.contains(manifest);
+            return deps
+                .build
+                .get(manifest)
+                .copied()
+                .unwrap_or_default()
+                .max(unread);
         }
-        if source_dir == target_dir || deps.normal.contains(manifest) {
-            return true;
+        if source_dir == target_dir {
+            return Reach::Proven;
         }
-        if deps.development.contains(manifest) {
-            return self.test_code;
+        let normal = deps.normal.get(manifest).copied();
+        let development = deps.development.get(manifest).map(|&reach| {
+            if self.test_code {
+                reach
+            } else {
+                Reach::Unreachable
+            }
+        });
+        if let Some(reach) = normal.max(development) {
+            return reach.max(unread);
         }
-        !deps.build.contains(manifest)
-            && caller.workspace.as_ref().is_some_and(|workspace| {
-                packages
-                    .get(target_dir)
-                    .and_then(|peer| peer.workspace.as_ref())
-                    == Some(workspace)
+        if deps.build.contains_key(manifest) {
+            return unread;
+        }
+        packages
+            .get(target_dir)
+            .map_or(Reach::Unreachable, |peer| {
+                caller.workspace.shared(&peer.workspace)
             })
+            .max(unread)
+    }
+
+    pub(super) fn permits_target<Cancel>(
+        &self,
+        (name, target): (&str, &super::ResolvedTarget),
+        cancelled: &mut Cancel,
+    ) -> Result<bool, StageItemFailure>
+    where
+        Cancel: FnMut() -> bool,
+    {
+        let Some(owner) = self.index.qualtype.owners.get(&target.symbol_id) else {
+            return Ok(false);
+        };
+        let Some((file, start, end)) = owner.source_scope.as_ref() else {
+            return Ok(false);
+        };
+        if target.kind != super::SymbolKind::Method
+            || owner.static_member
+            || self.reach((file, (*start, *end)), owner.visibility) != Reach::Proven
+        {
+            return Ok(false);
+        }
+        let paths = &self.index.languages.rust_paths;
+        if (!paths.dispatch.has_uncertain_members && !paths.use_scopes.has_trait_receivers)
+            || matches!(
+                target.provenance,
+                super::generic_resolution::CURRENT_CLASS_PROVENANCE
+                    | super::native_bridge_details::ALIAS_PROVENANCE
+            )
+        {
+            return Ok(true);
+        }
+        // Apply the same uncertainty veto to a name-only match supplied by an
+        // earlier file/import tier. Only visible methods can compete across crates.
+        let Some(bucket) = self.index.candidates.get(name) else {
+            return Ok(true);
+        };
+        let source = self
+            .index
+            .modules
+            .files
+            .get(self.file)
+            .ok_or(StageItemFailure)?;
+        for peer in super::ProjectResolutionCandidates::new(bucket, source, name)? {
+            if cancelled() {
+                return Err(StageItemFailure);
+            }
+            if peer.symbol_id != target.symbol_id
+                && self
+                    .index
+                    .modules
+                    .files
+                    .get(&peer.file_id)
+                    .is_some_and(|context| context.language == "rust")
+                && self.candidate_reach(peer) == Reach::Possible
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }

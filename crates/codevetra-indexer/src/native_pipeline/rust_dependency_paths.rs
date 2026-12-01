@@ -1,4 +1,5 @@
 //! A Cargo path dependency identifies the local crate; package names alone do not.
+use super::rust_dispatch_scope::Reach;
 use super::{
     FileId, HashMap, ImportBindingKind, NativeFileFacts, RESOLUTION_MAP_NODE_ALLOWANCE,
     ResolutionIndex, ResolutionIndexTarget, StageItemFailure, joined_path,
@@ -12,11 +13,16 @@ use std::collections::HashSet;
 pub(super) struct DependencyIndex {
     by_source: HashMap<String, HashMap<String, Option<Dependency>>>,
     libraries: HashMap<String, Library>,
-    manifests: HashMap<String, FileId>,
+    manifests: HashMap<String, Manifest>,
     auto_dev: HashSet<String>,
     overridden_stems: HashSet<String>,
     target_paths: HashMap<String, Option<DeclaredTarget>>,
     auto_bins: HashSet<String>,
+}
+
+struct Manifest {
+    file: FileId,
+    opaque: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -73,7 +79,7 @@ where
         return Ok(());
     };
     let source = joined_path(directory, "src")?;
-    register_manifest(target, directory, &file.file.file_id)?;
+    register_manifest(target, directory, file)?;
     let mut dependencies = HashMap::<String, Option<Dependency>>::new();
     for binding in &file.import_bindings {
         if cancelled() {
@@ -160,15 +166,26 @@ fn index_binding(
 fn register_manifest(
     target: &mut ResolutionIndexTarget<'_>,
     directory: &str,
-    id: &FileId,
+    file: &NativeFileFacts,
 ) -> Result<(), StageItemFailure> {
+    let id = &file.file.file_id;
+    let opaque = file
+        .import_bindings
+        .iter()
+        .any(|binding| binding.local_name == "<cargo-opaque-manifest>");
     target.budget.charge(
         RESOLUTION_MAP_NODE_ALLOWANCE
-            + usize_to_u64(directory.len() + id.as_str().len() + size_of::<(String, FileId)>()),
+            + usize_to_u64(directory.len() + id.as_str().len() + size_of::<(String, Manifest)>()),
     )?;
     let manifests = &mut target.index.languages.rust_paths.dependencies.manifests;
     manifests.try_reserve(1).map_err(|_| StageItemFailure)?;
-    manifests.insert(try_clone_text(directory)?, id.clone());
+    manifests.insert(
+        try_clone_text(directory)?,
+        Manifest {
+            file: id.clone(),
+            opaque,
+        },
+    );
     Ok(())
 }
 
@@ -218,36 +235,47 @@ pub(super) fn dependency_manifest<'a>(
     index: &'a ResolutionIndex,
     manifest: &str,
     binding: &super::ExtractedImportBinding,
-) -> Option<&'a FileId> {
+) -> Option<(&'a FileId, Reach)> {
     let directory = dependency_directory(manifest, &binding.module_specifier)?;
-    let library = index
-        .languages
-        .rust_paths
-        .dependencies
-        .libraries
-        .get(&directory)?;
-    if library.package != binding.imported_name {
-        return None;
+    let deps = &index.languages.rust_paths.dependencies;
+    let target = deps.manifests.get(&directory)?;
+    if target.opaque {
+        return Some((&target.file, Reach::Possible));
     }
+    let library = deps.libraries.get(&directory)?;
+    (library.package == binding.imported_name).then_some((&target.file, Reach::Proven))
+}
+
+pub(super) fn opaque_manifest(index: &ResolutionIndex, directory: &str) -> bool {
     index
         .languages
         .rust_paths
         .dependencies
         .manifests
-        .get(&directory)
+        .get(directory)
+        .is_some_and(|manifest| manifest.opaque)
 }
 
-/// A dependency or workspace peer exposes its library target to other crates.
-pub(super) fn library_manifest<'a>(
+/// A proven package exposes only its library. A withheld manifest can identify
+/// the containing package without proving that the file belongs to its library.
+pub(super) fn dispatch_library<'a>(
     index: &'a ResolutionIndex,
-    directory: &str,
-    root: &FileId,
-) -> Option<&'a FileId> {
+    file: &FileId,
+    root: Option<&FileId>,
+) -> Option<(&'a str, &'a FileId, Reach)> {
+    let path = &index.modules.files.get(root.unwrap_or(file))?.path;
+    let directory = root_manifest(index, path)?;
     let deps = &index.languages.rust_paths.dependencies;
-    if deps.libraries.get(directory)?.root.as_ref() != Some(root) {
-        return None;
+    let manifest = deps.manifests.get(directory)?;
+    if manifest.opaque {
+        return Some((directory, &manifest.file, Reach::Possible));
     }
-    deps.manifests.get(directory)
+    let root = root?;
+    (deps.libraries.get(directory)?.root.as_ref() == Some(root)).then_some((
+        directory,
+        &manifest.file,
+        Reach::Proven,
+    ))
 }
 
 /// Normalize the manifest file itself so a dependency pointing at the project

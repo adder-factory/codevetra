@@ -451,8 +451,8 @@ fn add_workspace_exclusion(
     add_workspace_entry(builder, input, WorkspaceEntryKind::Exclusion)
 }
 
-#[derive(Clone, Copy)]
-enum WorkspaceEntryKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceEntryKind {
     Member,
     Exclusion,
 }
@@ -467,7 +467,11 @@ fn add_workspace_entry(
         value,
         span,
     } = input;
-    let Some(pattern) = normalized_workspace_pattern(builder.path(), value, ecosystem) else {
+    let Some(pattern) = normalized_workspace_pattern(
+        builder.path(),
+        value,
+        (ecosystem == "cargo").then_some(kind),
+    ) else {
         return Ok(());
     };
     let workspace_directory = manifest_directory(builder.path());
@@ -491,9 +495,10 @@ fn add_workspace_entry(
 pub(crate) fn normalized_workspace_pattern(
     manifest_path: &str,
     pattern: &str,
-    ecosystem: &str,
+    cargo_entry: Option<WorkspaceEntryKind>,
 ) -> Option<String> {
-    if pattern.is_empty()
+    let exclusion = cargo_entry == Some(WorkspaceEntryKind::Exclusion);
+    if (pattern.is_empty() && !exclusion)
         || pattern.len() > 4_096
         || pattern.starts_with('/')
         || pattern.contains(['\\', '\0'])
@@ -518,14 +523,18 @@ pub(crate) fn normalized_workspace_pattern(
                     format!("{directory}/{pattern}")
                 });
             }
-            ".." => {
+            ".." if !exclusion => {
                 components.pop()?;
             }
             value => {
-                saw_cargo_glob |= ecosystem == "cargo" && value.contains(['*', '?', '[', '{']);
+                saw_cargo_glob |= cargo_entry == Some(WorkspaceEntryKind::Member)
+                    && value.contains(['*', '?', '[', '{']);
                 components.push(value);
             }
         }
+    }
+    if exclusion && components.is_empty() {
+        return Some(".".to_owned());
     }
     (!components.is_empty()).then(|| components.join("/"))
 }

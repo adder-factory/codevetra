@@ -426,7 +426,10 @@ Implemented language-level behavior includes:
   namespace overrides and the package library exposed to sibling targets.
   Conflicting owners withhold package-based proof.
 - An unknown Rust receiver can acquire a `native-dynamic-dispatch` call at
-  confidence 0.65 when one eligible method remains. Binaries, integration
+  confidence 0.65 when one eligible instance method remains. A cross-crate
+  target must be public and take a Rust receiver. A trait receiver with
+  unproven external visibility can also block a namesake. Receiverless
+  associated functions carry the static flag. Binaries, integration
   tests, examples and benches can call their package's library. Ordinary
   targets can reach local library path dependencies in `[dependencies]`.
   Tests, benches, examples and items gated on test compilation can also use
@@ -439,16 +442,32 @@ Implemented language-level behavior includes:
   development targets. Eligible local path dependencies underneath the
   workspace directory become implicit members, including dependencies of
   newly admitted members. An outside path dependency can opt into the same
-  workspace with an explicit `package.workspace` pointer. A literal exclusion
-  covers its directory and descendants. Only a literal `members` entry naming
-  the exact package directory overrides that exclusion. Member and exclusion
-  globs match whole directory paths. When `..` follows a wildcard, proving the
-  resulting directory requires filesystem expansion. Such a member entry cannot
-  establish membership. Such an exclusion withholds packages that match its
-  trailing literal components unless they are listed exactly. `default-members`
-  selects packages for Cargo commands and has no effect on resolver membership.
-  Nested workspace boundaries apply throughout the traversal.
-  A dependency outside that member set must be declared directly by the caller.
+  workspace with an explicit `package.workspace` pointer. Cargo matches each
+  `exclude` entry as a plain component prefix of a package manifest path.
+  A directory exclusion covers its descendants. Characters such as `*`, `?`
+  and `[` are literal in exclusions. Only a literal `members` entry naming the
+  exact package directory overrides an exclusion in CodeVetra.
+  [Pinned Cargo exclusion routine](https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/workspace/workspace.rs#L1973-L1986)
+- Member globs match whole directory paths. When `..` follows a wildcard,
+  membership can require filesystem expansion. A candidate package that could
+  match, or an eligible path dependency it could bring into the workspace, can
+  block a competing name-only dispatch edge. A possibly reachable method
+  cannot become the target. The same rule applies when the declared workspace
+  is unknown or the Cargo binding scanner withholds an oversized manifest.
+  An opaque member can bring further eligible packages into its workspace.
+  An unlocated package’s inherited dependency is compared with workspace
+  definitions of the alias in the applicable dependency class. If the project
+  is an indexed subtree and the workspace manifest is unavailable, inherited
+  definitions stay uncertain in that class. An over-bound workspace pointer
+  made solely of `.` and `..` components can constrain the possible ancestor
+  by its hop count. It cannot prove membership. Other unrepresented pointer
+  spellings may lead beyond an intervening workspace. Packages with no indexed ancestor
+  workspace can also be possible peers of one another at the index boundary.
+  This evidence can withhold a namesake and cannot establish a target.
+  Proven direct dependencies and exact literal members remain eligible when
+  another workspace entry exceeds the evidence bound. Independent workspace
+  boundaries still apply, and `default-members` only selects packages for Cargo
+  commands. A dependency outside the member set must be declared directly.
   Without Cargo metadata, files connected to one proven module root can still
   share method evidence.
 - Rust macro arguments, which the grammar keeps as an unexpanded token tree:

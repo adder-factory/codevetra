@@ -1108,11 +1108,16 @@ fn cargo_manifest_member_edges_honor_excluded_subtrees_and_exact_member_override
     let facts = generation(&[
         (
             "Cargo.toml",
-            "[workspace]\nmembers=['crates/*','crates/foo/bundled/*','crates/foo/bundled/allowed','crates/skip1/*']\nexclude=['crates/foo/bundled','crates/foo/bundled/allowed','crates/skip?']\n",
+            "[workspace]\nmembers=['crates/*','crates/foo/bundled/*','crates/foo/bundled/allowed','crates/*/kept']\nexclude=['crates/foo/bundled','crates/foo/bundled/allowed','crates/skip?','crates/literal[ab]','crates/named/Cargo.toml','crates/missing/../plain']\n",
         ),
         ("crates/foo/Cargo.toml", APP),
         ("crates/skip1/Cargo.toml", DEV),
         ("crates/skip1/kept/Cargo.toml", BUILD),
+        ("crates/literal[ab]/Cargo.toml", ENGINE),
+        ("crates/literal[ab]/kept/Cargo.toml", BUILD),
+        ("crates/literala/Cargo.toml", PEER),
+        ("crates/named/Cargo.toml", APP),
+        ("crates/plain/Cargo.toml", APP),
         ("crates/foo/bundled/hidden/Cargo.toml", ENGINE),
         ("crates/foo/bundled/allowed/Cargo.toml", PEER),
         ("crates/foo/src/lib.rs", LIB),
@@ -1148,8 +1153,13 @@ fn cargo_manifest_member_edges_honor_excluded_subtrees_and_exact_member_override
         })
     };
     assert!(linked("crates/*", "crates/foo", "app"));
-    assert!(!linked("crates/*", "crates/skip1", "testing"));
-    assert!(linked("crates/skip1/*", "crates/skip1/kept", "tools"));
+    assert!(linked("crates/*", "crates/skip1", "testing"));
+    assert!(linked("crates/*/kept", "crates/skip1/kept", "tools"));
+    assert!(!linked("crates/*", "crates/literal[ab]", "engine"));
+    assert!(!linked("crates/*/kept", "crates/literal[ab]/kept", "tools"));
+    assert!(linked("crates/*", "crates/literala", "peer"));
+    assert!(!linked("crates/*", "crates/named", "app"));
+    assert!(linked("crates/*", "crates/plain", "app"));
     assert!(!linked("crates/*", "crates/foo/bundled/hidden", "engine"));
     assert!(!linked(
         "crates/foo/bundled/*",
@@ -1249,23 +1259,28 @@ fn path_dependency_globs_follow_external_reexports_and_fence_project_namesakes()
 
 #[test]
 fn a_parent_traversal_across_a_glob_cannot_create_a_literal_workspace_override() {
-    assert_glob_keeps_dependency_direct(
-        "crates/*/../vendored",
-        "crates/vendored",
-        "crates/vendored",
+    assert_workspace_dependency_reach(
+        ("crates/*/../vendored", "crates/vendored", "crates/vendored"),
+        false,
     );
 }
 
 #[test]
-fn an_exclusion_that_traverses_a_recursive_glob_keeps_uncertain_packages_out() {
-    assert_glob_keeps_dependency_direct(
-        "crates/**/vendored",
-        "crates/**/../vendored",
-        "crates/nested/vendored",
+fn a_glob_spelling_in_a_cargo_exclusion_keeps_differently_named_members_reachable() {
+    assert_workspace_dependency_reach(
+        (
+            "crates/**/vendored",
+            "crates/**/../vendored",
+            "crates/nested/vendored",
+        ),
+        true,
     );
 }
 
-fn assert_glob_keeps_dependency_direct(member: &str, exclusion: &str, directory: &str) {
+fn assert_workspace_dependency_reach(
+    (member, exclusion, directory): (&str, &str, &str),
+    peer_reaches: bool,
+) {
     let workspace = format!(
         "[workspace]\nmembers=['app','peer','helpers/*','{member}']\nexclude=['{exclusion}']\n"
     );
@@ -1304,14 +1319,676 @@ fn assert_glob_keeps_dependency_direct(member: &str, exclusion: &str, directory:
         ("app/src/lib.rs", "run", "v.generate"),
         Some(("helpers/kept/src/lib.rs", "Tool::generate")),
     );
-    target(&facts, ("peer/src/lib.rs", "run", "v.ordinary"), None);
+    target(
+        &facts,
+        ("peer/src/lib.rs", "run", "v.ordinary"),
+        peer_reaches.then_some((library.as_str(), "Engine::ordinary")),
+    );
     let package = capability_symbol(
         &facts,
         &manifest,
         &format!("{manifest}::manifest-package-cargo::engine::manifest-dir::{directory}"),
     );
-    assert!(!facts.edges().iter().any(|edge| {
-        edge.provenance == super::MANIFEST_WORKSPACE_PROVENANCE
-            && edge.target_symbol_id == package.symbol_id
-    }));
+    assert_eq!(
+        facts.edges().iter().any(|edge| {
+            edge.provenance == super::MANIFEST_WORKSPACE_PROVENANCE
+                && edge.target_symbol_id == package.symbol_id
+        }),
+        peer_reaches
+    );
+}
+
+#[test]
+fn a_possible_workspace_member_and_its_path_dependency_veto_namesake_dispatch() {
+    let possible = format!("{PEER}[dependencies]\ntools={{path='../leaf'}}\n");
+    let facts = generation(&[
+        (
+            "group/Cargo.toml",
+            "[workspace]\nmembers=['app','known','options/anchor*/../maybe']\nexclude=['options/excluded/maybe']\n",
+        ),
+        ("group/app/Cargo.toml", APP),
+        (
+            "group/app/src/lib.rs",
+            "pub struct Local; impl Local { pub fn local(&self) {} } fn run() { let v=obtain(); v.shared(); v.local(); v.indirect(); v.only_maybe(); v.stable(); }",
+        ),
+        ("group/known/Cargo.toml", ENGINE),
+        (
+            "group/known/src/lib.rs",
+            "pub struct Known; impl Known { pub fn shared(&self) {} pub fn indirect(&self) {} pub fn stable(&self) {} }",
+        ),
+        (
+            "group/options/anchor-folder/src/lib.rs",
+            "pub fn marker() {}",
+        ),
+        ("group/options/maybe/Cargo.toml", &possible),
+        (
+            "group/options/maybe/src/lib.rs",
+            "pub struct Maybe; impl Maybe { pub fn shared(&self) {} pub fn local(&self) {} pub fn only_maybe(&self) {} }",
+        ),
+        ("group/options/leaf/Cargo.toml", BUILD),
+        (
+            "group/options/leaf/src/lib.rs",
+            "pub struct Leaf; impl Leaf { pub fn indirect(&self) {} }",
+        ),
+        ("group/options/excluded/maybe/Cargo.toml", DEV),
+        (
+            "group/options/excluded/maybe/src/lib.rs",
+            "pub struct Excluded; impl Excluded { pub fn stable(&self) {} }",
+        ),
+        ("other/Cargo.toml", "[workspace]\nmembers=['member']\n"),
+        ("other/member/Cargo.toml", ENGINE),
+        (
+            "other/member/src/lib.rs",
+            "pub struct Other; impl Other { pub fn stable(&self) {} }",
+        ),
+    ]);
+    let caller = "group/app/src/lib.rs";
+    for name in ["v.shared", "v.local", "v.indirect", "v.only_maybe"] {
+        target(&facts, (caller, "run", name), None);
+    }
+    target(
+        &facts,
+        (caller, "run", "v.stable"),
+        Some(("group/known/src/lib.rs", "Known::stable")),
+    );
+}
+
+#[test]
+fn unknown_workspace_membership_can_veto_a_direct_dependency_namesake() {
+    let app = format!("{APP}[dependencies]\nengine={{path='../../known'}}\n");
+    let facts = generation(&[
+        ("group/Cargo.toml", "[workspace]\nmembers='unknown'\n"),
+        ("group/app/Cargo.toml", &app),
+        (
+            "group/app/src/lib.rs",
+            "fn run() { let v=obtain(); v.shared(); v.proven(); v.only_maybe(); }",
+        ),
+        ("group/maybe/Cargo.toml", PEER),
+        (
+            "group/maybe/src/lib.rs",
+            "pub struct Peer; impl Peer { pub fn shared(&self) {} pub fn only_maybe(&self) {} }",
+        ),
+        ("known/Cargo.toml", ENGINE),
+        (
+            "known/src/lib.rs",
+            "pub struct Known; impl Known { pub fn shared(&self) {} pub fn proven(&self) {} }",
+        ),
+    ]);
+    for name in ["v.shared", "v.only_maybe"] {
+        target(&facts, ("group/app/src/lib.rs", "run", name), None);
+    }
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.proven"),
+        Some(("known/src/lib.rs", "Known::proven")),
+    );
+}
+
+#[test]
+fn an_unidentified_declared_workspace_can_only_block_a_namesake() {
+    let facts = generation(&[
+        ("group/Cargo.toml", "[workspace]\nmembers=['app','known']\n"),
+        ("group/app/Cargo.toml", APP),
+        (
+            "group/app/src/lib.rs",
+            "fn run() { let v=obtain(); v.shared(); v.only_unknown(); v.stable(); v.receiver(); v.associated_only(); v.typed(); }",
+        ),
+        ("group/known/Cargo.toml", ENGINE),
+        (
+            "group/known/src/lib.rs",
+            "pub struct Known; impl Known { pub fn shared(&self) {} pub fn stable(&self) {} pub fn receiver(&self) {} pub fn typed(&self) {} }",
+        ),
+        (
+            "unplaced/Cargo.toml",
+            "[package]\nname='unplaced'\nversion='0.1.0'\nworkspace=true\n",
+        ),
+        (
+            "unplaced/src/lib.rs",
+            "pub struct Unplaced; impl Unplaced { pub fn shared(&self) {} pub fn only_unknown(&self) {} pub(crate) fn stable(&self) {} pub fn receiver() {} pub fn associated_only() {} pub fn typed(self: Box<Self>) {} }",
+        ),
+    ]);
+    for name in ["v.shared", "v.only_unknown", "v.associated_only", "v.typed"] {
+        target(&facts, ("group/app/src/lib.rs", "run", name), None);
+    }
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.stable"),
+        Some(("group/known/src/lib.rs", "Known::stable")),
+    );
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.receiver"),
+        Some(("group/known/src/lib.rs", "Known::receiver")),
+    );
+}
+
+#[test]
+fn a_proven_dev_dependency_remains_selectable_beside_possible_workspace_inheritance() {
+    let app = format!(
+        "{APP}[dependencies]\nengine.workspace=true\n[dev-dependencies]\nalias={{package='engine',path='../../../external'}}\n"
+    );
+    let facts = generation(&[
+        (
+            "group/Cargo.toml",
+            "[workspace]\nmembers=['options/anchor*/../maybe']\n[workspace.dependencies]\nengine={path='../external'}\n",
+        ),
+        ("group/options/anchor-dir/src/lib.rs", "pub fn marker() {}"),
+        ("group/options/maybe/Cargo.toml", &app),
+        ("group/options/maybe/src/lib.rs", RUN),
+        ("group/options/maybe/tests/check.rs", RUN),
+        ("external/Cargo.toml", ENGINE),
+        ("external/src/lib.rs", ENGINE_LIB),
+    ]);
+    target(
+        &facts,
+        ("group/options/maybe/src/lib.rs", "run", "v.ordinary"),
+        None,
+    );
+    target(
+        &facts,
+        ("group/options/maybe/tests/check.rs", "run", "v.ordinary"),
+        Some(("external/src/lib.rs", "Engine::ordinary")),
+    );
+}
+
+#[test]
+fn a_package_with_an_unresolved_workspace_pointer_can_bring_a_local_namesake_into_scope() {
+    let pointer = format!("../{}", "./".repeat(520));
+    let maybe = format!("{PEER}workspace='{pointer}'\n[dependencies]\nleaf={{path='../leaf'}}\n");
+    let facts = generation(&[
+        (
+            "group/Cargo.toml",
+            "[workspace]\nmembers=['app','known','maybe']\n",
+        ),
+        ("group/app/Cargo.toml", APP),
+        (
+            "group/app/src/lib.rs",
+            "fn run() { let v=obtain(); v.shared(); v.stable(); }",
+        ),
+        ("group/known/Cargo.toml", ENGINE),
+        (
+            "group/known/src/lib.rs",
+            "pub struct Known; impl Known { pub fn shared(&self) {} pub fn stable(&self) {} }",
+        ),
+        ("group/maybe/Cargo.toml", &maybe),
+        ("group/maybe/src/lib.rs", "pub fn marker() {}"),
+        (
+            "group/leaf/Cargo.toml",
+            "[package]\nname='leaf'\nversion='0.1.0'\n",
+        ),
+        (
+            "group/leaf/src/lib.rs",
+            "pub struct Leaf; impl Leaf { pub fn shared(&self) {} }",
+        ),
+    ]);
+    target(&facts, ("group/app/src/lib.rs", "run", "v.shared"), None);
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.stable"),
+        Some(("group/known/src/lib.rs", "Known::stable")),
+    );
+}
+
+#[test]
+fn exact_members_remain_proven_when_another_workspace_entry_exceeds_the_binding_bound() {
+    let workspace = format!(
+        "[workspace]\nmembers=['app','known']\nexclude=['{}']\n",
+        "segment/".repeat(150)
+    );
+    let known = format!("{ENGINE}[dependencies]\ntools={{path='../leaf'}}\n");
+    let facts = generation(&[
+        ("group/Cargo.toml", &workspace),
+        ("group/app/Cargo.toml", APP),
+        (
+            "group/app/src/lib.rs",
+            "fn run() { let v=obtain(); v.ordinary(); v.generate(); }",
+        ),
+        ("group/known/Cargo.toml", &known),
+        ("group/leaf/Cargo.toml", BUILD),
+        ("group/leaf/src/lib.rs", BUILD_LIB),
+        ("group/known/src/lib.rs", ENGINE_LIB),
+    ]);
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.ordinary"),
+        Some(("group/known/src/lib.rs", "Engine::ordinary")),
+    );
+    target(&facts, ("group/app/src/lib.rs", "run", "v.generate"), None);
+}
+
+#[test]
+fn an_oversized_cargo_manifest_keeps_workspace_namesakes_in_the_uniqueness_count() {
+    // A valid manifest just above the Cargo binding scanner's 256 KiB bound.
+    let workspace = format!(
+        "[workspace]\nmembers=['app','peer']\n#{}\n",
+        "x".repeat(256 * 1024)
+    );
+    let app = format!("{APP}[dependencies]\nengine={{path='../../known'}}\n");
+    let facts = generation(&[
+        ("group/Cargo.toml", &workspace),
+        ("group/app/Cargo.toml", &app),
+        (
+            "group/app/src/lib.rs",
+            "fn run() { let v=obtain(); v.shared(); v.stable(); }",
+        ),
+        ("group/peer/Cargo.toml", PEER),
+        (
+            "group/peer/src/lib.rs",
+            "pub struct Peer; impl Peer { pub fn shared(&self) {} }",
+        ),
+        ("known/Cargo.toml", ENGINE),
+        (
+            "known/src/lib.rs",
+            "pub struct Known; impl Known { pub fn shared(&self) {} pub fn stable(&self) {} }",
+        ),
+    ]);
+    target(&facts, ("group/app/src/lib.rs", "run", "v.shared"), None);
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.stable"),
+        Some(("known/src/lib.rs", "Known::stable")),
+    );
+}
+
+#[test]
+fn only_visible_instance_methods_compete_for_cross_crate_unknown_receivers() {
+    let facts = generation(&[
+        ("group/Cargo.toml", "[workspace]\nmembers=['app','known']\n"),
+        ("group/app/Cargo.toml", APP),
+        (
+            "group/app/src/lib.rs",
+            "mod local; fn run() { let v=obtain(); v.private_member(); v.factory(); v.consume(); v.local_member(); }",
+        ),
+        (
+            "group/app/src/local.rs",
+            "pub struct Local; impl Local { pub(crate) fn local_member(&self) {} }",
+        ),
+        ("group/known/Cargo.toml", ENGINE),
+        (
+            "group/known/src/lib.rs",
+            "pub mod engine { pub struct Known; impl Known { pub(super) fn private_member(&self) {} pub fn factory(_flag: bool) {} pub fn consume(self: Box<Self>) {} } }",
+        ),
+    ]);
+    for name in ["v.private_member", "v.factory"] {
+        target(&facts, ("group/app/src/lib.rs", "run", name), None);
+    }
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.consume"),
+        Some(("group/known/src/lib.rs", "engine::Known::consume")),
+    );
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.local_member"),
+        Some(("group/app/src/local.rs", "Local::local_member")),
+    );
+}
+
+#[test]
+fn an_opaque_path_dependency_can_block_but_cannot_supply_a_receiver_target() {
+    let app = format!(
+        "{APP}[dependencies]\nknown={{package='engine',path='../known'}}\npeer={{path='../opaque'}}\n"
+    );
+    let opaque = format!("{PEER}#{}\n", "x".repeat(256 * 1024));
+    let facts = generation(&[
+        ("app/Cargo.toml", &app),
+        (
+            "app/src/lib.rs",
+            "fn run() { let v=obtain(); v.shared(); v.opaque_only(); v.proven(); }",
+        ),
+        ("known/Cargo.toml", ENGINE),
+        (
+            "known/src/lib.rs",
+            "pub struct Known; impl Known { pub fn shared(&self) {} pub fn proven(&self) {} }",
+        ),
+        ("opaque/Cargo.toml", &opaque),
+        (
+            "opaque/src/lib.rs",
+            "pub struct Peer; impl Peer { pub fn shared(&self) {} pub fn opaque_only(&self) {} }",
+        ),
+    ]);
+    for name in ["v.shared", "v.opaque_only"] {
+        target(&facts, ("app/src/lib.rs", "run", name), None);
+    }
+    target(
+        &facts,
+        ("app/src/lib.rs", "run", "v.proven"),
+        Some(("known/src/lib.rs", "Known::proven")),
+    );
+}
+
+#[test]
+fn an_opaque_workspace_member_can_bring_an_unlisted_package_but_not_an_excluded_one() {
+    let opaque = format!(
+        "{PEER}[dependencies]\nleaf={{path='../leaf'}}\n#{}\n",
+        "x".repeat(256 * 1024)
+    );
+    let facts = generation(&[
+        (
+            "group/Cargo.toml",
+            "[workspace]\nmembers=['app','known','relay']\nexclude=['excluded']\n",
+        ),
+        ("group/app/Cargo.toml", APP),
+        (
+            "group/app/src/lib.rs",
+            "fn run() { let v=obtain(); v.shared(); v.only_leaf(); v.stable(); }",
+        ),
+        ("group/known/Cargo.toml", ENGINE),
+        (
+            "group/known/src/lib.rs",
+            "pub struct Known; impl Known { pub fn shared(&self) {} pub fn stable(&self) {} }",
+        ),
+        ("group/relay/Cargo.toml", &opaque),
+        ("group/relay/src/lib.rs", "pub fn relay() {}"),
+        ("group/leaf/Cargo.toml", BUILD),
+        (
+            "group/leaf/src/lib.rs",
+            "pub struct Leaf; impl Leaf { pub fn shared(&self) {} pub fn only_leaf(&self) {} }",
+        ),
+        ("group/excluded/Cargo.toml", DEV),
+        (
+            "group/excluded/src/lib.rs",
+            "pub struct Excluded; impl Excluded { pub fn stable(&self) {} }",
+        ),
+        ("separate/Cargo.toml", "[workspace]\nmembers=['other']\n"),
+        ("separate/other/Cargo.toml", PEER),
+        (
+            "separate/other/src/lib.rs",
+            "pub struct Other; impl Other { pub fn stable(&self) {} }",
+        ),
+    ]);
+    for name in ["v.shared", "v.only_leaf"] {
+        target(&facts, ("group/app/src/lib.rs", "run", name), None);
+    }
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.stable"),
+        Some(("group/known/src/lib.rs", "Known::stable")),
+    );
+}
+
+#[test]
+fn an_unlocated_inherited_dependency_can_only_veto_matching_direct_and_workspace_candidates() {
+    let pointer = format!("../{}", "./".repeat(520));
+    let app = format!(
+        "{APP}workspace='{pointer}'\n[dependencies]\nengine={{path='../../known'}}\nalt.workspace=true\nleaf.workspace=true\n"
+    );
+    let facts = generation(&[
+        (
+            "group/Cargo.toml",
+            "[workspace]\nmembers=['app','peer']\n[workspace.dependencies]\nalt={path='../alt'}\nleaf={path='leaf'}\nunused={path='../unused'}\n",
+        ),
+        ("group/app/Cargo.toml", &app),
+        (
+            "group/app/src/lib.rs",
+            "fn run() { let v=obtain(); v.shared(); v.only_alt(); v.stable(); }",
+        ),
+        ("group/peer/Cargo.toml", PEER),
+        (
+            "group/peer/src/lib.rs",
+            "pub struct Peer; impl Peer { pub fn indirect(&self) {} } fn run() { let v=obtain(); v.indirect(); }",
+        ),
+        (
+            "group/leaf/Cargo.toml",
+            "[package]\nname='leaf'\nversion='0.1.0'\n",
+        ),
+        (
+            "group/leaf/src/lib.rs",
+            "pub struct Leaf; impl Leaf { pub fn indirect(&self) {} }",
+        ),
+        ("known/Cargo.toml", ENGINE),
+        (
+            "known/src/lib.rs",
+            "pub struct Known; impl Known { pub fn shared(&self) {} pub fn stable(&self) {} }",
+        ),
+        ("alt/Cargo.toml", "[package]\nname='alt'\nversion='0.1.0'\n"),
+        (
+            "alt/src/lib.rs",
+            "pub struct Alt; impl Alt { pub fn shared(&self) {} pub fn only_alt(&self) {} }",
+        ),
+        (
+            "unused/Cargo.toml",
+            "[package]\nname='unused'\nversion='0.1.0'\n",
+        ),
+        (
+            "unused/src/lib.rs",
+            "pub struct Unused; impl Unused { pub fn stable(&self) {} }",
+        ),
+    ]);
+    for name in ["v.shared", "v.only_alt"] {
+        target(&facts, ("group/app/src/lib.rs", "run", name), None);
+    }
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.stable"),
+        Some(("known/src/lib.rs", "Known::stable")),
+    );
+    target(&facts, ("group/peer/src/lib.rs", "run", "v.indirect"), None);
+}
+
+#[test]
+fn a_trait_receiver_in_a_possible_crate_can_veto_but_cannot_supply_a_name_only_edge() {
+    let facts = generation(&[
+        (
+            "group/Cargo.toml",
+            "[workspace]\nmembers=['app','known','options/anchor*/../maybe']\n",
+        ),
+        ("group/app/Cargo.toml", APP),
+        (
+            "group/app/src/lib.rs",
+            "fn run() { let v=obtain(); v.clone(); v.as_ref(); v.stable(); }",
+        ),
+        ("group/known/Cargo.toml", ENGINE),
+        (
+            "group/known/src/lib.rs",
+            "pub struct Known; impl Known { pub fn clone(&self) {} pub fn stable(&self) {} }",
+        ),
+        ("group/options/anchor-dir/src/lib.rs", "pub fn anchor() {}"),
+        ("group/options/maybe/Cargo.toml", PEER),
+        (
+            "group/options/maybe/src/lib.rs",
+            "pub struct Maybe; impl Clone for Maybe { fn clone(&self) -> Self { Self } } impl AsRef<Self> for Maybe { fn as_ref(&self) -> &Self { self } } impl Maybe { fn stable(&self) {} }",
+        ),
+    ]);
+    for name in ["v.clone", "v.as_ref"] {
+        target(&facts, ("group/app/src/lib.rs", "run", name), None);
+    }
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.stable"),
+        Some(("group/known/src/lib.rs", "Known::stable")),
+    );
+}
+
+#[test]
+fn an_external_opaque_member_can_bring_a_workspace_local_dependency_into_scope() {
+    let relay = format!(
+        "{PEER}workspace='../group'\n[dependencies]\nleaf={{path='../group/leaf'}}\n#{}\n",
+        "x".repeat(256 * 1024)
+    );
+    let facts = generation(&[
+        (
+            "group/Cargo.toml",
+            "[workspace]\nmembers=['app','known','../relay']\n",
+        ),
+        ("group/app/Cargo.toml", APP),
+        (
+            "group/app/src/lib.rs",
+            "fn run() { let v=obtain(); v.shared(); v.solo(); }",
+        ),
+        ("group/known/Cargo.toml", ENGINE),
+        (
+            "group/known/src/lib.rs",
+            "pub struct Known; impl Known { pub fn shared(&self) {} pub fn solo(&self) {} }",
+        ),
+        ("group/leaf/Cargo.toml", BUILD),
+        (
+            "group/leaf/src/lib.rs",
+            "pub struct Leaf; impl Leaf { pub fn shared(&self) {} }",
+        ),
+        ("relay/Cargo.toml", &relay),
+        ("relay/src/lib.rs", "pub fn relay() {}"),
+    ]);
+    target(&facts, ("group/app/src/lib.rs", "run", "v.shared"), None);
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.solo"),
+        Some(("group/known/src/lib.rs", "Known::solo")),
+    );
+}
+
+#[test]
+fn an_unread_workspace_dependency_definition_can_veto_in_its_declared_class() {
+    let workspace = format!(
+        "[workspace]\nmembers=['app']\n[workspace.dependencies]\nalt={{path='../alt'}}\n#{}\n",
+        "x".repeat(256 * 1024)
+    );
+    let app = format!(
+        "{APP}[dependencies]\nengine={{path='../../known'}}\n[dev-dependencies]\nalt.workspace=true\n"
+    );
+    let run = "fn run() { let v=obtain(); v.shared(); v.only_alt(); }";
+    let facts = generation(&[
+        ("group/Cargo.toml", &workspace),
+        ("group/app/Cargo.toml", &app),
+        ("group/app/src/lib.rs", run),
+        ("group/app/tests/check.rs", run),
+        ("known/Cargo.toml", ENGINE),
+        (
+            "known/src/lib.rs",
+            "pub struct Known; impl Known { pub fn shared(&self) {} }",
+        ),
+        ("alt/Cargo.toml", "[package]\nname='alt'\nversion='0.1.0'\n"),
+        (
+            "alt/src/lib.rs",
+            "pub struct Alt; impl Alt { pub fn shared(&self) {} pub fn only_alt(&self) {} }",
+        ),
+    ]);
+    target(
+        &facts,
+        ("group/app/src/lib.rs", "run", "v.shared"),
+        Some(("known/src/lib.rs", "Known::shared")),
+    );
+    for name in ["v.shared", "v.only_alt"] {
+        target(&facts, ("group/app/tests/check.rs", "run", name), None);
+    }
+}
+
+#[test]
+fn an_unindexed_explicit_workspace_keeps_inherited_and_possible_sibling_namesakes() {
+    let long = format!("workspace='../../{}'\n", "./".repeat(520));
+    for pointer in ["workspace='../..'\n", "", long.as_str()] {
+        let app = format!(
+            "{APP}{pointer}[dependencies]\nengine={{path='../known'}}\nalt.workspace=true\n"
+        );
+        let facts = generation(&[
+            ("app/Cargo.toml", &app),
+            (
+                "app/src/lib.rs",
+                "fn run() { let v=obtain(); v.shared(); v.only_alt(); v.sibling(); v.solo(); }",
+            ),
+            ("known/Cargo.toml", ENGINE),
+            (
+                "known/src/lib.rs",
+                "pub struct Known; impl Known { pub fn shared(&self) {} pub fn sibling(&self) {} pub fn solo(&self) {} }",
+            ),
+            ("alt/Cargo.toml", "[package]\nname='alt'\nversion='0.1.0'\n"),
+            (
+                "alt/src/lib.rs",
+                "pub struct Alt; impl Alt { pub fn shared(&self) {} pub fn only_alt(&self) {} }",
+            ),
+            ("peer/Cargo.toml", PEER),
+            (
+                "peer/src/lib.rs",
+                "pub struct Peer; impl Peer { pub fn sibling(&self) {} }",
+            ),
+        ]);
+        for name in ["v.shared", "v.only_alt", "v.sibling"] {
+            target(&facts, ("app/src/lib.rs", "run", name), None);
+        }
+        target(
+            &facts,
+            ("app/src/lib.rs", "run", "v.solo"),
+            Some(("known/src/lib.rs", "Known::solo")),
+        );
+    }
+}
+
+#[test]
+fn an_external_workspace_peer_can_veto_without_a_direct_dependency_declaration() {
+    for pointer in ["workspace='../..'\n", ""] {
+        let app = format!("{APP}{pointer}[dependencies]\nengine={{path='../known'}}\n");
+        let facts = generation(&[
+            ("app/Cargo.toml", &app),
+            (
+                "app/src/lib.rs",
+                "fn run() { let v=obtain(); v.shared(); v.solo(); }",
+            ),
+            ("known/Cargo.toml", ENGINE),
+            (
+                "known/src/lib.rs",
+                "pub struct Known; impl Known { pub fn shared(&self) {} pub fn solo(&self) {} }",
+            ),
+            ("peer/Cargo.toml", PEER),
+            (
+                "peer/src/lib.rs",
+                "pub struct Peer; impl Peer { pub fn shared(&self) {} }",
+            ),
+            (
+                "independent/Cargo.toml",
+                "[workspace]\nmembers=['member']\n",
+            ),
+            ("independent/member/Cargo.toml", BUILD),
+            (
+                "independent/member/src/lib.rs",
+                "pub struct Other; impl Other { pub fn solo(&self) {} }",
+            ),
+        ]);
+        target(&facts, ("app/src/lib.rs", "run", "v.shared"), None);
+        target(
+            &facts,
+            ("app/src/lib.rs", "run", "v.solo"),
+            Some(("known/src/lib.rs", "Known::solo")),
+        );
+    }
+}
+
+#[test]
+fn an_over_bound_pointer_can_refer_past_an_intervening_workspace() {
+    let ancestors = format!("../../../{}", "./".repeat(520));
+    for pointer in [ancestors.clone(), format!("{ancestors}outer")] {
+        let app = format!(
+            "{APP}workspace='{pointer}'\n[dependencies]\nengine={{path='../../known'}}\nalt.workspace=true\n"
+        );
+        let facts = generation(&[
+            (
+                "group/Cargo.toml",
+                "[workspace]\nmembers=['member']\nexclude=['app']\n[workspace.dependencies]\nalt={package='peer',path='member'}\n",
+            ),
+            ("group/member/Cargo.toml", PEER),
+            ("group/member/src/lib.rs", "pub fn marker() {}"),
+            ("group/app/Cargo.toml", &app),
+            (
+                "group/app/src/lib.rs",
+                "fn run() { let v=obtain(); v.shared(); v.only_alt(); v.solo(); }",
+            ),
+            ("known/Cargo.toml", ENGINE),
+            (
+                "known/src/lib.rs",
+                "pub struct Known; impl Known { pub fn shared(&self) {} pub fn solo(&self) {} }",
+            ),
+            ("alt/Cargo.toml", "[package]\nname='alt'\nversion='0.1.0'\n"),
+            (
+                "alt/src/lib.rs",
+                "pub struct Alt; impl Alt { pub fn shared(&self) {} pub fn only_alt(&self) {} }",
+            ),
+        ]);
+        for name in ["v.shared", "v.only_alt"] {
+            target(&facts, ("group/app/src/lib.rs", "run", name), None);
+        }
+        target(
+            &facts,
+            ("group/app/src/lib.rs", "run", "v.solo"),
+            Some(("known/src/lib.rs", "Known::solo")),
+        );
+    }
 }

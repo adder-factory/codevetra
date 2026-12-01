@@ -12,6 +12,7 @@ use super::{
 
 #[derive(Default)]
 pub(super) struct ImplScopes {
+    pub(super) has_trait_receivers: bool,
     test_items: HashMap<FileId, Vec<(u64, u64)>>,
     files: HashMap<FileId, FileScopes>,
 }
@@ -22,6 +23,7 @@ struct FileScopes {
     impls: Vec<(u64, u64)>,
     inline_impls: Vec<(u64, u64, super::SymbolId)>,
     receiver_methods: Vec<(u64, u64)>,
+    trait_receivers: Vec<(u64, u64)>,
     lifetime_functions: Vec<(u64, u64)>,
     macros: Vec<(u64, u64)>,
     /// Argument scopes that remain opaque even to qualified type/module paths.
@@ -57,6 +59,7 @@ pub(super) fn metadata_binding(language: &str, binding: &ExtractedImportBinding)
                 | "<rust-test-compilation>"
                 | "<rust-plain-inline-impl>"
                 | "<rust-inherent-receiver-method>"
+                | "<rust-trait-receiver-method>"
                 | "<rust-lifetime-root-function>"
                 | "<rust-inline-file-module>"
                 | "<rust-scoped-module-glob>"
@@ -147,6 +150,13 @@ where
     scopes.impls.sort_unstable();
     scopes.inline_impls.sort_unstable();
     scopes.receiver_methods.sort_unstable();
+    scopes.trait_receivers.sort_unstable();
+    target
+        .index
+        .languages
+        .rust_paths
+        .use_scopes
+        .has_trait_receivers |= !scopes.trait_receivers.is_empty();
     scopes.lifetime_functions.sort_unstable();
     scopes.macros.sort_unstable();
     merge_block_scopes(&mut scopes.opaque_qualified_arguments, cancelled)?;
@@ -211,6 +221,7 @@ fn local_item_extent(
 fn scopes_empty(scopes: &FileScopes) -> bool {
     [
         scopes.impls.is_empty(),
+        scopes.trait_receivers.is_empty(),
         scopes.inline_impls.is_empty(),
         scopes.item_blocks.is_empty(),
         scopes.lifetime_functions.is_empty(),
@@ -417,6 +428,9 @@ fn retain_binding(
             Ok(())
         }
         "<rust-plain-root-impl>" => push_scope(budget, (&mut scopes.impls, binding)),
+        "<rust-trait-receiver-method>" => {
+            push_scope(budget, (&mut scopes.trait_receivers, binding))
+        }
         "<rust-inherent-receiver-method>" => {
             push_scope(budget, (&mut scopes.receiver_methods, binding))
         }
@@ -556,6 +570,11 @@ fn push_scope(
     )?;
     scopes.push((binding.span.start_byte(), binding.span.end_byte()));
     Ok(())
+}
+
+pub(super) fn trait_receiver(index: &ResolutionIndex, file: &FileId, span: (u64, u64)) -> bool {
+    file_scopes(index, file)
+        .is_some_and(|scopes| scopes.trait_receivers.binary_search(&span).is_ok())
 }
 
 pub(super) fn test_site(index: &ResolutionIndex, file: &FileId, span: super::SourceSpan) -> bool {

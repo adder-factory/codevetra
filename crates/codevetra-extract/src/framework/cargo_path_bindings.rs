@@ -1,5 +1,6 @@
 //! Bounded Cargo manifest evidence for target ownership and local path dependencies.
 use super::FrameworkBuilder;
+use crate::framework_manifest::WorkspaceEntryKind;
 use crate::{
     CargoDependencyKind, ExtractError, ExtractedImportBinding, ImportBindingKind,
     budget::import_binding_budget_bytes, source_lines::SourceByteRange,
@@ -17,18 +18,20 @@ pub(super) fn extract(builder: &mut FrameworkBuilder<'_, '_>) -> Result<(), Extr
     let snapshot = builder.snapshot;
     if snapshot.language() != SourceLanguage::Toml
         || snapshot.path().as_str().rsplit('/').next() != Some("Cargo.toml")
-        || snapshot.source().len() > MAXIMUM_MANIFEST_BYTES
     {
         return Ok(());
     }
     builder.bridge.check_cancelled()?;
+    if snapshot.source().len() > MAXIMUM_MANIFEST_BYTES {
+        return opaque_manifest(builder);
+    }
     builder.bridge.budget.reserve_working_bytes(
         u64::try_from(snapshot.source().len())
             .map_err(|_| ExtractError::OutputLimit)?
             .saturating_mul(PARSE_BYTES_PER_SOURCE_BYTE),
     )?;
     let Ok(document) = Document::parse(snapshot.source()) else {
-        return Ok(());
+        return opaque_manifest(builder);
     };
     builder.bridge.check_cancelled()?;
     if let Some(package) = document.get("package").and_then(Item::as_table)
@@ -232,17 +235,7 @@ fn workspace_bindings(
         builder.snapshot.source().len(),
     ))?;
     if let Some(explicit) = explicit {
-        target_binding(
-            builder,
-            (
-                "<cargo-package-workspace>",
-                explicit
-                    .as_str()
-                    .filter(|path| safe_binding_path(path))
-                    .unwrap_or("<unknown>"),
-            ),
-            span,
-        )?;
+        package_workspace_binding(builder, explicit.as_str(), span)?;
     }
     let Some(workspace) = document.get("workspace") else {
         return Ok(());
@@ -256,9 +249,17 @@ fn workspace_bindings(
         target_binding(builder, ("<cargo-workspace-modern-edition>", "."), span)?;
     }
     let mut complete = workspace.is_table();
-    for (key, marker) in [
-        ("members", "<cargo-workspace-member>"),
-        ("exclude", "<cargo-workspace-exclude>"),
+    for (key, marker, kind) in [
+        (
+            "members",
+            "<cargo-workspace-member>",
+            WorkspaceEntryKind::Member,
+        ),
+        (
+            "exclude",
+            "<cargo-workspace-exclude>",
+            WorkspaceEntryKind::Exclusion,
+        ),
     ] {
         let Some(entries) = workspace.get(key) else {
             continue;
@@ -276,11 +277,12 @@ fn workspace_bindings(
                 crate::framework_manifest::normalized_workspace_pattern(
                     builder.path(),
                     value,
-                    "cargo",
+                    Some(kind),
                 )
             });
             if let Some(pattern) = pattern.filter(|pattern| {
-                pattern.len() <= MAXIMUM_BINDING_BYTES && !pattern.contains(['{', '}'])
+                pattern.len() <= MAXIMUM_BINDING_BYTES
+                    && (kind == WorkspaceEntryKind::Exclusion || !pattern.contains(['{', '}']))
             }) {
                 target_binding(builder, (marker, &pattern), span)?;
             } else if item.as_str() != Some(".") || key != "members" {
@@ -296,6 +298,39 @@ fn workspace_bindings(
         ),
         span,
     )
+}
+
+fn package_workspace_binding(
+    builder: &mut FrameworkBuilder<'_, '_>,
+    pointer: Option<&str>,
+    span: SourceSpan,
+) -> Result<(), ExtractError> {
+    const MARKER: &str = "<cargo-package-workspace>";
+    if let Some(path) = pointer.filter(|path| safe_binding_path(path)) {
+        return target_binding(builder, (MARKER, path), span);
+    }
+    // Keep the binding length limit. For an over-bound relative spelling made
+    // entirely of ancestor/current-directory components, a count bounds the
+    // possible workspace without granting positive membership.
+    if let Some(path) =
+        pointer.filter(|path| path.len() > MAXIMUM_BINDING_BYTES && !path.starts_with('/'))
+    {
+        let mut ancestors = 0_usize;
+        for component in path.split('/') {
+            builder.bridge.check_cancelled()?;
+            match component {
+                "" | "." => {}
+                ".." => ancestors = ancestors.checked_add(1).ok_or(ExtractError::OutputLimit)?,
+                _ => return target_binding(builder, (MARKER, "<unknown>"), span),
+            }
+        }
+        return target_binding_kind(
+            builder,
+            (MARKER, &ancestors.to_string(), "<cargo-possible-ancestor>"),
+            span,
+        );
+    }
+    target_binding(builder, (MARKER, "<unknown>"), span)
 }
 
 fn target_roots(
@@ -432,6 +467,18 @@ fn declared_targets(
         }
     }
     Ok(true)
+}
+
+/// The unread manifest might define a workspace, a target or a dependency.
+fn opaque_manifest(builder: &mut FrameworkBuilder<'_, '_>) -> Result<(), ExtractError> {
+    let source = builder.snapshot.source();
+    let Some(first) = source.chars().next() else {
+        return Ok(());
+    };
+    let span = builder
+        .lines
+        .span(SourceByteRange::new(0, first.len_utf8(), source.len()))?;
+    target_binding(builder, ("<cargo-opaque-manifest>", "<unknown>"), span)
 }
 
 fn target_binding(

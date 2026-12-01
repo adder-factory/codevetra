@@ -6253,7 +6253,7 @@ struct ManifestWorkspaceExclusion<'context, Cancel> {
     source: &'context ResolutionCandidate,
     index: &'context ResolutionIndex,
     workspace: ManifestWorkspaceTag<'context>,
-    package_directory: &'context str,
+    package: ManifestPackageTag<'context>,
     cancelled: &'context mut Cancel,
 }
 
@@ -6851,7 +6851,7 @@ where
             source,
             index,
             workspace,
-            package_directory: package.directory,
+            package,
             cancelled,
         })? {
             continue;
@@ -6910,6 +6910,7 @@ struct ManifestWorkspaceTag<'name> {
 
 #[derive(Clone, Copy)]
 struct ManifestPackageTag<'name> {
+    manifest: &'name str,
     ecosystem: &'static str,
     name: &'name str,
     directory: &'name str,
@@ -6946,6 +6947,7 @@ fn manifest_package_tag(qualified_name: &str) -> Option<ManifestPackageTag<'_>> 
         let (name, directory) = suffix.split_once("::manifest-dir::")?;
         if !name.is_empty() && !directory.is_empty() {
             return Some(ManifestPackageTag {
+                manifest,
                 ecosystem,
                 name,
                 directory: if ecosystem == "cargo" {
@@ -6974,22 +6976,8 @@ fn cargo_workspace_needs_expansion(pattern: &str) -> bool {
     pattern.split('/').any(|part| part == "..")
 }
 
-fn cargo_workspace_exclusion_matches(matcher: &globset::GlobMatcher, directory: &str) -> bool {
-    let pattern = matcher.glob().glob();
-    if cargo_workspace_needs_expansion(pattern) {
-        // The traversed prefix is unknown. A differing literal suffix still
-        // proves a package falls outside every possible expansion.
-        let mut directories = directory.rsplit('/');
-        return pattern
-            .rsplit('/')
-            .take_while(|part| *part != ".." && literal_workspace_path(part))
-            .filter(|part| !matches!(*part, "" | "."))
-            .all(|part| directories.next() == Some(part));
-    }
-    if literal_workspace_path(pattern) {
-        return std::path::Path::new(directory).starts_with(pattern);
-    }
-    matcher.is_match(directory)
+fn cargo_workspace_exclusion_matches(exclusion: &str, manifest: &str) -> bool {
+    exclusion == "." || std::path::Path::new(manifest).starts_with(exclusion)
 }
 
 /// A separate literal members entry can admit a package also matched by a glob.
@@ -7034,7 +7022,7 @@ where
         source,
         index,
         workspace,
-        package_directory,
+        package,
         cancelled,
     } = input;
     for (qualified_name, _) in ordered_resolution_candidates(index) {
@@ -7047,22 +7035,19 @@ where
         if exclusion.ecosystem != workspace.ecosystem || exclusion.root != workspace.root {
             continue;
         }
-        let Ok(glob) = GlobBuilder::new(exclusion.pattern)
-            .literal_separator(true)
-            .build()
-        else {
-            continue;
-        };
-        let matcher = glob.compile_matcher();
         if workspace.ecosystem == "cargo" {
-            if cargo_workspace_exclusion_matches(&matcher, package_directory) {
+            if cargo_workspace_exclusion_matches(exclusion.pattern, package.manifest) {
                 return Ok(!cargo_manifest_lists_directory(
                     index,
-                    (source, workspace.pattern, package_directory),
+                    (source, workspace.pattern, package.directory),
                     cancelled,
                 )?);
             }
-        } else if matcher.is_match(package_directory) {
+        } else if let Ok(glob) = GlobBuilder::new(exclusion.pattern)
+            .literal_separator(true)
+            .build()
+            && glob.compile_matcher().is_match(package.directory)
+        {
             return Ok(true);
         }
     }
@@ -8813,27 +8798,23 @@ struct ReferenceLookup<'reference> {
 }
 
 impl<'reference> ReferenceLookup<'reference> {
-    fn apply_dispatch(
+    fn apply_dispatch<Cancel>(
         &self,
         index: &ResolutionIndex,
         (source, site): (&FileDocumentIdentity, SourceSpan),
         mut resolution: ReferenceResolution,
-    ) -> ReferenceResolution {
+        cancelled: &mut Cancel,
+    ) -> Result<ReferenceResolution, StageItemFailure>
+    where
+        Cancel: FnMut() -> bool,
+    {
         // Earlier import and lexical tiers can also supply a candidate. Apply
         // the same reachability fence before labelling any Rust receiver guess.
         if source.language == "rust"
-            && self.dynamic_dispatch_name.is_some()
+            && let Some(name) = self.dynamic_dispatch_name
             && let Some(target) = &resolution.target
-            && (target.kind != SymbolKind::Method
-                || index
-                    .qualtype
-                    .owners
-                    .get(&target.symbol_id)
-                    .and_then(|owner| owner.source_scope.as_ref())
-                    .is_none_or(|(file, start, end)| {
-                        !rust_dispatch_scope::Caller::at(index, (&source.file_id, site))
-                            .reaches((file, (*start, *end)))
-                    }))
+            && !rust_dispatch_scope::Caller::at(index, (&source.file_id, site))
+                .permits_target((name, target), cancelled)?
         {
             resolution = ReferenceResolution::unresolved(DYNAMIC_DISPATCH_UNRESOLVED_PROVENANCE);
         }
@@ -8845,7 +8826,7 @@ impl<'reference> ReferenceLookup<'reference> {
             target.confidence = DYNAMIC_DISPATCH_CONFIDENCE;
             target.provenance = DYNAMIC_DISPATCH_PROVENANCE;
         }
-        resolution
+        Ok(resolution)
     }
 
     fn classify(reference: &'reference ExtractedReference) -> Self {
@@ -8973,7 +8954,12 @@ where
         ),
         cancelled,
     )?;
-    let resolution = lookup.apply_dispatch(index, (context.identity, reference.span), resolution);
+    let resolution = lookup.apply_dispatch(
+        index,
+        (context.identity, reference.span),
+        resolution,
+        cancelled,
+    )?;
     let resolution = go_module_paths::prefer(
         index,
         (
@@ -13442,8 +13428,7 @@ where
         ProjectResolutionCandidates::new(candidate_bucket, source, request.name)?,
         |candidate| {
             rust_receiver.as_ref().is_none_or(|caller| {
-                candidate.kind == SymbolKind::Method
-                    && caller.reaches((&candidate.file_id, candidate.declaration_span))
+                caller.candidate_reach(candidate) == rust_dispatch_scope::Reach::Proven
             }) && is_project_candidate(ProjectCandidateInput {
                 modules: &index.modules,
                 source,

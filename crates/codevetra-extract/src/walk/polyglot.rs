@@ -462,6 +462,10 @@ fn visit_rust_callable(
     } else {
         SymbolKind::Function
     };
+    let instance = kind == SymbolKind::Method && super::syntax::rust_method_takes_receiver(node);
+    if instance {
+        rust_use_guards::trait_receiver(builder, node)?;
+    }
     let visibility = rust_visibility(builder, node);
     visit_callable(
         builder,
@@ -471,7 +475,7 @@ fn visit_rust_callable(
             kind,
             exported: visibility.is_some(),
             async_symbol: rust_async(node),
-            static_member: false,
+            static_member: kind == SymbolKind::Method && !instance,
             visibility,
         },
     )
