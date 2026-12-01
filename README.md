@@ -35,11 +35,11 @@ abstention instead of presenting stale or incomplete data as certainty.
 > before indexing or reconnecting hosts. Existing RocksDB state is preserved;
 > PostgreSQL-era v2 projects also need a source rebuild. See [Upgrade](#upgrade).
 
-Version [4.0.12](docs/releases/v4.0.12.md) resolves Rust calls through facade modules' `use` re-exports, stops
-dense source files from failing a whole index, makes evidence queries about 2.5 times faster, fixes the hotspots
-lens, and keeps semantic search available in watched projects by embedding changed documents after each sync.
-After upgrading, re-index source once for generation contract V38 and restart existing MCP hosts to load the new
-binary. The storage engine remains RocksDB 11.12.0.
+Version [4.0.13](docs/releases/v4.0.13.md) upgrades projects that an older long-running process still owns
+instead of reporting a false proof failure, resolves Rust imports declared inside inline test modules and through
+restricted re-exports, keeps the name-only method fallback within the calling crate's Cargo reach, and makes status
+about three times faster on large repositories. After upgrading, re-index source once for generation contract V39
+and restart existing MCP hosts to load the new binary. The storage engine remains RocksDB 11.12.0.
 
 ## Start here
 

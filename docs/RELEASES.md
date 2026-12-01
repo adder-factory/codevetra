@@ -24,6 +24,7 @@ provenance live on GitHub Releases.
 
 | Version | Date | Schema · Contract | Headline |
 | --- | --- | --- | --- |
+| [v4.0.13](releases/v4.0.13.md) | 2026-12-01 | Rocks v1 · V39 ↑ | Upgrades past older long-running owners, Rust inline-module imports and restricted re-exports, crate-scoped method fallback, and faster status and query discovery |
 | [v4.0.12](releases/v4.0.12.md) | 2026-11-30 | Rocks v1 · V38 ↑ | Rust calls through facade re-exports, dense files no longer fail an index, faster evidence queries, a working hotspots lens, and semantic search that stays on in watched projects |
 | [v4.0.11](releases/v4.0.11.md) | 2026-11-29 | Rocks v1 · V37 | Two-hour index budget with a ten-minute stall stop, truthful index failure codes, and batched parse-cache writes for faster cold rebuilds |
 | [v4.0.10](releases/v4.0.10.md) | 2026-11-29 | Rocks v1 · V37 ↑ | Quarantined index failures, Linux and idle-aware watchers, central-server setup, precise code-health findings, Rust 1.100.1 and current dependencies |
