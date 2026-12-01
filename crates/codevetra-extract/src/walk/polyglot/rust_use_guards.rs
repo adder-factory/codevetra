@@ -46,6 +46,9 @@ pub(super) fn unrepresented_bindings(
     if node.kind() == "function_item" {
         return lifetime_function(builder, node);
     }
+    if node.kind() == "extern_crate_declaration" {
+        extern_qualifier(builder, node)?;
+    }
     if matches!(node.kind(), "mod_item" | "extern_crate_declaration") {
         return macro_import(builder, node);
     }
@@ -108,14 +111,22 @@ fn standard_macro_definition(
     let Some(name) = node.child_by_field_name("name") else {
         return Ok(());
     };
-    let name = builder.context.owned_text(name)?;
-    if !EXPRESSION_MACROS.contains(&name.as_str()) {
+    let name = super::super::rust_macro::macro_identifier(builder.context.text(name));
+    if !EXPRESSION_MACROS.contains(&name) {
         return Ok(());
     }
+    let name = builder.context.copy_text(name)?;
+    // Unconventional attributes (including cfg_attr and macro_export) can
+    // export this spelling at the crate root from a different module file.
+    let export = if super::rust_module_scopes::conventional_attributes(builder, node, true)? {
+        "*"
+    } else {
+        "<possible-crate-export>"
+    };
     builder.emit_import_binding(ExtractedImportBinding {
         kind: ImportBindingKind::Namespace,
         module_specifier: "<rust-standard-macro-definition>".to_owned(),
-        imported_name: "*".to_owned(),
+        imported_name: export.to_owned(),
         local_name: name,
         span: crate::walk::syntax::span_for(node)?,
     })
@@ -131,19 +142,23 @@ fn opaque_macro(
     };
     let item = statement_scope(node)
         .is_some_and(|scope| matches!(scope.kind(), "source_file" | "declaration_list"));
-    let standard = if item {
-        builtin_compile_error(builder, node)?
+    let (marker, standard) = if item {
+        (
+            "<rust-opaque-root-macro>",
+            builtin_compile_error(builder, node)?,
+        )
     } else {
-        qualified_expression_macro(builder, (node, tokens))?
+        expression_macro_arguments(builder, (node, tokens))?
     };
+    if standard.is_none()
+        && let Some(path) = node.child_by_field_name("macro")
+        && let Some(name) = super::super::rust_macro::bare_assertion(builder.context.text(path))
+    {
+        super::super::rust_macro::textual_assertion(builder, tokens, name)?;
+    }
     builder.emit_import_binding(ExtractedImportBinding {
         kind: ImportBindingKind::Namespace,
-        module_specifier: if item {
-            "<rust-opaque-root-macro>"
-        } else {
-            "<rust-opaque-macro>"
-        }
-        .to_owned(),
+        module_specifier: marker.to_owned(),
         imported_name: node.start_byte().to_string(),
         local_name: standard.unwrap_or_else(|| "*".to_owned()),
         span: crate::walk::syntax::span_for(tokens)?,
@@ -151,65 +166,131 @@ fn opaque_macro(
     block_macro(builder, node)
 }
 
-fn qualified_expression_macro(
-    builder: &mut ExtractionBuilder<'_, '_>,
-    (node, tokens): (Node<'_>, Node<'_>),
-) -> Result<Option<String>, ExtractError> {
-    let Some(name) = node.child_by_field_name("macro") else {
-        return Ok(None);
-    };
-    let path = super::qualified_path::lookup_name(builder, name)?;
-    if path.as_deref().and_then(|path| path.rsplit("::").next()) == Some("compile_error")
-        || !flat_expression_arguments(builder, tokens)?
-    {
-        return Ok(None);
-    }
-    standard_expression_macro(builder, node)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatArguments {
+    QualifiedPaths,
+    Expressions,
 }
 
-/// Without blocks, declarations, or nested invocations, standard expression
-/// arguments cannot introduce a different type/module binding for a qualified
-/// path. Value bindings remain opaque to unqualified-name resolution.
+fn expression_macro_arguments(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    (node, tokens): (Node<'_>, Node<'_>),
+) -> Result<(&'static str, Option<String>), ExtractError> {
+    const OPAQUE: &str = "<rust-opaque-macro>";
+    let Some(name) = node.child_by_field_name("macro") else {
+        return Ok((OPAQUE, None));
+    };
+    let path = super::qualified_path::lookup_name(builder, name)?;
+    let leaf = path
+        .as_deref()
+        .and_then(|path| path.rsplit("::").next())
+        .map(super::super::rust_macro::macro_identifier);
+    if leaf == Some("compile_error") {
+        return Ok((OPAQUE, None));
+    }
+    let Some(arguments) = flat_expression_arguments(builder, tokens)? else {
+        return Ok((OPAQUE, None));
+    };
+    let standard = standard_expression_macro(builder, node)?;
+    // These standard macros evaluate expressions at their caller. Pattern
+    // macros and closures can introduce value bindings inside the token tree.
+    let expression = arguments == FlatArguments::Expressions
+        && leaf
+            .and_then(super::super::rust_macro::bare_assertion)
+            .is_some();
+    let marker = if expression && standard.is_some() {
+        "<rust-assert-expression-arguments>"
+    } else {
+        OPAQUE
+    };
+    Ok((marker, standard))
+}
+
+/// A flat token tree preserves qualified paths. Closure parameters can still
+/// bind a value name within the arguments.
 fn flat_expression_arguments(
     builder: &mut ExtractionBuilder<'_, '_>,
     tokens: Node<'_>,
-) -> Result<bool, ExtractError> {
+) -> Result<Option<FlatArguments>, ExtractError> {
     if tokens.has_error() || tokens.descendant_count() > MAXIMUM_FLAT_ARGUMENT_NODES {
-        return Ok(false);
+        return Ok(None);
     }
+    let mut arguments = FlatArguments::Expressions;
     for token in super::super::syntax::descendants_including_root(tokens) {
         builder.context.ensure_active()?;
         if token.kind() == "token_tree" && builder.context.text(token).starts_with('{') {
-            return Ok(false);
+            return Ok(None);
         }
         let spelling = if token.kind() == "identifier" {
             builder.context.text(token)
         } else {
             token.kind()
         };
-        if matches!(
-            spelling,
-            "!" | "#"
-                | ";"
-                | "let"
-                | "fn"
-                | "struct"
-                | "enum"
-                | "union"
-                | "type"
-                | "trait"
-                | "mod"
-                | "use"
-                | "impl"
-                | "const"
-                | "static"
-                | "extern"
-                | "macro_rules"
-        ) {
-            return Ok(false);
+        if spelling == "|" {
+            arguments = FlatArguments::QualifiedPaths;
+        }
+        if (spelling == "!" && possible_macro_invocation(token))
+            || matches!(
+                spelling,
+                "#" | ";"
+                    | "let"
+                    | "fn"
+                    | "struct"
+                    | "enum"
+                    | "union"
+                    | "type"
+                    | "trait"
+                    | "mod"
+                    | "use"
+                    | "impl"
+                    | "const"
+                    | "static"
+                    | "extern"
+                    | "macro_rules"
+            )
+        {
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some(arguments))
+}
+
+/// A macro bang follows a path and introduces a delimited group. A negation
+/// before an identifier or an operand after an opening delimiter is unary.
+fn possible_macro_invocation(bang: Node<'_>) -> bool {
+    let next = std::iter::successors(bang.next_sibling(), Node::next_sibling)
+        .find(|node| !node.is_extra());
+    if next.is_none_or(|node| node.kind() != "token_tree") {
+        return false;
+    }
+    let previous = std::iter::successors(bang.prev_sibling(), Node::prev_sibling)
+        .find(|node| !node.is_extra());
+    previous.is_some_and(|node| {
+        !matches!(
+            node.kind(),
+            "(" | "["
+                | "{"
+                | ","
+                | "!"
+                | "&&"
+                | "||"
+                | "=="
+                | "!="
+                | "="
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "%"
+                | "<"
+                | ">"
+                | "<="
+                | ">="
+                | "&"
+                | "^"
+                | "return"
+        )
+    })
 }
 
 fn builtin_compile_error(
@@ -267,33 +348,67 @@ fn standard_expression_macro(
     let Some(name) = node.child_by_field_name("macro") else {
         return Ok(None);
     };
-    let Some(mut path) = super::qualified_path::lookup_name(builder, name)? else {
+    let Some(path) = super::qualified_path::lookup_name(builder, name)? else {
         return Ok(None);
     };
-    if let Some((root, member)) = path.split_once("::")
-        && matches!(root, "std" | "core")
-        && EXPRESSION_MACROS.contains(&member)
-    {
-        let length = root.len();
-        path.truncate(length);
-        return Ok(Some(path));
+    if let Some((root, member)) = path.split_once("::") {
+        let root = super::super::rust_macro::macro_identifier(root);
+        let member = super::super::rust_macro::macro_identifier(member);
+        if matches!(root, "std" | "core") && EXPRESSION_MACROS.contains(&member) {
+            return builder.context.copy_text(root).map(Some);
+        }
+        return Ok(None);
     }
-    // The optional fallback omits the macro registry, so it cannot prove
-    // that a bare standard spelling has no local override.
-    let proven = name.kind() == "identifier"
-        && EXPRESSION_MACROS.contains(&path.as_str())
+    let canonical = super::super::rust_macro::macro_identifier(&path);
+    if name.kind() == "identifier"
+        && EXPRESSION_MACROS.contains(&canonical)
         && builder.optional_facts.records()
         && !builder
             .rust_macros
-            .is_defined((&path, node.start_byte()), builder.context.cancelled)?;
-    Ok(proven.then_some(path))
+            .is_defined((canonical, node.start_byte()), builder.context.cancelled)?
+    {
+        return builder.context.copy_text(canonical).map(Some);
+    }
+    Ok(None)
+}
+
+fn extern_qualifier(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    node: Node<'_>,
+) -> Result<(), ExtractError> {
+    let Some(alias) = node.child_by_field_name("alias") else {
+        return Ok(());
+    };
+    let name = super::super::rust_macro::macro_identifier(builder.context.text(alias));
+    if !matches!(name, "std" | "core")
+        || node.child_by_field_name("name").is_some_and(|original| {
+            super::super::rust_macro::macro_identifier(builder.context.text(original)) == name
+        })
+    {
+        return Ok(());
+    }
+    let Some(scope) = node.parent() else {
+        return Ok(());
+    };
+    builder.emit_import_binding(ExtractedImportBinding {
+        kind: ImportBindingKind::Namespace,
+        module_specifier: "<rust-extern-qualifier>".to_owned(),
+        local_name: name.to_owned(),
+        imported_name: if scope.kind() == "source_file" {
+            "file"
+        } else {
+            "local"
+        }
+        .to_owned(),
+        span: crate::walk::syntax::span_for(scope)?,
+    })
 }
 
 fn macro_import(
     builder: &mut ExtractionBuilder<'_, '_>,
     node: Node<'_>,
 ) -> Result<(), ExtractError> {
-    if !super::super::rust_macro::has_macro_use(builder, node) {
+    if !super::super::rust_macro::may_have_macro_use(builder, node)? {
         return Ok(());
     }
     let Some(scope) = node.parent().filter(|scope| {

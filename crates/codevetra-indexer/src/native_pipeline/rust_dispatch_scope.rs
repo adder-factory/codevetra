@@ -666,11 +666,15 @@ where
     let mut pending = VecDeque::new();
     pending.try_reserve(count).map_err(|_| StageItemFailure)?;
     let implicit = eligible_candidates(&mut workspace, cancelled)?;
-    let modern = workspace
+    let edition = workspace
         .manifest
         .import_bindings
         .iter()
-        .any(|binding| binding.local_name == "<cargo-workspace-modern-edition>");
+        .find_map(|binding| match binding.local_name.as_str() {
+            "<cargo-workspace-modern-edition>" => Some(WorkspaceEdition::Modern),
+            "<cargo-workspace-2015-edition>" => Some(WorkspaceEdition::Legacy),
+            _ => None,
+        });
     let mut expanded_opaque = false;
     // Close proven membership first. Each admitted package enters the bounded
     // queue once, at the strongest certainty justified by its dependency paths.
@@ -726,7 +730,7 @@ where
                 package,
                 target,
                 definitions,
-                (reach, modern),
+                (reach, edition),
                 cancelled,
             )?;
             for (dep, &certainty) in package.dependencies.all() {
@@ -793,12 +797,18 @@ where
     Ok(implicit)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceEdition {
+    Modern,
+    Legacy,
+}
+
 fn inherit_bindings<Cancel>(
     member: &Member<'_>,
     package: &mut Package,
     target: &mut ResolutionIndexTarget<'_>,
     definitions: &Definitions<'_>,
-    (reach, modern): (Reach, bool),
+    (reach, edition): (Reach, Option<WorkspaceEdition>),
     cancelled: &mut Cancel,
 ) -> Result<(), StageItemFailure>
 where
@@ -808,7 +818,16 @@ where
         if cancelled() {
             return Err(StageItemFailure);
         }
-        if reach == Reach::Proven && modern && binding.local_name == "<cargo-inherit-auto>" {
+        if reach == Reach::Proven
+            && edition == Some(WorkspaceEdition::Legacy)
+            && binding.local_name == "<cargo-inherit-edition>"
+        {
+            rust_dependency_paths::inherit_2015_edition(target.index, member.directory)?;
+        }
+        if reach == Reach::Proven
+            && edition == Some(WorkspaceEdition::Modern)
+            && binding.local_name == "<cargo-inherit-auto>"
+        {
             rust_dependency_paths::enable_auto(
                 target,
                 member.directory,

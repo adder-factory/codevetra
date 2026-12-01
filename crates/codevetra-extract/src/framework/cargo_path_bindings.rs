@@ -154,6 +154,7 @@ fn dependency_bindings(
             range.end,
             builder.snapshot.source().len(),
         ))?;
+        standard_qualifier_binding(builder, (alias, table), span)?;
         let Some(mut binding) = path_binding((alias, item), span) else {
             continue;
         };
@@ -177,6 +178,28 @@ fn dependency_bindings(
         append_binding(builder, binding)?;
     }
     Ok(())
+}
+
+/// A dependency named std or core can replace that path even when its
+/// library is in a registry or only one target-specific table applies.
+fn standard_qualifier_binding(
+    builder: &mut FrameworkBuilder<'_, '_>,
+    (alias, table): (&str, DependencyTable),
+    span: SourceSpan,
+) -> Result<(), ExtractError> {
+    if !matches!(alias, "std" | "core") {
+        return Ok(());
+    }
+    let kind = match table {
+        DependencyTable::Static => CargoDependencyKind::Normal,
+        DependencyTable::Scoped(kind) => kind,
+        DependencyTable::Workspace => return Ok(()),
+    };
+    target_binding_kind(
+        builder,
+        ("<cargo-standard-qualifier>", alias, kind.marker()),
+        span,
+    )
 }
 
 fn append_binding(
@@ -240,13 +263,16 @@ fn workspace_bindings(
     let Some(workspace) = document.get("workspace") else {
         return Ok(());
     };
-    if workspace
+    if let Some(edition) = workspace
         .get("package")
         .and_then(|package| package.get("edition"))
         .and_then(Item::as_str)
-        .is_some_and(modern_edition)
     {
-        target_binding(builder, ("<cargo-workspace-modern-edition>", "."), span)?;
+        if modern_edition(edition) {
+            target_binding(builder, ("<cargo-workspace-modern-edition>", "."), span)?;
+        } else if edition == "2015" {
+            target_binding(builder, ("<cargo-workspace-2015-edition>", "."), span)?;
+        }
     }
     let mut complete = workspace.is_table();
     for (key, marker, kind) in [
@@ -363,15 +389,7 @@ fn target_roots(
             .unwrap_or("src/lib.rs");
         target_binding(builder, ("<cargo-target-root>", path), span)?;
     }
-    let modern = package
-        .get("edition")
-        .and_then(Item::as_str)
-        .is_some_and(modern_edition);
-    let inherited_edition = package
-        .get("edition")
-        .and_then(|edition| edition.get("workspace"))
-        .and_then(Item::as_bool)
-        == Some(true);
+    let (modern, inherited_edition) = package_edition(builder, package, span)?;
     for (kind, directory, auto_key) in [
         ("bench", "benches", "autobenches"),
         ("test", "tests", "autotests"),
@@ -396,6 +414,30 @@ fn target_roots(
         }
     }
     Ok(())
+}
+
+fn package_edition(
+    builder: &mut FrameworkBuilder<'_, '_>,
+    package: &toml_edit::Table,
+    span: SourceSpan,
+) -> Result<(bool, bool), ExtractError> {
+    let modern = package
+        .get("edition")
+        .and_then(Item::as_str)
+        .is_some_and(modern_edition);
+    let inherited_edition = package
+        .get("edition")
+        .and_then(|edition| edition.get("workspace"))
+        .and_then(Item::as_bool)
+        == Some(true);
+    if package.get("edition").is_none()
+        || package.get("edition").and_then(Item::as_str) == Some("2015")
+    {
+        target_binding(builder, ("<cargo-package-2015-edition>", "."), span)?;
+    } else if inherited_edition {
+        target_binding(builder, ("<cargo-inherit-edition>", "."), span)?;
+    }
+    Ok((modern, inherited_edition))
 }
 
 fn modern_edition(edition: &str) -> bool {

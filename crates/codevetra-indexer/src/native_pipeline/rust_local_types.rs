@@ -231,7 +231,7 @@ where
     let (request, _, _, _) = query;
     Ok(index.qualtype.rust.files.contains_key(request.file_id)
         && !super::rust_use_bindings::root_macro(index, request.file_id)
-        && !super::rust_use_bindings::opaque_macro(index, request)
+        && !super::rust_use_bindings::opaque_macro(index, request, cancelled)?
         && file_module_scope(index, query, cancelled)?
         && !super::qualtype_generics::blocks_name(
             index,

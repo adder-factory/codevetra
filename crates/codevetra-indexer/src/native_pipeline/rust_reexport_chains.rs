@@ -72,9 +72,64 @@ pub(super) struct Walk {
     hops: usize,
     expansions: usize,
     blocked: bool,
+    providers: Option<Vec<u64>>,
+    test_root: Option<u64>,
 }
 
 impl Walk {
+    /// The glob expansion bound plus the starting module bounds the roots
+    /// consulted by one macro proof. Reuse this scratch across all sites.
+    pub(super) fn observing(budget: &mut super::ResolveBudget) -> Result<Self, StageItemFailure> {
+        let count = MAXIMUM_EXPANSIONS + 1;
+        budget.charge(usize_to_u64(size_of::<u64>()) * usize_to_u64(count))?;
+        let mut providers = Vec::new();
+        providers
+            .try_reserve_exact(count)
+            .map_err(|_| StageItemFailure)?;
+        Ok(Self {
+            providers: Some(providers),
+            ..Self::default()
+        })
+    }
+
+    fn restart(&mut self) {
+        self.hops = 0;
+        self.expansions = 0;
+        self.blocked = false;
+        if let Some(providers) = &mut self.providers {
+            providers.clear();
+        }
+    }
+
+    fn observe_root(
+        &mut self,
+        index: &ResolutionIndex,
+        scope: ModuleScope<'_>,
+    ) -> Result<bool, StageItemFailure> {
+        let Some(providers) = &mut self.providers else {
+            return Ok(true);
+        };
+        if scope.module.is_none()
+            && super::rust_root_ownership::root(index, scope.file) == Some(scope.file)
+        {
+            let ordinal = *index
+                .file_ordinals
+                .get(scope.file)
+                .ok_or(StageItemFailure)?;
+            if !providers.contains(&ordinal) {
+                if providers.len() > MAXIMUM_EXPANSIONS {
+                    return Ok(false);
+                }
+                providers.push(ordinal);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn providers(&self) -> &[u64] {
+        self.providers.as_deref().unwrap_or_default()
+    }
+
     fn enter(&mut self) -> bool {
         if self.hops >= MAXIMUM_HOPS || self.expansions >= MAXIMUM_EXPANSIONS {
             self.blocked = true;
@@ -769,27 +824,80 @@ fn module_uses<'a>(index: &'a ResolutionIndex, scope: ModuleScope<'_>) -> Option
     index.languages.rust_paths.reexports.modules.get(key)
 }
 
+#[derive(Clone, Copy)]
+enum LookupNamespace {
+    Item,
+    Macro,
+}
+
 /// An external crate is eligible after a glob miss only if no provider can
 /// supply the path head. A proven module whose requested leaf is missing still
 /// shadows the external crate. Negative proof spends the same walk budget.
 fn globs_lack_head<Cancel>(
     index: &ResolutionIndex,
-    (scope, head, walk): (ModuleScope<'_>, &str, &mut Walk),
+    (scope, head, walk, namespace): (ModuleScope<'_>, &str, &mut Walk, LookupNamespace),
     cancelled: &mut Cancel,
 ) -> Result<bool, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
-    if super::rust_use_bindings::root_macro(index, scope.file)
-        || super::rust_uniform_paths::declared_head(index, (scope, head), cancelled)?
-    {
+    let uses = module_uses(index, scope);
+    let opaque = match namespace {
+        LookupNamespace::Item => {
+            super::rust_use_bindings::root_macro(index, scope.file)
+                || super::rust_use_bindings::module_qualifier(index, (scope, head))
+                || super::rust_uniform_paths::declared_head(index, (scope, head), cancelled)?
+        }
+        LookupNamespace::Macro => {
+            super::rust_root_ownership::root(index, scope.file).is_none()
+                || !walk.observe_root(index, scope)?
+                || super::rust_use_bindings::macro_exports::root_exports_macro(index, (scope, head))
+                || super::rust_use_bindings::macro_scope_uncertain(index, (scope.file, head))
+                || super::rust_scoped_modules::macro_import_conflict(
+                    index,
+                    (scope, head),
+                    (
+                        uses.is_some_and(|uses| uses.named.contains_key(head)),
+                        uses.is_some_and(ModuleUses::has_globs),
+                    ),
+                )
+        }
+    };
+    if opaque {
         return Ok(false);
     }
-    let Some(uses) = module_uses(index, scope) else {
+    let Some(uses) = uses else {
         return Ok(true);
     };
-    if uses.opaque_glob || uses.named.contains_key(head) {
+    bindings_lack_head(index, (scope, head, uses, walk, namespace), cancelled)
+}
+
+fn bindings_lack_head<Cancel>(
+    index: &ResolutionIndex,
+    (scope, head, uses, walk, namespace): (
+        ModuleScope<'_>,
+        &str,
+        &ModuleUses,
+        &mut Walk,
+        LookupNamespace,
+    ),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if uses.opaque_glob {
         return Ok(false);
+    }
+    if let Some(named) = uses.named.get(head) {
+        let Some(edge) = named else {
+            return Ok(false);
+        };
+        if matches!(namespace, LookupNamespace::Item)
+            || !named_allows_standard_macro(index, (scope, head, edge, &mut *walk), cancelled)?
+        {
+            return Ok(false);
+        }
     }
     for edge in &uses.globs {
         if cancelled() {
@@ -801,13 +909,157 @@ where
         if !walk.enter() {
             return Ok(false);
         }
-        let absent = globs_lack_head(index, (module, head, &mut *walk), cancelled);
+        let absent = globs_lack_head(index, (module, head, &mut *walk, namespace), cancelled);
         walk.hops -= 1;
         if !absent? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// A use can import in several namespaces. A function named `assert_eq` in a
+/// proven provider does not bind a macro, whereas a renamed or unknown macro
+/// may intercept the invocation.
+fn named_allows_standard_macro<Cancel>(
+    index: &ResolutionIndex,
+    (scope, head, edge, walk): (ModuleScope<'_>, &str, &UseEdge, &mut Walk),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let Some((prefix, leaf)) = edge.path.rsplit_once("::") else {
+        return Ok(false);
+    };
+    if leaf != head || !walk.enter() {
+        return Ok(false);
+    }
+    let proof = if matches!(prefix, "std" | "core") {
+        if super::rust_use_bindings::qualifier_overridden(
+            index,
+            (scope.file, Some(edge.span), prefix),
+            walk.test_root,
+        ) {
+            Ok(false)
+        } else {
+            globs_lack_head(
+                index,
+                (scope, prefix, &mut *walk, LookupNamespace::Item),
+                cancelled,
+            )
+        }
+    } else if let Some(provider) = bound_module(index, (scope, edge.span, prefix), cancelled)? {
+        globs_lack_head(
+            index,
+            (provider, head, &mut *walk, LookupNamespace::Macro),
+            cancelled,
+        )
+    } else {
+        Ok(false)
+    };
+    walk.hops -= 1;
+    proof
+}
+
+/// An assertion uses the standard macro only if its imports and textual
+/// ancestors cannot supply an override. Glob providers share one bounded walk.
+pub(super) fn standard_macro<Cancel>(
+    index: &ResolutionIndex,
+    (request, name, walk): (&ResolutionRequest<'_>, &str, &mut Walk),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let Some(root) = super::rust_root_ownership::root(index, request.file_id) else {
+        return Ok(false);
+    };
+    let Some(scope) = super::rust_inline_modules::enclosing(index, request, cancelled)? else {
+        return Ok(false);
+    };
+    let is_test = super::rust_root_ownership::test_only(index, request.file_id)
+        || super::rust_use_bindings::test_site(index, request.file_id, request.span)
+        || index
+            .modules
+            .files
+            .get(root)
+            .and_then(|file| super::rust_dependency_paths::compilation_target(index, &file.path))
+            .is_some_and(|(_, kind)| kind == codevetra_extract::CargoDependencyKind::Development);
+    walk.test_root = if is_test {
+        index.file_ordinals.get(root).copied()
+    } else {
+        None
+    };
+    let namespace = if matches!(name, "std" | "core") {
+        if super::rust_use_bindings::qualifier_overridden(
+            index,
+            (request.file_id, Some(request.span), name),
+            walk.test_root,
+        ) {
+            return Ok(false);
+        }
+        LookupNamespace::Item
+    } else {
+        LookupNamespace::Macro
+    };
+    walk.restart();
+    if let Some(blocks) = request
+        .owner
+        .and_then(|id| index.languages.rust_paths.reexports.blocks.get(id))
+    {
+        for block in blocks {
+            if cancelled() {
+                return Err(StageItemFailure);
+            }
+            if block.contains(request)
+                && !bindings_lack_head(
+                    index,
+                    (scope, name, &block.uses, &mut *walk, namespace),
+                    cancelled,
+                )?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    if !globs_lack_head(index, (scope, name, &mut *walk, namespace), cancelled)? {
+        return Ok(false);
+    }
+    if matches!(namespace, LookupNamespace::Item) {
+        // A macro-use prelude affects bare macro names. The qualifier of
+        // std::assert! or core::assert! lives in the ordinary path namespace.
+        return Ok(true);
+    }
+    textual_macro_clear(index, (scope, root, name), cancelled)
+}
+
+pub(super) fn textual_macro_clear<Cancel>(
+    index: &ResolutionIndex,
+    (mut scope, root, name): (ModuleScope<'_>, &super::FileId, &str),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    // Path-based imports belong to the call's module. Textual macro definitions
+    // can also come from any declaring ancestor without a glob between them.
+    for _ in 0..32 {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if super::rust_use_bindings::macro_scope_uncertain(index, (scope.file, name)) {
+            return Ok(false);
+        }
+        if scope.file == root && scope.module.is_none() {
+            return Ok(true);
+        }
+        let Some(parent) = super::rust_root_ownership::parent_module(index, scope) else {
+            return Ok(false);
+        };
+        scope = parent;
+    }
+    Ok(false)
 }
 
 /// An explicit binding shadows every glob of its module.
@@ -882,7 +1134,11 @@ where
             return Ok(walk.abstain());
         }
         let Some(target) = target else {
-            if !globs_lack_head(index, (provider, hop.head, walk), cancelled)? {
+            if !globs_lack_head(
+                index,
+                (provider, hop.head, walk, LookupNamespace::Item),
+                cancelled,
+            )? {
                 return Ok(walk.abstain());
             }
             continue;
@@ -957,9 +1213,20 @@ where
         }
         Reach::Module => hop.facade,
         Reach::Restricted(path) => {
-            if !super::rust_path_resolution::local_path(path) {
+            let absolute;
+            let path = if super::rust_path_resolution::local_path(path) {
+                path.as_str()
+            } else if super::rust_dependency_paths::edition_2015(index, hop.facade.file) {
+                let Some(rooted) =
+                    joined_path(&["crate", path.strip_prefix("::").unwrap_or(path)])?
+                else {
+                    return Ok(false);
+                };
+                absolute = rooted;
+                &absolute
+            } else {
                 return Ok(false);
-            }
+            };
             let context = index
                 .modules
                 .files

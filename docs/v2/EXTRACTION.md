@@ -424,12 +424,32 @@ Implemented language-level behavior includes:
   end of that block. If proven glob providers lack the name, lookup continues
   to exact path and import evidence and Rust prelude classification. A unique
   spelling elsewhere in the project cannot establish lexical visibility.
+  In inline test modules, `use super::*` can bind parent functions,
+  constructors, enum variants and constants, including bare names in flat
+  expressions passed to the standard `assert!`, `assert_eq!`, `assert_ne!`
+  and their debug variants. The resolver checks the macro's lexical imports,
+  glob providers, crate-root macro exports and textual ancestors for a competing
+  definition. A textual override in a declaring file keeps references inside
+  the bare assertion’s arguments unresolved, including in out-of-line modules.
+  If the declaring parent is unknown, any indexed file that could supply that
+  macro keeps the arguments unresolved.
+  Ordinary functions and modules can share a macro’s name. An
+  opaque expansion can export a replacement at the crate root, and a conditional
+  `macro_use` can import one. A `std` or `core` qualifier on a re-export is
+  checked against the declaring package’s dependencies and lexical
+  `extern crate` aliases. Closures,
+  pattern macros, nested invocations and unproven overrides keep their
+  argument fences.
   Conflicting bindings (including `#[cfg]` alternatives), opaque globs, or a
   chain beyond eight facade hops or 32 expansions leave the call unresolved.
 - A facade's private and `pub(self)` imports are visible in its own subtree.
   `pub(super)` admits the parent and its descendants, `pub(in path)` admits
   the named ancestor and its descendants, and `pub(crate)` admits the crate.
   Access follows declared module identities, including `#[path]` declarations.
+  When the declaring Cargo package is proven to use Rust 2015, a restriction
+  such as `pub(in outer)` or `pub(in ::outer)` starts at the crate root. The
+  path must resolve to a declared ancestor.
+  [Rust Reference on edition-specific visibility](https://doc.rust-lang.org/reference/visibility-and-privacy.html#pubin-path-pubcrate-pubsuper-and-pubself)
 - Static Cargo imports use the package's physical manifest directory, including
   at the repository root. A relocated target and files loaded through its
   module tree use the declaring package's dependency map, including macro
