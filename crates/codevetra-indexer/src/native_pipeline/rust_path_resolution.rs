@@ -29,6 +29,7 @@ pub(super) enum ModuleLookup<'a> {
 
 #[derive(Default)]
 pub(super) struct PathIndex {
+    pub(super) dispatch: super::rust_dispatch_scope::DispatchIndex,
     pub(super) dependencies: super::rust_dependency_paths::DependencyIndex,
     pub(super) modules: HashMap<FileId, HashMap<String, Option<ModuleEdge>>>,
     pub(super) roots: super::rust_root_ownership::RootIndex,
@@ -209,6 +210,11 @@ where
                 ReferenceResolution::unresolved(super::RUST_EXTERNAL_UNRESOLVED_PROVENANCE)
             }),
         ));
+    }
+    if let Some(resolution) =
+        super::rust_reexport_chains::inline_binding(index, request, cancelled)?
+    {
+        return Ok(Some(resolution));
     }
     let explicit = match explicit_path(index, request, cancelled)? {
         ExplicitPath::Absent => None,
@@ -575,7 +581,7 @@ where
 }
 
 /// Declared modules first, then crate-root named facades, then bounded chains
-/// through file-level `use` bindings, which share one walk per reference.
+/// through module-scoped `use` bindings, which share one walk per reference.
 pub(super) fn resolve_reexported_target<Cancel>(
     index: &ResolutionIndex,
     (request, path, walk): (
@@ -822,8 +828,10 @@ where
         .get(current.file)
         .and_then(|edges| edges.get(&name));
     let Some(edge) = edge else {
-        return Ok(inline_module(index, (current, component), cancelled)?
-            .map_or(ModuleLookup::Unproven, ModuleLookup::Known));
+        return Ok(
+            inline_module(index, (current, component, request), cancelled)?
+                .map_or(ModuleLookup::Unproven, ModuleLookup::Known),
+        );
     };
     let Some(edge) = edge else {
         return Ok(ModuleLookup::Unproven);
@@ -871,13 +879,13 @@ where
 
 fn inline_module<'a, Cancel>(
     index: &'a ResolutionIndex,
-    query: (ModuleScope<'a>, &str),
+    query: (ModuleScope<'a>, &str, &ResolutionRequest<'_>),
     cancelled: &mut Cancel,
 ) -> Result<Option<ModuleScope<'a>>, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
-    let (scope, component) = query;
+    let (scope, component, request) = query;
     let Some(name) = super::rust_inline_modules::qualified_name(scope.inline, component)? else {
         return Ok(None);
     };
@@ -891,15 +899,21 @@ where
         },
         cancelled,
     )?;
-    Ok(candidate
-        .filter(|candidate| {
-            candidate.kind == SymbolKind::Module && candidate.visibility == Some(Visibility::Public)
-        })
-        .map(|candidate| ModuleScope {
-            file: scope.file,
-            inline: &candidate.qualified_name,
-            module: Some(&candidate.symbol_id),
-        }))
+    let Some(candidate) = candidate.filter(|candidate| candidate.kind == SymbolKind::Module) else {
+        return Ok(None);
+    };
+    if !super::rust_path_visibility::visible(
+        index,
+        (request, scope, component, candidate),
+        cancelled,
+    )? {
+        return Ok(None);
+    }
+    Ok(Some(ModuleScope {
+        file: scope.file,
+        inline: &candidate.qualified_name,
+        module: Some(&candidate.symbol_id),
+    }))
 }
 
 fn module_edge_visible<Cancel>(

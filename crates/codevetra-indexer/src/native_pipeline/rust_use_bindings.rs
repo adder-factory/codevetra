@@ -1,6 +1,6 @@
 //! Rust use paths cannot bypass the verified scope and shadow evidence used by
-//! nominal lookup. Only verified top-level impls without generics add method
-//! scope proof; unsupported scopes abstain to the base tiers.
+//! nominal lookup. Plain impl spans establish the lexical module of a method
+//! independently of the nominal type declaration.
 use std::collections::HashSet;
 
 use super::{
@@ -18,6 +18,7 @@ pub(super) struct ImplScopes {
 #[derive(Default)]
 struct FileScopes {
     impls: Vec<(u64, u64)>,
+    inline_impls: Vec<(u64, u64, super::SymbolId)>,
     receiver_methods: Vec<(u64, u64)>,
     lifetime_functions: Vec<(u64, u64)>,
     macros: Vec<(u64, u64)>,
@@ -51,10 +52,12 @@ pub(super) fn metadata_binding(language: &str, binding: &ExtractedImportBinding)
         && matches!(
             binding.module_specifier.as_str(),
             "<rust-plain-root-impl>"
+                | "<rust-plain-inline-impl>"
                 | "<rust-inherent-receiver-method>"
                 | "<rust-lifetime-root-function>"
                 | "<rust-inline-file-module>"
                 | "<rust-scoped-module-glob>"
+                | "<rust-use-visibility>"
                 | "<rust-standard-macro-definition>"
                 | "<rust-unrepresented-locals>"
                 | "<rust-opaque-macro>"
@@ -87,6 +90,7 @@ where
         return Ok(());
     }
     scopes.impls.sort_unstable();
+    scopes.inline_impls.sort_unstable();
     scopes.receiver_methods.sort_unstable();
     scopes.lifetime_functions.sort_unstable();
     scopes.macros.sort_unstable();
@@ -120,6 +124,7 @@ where
 fn scopes_empty(scopes: &FileScopes) -> bool {
     [
         scopes.impls.is_empty(),
+        scopes.inline_impls.is_empty(),
         scopes.lifetime_functions.is_empty(),
         scopes.macros.is_empty(),
         scopes.opaque_qualified_arguments.is_empty(),
@@ -309,6 +314,20 @@ fn retain_binding(
 ) -> Result<(), StageItemFailure> {
     let (scopes, binding) = entry;
     match binding.module_specifier.as_str() {
+        "<rust-plain-inline-impl>" => {
+            let spans = &mut scopes.inline_impls;
+            let capacity = spans.capacity();
+            spans.try_reserve(1).map_err(|_| StageItemFailure)?;
+            budget.charge(
+                usize_to_u64(binding.imported_name.len())
+                    + usize_to_u64(spans.capacity().saturating_sub(capacity))
+                        .saturating_mul(usize_to_u64(size_of::<(u64, u64, super::SymbolId)>())),
+            )?;
+            let module =
+                super::SymbolId::parse(&binding.imported_name).map_err(|_| StageItemFailure)?;
+            spans.push((binding.span.start_byte(), binding.span.end_byte(), module));
+            Ok(())
+        }
         "<rust-plain-root-impl>" => push_scope(budget, (&mut scopes.impls, binding)),
         "<rust-inherent-receiver-method>" => {
             push_scope(budget, (&mut scopes.receiver_methods, binding))
@@ -336,7 +355,9 @@ fn retain_binding(
             scopes.macro_import = true;
             Ok(())
         }
-        "<rust-inline-file-module>" | "<rust-scoped-module-glob>" => Ok(()),
+        "<rust-inline-file-module>" | "<rust-scoped-module-glob>" | "<rust-use-visibility>" => {
+            Ok(())
+        }
         _ => retain_local(budget, (&mut scopes.locals, binding)),
     }
 }
@@ -455,6 +476,18 @@ pub(super) fn plain_impl(index: &ResolutionIndex, request: &ResolutionRequest<'_
         &file.impls,
         (request.span.start_byte(), request.span.end_byte()),
     )
+}
+
+/// An impl's lexical owner comes from its AST position, including when the
+/// implemented type is declared in another module.
+pub(super) fn inline_impl_module<'a>(
+    index: &'a ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+) -> Option<&'a super::SymbolId> {
+    let spans = &file_scopes(index, request.file_id)?.inline_impls;
+    let position = spans.partition_point(|(start, _, _)| *start <= request.span.start_byte());
+    let (_, end, module) = spans.get(position.checked_sub(1)?)?;
+    (*end >= request.span.end_byte()).then_some(module)
 }
 
 /// Prove a receiver call and its uniquely named method share a root inherent impl.
@@ -741,6 +774,16 @@ where
         let Some(owner) = scope else {
             return Ok(true);
         };
+        if let Some(module) = module.and_then(|scope| scope.module)
+            && index
+                .qualtype
+                .owners
+                .get(owner)
+                .is_some_and(|evidence| evidence.kind == SymbolKind::Method)
+            && inline_impl_module(index, request) == Some(module)
+        {
+            return Ok(true);
+        }
         scope = index.parents.get(owner);
     }
     Ok(false)

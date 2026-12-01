@@ -5,10 +5,9 @@ use super::{
     validate_generation_facts,
 };
 
-// V38 changes only the domain for this unchanged frozen corpus: the V37 pin
-// still held with the V38 resolver before the V38 pin was derived.
+// The same independently encoded rows reproduce both the V38 and V39 pins.
 const PREVIOUS_GENERIC_DIGEST: &str =
-    "29663b2b4552d890eaaee0b1264f8e58bfca52f08c9ee17770e7a9cf14d1cea1";
+    "7c8453e42e08ebbb2e1c747e6043f9e1f69dd6be1474c483f48b6cb123ba610c";
 
 pub(super) fn unordered_copy(facts: &CanonicalGenerationFacts) -> GenerationFacts {
     GenerationFacts {

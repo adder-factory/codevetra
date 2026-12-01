@@ -107,7 +107,53 @@ pub(super) fn module_glob(
     })
 }
 
-fn inline_scope(
+/// Keep the exact ancestor named by a restricted `use`. The resolver validates
+/// that it belongs to the declaring module's own chain of parents.
+pub(super) fn use_restriction(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    node: Node<'_>,
+) -> Result<(), ExtractError> {
+    let Some(visibility) =
+        super::named_children(node).find(|child| child.kind() == "visibility_modifier")
+    else {
+        return Ok(());
+    };
+    if visibility.has_error()
+        || visibility.byte_range().len() > 1_024
+        || builder.context.text(visibility) == "pub(crate)"
+    {
+        return Ok(());
+    }
+    let imported_name = if let Some(scope) = super::named_children(visibility).find(|child| {
+        matches!(
+            child.kind(),
+            "self" | "super" | "crate" | "scoped_identifier" | "identifier"
+        )
+    }) {
+        let Some(path) = super::qualified_path::lookup_name(builder, scope)? else {
+            return Ok(());
+        };
+        path
+    } else if builder.context.text(visibility) == "pub"
+        && node
+            .child_by_field_name("argument")
+            .is_some_and(|argument| argument.kind() == "use_wildcard")
+        && !builder.owners.is_empty()
+    {
+        "pub".to_owned()
+    } else {
+        return Ok(());
+    };
+    builder.emit_import_binding(ExtractedImportBinding {
+        kind: ImportBindingKind::Namespace,
+        module_specifier: "<rust-use-visibility>".to_owned(),
+        local_name: "*".to_owned(),
+        imported_name,
+        span: crate::walk::syntax::span_for(node)?,
+    })
+}
+
+pub(super) fn inline_scope(
     builder: &mut ExtractionBuilder<'_, '_>,
     node: Node<'_>,
 ) -> Result<bool, ExtractError> {

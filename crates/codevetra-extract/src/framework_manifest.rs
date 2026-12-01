@@ -9,7 +9,7 @@ use crate::{
 };
 
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
-const MAX_MANIFEST_ENTRIES: usize = 4_096;
+pub(crate) const MAX_MANIFEST_ENTRIES: usize = 4_096;
 const MAX_JSON_NESTING: usize = 64;
 const JSON_CANCEL_BYTES: usize = 4_096;
 
@@ -488,7 +488,7 @@ fn add_workspace_entry(
     })
 }
 
-fn normalized_workspace_pattern(manifest_path: &str, pattern: &str) -> Option<String> {
+pub(crate) fn normalized_workspace_pattern(manifest_path: &str, pattern: &str) -> Option<String> {
     if pattern.is_empty()
         || pattern.len() > 4_096
         || pattern.starts_with('/')

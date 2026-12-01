@@ -36,7 +36,6 @@ pub(super) fn extract(builder: &mut FrameworkBuilder<'_, '_>) -> Result<(), Extr
             .get("name")
             .and_then(Item::as_str)
             .filter(|name| crate_name(name))
-        && conventional_library(&document)
         && let Some(range) = package.key("name").and_then(toml_edit::Key::span)
     {
         let span = builder.lines.span(SourceByteRange::new(
@@ -44,21 +43,55 @@ pub(super) fn extract(builder: &mut FrameworkBuilder<'_, '_>) -> Result<(), Extr
             range.end,
             snapshot.source().len(),
         ))?;
-        append_binding(
-            builder,
-            ExtractedImportBinding {
-                kind: ImportBindingKind::Namespace,
-                module_specifier: "<cargo-conventional-library>".to_owned(),
-                imported_name: name.to_owned(),
-                local_name: "<cargo-library>".to_owned(),
-                span,
-            },
-        )?;
+        if conventional_library(&document) {
+            append_binding(
+                builder,
+                ExtractedImportBinding {
+                    kind: ImportBindingKind::Namespace,
+                    module_specifier: "<cargo-conventional-library>".to_owned(),
+                    imported_name: name.to_owned(),
+                    local_name: "<cargo-library>".to_owned(),
+                    span,
+                },
+            )?;
+        } else if let Some(library) = document.get("lib")
+            && let Some(path) = library
+                .get("path")
+                .map_or(Some("src/lib.rs"), Item::as_str)
+                .filter(|path| safe_binding_path(path))
+        {
+            append_binding(
+                builder,
+                ExtractedImportBinding {
+                    kind: ImportBindingKind::Namespace,
+                    module_specifier: path.to_owned(),
+                    imported_name: name.to_owned(),
+                    local_name: "<cargo-explicit-library>".to_owned(),
+                    span,
+                },
+            )?;
+        }
     }
+    workspace_bindings(builder, &document)?;
     target_roots(builder, &document)?;
-    let Some(dependencies) = document.get("dependencies").and_then(Item::as_table) else {
-        return Ok(());
-    };
+    if let Some(dependencies) = document
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(Item::as_table)
+    {
+        dependency_bindings(builder, dependencies, true)?;
+    }
+    if let Some(dependencies) = document.get("dependencies").and_then(Item::as_table) {
+        dependency_bindings(builder, dependencies, false)?;
+    }
+    Ok(())
+}
+
+fn dependency_bindings(
+    builder: &mut FrameworkBuilder<'_, '_>,
+    dependencies: &toml_edit::Table,
+    workspace_definition: bool,
+) -> Result<(), ExtractError> {
     for (alias, item) in dependencies {
         builder.bridge.check_cancelled()?;
         let Some(range) = dependencies.key(alias).and_then(toml_edit::Key::span) else {
@@ -67,11 +100,20 @@ pub(super) fn extract(builder: &mut FrameworkBuilder<'_, '_>) -> Result<(), Extr
         let span = builder.lines.span(SourceByteRange::new(
             range.start,
             range.end,
-            snapshot.source().len(),
+            builder.snapshot.source().len(),
         ))?;
-        let Some(binding) = path_binding((alias, item), span) else {
+        let Some(mut binding) = path_binding((alias, item), span) else {
             continue;
         };
+        if workspace_definition {
+            if !binding.module_specifier.starts_with('.') {
+                continue;
+            }
+            binding.local_name = format!("<cargo-workspace-dep>::{alias}");
+        } else if item.get("workspace").and_then(Item::as_bool) == Some(true) {
+            "<cargo-inherited-dependency>".clone_into(&mut binding.module_specifier);
+            alias.clone_into(&mut binding.imported_name);
+        }
         append_binding(builder, binding)?;
     }
     Ok(())
@@ -109,6 +151,82 @@ fn conventional_library(document: &Document<&str>) -> bool {
         .and_then(|table| table.get("autolib"))
         .and_then(Item::as_bool)
         != Some(false)
+}
+
+/// A workspace boundary also matters when it has no members. Keep membership
+/// fail-closed if any include or exclusion cannot be represented exactly.
+fn workspace_bindings(
+    builder: &mut FrameworkBuilder<'_, '_>,
+    document: &Document<&str>,
+) -> Result<(), ExtractError> {
+    let package = document.get("package").and_then(Item::as_table);
+    let explicit = package.and_then(|package| package.get("workspace"));
+    let Some(range) = document
+        .as_table()
+        .key("workspace")
+        .and_then(toml_edit::Key::span)
+        .or_else(|| package?.key("workspace")?.span())
+    else {
+        return Ok(());
+    };
+    let span = builder.lines.span(SourceByteRange::new(
+        range.start,
+        range.end,
+        builder.snapshot.source().len(),
+    ))?;
+    if let Some(explicit) = explicit {
+        target_binding(
+            builder,
+            (
+                "<cargo-package-workspace>",
+                explicit
+                    .as_str()
+                    .filter(|path| safe_binding_path(path))
+                    .unwrap_or("<unknown>"),
+            ),
+            span,
+        )?;
+    }
+    let Some(workspace) = document.get("workspace") else {
+        return Ok(());
+    };
+    let mut complete = workspace.is_table();
+    for (key, marker) in [
+        ("members", "<cargo-workspace-member>"),
+        ("exclude", "<cargo-workspace-exclude>"),
+    ] {
+        let Some(entries) = workspace.get(key) else {
+            continue;
+        };
+        let Some(entries) = entries
+            .as_array()
+            .filter(|entries| entries.len() <= crate::framework_manifest::MAX_MANIFEST_ENTRIES)
+        else {
+            complete = false;
+            continue;
+        };
+        for item in entries {
+            builder.bridge.check_cancelled()?;
+            let pattern = item.as_str().and_then(|value| {
+                crate::framework_manifest::normalized_workspace_pattern(builder.path(), value)
+            });
+            if let Some(pattern) = pattern.filter(|pattern| {
+                pattern.len() <= MAXIMUM_BINDING_BYTES && !pattern.contains(['{', '}'])
+            }) {
+                target_binding(builder, (marker, &pattern), span)?;
+            } else if item.as_str() != Some(".") || key != "members" {
+                complete = false;
+            }
+        }
+    }
+    target_binding(
+        builder,
+        (
+            "<cargo-workspace-root>",
+            if complete { "." } else { "<unknown>" },
+        ),
+        span,
+    )
 }
 
 fn target_roots(
@@ -219,11 +337,7 @@ fn target_binding(
     span: SourceSpan,
 ) -> Result<(), ExtractError> {
     let (marker, path) = target;
-    if path.is_empty()
-        || path.len() > MAXIMUM_BINDING_BYTES
-        || path.starts_with('/')
-        || path.contains(['\\', '\0'])
-    {
+    if !safe_binding_path(path) {
         return Ok(());
     }
     append_binding(
@@ -238,6 +352,13 @@ fn target_binding(
     )
 }
 
+fn safe_binding_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAXIMUM_BINDING_BYTES
+        && !path.starts_with('/')
+        && !path.contains(['\\', '\0'])
+}
+
 fn path_binding(dependency: (&str, &Item), span: SourceSpan) -> Option<ExtractedImportBinding> {
     let (alias, item) = dependency;
     let package = string_field(item, "package").unwrap_or(alias);
@@ -245,12 +366,7 @@ fn path_binding(dependency: (&str, &Item), span: SourceSpan) -> Option<Extracted
         return None;
     }
     let specifier = string_field(item, "path")
-        .filter(|path| {
-            !path.is_empty()
-                && path.len() <= MAXIMUM_BINDING_BYTES
-                && !path.starts_with('/')
-                && !path.contains(['\\', '\0'])
-        })
+        .filter(|path| safe_binding_path(path))
         .map_or_else(
             || "<cargo-nonlocal-dependency>".to_owned(),
             |path| {

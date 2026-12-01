@@ -51,8 +51,21 @@ where
         if !valid_owner(evidence, (request, child_module)) {
             return Ok(None);
         }
-        if root_impl_method(index, (request, evidence)) {
-            return Ok(Some(root));
+        if evidence.kind == SymbolKind::Method {
+            if super::rust_use_bindings::plain_impl(index, request) {
+                return Ok(Some(root));
+            }
+            if let Some(module) = super::rust_use_bindings::inline_impl_module(index, request)
+                && let Some(owner) = index.qualtype.owners.get(module)
+                && owner.kind == SymbolKind::Module
+                && valid_owner(owner, (request, None))
+            {
+                return Ok(Some(ModuleScope {
+                    file,
+                    inline: &owner.name,
+                    module: Some(module),
+                }));
+            }
         }
         if evidence.kind == SymbolKind::Module {
             nearest.get_or_insert(ModuleScope {
@@ -75,15 +88,6 @@ fn root_import(index: &ResolutionIndex, request: &ResolutionRequest<'_>) -> bool
     request.owner.is_none()
         && request.kind == super::ReferenceKind::Imports
         && super::rust_local_types::root_declaration(index, (request.file_id, request.span))
-}
-
-/// The AST marker proves a root impl's scope independently of the nominal
-/// declaration, whose span does not contain its method bodies.
-fn root_impl_method(
-    index: &ResolutionIndex,
-    (request, owner): (&ResolutionRequest<'_>, &super::qualtype_resolution::Owner),
-) -> bool {
-    owner.kind == SymbolKind::Method && super::rust_use_bindings::plain_impl(index, request)
 }
 
 fn valid_owner(

@@ -56,6 +56,7 @@ mod rescript_resolution;
 mod resource_resolution;
 mod route_bridges;
 mod rust_dependency_paths;
+mod rust_dispatch_scope;
 mod rust_facade_resolution;
 mod rust_file_modules;
 mod rust_inline_modules;
@@ -7907,7 +7908,11 @@ where
             cancelled,
         )?;
     }
-    Ok(())
+    rust_dispatch_scope::index(
+        &mut ResolutionIndexTarget { index, budget },
+        &extracted.files,
+        cancelled,
+    )
 }
 
 fn index_rust_workspace_package_file<Cancel>(
@@ -8713,18 +8718,24 @@ struct ReferenceLookup<'reference> {
 impl<'reference> ReferenceLookup<'reference> {
     fn apply_dispatch(
         &self,
-        language: &str,
+        index: &ResolutionIndex,
+        source: &FileDocumentIdentity,
         mut resolution: ReferenceResolution,
     ) -> ReferenceResolution {
-        // A Rust receiver invocation cannot call a free function. The general
-        // project-name fallback is useful across languages, but its function
-        // candidates are not valid method evidence even when uniquely named.
-        if language == "rust"
+        // Earlier import and lexical tiers can also supply a candidate. Apply
+        // the same reachability fence before labelling any Rust receiver guess.
+        if source.language == "rust"
             && self.dynamic_dispatch_name.is_some()
-            && resolution
-                .target
-                .as_ref()
-                .is_some_and(|target| target.kind != SymbolKind::Method)
+            && let Some(target) = &resolution.target
+            && (target.kind != SymbolKind::Method
+                || index
+                    .qualtype
+                    .owners
+                    .get(&target.symbol_id)
+                    .and_then(|owner| owner.source_scope.as_ref())
+                    .is_none_or(|(file, _, _)| {
+                        !rust_dispatch_scope::reachable(index, &source.file_id, file)
+                    }))
         {
             resolution = ReferenceResolution::unresolved(DYNAMIC_DISPATCH_UNRESOLVED_PROVENANCE);
         }
@@ -8864,7 +8875,7 @@ where
         ),
         cancelled,
     )?;
-    let resolution = lookup.apply_dispatch(&context.identity.language, resolution);
+    let resolution = lookup.apply_dispatch(index, context.identity, resolution);
     let resolution = go_module_paths::prefer(
         index,
         (
@@ -10915,6 +10926,28 @@ where
         request.name
     };
     let candidates = resolution_candidates_for_file(index, exact_name, request.file_id);
+    // Bare and relative names in inline modules stop at the declaring
+    // module. A file-root namesake cannot preempt its explicit imports.
+    if request.language == "rust"
+        && request.dispatch == ReferenceDispatch::Static
+        && !candidates.is_empty()
+        && !rust_path_resolution::local_path(exact_name)
+        && !exact_name.starts_with("::")
+        && let Some(module) = rust_inline_modules::enclosing(index, request, cancelled)?
+            .and_then(|scope| scope.module)
+    {
+        return resolve_lexical_scope_until(
+            index,
+            (
+                LexicalScopeQuery {
+                    request,
+                    candidates,
+                },
+                Some(module),
+            ),
+            cancelled,
+        );
+    }
     if let Some(candidate) = select_candidate(
         candidates,
         |candidate| {
@@ -11012,6 +11045,17 @@ fn resolve_lexical_scope<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
+    resolve_lexical_scope_until(index, (query, None), cancelled)
+}
+
+fn resolve_lexical_scope_until<Cancel>(
+    index: &ResolutionIndex,
+    (query, module): (LexicalScopeQuery<'_, '_>, Option<&SymbolId>),
+    cancelled: &mut Cancel,
+) -> Result<Option<ResolvedTarget>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
     let LexicalScopeQuery {
         request,
         candidates,
@@ -11022,6 +11066,9 @@ where
     for _ in 0..=index.parents.len().saturating_add(1) {
         if cancelled() {
             return Err(StageItemFailure);
+        }
+        if scope.is_none() && module.is_some() {
+            return Ok(None);
         }
         if let Some(candidate) = select_candidate(
             candidates,
@@ -11046,6 +11093,21 @@ where
         let Some(symbol_id) = scope else {
             return Ok(None);
         };
+        if let Some(module) = module {
+            if symbol_id == module {
+                return Ok(None);
+            }
+            if index
+                .qualtype
+                .owners
+                .get(symbol_id)
+                .is_some_and(|owner| owner.kind == SymbolKind::Method)
+                && rust_use_bindings::inline_impl_module(index, request) == Some(module)
+            {
+                scope = Some(module);
+                continue;
+            }
+        }
         scope = index.parents.get(symbol_id);
     }
     Ok(None)
@@ -13229,23 +13291,32 @@ where
         rust_local_import,
         cancelled,
     } = query;
+    let rust_receiver =
+        request.language == "rust" && request.dispatch == ReferenceDispatch::Dynamic;
     let candidate = select_candidate(
         ProjectResolutionCandidates::new(candidate_bucket, source, request.name)?,
         |candidate| {
-            is_project_candidate(ProjectCandidateInput {
-                modules: &index.modules,
-                source,
-                source_file_id: request.file_id,
-                reference_name: request.name,
-                dynamic_dispatch: request.dispatch == ReferenceDispatch::Dynamic,
-                rust_local_import,
-                candidate,
-            }) && reference_kind_candidate(request.kind, candidate)
+            (!rust_receiver
+                || candidate.kind == SymbolKind::Method
+                    && rust_dispatch_scope::reachable(index, request.file_id, &candidate.file_id))
+                && is_project_candidate(ProjectCandidateInput {
+                    modules: &index.modules,
+                    source,
+                    source_file_id: request.file_id,
+                    reference_name: request.name,
+                    dynamic_dispatch: request.dispatch == ReferenceDispatch::Dynamic,
+                    rust_local_import,
+                    candidate,
+                })
+                && reference_kind_candidate(request.kind, candidate)
         },
         cancelled,
     )?;
     if let Some(candidate) = candidate {
         return Ok(Some(project_resolved_target(candidate)));
+    }
+    if rust_receiver {
+        return Ok(None);
     }
     let candidate = select_framework_candidate(FrameworkSelection {
         index,
@@ -15010,15 +15081,15 @@ mod tests {
 
     const FULL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::FULL;
     const STRUCTURAL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::STRUCTURAL;
-    // V38 changes only the domain for these frozen fixtures: each V37 pin still
-    // held with the V38 resolver before its V38 pin was derived.
+    // Independently encoded frozen rows reproduce the V38 pins and yield
+    // these V39 pins under the new domain.
     const PARSER_ONLY_FILE_COUNT: usize = 6;
     const EXPECTED_PARSER_ONLY_DIGEST: &str =
-        "34ba01d01ff5035a5cf4a76de83ced95776b1604a7f7260e3ce87c55b992021b";
+        "a95efa96765d5aedd79a8082ff2aaba7aecbdd2c16aae4f5661e8a953017f460";
     const EXPECTED_PARSER_ONLY_PROJECTION: (usize, usize, usize, usize, usize) = (6, 6, 0, 0, 6);
     const ADMITTED_FAMILY_FILE_COUNT: usize = 14;
     const EXPECTED_ADMITTED_FAMILY_DIGEST: &str =
-        "b281d3bb11cb091d4ba62e054712351a6b5e687e73d92e3c9a8e9731ff6747d4";
+        "557258b81e9bbb46e4159cbbfdddac69d3d5dd2dfe24848a38aec32d14b3617e";
     const EXPECTED_ADMITTED_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =
         (14, 33, 19, 6, 33);
     const GENERIC_FAMILY_FILE_COUNT: usize = 28;
@@ -15045,7 +15116,7 @@ mod tests {
     // references and centrality; bridge_digest_proof then removes six alias
     // links to recover 04a9f9b9... exactly under the V23 domain.
     const EXPECTED_GENERIC_FAMILY_DIGEST: &str =
-        "28a5ca75bfa5623ee1594aa41c984d29544fc0819ee1ea269630bc44ecffb08d";
+        "3d17bcc75487502ea7bcc87314ba46b1acd26e64b9477a1c365a785db95d67bf";
     const EXPECTED_GENERIC_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =
         (28, 260, 292, 135, 260);
     const CUSTOM_FAMILY_FILE_COUNT: usize = 13;
@@ -15056,7 +15127,7 @@ mod tests {
     // frameworks::routes::mybatis_local_sql_roles_preserve_the_frozen_custom_digest
     // regression removes the hint and compares every fact table and digest.
     const EXPECTED_CUSTOM_FAMILY_DIGEST: &str =
-        "5af333bd916582b7ec91652fad3ac6fa10a1493bc031635f223fa8a9aa181fb4";
+        "b5d12900e205084683a275257748e40fe81bbe461a1074caa4714906b60d0ebe";
     // A Liquid `{% render %}` partner is a Component as well as an Import
     // (+1 symbol and its containment).
     const EXPECTED_CUSTOM_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =

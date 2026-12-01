@@ -10,10 +10,16 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(super) struct DependencyIndex {
     by_source: HashMap<String, HashMap<String, Option<Dependency>>>,
-    conventional_libraries: HashSet<String>,
+    libraries: HashMap<String, Library>,
     manifests: HashSet<String>,
-    target_paths: HashSet<String>,
+    target_paths: HashMap<String, Option<String>>,
     auto_bins: HashSet<String>,
+}
+
+struct Library {
+    package: String,
+    root: Option<FileId>,
+    conventional: bool,
 }
 
 struct Dependency {
@@ -89,8 +95,10 @@ fn index_binding(
     if binding.kind != ImportBindingKind::Namespace {
         return Ok(());
     }
-    if binding.module_specifier == "<cargo-conventional-library>" {
-        register_library(target, directory)?;
+    if binding.module_specifier == "<cargo-conventional-library>"
+        || binding.local_name == "<cargo-explicit-library>"
+    {
+        register_library(target, (directory, manifest), binding)?;
         return Ok(());
     }
     if binding.local_name.starts_with("<cargo-") {
@@ -137,21 +145,62 @@ fn register_manifest(
 
 fn register_library(
     target: &mut ResolutionIndexTarget<'_>,
-    directory: &str,
+    (directory, manifest): (&str, &str),
+    binding: &super::ExtractedImportBinding,
 ) -> Result<(), StageItemFailure> {
+    let conventional = binding.module_specifier == "<cargo-conventional-library>";
+    let path = if conventional {
+        "src/lib.rs"
+    } else {
+        &binding.module_specifier
+    };
+    let root = normalize_joined_project_path(manifest, path)
+        .and_then(|path| super::unique_file_for_path(target.index, &path))
+        .cloned();
     target.budget.charge(
         RESOLUTION_MAP_NODE_ALLOWANCE
-            .saturating_add(usize_to_u64(directory.len() + size_of::<String>())),
+            + usize_to_u64(
+                size_of::<(String, Library)>()
+                    + directory.len()
+                    + binding.imported_name.len()
+                    + root.as_ref().map_or(0, |id| id.as_str().len()),
+            ),
     )?;
-    let libraries = &mut target
-        .index
+    let libraries = &mut target.index.languages.rust_paths.dependencies.libraries;
+    libraries.try_reserve(1).map_err(|_| StageItemFailure)?;
+    libraries.insert(
+        try_clone_text(directory)?,
+        Library {
+            package: try_clone_text(&binding.imported_name)?,
+            root,
+            conventional,
+        },
+    );
+    Ok(())
+}
+
+/// A literal dependency identifies one manifest, even when package names are
+/// repeated in unrelated workspaces. A registry name alone supplies no path.
+pub(super) fn dependency_library<'a>(
+    index: &'a ResolutionIndex,
+    manifest: &str,
+    binding: &super::ExtractedImportBinding,
+) -> Option<&'a FileId> {
+    if !binding.module_specifier.starts_with('.') {
+        return None;
+    }
+    let relative = joined_path(&binding.module_specifier, "Cargo.toml").ok()?;
+    let destination = normalize_joined_project_path(manifest, &relative)?;
+    let directory = destination.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let library = index
         .languages
         .rust_paths
         .dependencies
-        .conventional_libraries;
-    libraries.try_reserve(1).map_err(|_| StageItemFailure)?;
-    libraries.insert(try_clone_text(directory)?);
-    Ok(())
+        .libraries
+        .get(directory)?;
+    (library.package == binding.imported_name)
+        .then_some(library.root.as_ref())
+        .flatten()
 }
 
 pub(super) fn entry<'a>(index: &'a ResolutionIndex, query: (&str, &str)) -> Option<&'a FileId> {
@@ -187,8 +236,9 @@ pub(super) fn entry<'a>(index: &'a ResolutionIndex, query: (&str, &str)) -> Opti
         .languages
         .rust_paths
         .dependencies
-        .conventional_libraries
-        .contains(&package.directory)
+        .libraries
+        .get(&package.directory)
+        .is_some_and(|library| library.conventional)
         .then_some(&package.entry_file_id)
 }
 
@@ -245,19 +295,20 @@ fn register_target(
     binding: &super::ExtractedImportBinding,
 ) -> Result<(), StageItemFailure> {
     let (directory, manifest) = source;
-    let (paths, path) = if binding.local_name == "<cargo-auto-bins>" {
-        (
-            &mut target.index.languages.rust_paths.dependencies.auto_bins,
-            try_clone_text(directory)?,
-        )
-    } else if binding.local_name == "<cargo-target-root>" {
+    if binding.local_name == "<cargo-auto-bins>" {
+        target.budget.charge(
+            RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<String>() + directory.len()),
+        )?;
+        let bins = &mut target.index.languages.rust_paths.dependencies.auto_bins;
+        bins.try_reserve(1).map_err(|_| StageItemFailure)?;
+        bins.insert(try_clone_text(directory)?);
+        return Ok(());
+    }
+    let path = if binding.local_name == "<cargo-target-root>" {
         let Some(path) = normalize_joined_project_path(manifest, &binding.module_specifier) else {
             return Ok(());
         };
-        (
-            &mut target.index.languages.rust_paths.dependencies.target_paths,
-            path,
-        )
+        path
     } else if binding.local_name == "<cargo-target-convention>" {
         let Some(stem) = normalize_joined_project_path(manifest, &binding.module_specifier) else {
             return Ok(());
@@ -265,18 +316,25 @@ fn register_target(
         let Some(path) = conventional_target(target, &stem)? else {
             return Ok(());
         };
-        (
-            &mut target.index.languages.rust_paths.dependencies.target_paths,
-            path,
-        )
+        path
     } else {
         return Ok(());
     };
-    target
-        .budget
-        .charge(RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<String>() + path.len()))?;
-    paths.try_reserve(1).map_err(|_| StageItemFailure)?;
-    paths.insert(path);
+    let paths = &mut target.index.languages.rust_paths.dependencies.target_paths;
+    if let Some(owner) = paths.get_mut(&path) {
+        if owner.as_deref() != Some(directory) {
+            *owner = None;
+        }
+    } else {
+        target.budget.charge(
+            RESOLUTION_MAP_NODE_ALLOWANCE
+                + usize_to_u64(
+                    size_of::<(String, Option<String>)>() + path.len() + directory.len(),
+                ),
+        )?;
+        paths.try_reserve(1).map_err(|_| StageItemFailure)?;
+        paths.insert(path, Some(try_clone_text(directory)?));
+    }
     Ok(())
 }
 
@@ -305,25 +363,53 @@ fn conventional_target(
 
 pub(super) fn target_root(index: &ResolutionIndex, path: &str) -> bool {
     let dependencies = &index.languages.rust_paths.dependencies;
-    if dependencies.target_paths.contains(path) {
+    if dependencies.target_paths.contains_key(path) {
         return true;
     }
     if let Some(manifest) = nearest_manifest(index, path) {
-        let Some(source) = joined_path(manifest, "src").ok() else {
-            return false;
-        };
+        return conventional_root(dependencies, manifest, path);
+    }
+    let filename = path.rsplit('/').next().unwrap_or(path);
+    matches!(filename, "lib.rs" | "main.rs") || binary_root(path)
+}
+
+/// Resolve ownership by declaration, including target paths physically under
+/// another manifest. Competing explicit or conventional roots are ambiguous.
+pub(super) fn root_manifest<'a>(index: &'a ResolutionIndex, path: &'a str) -> Option<&'a str> {
+    let dependencies = &index.languages.rust_paths.dependencies;
+    let nearest = nearest_manifest(index, path);
+    let Some(declared) = dependencies.target_paths.get(path) else {
+        return nearest;
+    };
+    let owner = declared.as_deref()?;
+    if nearest.is_some_and(|dir| dir != owner && conventional_root(dependencies, dir, path)) {
+        return None;
+    }
+    Some(owner)
+}
+
+fn conventional_root(dependencies: &DependencyIndex, manifest: &str, path: &str) -> bool {
+    let relative = if manifest.is_empty() {
+        path
+    } else {
         let Some(relative) = path
-            .strip_prefix(&source)
+            .strip_prefix(manifest)
             .and_then(|suffix| suffix.strip_prefix('/'))
         else {
             return false;
         };
-        return relative == "lib.rs" && dependencies.conventional_libraries.contains(manifest)
-            || (relative == "main.rs" || binary_root(relative))
-                && dependencies.auto_bins.contains(manifest);
-    }
-    let filename = path.rsplit('/').next().unwrap_or(path);
-    matches!(filename, "lib.rs" | "main.rs") || binary_root(path)
+        relative
+    };
+    let Some(relative) = relative.strip_prefix("src/") else {
+        return false;
+    };
+    relative == "lib.rs"
+        && dependencies
+            .libraries
+            .get(manifest)
+            .is_some_and(|library| library.conventional)
+        || (relative == "main.rs" || binary_root(relative))
+            && dependencies.auto_bins.contains(manifest)
 }
 
 fn binary_root(path: &str) -> bool {

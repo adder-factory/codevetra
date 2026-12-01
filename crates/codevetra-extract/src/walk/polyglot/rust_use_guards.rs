@@ -341,12 +341,24 @@ pub(super) fn plain_impl(
     builder: &mut ExtractionBuilder<'_, '_>,
     node: Node<'_>,
 ) -> Result<(), ExtractError> {
-    if node.has_error()
-        || !lifetime_parameters_only(builder, node)?
-        || node
-            .parent()
-            .is_none_or(|parent| parent.kind() != "source_file")
+    if node.has_error() || !lifetime_parameters_only(builder, node)? {
+        return Ok(());
+    }
+    if node
+        .parent()
+        .is_none_or(|parent| parent.kind() != "source_file")
     {
+        if super::rust_module_scopes::inline_scope(builder, node)?
+            && let Some(module) = builder.owners.last()
+        {
+            builder.emit_import_binding(ExtractedImportBinding {
+                kind: ImportBindingKind::Namespace,
+                module_specifier: "<rust-plain-inline-impl>".to_owned(),
+                imported_name: builder.context.copy_text(module.as_str())?,
+                local_name: "*".to_owned(),
+                span: crate::walk::syntax::span_for(node)?,
+            })?;
+        }
         return Ok(());
     }
     if node.child_by_field_name("trait").is_none()

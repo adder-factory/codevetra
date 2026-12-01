@@ -135,7 +135,10 @@ path/content-digest pairs in deterministic order. The encoding lives in
 source context, indexing, and v1 import. An exact set mismatch fails closed.
 
 Generation freshness additionally requires the current native generation-digest
-contract. V38 resolves Rust paths through a facade module's file-level named
+contract. V39 scopes Rust imports to their declaring module, follows restricted
+re-exports from their permitted ancestor subtree, and limits name-only receiver
+calls to reachable crates. An ordinary index republishes older generations.
+V38 resolves Rust paths through a facade module's file-level named
 and glob `use` re-exports, in the root package and member crates. V37 refines
 JavaScript-family health findings, scopes TypeScript type
 parameters, and resolves script-relative shell library bindings. It also reads
@@ -178,10 +181,11 @@ separate from the source-manifest digest so v1 import still compares exact
 checkout bytes rather than a binary-specific identity.
 
 <details>
-<summary>Details: generation-digest contract history (V5–V38)</summary>
+<summary>Details: generation-digest contract history (V5–V39)</summary>
 
 | Contract | What it fences |
 | --- | --- |
+| V39 | Rust inline-module imports, ancestor visibility for re-exports, and crate-scoped dynamic-dispatch fallback |
 | V38 | Rust paths through facade modules' named and glob `use` re-exports, bounded and abstaining on ambiguity |
 | V37 | Constant SQL fragments, documented catches, structured logging adapters, contextual HTTP statuses, scoped TypeScript type parameters, script-relative shell libraries, SQL relation names across adjacent static literals, and quarantine of invalid source items |
 | V36 | Same-impl Rust method calls and inline test ownership on graph symbols |
@@ -400,9 +404,29 @@ Implemented language-level behavior includes:
 - lexical/containment-aware local references;
 - Rust/Python/Go and the remaining production families' declaration and
   call/member reference shapes;
-- Cargo-workspace Rust crate roots, public inline-module paths, and named
-  `pub use` facades, with package-scoped cross-crate resolution that preserves
-  private-module and ambiguous-package boundaries;
+- Rust named and whole-module glob imports resolve from their declaring file
+  or inline module, including nested and `#[cfg(test)]` modules. Calls in a
+  plain impl use the module containing the impl declaration. An explicit
+  local binding shadows globs. For a qualified call through globs, each provider
+  must agree on the imported module or type before the resolver follows its
+  member. Conflicting bindings (including `#[cfg]` alternatives), unproved
+  glob targets, or a chain beyond eight facade hops
+  or 32 expansions leave the call unresolved.
+- A facade's private and `pub(self)` imports are visible in its own subtree.
+  `pub(super)` admits the parent and its descendants, `pub(in path)` admits
+  the named ancestor and its descendants, and `pub(crate)` admits the crate.
+  Access follows declared module identities, including `#[path]` declarations.
+- An unknown Rust receiver can acquire a `native-dynamic-dispatch` call at
+  confidence 0.65 when one eligible method remains in its own crate, a proven
+  Cargo workspace member, or an indexed library identified by a local path in
+  `[dependencies]`. With `workspace = true`, the resolver uses the calling
+  package's declaration and its `[workspace.dependencies]` path and package name. Explicit Cargo targets
+  belong to their declaring manifest. Conflicting target owners abstain.
+  Workspace member patterns and exclusions apply before name matching. Without
+  established workspace membership, the resolver uses the proven crate root
+  and direct dependency evidence. Without Cargo metadata,
+  it can use the same file or files connected to the same root by `mod`
+  declarations. An orphan file alone establishes only same-file reach.
 - Rust macro arguments, which the grammar keeps as an unexpanded token tree:
   calls, receiver calls, and paths inside them publish the same references as
   direct code, and nested invocations are macro calls. Inside std formatting
