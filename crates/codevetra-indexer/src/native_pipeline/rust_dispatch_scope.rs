@@ -318,24 +318,7 @@ where
     }
     let membership =
         evidence.record_membership(&mut target.index.languages.rust_paths.dispatch, at_boundary);
-    let mut unread = UnreadInheritance::default();
-    if matches!(
-        evidence,
-        WorkspaceEvidence::Opaque
-            | WorkspaceEvidence::Missing
-            | WorkspaceEvidence::UnlocatedAtBoundary
-    ) {
-        for binding in &file.import_bindings {
-            if cancelled() {
-                return Err(StageItemFailure);
-            }
-            if binding.module_specifier == "<cargo-inherited-dependency>"
-                && let Some(kind) = CargoDependencyKind::for_binding(binding)
-            {
-                unread.note(kind);
-            }
-        }
-    }
+    let unread = unread_inheritance(file, evidence, cancelled)?;
     packages.insert(
         try_clone_text(directory)?,
         Package {
@@ -345,6 +328,33 @@ where
         },
     );
     Ok(())
+}
+
+fn unread_inheritance(
+    file: &NativeFileFacts,
+    evidence: WorkspaceEvidence,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<UnreadInheritance, StageItemFailure> {
+    let mut unread = UnreadInheritance::default();
+    if !matches!(
+        evidence,
+        WorkspaceEvidence::Opaque
+            | WorkspaceEvidence::Missing
+            | WorkspaceEvidence::UnlocatedAtBoundary
+    ) {
+        return Ok(unread);
+    }
+    for binding in &file.import_bindings {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if binding.module_specifier == "<cargo-inherited-dependency>"
+            && let Some(kind) = CargoDependencyKind::for_binding(binding)
+        {
+            unread.note(kind);
+        }
+    }
+    Ok(unread)
 }
 
 fn workspace_boundaries<'file, Cancel>(
@@ -463,78 +473,86 @@ struct WorkspaceLocation<'a, 'file> {
 
 fn enclosing_workspace<'a, 'file>(
     workspaces: &'a mut HashMap<&str, Workspace<'file>>,
-    (file, mut directory): (&NativeFileFacts, &str),
+    (file, directory): (&NativeFileFacts, &str),
     explicit: Option<&super::ExtractedImportBinding>,
 ) -> Result<WorkspaceLocation<'a, 'file>, StageItemFailure> {
     // An uninterpretable explicit pointer can refer outside any physical
     // ancestor. Only a bounded pointer or an ancestor hint limits its scope.
-    let mut evidence = if explicit.is_some() {
-        WorkspaceEvidence::UnlocatedAtBoundary
-    } else {
-        WorkspaceEvidence::Indexed
-    };
-    if let Some(binding) = explicit.filter(|binding| binding.module_specifier != "<unknown>") {
-        let hint = binding.imported_name == "<cargo-possible-ancestor>";
-        let manifest;
-        let owner = if hint {
-            binding
-                .module_specifier
-                .parse::<usize>()
-                .ok()
-                .and_then(|steps| {
-                    let mut ancestor = directory;
-                    for _ in 0..steps {
-                        if ancestor.is_empty() {
-                            return None;
-                        }
-                        ancestor = ancestor.rsplit_once('/').map_or("", |(parent, _)| parent);
-                    }
-                    Some(ancestor)
-                })
+    let Some(binding) = explicit.filter(|binding| binding.module_specifier != "<unknown>") else {
+        let evidence = if explicit.is_some() {
+            WorkspaceEvidence::UnlocatedAtBoundary
         } else {
-            let path = joined_path(&binding.module_specifier, "Cargo.toml")?;
-            manifest = normalize_joined_project_path(&file.file.normalized_path, &path);
-            manifest
-                .as_deref()
-                .map(|path| path.rsplit_once('/').map_or("", |(parent, _)| parent))
+            WorkspaceEvidence::Indexed
         };
-        match owner.and_then(|directory| workspaces.get_key_value(directory)) {
-            Some((&owner, workspace)) if !workspace.opaque => {
-                return Ok(WorkspaceLocation {
-                    workspace: workspaces.get_mut(owner),
-                    evidence: if hint {
-                        WorkspaceEvidence::Hinted
-                    } else {
-                        WorkspaceEvidence::Indexed
-                    },
-                });
-            }
-            Some(_) => evidence = WorkspaceEvidence::Opaque,
-            None => {
-                return Ok(WorkspaceLocation {
-                    workspace: None,
-                    evidence: WorkspaceEvidence::Missing,
-                });
-            }
-        }
+        return Ok(ancestor_workspace(workspaces, directory, evidence));
+    };
+    let hint = binding.imported_name == "<cargo-possible-ancestor>";
+    let manifest;
+    let owner = if hint {
+        hinted_ancestor(directory, &binding.module_specifier)
+    } else {
+        let path = joined_path(&binding.module_specifier, "Cargo.toml")?;
+        manifest = normalize_joined_project_path(&file.file.normalized_path, &path);
+        manifest
+            .as_deref()
+            .map(|path| path.rsplit_once('/').map_or("", |(parent, _)| parent))
+    };
+    let Some((&owner, workspace)) = owner.and_then(|dir| workspaces.get_key_value(dir)) else {
+        return Ok(WorkspaceLocation {
+            workspace: None,
+            evidence: WorkspaceEvidence::Missing,
+        });
+    };
+    if workspace.opaque {
+        return Ok(ancestor_workspace(
+            workspaces,
+            directory,
+            WorkspaceEvidence::Opaque,
+        ));
     }
+    Ok(WorkspaceLocation {
+        workspace: workspaces.get_mut(owner),
+        evidence: if hint {
+            WorkspaceEvidence::Hinted
+        } else {
+            WorkspaceEvidence::Indexed
+        },
+    })
+}
+
+fn hinted_ancestor<'a>(mut directory: &'a str, steps: &str) -> Option<&'a str> {
+    for _ in 0..steps.parse::<usize>().ok()? {
+        if directory.is_empty() {
+            return None;
+        }
+        directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+    Some(directory)
+}
+
+fn ancestor_workspace<'a, 'file>(
+    workspaces: &'a mut HashMap<&str, Workspace<'file>>,
+    mut directory: &str,
+    mut evidence: WorkspaceEvidence,
+) -> WorkspaceLocation<'a, 'file> {
     loop {
-        if let Some(workspace) = workspaces.get(directory) {
-            if !workspace.opaque {
-                return Ok(WorkspaceLocation {
+        match workspaces.get(directory) {
+            Some(workspace) if !workspace.opaque => {
+                return WorkspaceLocation {
                     workspace: workspaces.get_mut(directory),
                     evidence,
-                });
+                };
             }
-            if evidence == WorkspaceEvidence::Indexed {
+            Some(_) if evidence == WorkspaceEvidence::Indexed => {
                 evidence = WorkspaceEvidence::Opaque;
             }
+            _ => {}
         }
         if directory.is_empty() {
-            return Ok(WorkspaceLocation {
+            return WorkspaceLocation {
                 workspace: None,
                 evidence,
-            });
+            };
         }
         directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
     }
@@ -665,7 +683,11 @@ where
     ))?;
     let mut pending = VecDeque::new();
     pending.try_reserve(count).map_err(|_| StageItemFailure)?;
-    let implicit = eligible_candidates(&mut workspace, cancelled)?;
+    let mut queue = MembershipQueue {
+        pending,
+        implicit: eligible_candidates(&mut workspace, cancelled)?,
+        expanded_opaque: false,
+    };
     let edition = workspace
         .manifest
         .import_bindings
@@ -675,55 +697,20 @@ where
             "<cargo-workspace-2015-edition>" => Some(WorkspaceEdition::Legacy),
             _ => None,
         });
-    let mut expanded_opaque = false;
     // Close proven membership first. Each admitted package enters the bounded
     // queue once, at the strongest certainty justified by its dependency paths.
     for reach in [Reach::Proven, Reach::Possible] {
-        for (position, member) in workspace.candidates.iter().enumerate() {
+        queue.seed(&workspace.candidates, reach, cancelled)?;
+        while let Some(position) = queue.pending.pop_front() {
             if cancelled() {
                 return Err(StageItemFailure);
             }
-            if member.reach == reach {
-                pending.push_back(position);
-            }
-        }
-        while let Some(position) = pending.pop_front() {
-            if cancelled() {
-                return Err(StageItemFailure);
-            }
-            // An admitted opaque member can declare a path to any other eligible
-            // package in this workspace. Expand that upper bound once.
-            if reach == Reach::Possible
-                && workspace.candidates[position].placement == Placement::OpaqueManifest
-                && !expanded_opaque
-            {
-                expanded_opaque = true;
-                for &candidate in implicit.values() {
-                    if cancelled() {
-                        return Err(StageItemFailure);
-                    }
-                    if workspace.candidates[candidate].reach == Reach::Unreachable {
-                        workspace.candidates[candidate].reach = Reach::Possible;
-                        pending.push_back(candidate);
-                    }
-                }
-            }
+            queue.expand_opaque(&mut workspace.candidates, position, reach, cancelled)?;
             let member = &workspace.candidates[position];
             let package = packages.get_mut(member.directory).ok_or(StageItemFailure)?;
             let id = &workspace.manifest.file.file_id;
             if matches!(member.placement, Placement::Known | Placement::Hinted) {
-                target.budget.charge(usize_to_u64(id.as_str().len()))?;
-                package.workspace = if reach == Reach::Proven {
-                    WorkspaceMembership::Member(id.clone())
-                } else {
-                    target
-                        .index
-                        .languages
-                        .rust_paths
-                        .dispatch
-                        .has_uncertain_members = true;
-                    WorkspaceMembership::Possible(id.clone())
-                };
+                assign_member_workspace(package, id, reach, target)?;
             }
             inherit_bindings(
                 member,
@@ -733,33 +720,118 @@ where
                 (reach, edition),
                 cancelled,
             )?;
-            for (dep, &certainty) in package.dependencies.all() {
-                let next_reach = if workspace.complete {
-                    reach.min(certainty)
-                } else {
-                    Reach::Possible
-                };
-                if cancelled() {
-                    return Err(StageItemFailure);
-                }
-                if let Some(&next) = implicit.get(dep) {
-                    let candidate = &mut workspace.candidates[next];
-                    let next_reach = if candidate.placement == Placement::Known {
-                        next_reach
-                    } else {
-                        next_reach.min(Reach::Possible)
-                    };
-                    if candidate.reach < next_reach {
-                        candidate.reach = next_reach;
-                        if next_reach == reach {
-                            pending.push_back(next);
-                        }
-                    }
-                }
-            }
+            queue.follow_dependencies(&mut workspace, &package.dependencies, reach, cancelled)?;
         }
     }
     Ok(())
+}
+
+fn assign_member_workspace(
+    package: &mut Package,
+    id: &FileId,
+    reach: Reach,
+    target: &mut ResolutionIndexTarget<'_>,
+) -> Result<(), StageItemFailure> {
+    target.budget.charge(usize_to_u64(id.as_str().len()))?;
+    package.workspace = if reach == Reach::Proven {
+        WorkspaceMembership::Member(id.clone())
+    } else {
+        target
+            .index
+            .languages
+            .rust_paths
+            .dispatch
+            .has_uncertain_members = true;
+        WorkspaceMembership::Possible(id.clone())
+    };
+    Ok(())
+}
+
+struct MembershipQueue<'file> {
+    pending: VecDeque<usize>,
+    implicit: HashMap<&'file FileId, usize>,
+    expanded_opaque: bool,
+}
+
+impl MembershipQueue<'_> {
+    fn seed(
+        &mut self,
+        candidates: &[Member<'_>],
+        reach: Reach,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<(), StageItemFailure> {
+        for (position, member) in candidates.iter().enumerate() {
+            if cancelled() {
+                return Err(StageItemFailure);
+            }
+            if member.reach == reach {
+                self.pending.push_back(position);
+            }
+        }
+        Ok(())
+    }
+
+    // An admitted opaque member can declare a path to any other eligible
+    // package in this workspace. Expand that upper bound once.
+    fn expand_opaque(
+        &mut self,
+        candidates: &mut [Member<'_>],
+        position: usize,
+        reach: Reach,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<(), StageItemFailure> {
+        if reach != Reach::Possible
+            || candidates[position].placement != Placement::OpaqueManifest
+            || self.expanded_opaque
+        {
+            return Ok(());
+        }
+        self.expanded_opaque = true;
+        for &candidate in self.implicit.values() {
+            if cancelled() {
+                return Err(StageItemFailure);
+            }
+            if candidates[candidate].reach == Reach::Unreachable {
+                candidates[candidate].reach = Reach::Possible;
+                self.pending.push_back(candidate);
+            }
+        }
+        Ok(())
+    }
+
+    fn follow_dependencies(
+        &mut self,
+        workspace: &mut Workspace<'_>,
+        dependencies: &Dependencies,
+        reach: Reach,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<(), StageItemFailure> {
+        for (dep, &certainty) in dependencies.all() {
+            let mut next_reach = if workspace.complete {
+                reach.min(certainty)
+            } else {
+                Reach::Possible
+            };
+            if cancelled() {
+                return Err(StageItemFailure);
+            }
+            let Some(&next) = self.implicit.get(dep) else {
+                continue;
+            };
+            let candidate = &mut workspace.candidates[next];
+            if candidate.placement != Placement::Known {
+                next_reach = next_reach.min(Reach::Possible);
+            }
+            if candidate.reach >= next_reach {
+                continue;
+            }
+            candidate.reach = next_reach;
+            if next_reach == reach {
+                self.pending.push_back(next);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn eligible_candidates<'file, Cancel>(
