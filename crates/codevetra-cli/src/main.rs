@@ -3232,7 +3232,12 @@ async fn run_status(input: StatusRunInput) -> Result<ExitCode, String> {
     if let Some(value) = normalize_status_rollup(input.top_biomarkers.as_deref()) {
         arguments.insert("topBiomarkers".to_owned(), Value::from(value));
     }
-    let (result, owner) = generated_cli::cli_status(input.project_path, arguments).await?;
+    let (result, owner) = generated_cli::run_direct_result_with_owner(
+        "codevetra_status",
+        input.project_path,
+        arguments,
+    )
+    .await?;
     if result.is_error() {
         return Ok(ExitCode::FAILURE);
     }

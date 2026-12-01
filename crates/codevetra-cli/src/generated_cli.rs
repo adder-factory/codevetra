@@ -15,6 +15,7 @@ use clap::{
 use codevetra_mcp::{ToolCall, ToolCallContext, ToolDefinition, ToolHandler as _, ToolResult};
 use serde_json::{Map, Number, Value};
 
+use crate::rocks_cli::owner::{OwnerClient, OwnerPeer};
 use crate::{Cli, mcp_handler};
 
 const LOCAL_TOOL_TIMEOUT: Duration = Duration::from_mins(10);
@@ -1465,7 +1466,7 @@ pub(super) async fn run(
     invocation: GeneratedToolInvocation,
 ) -> Result<std::process::ExitCode, String> {
     let render_mode = invocation.render_mode;
-    let result = execute(invocation).await?;
+    let (result, _) = execute(invocation).await?;
     render_tool_result(&result, render_mode);
     if crate::rocks_cli::remote_job::failed(&result) {
         Ok(std::process::ExitCode::FAILURE)
@@ -1529,14 +1530,17 @@ impl BiomarkerCliHints {
         })
     }
 
-    fn render(&self, result: Result<ToolResult, String>) -> Result<ToolResult, String> {
-        let output = result.map_err(|error| match error.as_str() {
+    fn render_error(&self, error: String) -> String {
+        match error.as_str() {
             mcp_handler::NO_PROJECT_INDEX | mcp_handler::NO_PUBLISHED_INDEX => format!(
                 "CodeVetra has no published project index. Run codevetra admin index {}",
                 self.project_option
             ),
             _ => error,
-        })?;
+        }
+    }
+
+    fn render(&self, output: ToolResult) -> Result<ToolResult, String> {
         let Some(report) = output.structured_content().filter(|report| {
             report
                 .get(self.report_field)
@@ -1576,24 +1580,26 @@ impl BiomarkerCliHints {
     }
 }
 
-async fn execute(invocation: GeneratedToolInvocation) -> Result<ToolResult, String> {
+async fn execute(
+    invocation: GeneratedToolInvocation,
+) -> Result<(ToolResult, Option<OwnerPeer>), String> {
     let hints = BiomarkerCliHints::for_invocation(&invocation);
     let result = execute_tool(invocation).await;
-    match hints {
-        Some(hints) => hints.render(result),
-        None => result,
-    }
+    let Some(hints) = hints else { return result };
+    let (output, peer) = result.map_err(|error| hints.render_error(error))?;
+    Ok((hints.render(output)?, peer))
 }
 
-async fn execute_tool(invocation: GeneratedToolInvocation) -> Result<ToolResult, String> {
+async fn execute_tool(
+    invocation: GeneratedToolInvocation,
+) -> Result<(ToolResult, Option<OwnerPeer>), String> {
     crate::rocks_cli::validate_project_storage(&invocation.project_path).await?;
-    if crate::rocks_cli::owner::OwnerClient::connect(&invocation.project_path)
-        .await?
-        .is_some()
-    {
+    if let Some(client) = OwnerClient::connect(&invocation.project_path).await? {
+        let peer = client.peer();
         let timeout = generated_tool_timeout(&invocation.tool_name, &invocation.arguments);
-        return crate::rocks_cli::remote_job::RemoteJobs::new(&invocation.project_path)
-            .run(
+        let result = crate::rocks_cli::remote_job::RemoteJobs::new(&invocation.project_path)
+            .run_connected(
+                client,
                 ToolCall {
                     name: invocation.tool_name,
                     arguments: invocation.arguments,
@@ -1601,34 +1607,10 @@ async fn execute_tool(invocation: GeneratedToolInvocation) -> Result<ToolResult,
                 ToolCallContext::local(timeout),
                 |_| {},
             )
-            .await;
-    }
-    execute_local_tool(invocation).await
-}
-
-/// Keep the peer credentials and status from the same connection, even if
-/// another owner takes over immediately after the reply.
-pub(super) async fn cli_status(
-    project_path: PathBuf,
-    arguments: Map<String, Value>,
-) -> Result<(ToolResult, Option<crate::rocks_cli::owner::OwnerPeer>), String> {
-    crate::rocks_cli::validate_project_storage(&project_path).await?;
-    if let Some(client) = crate::rocks_cli::owner::OwnerClient::connect(&project_path).await? {
-        let peer = client.peer();
-        let result = client
-            .status(arguments, LOCAL_TOOL_TIMEOUT)
-            .await
-            .map_err(|error| error.wire_message().to_owned())?;
+            .await?;
         return Ok((result, Some(peer)));
     }
-    let result = execute_local_tool(GeneratedToolInvocation {
-        tool_name: "codevetra_status".to_owned(),
-        project_path,
-        arguments,
-        render_mode: CliRenderMode::Standard,
-    })
-    .await?;
-    Ok((result, None))
+    Ok((execute_local_tool(invocation).await?, None))
 }
 
 async fn execute_local_tool(invocation: GeneratedToolInvocation) -> Result<ToolResult, String> {
@@ -1713,6 +1695,17 @@ pub(super) async fn run_direct_result(
     project_path: PathBuf,
     arguments: Map<String, Value>,
 ) -> Result<ToolResult, String> {
+    run_direct_result_with_owner(tool_name, project_path, arguments)
+        .await
+        .map(|(result, _)| result)
+}
+
+/// Return the CLI-rendered result and the peer that handled the initial call.
+pub(super) async fn run_direct_result_with_owner(
+    tool_name: &str,
+    project_path: PathBuf,
+    arguments: Map<String, Value>,
+) -> Result<(ToolResult, Option<OwnerPeer>), String> {
     if !mcp_handler::tool_definitions()
         .map_err(|_| "generated CLI tool contracts are invalid".to_owned())?
         .iter()

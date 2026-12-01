@@ -336,6 +336,46 @@ async fn watch_names_the_syncing_owner_and_exits_successfully() -> Result<(), Bo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_status_scopes_an_owner_biomarker_hint_to_the_selected_project()
+-> Result<(), Box<dyn Error>> {
+    let cwd = tempfile::tempdir()?;
+    let project = "engine's repo";
+    let root = cwd.path().join(project);
+    std::fs::create_dir(&root)?;
+    std::fs::write(
+        root.join("example.ts"),
+        "export function answer() { return 42; }\n",
+    )?;
+    cli(&root, &["index", "--format", "json"]).await?;
+    let mut host = McpProcess::open(&root, &["serve", "--mcp", "--no-auto-sync"]).await?;
+    let mcp = host
+        .call("codevetra_status", json!({"verbose":true}))
+        .await?;
+    let status = cli(
+        cwd.path(),
+        &["status", "-p", project, "--verbose", "--json"],
+    )
+    .await?;
+    host.close().await?;
+
+    let hint = "/featureReadiness/biomarkers/nextAction";
+    assert_eq!(
+        mcp["result"]["structuredContent"]
+            .pointer(hint)
+            .and_then(Value::as_str),
+        Some("Run codevetra admin biomarkers-refresh --no-dry-run --confirm")
+    );
+    assert!(status["client"]["owner"].is_object());
+    assert_eq!(
+        status.pointer(hint).and_then(Value::as_str),
+        Some(
+            r"codevetra admin biomarkers-refresh --project-path 'engine'\''s repo' --no-dry-run --confirm"
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_watch_handoffs_let_the_serving_watcher_exit_when_idle()
 -> Result<(), Box<dyn Error>> {
     let project = tempfile::tempdir()?;

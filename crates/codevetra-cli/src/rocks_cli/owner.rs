@@ -111,20 +111,6 @@ impl OwnerClient {
         }
     }
 
-    pub(crate) async fn status(
-        self,
-        arguments: serde_json::Map<String, serde_json::Value>,
-        timeout: Duration,
-    ) -> Result<ToolResult, ToolError> {
-        let call = ToolCall {
-            name: "codevetra_status".to_owned(),
-            arguments,
-        };
-        self.call_owned(call, ToolCallContext::local(timeout), None)
-            .await
-            .map(|(_, result)| result)
-    }
-
     pub(crate) fn connect(root: &Path) -> impl Future<Output = Result<Option<Self>, String>> {
         #[cfg(unix)]
         let connection = unix::OwnerClient::connect(root);
