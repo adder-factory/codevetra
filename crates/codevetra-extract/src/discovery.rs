@@ -264,7 +264,7 @@ impl SourceRoot {
         )?;
         collector.collect_tracked(root, None, query.as_deref_mut(), &mut cancelled)?;
         for repository in nested {
-            if !repository.allowed(policy) {
+            if !repository.kind.allowed_at(policy, &repository.path) {
                 continue;
             }
             let nested_root = root.join(repository.path.as_str());
@@ -395,10 +395,11 @@ impl<'a> SourceCollector<'a> {
         parent: &Path,
     ) -> Result<&[Arc<Gitignore>], SourceDiscoveryError> {
         if self.marker_parent.as_deref() != Some(parent) {
-            let absolute = self.project_root.join(parent);
+            let in_scope = marker_parent_in_scope(self.policy, parent);
+            let absolute = self.project_root.join(in_scope);
             self.marker_matchers
                 .retain(|rules| absolute.starts_with(rules.path()));
-            for ancestor in parent.ancestors().take_while(|ancestor| {
+            for ancestor in in_scope.ancestors().take_while(|ancestor| {
                 self.marker_parent
                     .as_ref()
                     .is_none_or(|previous| !previous.starts_with(ancestor))
@@ -572,7 +573,7 @@ impl<'a> SourceCollector<'a> {
             let raw = prefixed_path(prefix, Path::new(local))?;
             // The walk already admitted this exact path under this collector's
             // policy. A duplicate never updates its row or exclusion evidence.
-            if self.sources.contains_key(&raw) {
+            if self.sources.contains_key(&raw) || is_internal_path(&raw) {
                 continue;
             }
             let actual = repository_root.join(local);
@@ -580,7 +581,7 @@ impl<'a> SourceCollector<'a> {
                 Ok(metadata) if metadata.file_type().is_file() => metadata,
                 Ok(_) | Err(_) => continue,
             };
-            if under_ignore_marker(self.project_root, Path::new(raw.as_str()))? {
+            if self.under_tree_marker(&raw)? {
                 continue;
             }
             self.add(raw, metadata.len())?;
@@ -588,11 +589,26 @@ impl<'a> SourceCollector<'a> {
         Ok(())
     }
 
+    fn under_tree_marker(&self, path: &NormalizedPath) -> Result<bool, SourceDiscoveryError> {
+        // A tracked filename can still be admitted independently of a directory
+        // glob. Apply the existing file policy in add, and inspect only markers
+        // above the directory where the source walk stopped.
+        let parent = Path::new(path.as_str()).parent().unwrap_or(Path::new(""));
+        let mut directory = self.project_root.to_owned();
+        for component in marker_parent_in_scope(self.policy, parent).components() {
+            directory.push(component);
+            if has_ignore_marker(self.project_root, &directory)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn add(&mut self, path: NormalizedPath, byte_size: u64) -> Result<(), SourceDiscoveryError> {
         if is_internal_path(&path) || self.sources.contains_key(&path) {
             return Ok(());
         }
-        if policy_excludes(self.policy, &path, false)
+        if self.policy.excludes(path.as_str())
             || self.ignored_by_marker_patterns(Path::new(path.as_str()))?
         {
             self.excluded_paths = self.excluded_paths.saturating_add(1);
@@ -722,12 +738,16 @@ struct NestedRepositoryScan<'a> {
     limits: DiscoveryLimits,
 }
 
-impl NestedRepository {
-    const fn allowed(&self, policy: &DiscoveryPolicy) -> bool {
-        match self.kind {
-            NestedRepositoryKind::Submodule => policy.index_submodules(),
-            NestedRepositoryKind::Embedded => policy.index_embedded_repositories(),
-        }
+impl NestedRepositoryKind {
+    fn allowed_at(self, policy: &DiscoveryPolicy, path: &NormalizedPath) -> bool {
+        let enabled = match self {
+            Self::Submodule => policy.index_submodules(),
+            Self::Embedded => policy.index_embedded_repositories(),
+        };
+        // A Unix backslash spelling can redirect the nested walk to a different
+        // physical directory. Never start a walk inside a policy-pruned tree.
+        let target = Path::new(path.as_str());
+        enabled && marker_parent_in_scope(policy, target) == target
     }
 }
 
@@ -825,7 +845,7 @@ impl NestedDirectoryDiscovery<'_> {
         let normalized =
             NormalizedPath::parse(raw).map_err(|_| SourceDiscoveryError::InvalidPath)?;
         if is_internal_path(&normalized)
-            || policy_excludes(self.policy, &normalized, true)
+            || policy_excludes_directory(self.policy, normalized.as_str())
             || has_ignore_marker(self.root, path)?
         {
             return Ok(None);
@@ -943,33 +963,24 @@ impl WalkFilter {
         name: &OsStr,
         is_directory: bool,
     ) -> Result<bool, SourceDiscoveryError> {
-        if internal_name(name) || (is_directory && has_ignore_marker(&self.project_root, absolute)?)
+        if internal_name(name) {
+            return Ok(false);
+        }
+        if let Ok(local) = absolute.strip_prefix(&self.root)
+            && let Ok(path) = prefixed_path(self.prefix.as_ref(), local)
         {
-            return Ok(false);
-        }
-        let Ok(local) = absolute.strip_prefix(&self.root) else {
-            return Ok(true);
-        };
-        let Ok(path) = prefixed_path(self.prefix.as_ref(), local) else {
-            return Ok(true);
-        };
-        if is_directory && self.nested_roots.contains(&path) {
-            return Ok(false);
-        }
-        // A `!` re-include can name a path inside an excluded directory, and a
-        // pruned directory is never descended into. When any negation is
-        // configured the walk keeps descending and every file is still filtered
-        // on admission, so `benches/**` plus `!benches/src/lib.rs` works.
-        if is_directory && self.policy.has_exclude_negations() {
-            return Ok(true);
-        }
-        if policy_excludes(&self.policy, &path, is_directory) {
-            if is_directory {
-                self.excluded_trees.fetch_add(1, Ordering::Relaxed);
+            if !is_directory {
+                return Ok(!self.policy.excludes(path.as_str()));
             }
-            return Ok(false);
+            if self.nested_roots.contains(&path) {
+                return Ok(false);
+            }
+            if policy_prunes_directory(&self.policy, path.as_str()) {
+                self.excluded_trees.fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
         }
-        Ok(true)
+        Ok(!is_directory || !has_ignore_marker(&self.project_root, absolute)?)
     }
 }
 
@@ -985,11 +996,33 @@ fn prefixed_path(
     NormalizedPath::parse(&raw).map_err(|_| SourceDiscoveryError::InvalidPath)
 }
 
-fn policy_excludes(policy: &DiscoveryPolicy, path: &NormalizedPath, directory: bool) -> bool {
-    if policy.excludes(path.as_str()) {
-        return true;
+fn policy_excludes_directory(policy: &DiscoveryPolicy, directory: &str) -> bool {
+    policy.excludes(directory) || policy.excludes(&format!("{directory}/.codevetra-probe"))
+}
+
+fn policy_prunes_directory(policy: &DiscoveryPolicy, directory: &str) -> bool {
+    // A project negation can select a descendant, so those trees remain live.
+    !policy.has_exclude_negations() && policy_excludes_directory(policy, directory)
+}
+
+// Normalization and Git restoration can reach a path without entering each
+// of its ancestors in the source walk. Markers at or below its first pruned
+// directory are outside the observation; markers above it still apply.
+fn marker_parent_in_scope<'a>(policy: &DiscoveryPolicy, parent: &'a Path) -> &'a Path {
+    if policy.has_exclude_negations() {
+        return parent;
     }
-    directory && policy.excludes(&format!("{}/.codevetra-probe", path.as_str()))
+    let mut in_scope = parent;
+    for directory in parent.ancestors() {
+        if let Some(above) = directory.parent()
+            && directory
+                .to_str()
+                .is_some_and(|name| policy_excludes_directory(policy, name))
+        {
+            in_scope = above;
+        }
+    }
+    in_scope
 }
 
 fn is_internal_path(path: &NormalizedPath) -> bool {
@@ -999,20 +1032,6 @@ fn is_internal_path(path: &NormalizedPath) -> bool {
             GIT_DIRECTORY | CODEVETRA_DIRECTORY | LEGACY_DIRECTORY | CODEVETRA_ADMISSION_LOCK
         )
     })
-}
-
-fn under_ignore_marker(root: &Path, relative: &Path) -> Result<bool, SourceDiscoveryError> {
-    let Some(parent) = relative.parent() else {
-        return Ok(false);
-    };
-    let mut current = root.to_path_buf();
-    for component in parent.components() {
-        current.push(component);
-        if has_ignore_marker(root, &current)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn ignore_marker_path(directory: &Path) -> std::path::PathBuf {
@@ -1214,6 +1233,204 @@ mod tests {
         // An empty marker keeps its v1 meaning: drop this tree outright.
         assert!(fs::write(root.join(CODEVETRA_IGNORE_MARKER), "\n").is_ok());
         assert_eq!(discover_with_excludes(root, &[]), [] as [String; 0]);
+    }
+
+    #[test]
+    fn policy_pruned_directories_skip_marker_reads_during_discovery_and_verification()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempdir()?;
+        let root = fixture.path();
+        run_git(root, &["init", "--quiet"]);
+        fs::create_dir_all(root.join("omitted/child"))?;
+        fs::write(root.join("keep.rs"), "fn keep() {}")?;
+        fs::write(root.join("omitted/child/tracked.rs"), "fn tracked() {}")?;
+        run_git(root, &["add", "--force", "--", "omitted/child/tracked.rs"]);
+        let source = SourceRoot::open_with_policy(
+            root,
+            DiscoveryPolicy::new(
+                &["omitted/**".into()],
+                NestedRepositoryPolicy::new(true, true),
+            )?,
+        )?;
+        let expected =
+            source.discover_with_evidence(SourceDiscoveryOptions::new(limits(), || false))?;
+        assert_eq!(
+            expected
+                .0
+                .iter()
+                .map(|file| file.path().as_str())
+                .collect::<Vec<_>>(),
+            ["keep.rs"]
+        );
+        assert_eq!(
+            (expected.1.excluded_trees(), expected.1.excluded_paths()),
+            (1, 1)
+        );
+        for marker in [
+            "omitted/.codevetraignore",
+            "omitted/child/.cartographignore",
+        ] {
+            assert_marker_outside_walk(&source, &root.join(marker), &expected)?;
+        }
+        Ok(())
+    }
+
+    fn assert_marker_outside_walk(
+        source: &SourceRoot,
+        marker: &Path,
+        expected: &(Vec<DiscoveredSource>, SourceExclusionEvidence),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for reuse in [true, false] {
+            let (_, _, cached, witness) =
+                QueryDiscovery::with_listing_reuse(source.clone(), limits(), reuse)
+                    .observe(|| false)?;
+            fs::File::create(marker)?.set_len(MAX_IGNORE_MARKER_BYTES + 1)?;
+            let full =
+                source.discover_with_evidence(SourceDiscoveryOptions::new(limits(), || false));
+            let opening = cached
+                .observe(|| false)
+                .map(|(files, evidence, _, _)| (files, evidence));
+            let closing = cached
+                .verify(&witness, || false)
+                .map(|(files, evidence, _)| (files, evidence));
+            for outcome in [full, opening, closing] {
+                assert_eq!(outcome.as_ref(), Ok(expected));
+            }
+            fs::remove_file(marker)?;
+        }
+        Ok(())
+    }
+
+    fn exact_directory_exclusion(root: &Path) -> Result<SourceRoot, Box<dyn std::error::Error>> {
+        let policy =
+            DiscoveryPolicy::new(&["omitted".into()], NestedRepositoryPolicy::new(true, true))?;
+        Ok(SourceRoot::open_with_policy(root, policy)?)
+    }
+
+    #[test]
+    fn directory_only_exclusions_keep_independently_eligible_tracked_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempdir()?;
+        let root = fixture.path();
+        run_git(root, &["init", "--quiet"]);
+        fs::create_dir_all(root.join("omitted/child"))?;
+        fs::write(root.join(".codevetraignore"), "blocked.rs\n")?;
+        for file in ["keep.rs", "blocked.rs"] {
+            fs::write(root.join("omitted/child").join(file), "fn example() {}")?;
+        }
+        run_git(
+            root,
+            &[
+                "add",
+                "--force",
+                "--",
+                "omitted/child/keep.rs",
+                "omitted/child/blocked.rs",
+            ],
+        );
+        let source = exact_directory_exclusion(root)?;
+        let expected =
+            source.discover_with_evidence(SourceDiscoveryOptions::new(limits(), || false))?;
+        assert_eq!(
+            expected
+                .0
+                .iter()
+                .map(|f| f.path().as_str())
+                .collect::<Vec<_>>(),
+            ["omitted/child/keep.rs"]
+        );
+        assert_eq!(
+            (expected.1.excluded_trees(), expected.1.excluded_paths()),
+            (1, 1)
+        );
+        assert_marker_outside_walk(&source, &root.join("omitted/.codevetraignore"), &expected)?;
+        assert_marker_outside_walk(
+            &source,
+            &root.join("omitted/child/.cartographignore"),
+            &expected,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_literal_backslash_file_preserves_its_admission_without_reading_a_pruned_marker()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join("omitted"))?;
+        fs::write(root.join(r"omitted\outside.rs"), "fn outside() {}")?;
+        let source = exact_directory_exclusion(root)?;
+        let expected =
+            source.discover_with_evidence(SourceDiscoveryOptions::new(limits(), || false))?;
+        assert_eq!(
+            expected
+                .0
+                .iter()
+                .map(|f| f.path().as_str())
+                .collect::<Vec<_>>(),
+            ["omitted/outside.rs"]
+        );
+        assert_marker_outside_walk(&source, &root.join("omitted/.cartographignore"), &expected)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nested_repository_alias_cannot_restart_a_walk_inside_a_pruned_tree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempdir()?;
+        let root = fixture.path();
+        fs::create_dir_all(root.join(r"omitted\module").join(".git"))?;
+        fs::create_dir_all(root.join("omitted/module"))?;
+        fs::write(root.join("keep.rs"), "fn keep() {}")?;
+        fs::write(root.join("omitted/module/other.rs"), "fn other() {}")?;
+        let source = exact_directory_exclusion(root)?;
+        let expected =
+            source.discover_with_evidence(SourceDiscoveryOptions::new(limits(), || false))?;
+        assert_eq!(
+            expected
+                .0
+                .iter()
+                .map(|f| f.path().as_str())
+                .collect::<Vec<_>>(),
+            ["keep.rs"]
+        );
+        assert_marker_outside_walk(&source, &root.join("omitted/.codevetraignore"), &expected)
+    }
+
+    #[test]
+    fn a_directory_needed_for_a_reincluded_file_still_checks_its_marker()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempdir()?;
+        let root = fixture.path();
+        fs::create_dir(root.join("omitted"))?;
+        fs::write(root.join("omitted/keep.rs"), "fn example() {}")?;
+        let policy = DiscoveryPolicy::new(
+            &["omitted/**".into(), "!omitted/keep.rs".into()],
+            NestedRepositoryPolicy::new(true, true),
+        )?;
+        let source = SourceRoot::open_with_policy(root, policy)?;
+        let (admitted, _, next, witness) =
+            QueryDiscovery::new(source.clone(), limits()).observe(|| false)?;
+        assert_eq!(
+            admitted
+                .iter()
+                .map(|row| row.path().as_str())
+                .collect::<Vec<_>>(),
+            ["omitted/keep.rs"]
+        );
+        fs::File::create(root.join("omitted/.codevetraignore"))?
+            .set_len(MAX_IGNORE_MARKER_BYTES + 1)?;
+        for error in [
+            source.discover(limits()).err(),
+            next.observe(|| false).err(),
+            next.verify(&witness, || false).err(),
+        ] {
+            assert!(matches!(
+                error,
+                Some(SourceDiscoveryError::IgnoreMarkerTooLarge(_))
+            ));
+        }
+        Ok(())
     }
 
     #[test]

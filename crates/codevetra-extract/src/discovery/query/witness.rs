@@ -296,12 +296,7 @@ impl DirectoryInventory {
         }
         let allowed = nested
             .iter()
-            .filter(|(_, kind)| match kind {
-                super::super::NestedRepositoryKind::Embedded => {
-                    policy.index_embedded_repositories()
-                }
-                super::super::NestedRepositoryKind::Submodule => policy.index_submodules(),
-            })
+            .filter(|(path, kind)| kind.allowed_at(policy, path))
             .map(|(path, _)| root.join(path.as_str()));
         let mut expected = BTreeSet::from([root.to_owned()]);
         expected.extend(allowed);

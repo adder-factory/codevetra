@@ -4,7 +4,7 @@
 use super::{
     DiscoveredSource, DiscoveryLimits, SourceCollector, SourceDiscoveryError,
     SourceDiscoveryOptions, SourceExclusionEvidence, SourceRoot, SourceStamp, WalkIgnores,
-    WalkRequest, internal_name, is_internal_path, policy_excludes, prefixed_path,
+    WalkRequest, internal_name, is_internal_path, prefixed_path,
 };
 use codevetra_domain::NormalizedPath;
 mod witness;
@@ -83,7 +83,7 @@ impl Entry {
         let policy = root.discovery_policy();
         if path
             .as_ref()
-            .is_ok_and(|path| is_internal_path(path) || policy_excludes(policy, path, false))
+            .is_ok_and(|path| is_internal_path(path) || policy.excludes(path.as_str()))
         {
             return Ok(None);
         }

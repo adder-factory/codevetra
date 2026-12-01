@@ -198,7 +198,9 @@ holding the moment the index refreshes is not an exclusion.
   ```
 
 - Each `.codevetraignore` or legacy `.cartographignore` that discovery reads
-  is limited to **1 MiB (1,048,576 bytes)**. An oversized marker stops indexing,
+  is limited to **1 MiB (1,048,576 bytes)**. Discovery skips markers in directory
+  trees pruned by project exclusions. Directories visited for a configured
+  re-inclusion still apply their markers. An oversized marker in scope stops indexing,
   sync and query freshness checks. Index diagnostics use `ignore_marker_too_large`.
   Shorten the named file to the limit and retry. The previous published generation stays available.
   v4.0.12 could silently prune a tree under an oversized controlling marker or

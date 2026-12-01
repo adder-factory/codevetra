@@ -13,6 +13,7 @@ use std::{
 };
 
 mod reference;
+mod rescues;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Outcome = Result<(Vec<DiscoveredSource>, SourceExclusionEvidence), SourceDiscoveryError>;
@@ -285,9 +286,14 @@ impl Generator {
             .unwrap_or_else(|_| panic!("generator word exceeded usize"))
             % upper
     }
+
+    fn rule(&mut self, malformed: bool) -> &'static [u8] {
+        let index = self.pick(VALID_PATTERNS.len() + usize::from(malformed));
+        VALID_PATTERNS.get(index).copied().unwrap_or(b"broken\\")
+    }
 }
 
-const PATTERNS: &[&[u8]] = &[
+const VALID_PATTERNS: &[&[u8]] = &[
     b"keep.rs",
     b"!keep.rs",
     b"/branch/",
@@ -314,11 +320,11 @@ const PATTERNS: &[&[u8]] = &[
     b"\\#literal",
     b"\\!literal",
     b"trailing\\ ",
-    b"broken\\",
 ];
 
 fn random_case(batch: &Path, templates: &Path, index: usize, seed: u64) -> TestResult<Case> {
     let mut rng = Generator(seed);
+    let rescue = rescues::Rescue::for_index(index);
     let label = format!("generated-{index:03}-{seed:016x}");
     let parent = batch.join(&label);
     let root = parent.join("project");
@@ -355,6 +361,26 @@ fn random_case(batch: &Path, templates: &Path, index: usize, seed: u64) -> TestR
     if links == 1 {
         write(&root, ".cartographignore", b"!branch/\n")?;
     }
+    write_random_rules(&root, &parent, &mut rng, repo, rescue.is_some())?;
+    if let Some(rescue) = rescue {
+        rescue.install(&root)?;
+    }
+    let policy = policy(rng.pick(3) == 0, rng.pick(3) != 0, rng.pick(3) != 0)?;
+    Ok(Case {
+        label,
+        source: SourceRoot::open_with_policy(&root, policy)?,
+    })
+}
+
+// Malformed ancestor rules deliberately stop some unrestricted walks. The
+// scheduled rescues use valid rules so every such tree yields an admitted set.
+fn write_random_rules(
+    root: &Path,
+    parent: &Path,
+    rng: &mut Generator,
+    repo: bool,
+    rescue: bool,
+) -> TestResult {
     for dir in [
         "",
         "branch",
@@ -370,14 +396,18 @@ fn random_case(batch: &Path, templates: &Path, index: usize, seed: u64) -> TestR
             ".cartographignore",
             ".codevetraignore",
         ] {
-            if rng.pick(4) != 0 {
+            if rng.pick(4) != 0
+                || (rescue
+                    && dir.is_empty()
+                    && matches!(name, ".cartographignore" | ".codevetraignore"))
+            {
                 continue;
             }
             let mut bytes = Vec::new();
             for _ in 0..=rng.pick(5) {
-                bytes.extend_from_slice(PATTERNS[rng.pick(PATTERNS.len())]);
+                bytes.extend_from_slice(rng.rule(!rescue));
                 bytes.extend_from_slice(if rng.pick(3) == 0 { b"\r\n" } else { b"\n" });
-                if rng.pick(36) == 0 {
+                if rng.pick(36) == 0 && !rescue {
                     bytes.extend_from_slice(b"\xff\n");
                 }
             }
@@ -385,24 +415,16 @@ fn random_case(batch: &Path, templates: &Path, index: usize, seed: u64) -> TestR
         }
     }
     if repo {
-        write(
-            &root,
-            ".git/info/exclude",
-            PATTERNS[rng.pick(PATTERNS.len())],
-        )?;
+        write(root, ".git/info/exclude", rng.rule(!rescue))?;
     }
     if rng.pick(2) == 0 {
         write(
-            &parent,
+            parent,
             [".ignore", ".codevetraignore"][rng.pick(2)],
-            PATTERNS[rng.pick(PATTERNS.len())],
+            rng.rule(!rescue),
         )?;
     }
-    let policy = policy(rng.pick(3) == 0, rng.pick(3) != 0, rng.pick(3) != 0)?;
-    Ok(Case {
-        label,
-        source: SourceRoot::open_with_policy(&root, policy)?,
-    })
+    Ok(())
 }
 
 // The intentional admission change has its own release comparison. Keep it
@@ -438,7 +460,7 @@ fn oversized_exception(batch: &Path, templates: &Path) -> TestResult {
     Ok(())
 }
 
-fn compare(case: &Case, limits: DiscoveryLimits) -> TestResult {
+fn compare(case: &Case, limits: DiscoveryLimits) -> TestResult<Outcome> {
     let expected = reference::discover(case, limits);
     let full = case
         .source
@@ -475,6 +497,11 @@ fn compare(case: &Case, limits: DiscoveryLimits) -> TestResult {
             });
         assert_eq!(verified, expected, "{} query closing", case.label);
     }
+    Ok(expected)
+}
+
+fn check_fixed(case: &Case, limits: DiscoveryLimits) -> TestResult {
+    let expected = compare(case, limits)?;
     if limits.max_files() == 1 || limits.max_retained_path_bytes() == 32 {
         assert_eq!(expected, Err(SourceDiscoveryError::Limit));
     } else if case.label == "procfs-controlling-marker" {
@@ -627,6 +654,7 @@ fn v4012_walker_matches_full_warm_and_closing_discovery() -> TestResult {
             println!("included zero-length, nonempty procfs controlling marker");
         }
     }
+    let fixed_count = cases.len();
     let mut seeds = Generator(SEED);
     for index in 0..RANDOM_TREES {
         cases.push(random_case(
@@ -638,11 +666,18 @@ fn v4012_walker_matches_full_warm_and_closing_discovery() -> TestResult {
     }
     #[cfg(unix)]
     super::test_settle::settled_directories(batch.path())?;
-    for case in &cases {
-        compare(case, DiscoveryLimits::new(256, 524_288)?)?;
+    let limits = DiscoveryLimits::new(256, 524_288)?;
+    let (fixed, generated) = cases.split_at(fixed_count);
+    for case in fixed {
+        check_fixed(case, limits)?;
     }
-    compare(&cases[0], DiscoveryLimits::new(1, 524_288)?)?;
-    compare(&cases[0], DiscoveryLimits::new(256, 32)?)?;
+    let mut coverage = rescues::Coverage::default();
+    for (index, case) in generated.iter().enumerate() {
+        coverage.record(index, case, limits, compare(case, limits)?)?;
+    }
+    coverage.verify();
+    check_fixed(&cases[0], DiscoveryLimits::new(1, 524_288)?)?;
+    check_fixed(&cases[0], DiscoveryLimits::new(256, 32)?)?;
     let exceptions = tempfile::tempdir_in(std::env::current_dir()?)?;
     oversized_exception(exceptions.path(), templates.path())?;
     fs::write(

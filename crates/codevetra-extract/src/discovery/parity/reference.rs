@@ -19,6 +19,18 @@ use std::{
     },
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IgnoreFiles {
+    Apply,
+    Disabled,
+}
+
+impl IgnoreFiles {
+    fn prunes_tree(self, dir: &Path) -> bool {
+        self == Self::Apply && tree_marker(dir)
+    }
+}
+
 fn marker(dir: &Path) -> std::path::PathBuf {
     let path = dir.join(".codevetraignore");
     if path.exists() {
@@ -77,6 +89,7 @@ fn internal(name: &std::ffi::OsStr) -> bool {
 fn repositories(
     case: &Case,
     limits: DiscoveryLimits,
+    ignores: IgnoreFiles,
 ) -> Result<BTreeMap<NormalizedPath, bool>, Error> {
     let root = case.source.canonical_path();
     let policy = case.source.discovery_policy();
@@ -137,7 +150,7 @@ fn repositories(
                 .next()
                 .is_some_and(|n| internal(n.as_ref()))
                 || excluded(policy, &normalized, true)
-                || tree_marker(&path)
+                || ignores.prunes_tree(&path)
             {
                 continue;
             }
@@ -156,6 +169,7 @@ fn repositories(
 }
 
 struct Collector<'a> {
+    ignores: IgnoreFiles,
     root: &'a Path,
     policy: &'a DiscoveryPolicy,
     limits: DiscoveryLimits,
@@ -179,7 +193,8 @@ impl Collector<'_> {
             return Ok(());
         }
         if excluded(self.policy, &path, false)
-            || canonical_marker_excludes(self.root, Path::new(path.as_str()))
+            || (self.ignores == IgnoreFiles::Apply
+                && canonical_marker_excludes(self.root, Path::new(path.as_str())))
         {
             self.paths_excluded += 1;
         } else if self.policy.supports_normalized_path(&path) {
@@ -205,19 +220,25 @@ impl Collector<'_> {
         let trees = self.trees_excluded.clone();
         // v4.0.12 enforced count and path bytes in add, and applied the source
         // file-size ceiling during reads. It set no walker max_filesize.
-        let walker = WalkBuilder::new(directory)
-            .standard_filters(true)
+        let ignores = self.ignores;
+        let mut builder = WalkBuilder::new(directory);
+        builder
+            .standard_filters(ignores == IgnoreFiles::Apply)
             .hidden(false)
             .follow_links(false)
-            .sort_by_file_name(std::cmp::Ord::cmp)
-            .add_custom_ignore_filename(".cartographignore")
-            .add_custom_ignore_filename(".codevetraignore")
+            .sort_by_file_name(std::cmp::Ord::cmp);
+        if ignores == IgnoreFiles::Apply {
+            builder
+                .add_custom_ignore_filename(".cartographignore")
+                .add_custom_ignore_filename(".codevetraignore");
+        }
+        let walker = builder
             .filter_entry(move |entry| {
                 if entry.depth() == 0 {
                     return true;
                 }
                 let dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-                if internal(entry.file_name()) || (dir && tree_marker(entry.path())) {
+                if internal(entry.file_name()) || (dir && ignores.prunes_tree(entry.path())) {
                     return false;
                 }
                 let Ok(relative) = entry.path().strip_prefix(&root) else {
@@ -317,7 +338,7 @@ impl Collector<'_> {
                 .parent()
                 .into_iter()
                 .flat_map(Path::ancestors)
-                .any(|parent| tree_marker(&self.root.join(parent)))
+                .any(|parent| self.ignores.prunes_tree(&self.root.join(parent)))
             {
                 continue;
             }
@@ -328,9 +349,20 @@ impl Collector<'_> {
 }
 
 pub(super) fn discover(case: &Case, limits: DiscoveryLimits) -> Outcome {
+    walk_project(case, limits, IgnoreFiles::Apply)
+}
+
+// Counterfactual for the generated corpus. Keep CodeVetra policy, repository
+// boundaries, tracked restoration and all limits identical to the release oracle.
+pub(super) fn without_ignore_files(case: &Case, limits: DiscoveryLimits) -> Outcome {
+    walk_project(case, limits, IgnoreFiles::Disabled)
+}
+
+fn walk_project(case: &Case, limits: DiscoveryLimits, ignores: IgnoreFiles) -> Outcome {
     let root = case.source.canonical_path();
     let policy = case.source.discovery_policy();
     let mut collector = Collector {
+        ignores,
         root,
         policy,
         limits,
@@ -339,8 +371,8 @@ pub(super) fn discover(case: &Case, limits: DiscoveryLimits) -> Outcome {
         paths_excluded: 0,
         trees_excluded: Arc::default(),
     };
-    if !tree_marker(root) {
-        let repositories = repositories(case, limits)?;
+    if !ignores.prunes_tree(root) {
+        let repositories = repositories(case, limits, ignores)?;
         let boundaries = repositories.keys().cloned().collect();
         collector.walk(root, &boundaries)?;
         for (path, admitted) in repositories {
