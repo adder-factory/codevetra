@@ -7,6 +7,7 @@ use super::{
     WalkRequest, internal_name, is_internal_path, prefixed_path,
 };
 use codevetra_domain::NormalizedPath;
+use ignore::gitignore::Gitignore;
 mod witness;
 use std::{
     collections::HashMap,
@@ -248,6 +249,16 @@ impl DirectoryScan<'_> {
             }
             return Ok(());
         }
+        self.visit_uncached(directory, stamp, cancelled, visit)
+    }
+
+    fn visit_uncached(
+        &mut self,
+        directory: &Path,
+        stamp: Option<SourceStamp>,
+        cancelled: &mut impl FnMut() -> bool,
+        mut visit: impl FnMut(&Entry) -> Result<(), SourceDiscoveryError>,
+    ) -> Result<(), SourceDiscoveryError> {
         #[cfg(test)]
         {
             self.next.reads += 1;
@@ -264,17 +275,18 @@ impl DirectoryScan<'_> {
         for raw in fs::read_dir(directory).map_err(|error| super::listed_entry_error(&error))? {
             check_cancelled(cancelled)?;
             let raw = raw.map_err(|error| super::listed_entry_error(&error))?;
-            if let Some(entry) = Entry::from_entry(&self.next.root, &raw)? {
-                visit(&entry)?;
-                charge = charge.saturating_add(entry.charge());
-                if charge > available {
-                    entries = None;
-                } else if let Some(entries) = &mut entries {
-                    entries
-                        .try_reserve(1)
-                        .map_err(|_| SourceDiscoveryError::ResourceLimit)?;
-                    entries.push(entry);
-                }
+            let Some(entry) = Entry::from_entry(&self.next.root, &raw)? else {
+                continue;
+            };
+            visit(&entry)?;
+            charge = charge.saturating_add(entry.charge());
+            if charge > available {
+                entries = None;
+            } else if let Some(entries) = &mut entries {
+                entries
+                    .try_reserve(1)
+                    .map_err(|_| SourceDiscoveryError::ResourceLimit)?;
+                entries.push(entry);
             }
         }
         if let (Some(stamp), Some(mut entries)) = (stamp, entries) {
@@ -402,28 +414,40 @@ impl DirectoryScan<'_> {
                     physical.push(name);
                     if !matcher.ignores_entry(&physical, false)? {
                         let path = path.as_ref().map_err(Clone::clone)?;
-                        let alias =
-                            cfg!(unix) && physical.as_os_str().as_encoded_bytes().contains(&b'\\');
-                        let ignored = if alias {
-                            collector.ignored_by_marker_patterns(Path::new(path.as_str()))?
-                        } else {
-                            patterns.iter().any(|matcher| {
-                                matcher
-                                    .matched_path_or_any_parents(&physical, false)
-                                    .is_ignore()
-                            })
-                        };
-                        if ignored {
-                            collector.excluded_paths = collector.excluded_paths.saturating_add(1);
-                        } else if *supported {
-                            collector.insert_walk_file(path, &physical)?;
-                        }
+                        collector.add_query_file(path, &physical, *supported, &patterns)?;
                     }
                     physical.pop();
                 }
             }
             Ok(())
         })
+    }
+}
+
+impl SourceCollector<'_> {
+    fn add_query_file(
+        &mut self,
+        path: &NormalizedPath,
+        physical: &Path,
+        supported: bool,
+        patterns: &[Arc<Gitignore>],
+    ) -> Result<(), SourceDiscoveryError> {
+        let alias = cfg!(unix) && physical.as_os_str().as_encoded_bytes().contains(&b'\\');
+        let ignored = if alias {
+            self.ignored_by_marker_patterns(Path::new(path.as_str()))?
+        } else {
+            patterns.iter().any(|matcher| {
+                matcher
+                    .matched_path_or_any_parents(physical, false)
+                    .is_ignore()
+            })
+        };
+        if ignored {
+            self.excluded_paths = self.excluded_paths.saturating_add(1);
+        } else if supported {
+            self.insert_walk_file(path, physical)?;
+        }
+        Ok(())
     }
 }
 

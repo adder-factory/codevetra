@@ -180,6 +180,49 @@ impl QueryDiscovery {
     }
 }
 
+impl DirectoryScan<'_> {
+    fn verify_repository_walk(
+        &mut self,
+        collector: &mut SourceCollector<'_>,
+        request: WalkRequest<'_>,
+        directories: &BTreeSet<PathBuf>,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<()> {
+        let before = collector.start_walk();
+        let filter = collector.walk_filter(request);
+        let mut matcher = WalkIgnores::new(collector.project_root, request.root)?;
+        let mut edges = 0_usize;
+        for directory in directories {
+            verify_directory(directory, cancelled)?;
+            let result = self.walk_directory(
+                collector,
+                &filter,
+                &mut matcher,
+                directory,
+                cancelled,
+                |child| {
+                    if !directories.contains(&child) {
+                        return Err(SourceDiscoveryError::Changed);
+                    }
+                    edges += 1;
+                    Ok(())
+                },
+            );
+            if collector.alternate_exhausted {
+                break;
+            }
+            result?;
+        }
+        if collector.alternate_exhausted {
+            collector.rewind_walk(before);
+            collector.sorted_walk(request, Some(directories), cancelled, |_| {})?;
+        } else if edges.checked_add(1) != Some(directories.len()) {
+            return Err(SourceDiscoveryError::Changed);
+        }
+        Ok(())
+    }
+}
+
 impl DirectoryInventory {
     fn verify_directories(
         &self,
@@ -217,37 +260,7 @@ impl DirectoryInventory {
                 prefix: prefix.as_ref(),
                 nested_roots: &roots,
             };
-            let before = collector.start_walk();
-            let filter = collector.walk_filter(request);
-            let mut matcher = WalkIgnores::new(root, repository)?;
-            let mut edges = 0_usize;
-            for directory in directories {
-                verify_directory(directory, cancelled)?;
-                let result = scan.walk_directory(
-                    &mut collector,
-                    &filter,
-                    &mut matcher,
-                    directory,
-                    cancelled,
-                    |child| {
-                        if !directories.contains(&child) {
-                            return Err(SourceDiscoveryError::Changed);
-                        }
-                        edges += 1;
-                        Ok(())
-                    },
-                );
-                if collector.alternate_exhausted {
-                    break;
-                }
-                result?;
-            }
-            if collector.alternate_exhausted {
-                collector.rewind_walk(before);
-                collector.sorted_walk(request, Some(directories), cancelled, |_| {})?;
-            } else if edges.checked_add(1) != Some(directories.len()) {
-                return Err(SourceDiscoveryError::Changed);
-            }
+            scan.verify_repository_walk(&mut collector, request, directories, cancelled)?;
             let input = self
                 .tracked
                 .get(repository)
@@ -280,14 +293,15 @@ impl DirectoryInventory {
         for directory in &self.nested {
             verify_directory(directory, cancelled)?;
             for child in scan.child_directories(directory, cancelled)? {
-                if let Some((path, kind)) = discovery.candidate(&child)? {
-                    if !self.nested.contains(&child) {
-                        return Err(SourceDiscoveryError::Changed);
-                    }
-                    edges += 1;
-                    if let Some(kind) = kind {
-                        nested.insert(path, kind);
-                    }
+                let Some((path, kind)) = discovery.candidate(&child)? else {
+                    continue;
+                };
+                if !self.nested.contains(&child) {
+                    return Err(SourceDiscoveryError::Changed);
+                }
+                edges += 1;
+                if let Some(kind) = kind {
+                    nested.insert(path, kind);
                 }
             }
         }

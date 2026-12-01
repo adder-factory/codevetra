@@ -403,15 +403,7 @@ fn write_random_rules(
             {
                 continue;
             }
-            let mut bytes = Vec::new();
-            for _ in 0..=rng.pick(5) {
-                bytes.extend_from_slice(rng.rule(!rescue));
-                bytes.extend_from_slice(if rng.pick(3) == 0 { b"\r\n" } else { b"\n" });
-                if rng.pick(36) == 0 && !rescue {
-                    bytes.extend_from_slice(b"\xff\n");
-                }
-            }
-            write(&at, name, &bytes)?;
+            write(&at, name, &random_rule_bytes(rng, rescue))?;
         }
     }
     if repo {
@@ -425,6 +417,18 @@ fn write_random_rules(
         )?;
     }
     Ok(())
+}
+
+fn random_rule_bytes(rng: &mut Generator, rescue: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for _ in 0..=rng.pick(5) {
+        bytes.extend_from_slice(rng.rule(!rescue));
+        bytes.extend_from_slice(if rng.pick(3) == 0 { b"\r\n" } else { b"\n" });
+        if rng.pick(36) == 0 && !rescue {
+            bytes.extend_from_slice(b"\xff\n");
+        }
+    }
+    bytes
 }
 
 // The intentional admission change has its own release comparison. Keep it
