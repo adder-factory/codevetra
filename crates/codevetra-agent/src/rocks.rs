@@ -450,18 +450,18 @@ impl RocksProjectRuntime {
             .lock()
             .map_err(|_| ProjectError::SourceScanFailed)?
             .clone();
-        let latest = reuse.then(|| self.observations.latest());
-        let (source, policy, observed) = run_source_worker(move || {
+        let cache = reuse.then(|| self.observations.clone());
+        run_source_worker(move || {
             let _permit = permit;
             #[cfg(test)]
             if let Some(pause) = pause {
                 pause.wait()?;
             }
             let policy = admission.policy(&root)?;
-            let observation_policy = latest.map(|latest| {
+            let observation_policy = cache.as_ref().map(|cache| {
                 let observation_policy = policy.observation_policy();
                 (
-                    ObservedSources::matching(latest, &observation_policy),
+                    ObservedSources::matching(cache.latest(), &observation_policy),
                     observation_policy,
                 )
             });
@@ -489,13 +489,13 @@ impl RocksProjectRuntime {
                     || control.check().is_err(),
                 )
             })?;
-            Ok((source, policy, observed))
+            if let (Some(cache), Some(observed)) = (cache, observed) {
+                cache.replace(observed);
+            }
+            Ok((source, policy))
         })
-        .await?;
-        if let Some(observed) = observed {
-            self.observations.replace(observed);
-        }
-        Ok((source, policy))
+        .await
+        .map_err(Into::into)
     }
 
     async fn current(

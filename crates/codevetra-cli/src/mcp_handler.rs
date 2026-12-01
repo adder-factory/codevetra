@@ -7148,6 +7148,7 @@ impl FindNameTools<'_> {
             cancellation: &cancellation,
             parsed: &parsed,
         };
+        // Non-exact name modes label their opening source observation.
         let freshness = async {
             current_project_for_evidence(self, cancellation.clone(), request.allow_stale)
                 .await
@@ -7225,7 +7226,6 @@ impl FindNameTools<'_> {
         let qualifiers = qualified_find_qualifiers(&parsed, filters);
         let database = self.runtime.database();
         let allow_stale = optional_bool(branch.arguments, "allowStale")?.unwrap_or(false);
-        let observed = tokio::sync::OnceCell::new();
         let (page, freshness) = native_reads::retry_generation_read(|| async {
             let generation = database
                 .current_generation_record(branch.project_id)
@@ -7243,8 +7243,8 @@ impl FindNameTools<'_> {
             let page = database.qualified_current_symbols(request).await?;
             #[cfg(test)]
             self.session_trace.pause_at("find-name-complete").await;
-            // Fence the rows before observing live source. A publication during
-            // the scan can retry the page against the one observed generation.
+            // Every attempt observes live source after its own page read. The
+            // request revalidates the captured directory inventory on retries.
             let latest = database
                 .current_generation_record(branch.project_id)
                 .await?;
@@ -7253,17 +7253,16 @@ impl FindNameTools<'_> {
             {
                 return Err(StorageError::CurrentGenerationChanged);
             }
-            let (_, current, freshness) = match observed
-                .get_or_try_init(|| current_project_generation(self, branch.cancellation.clone()))
-                .await
-            {
-                Ok(current) => current,
-                Err(error) => return Ok(Err(error)),
-            };
-            if current != generation.generation_id() {
+            #[cfg(test)]
+            self.session_trace.pause_at("find-name-before-source").await;
+            let (_, current, freshness) =
+                match current_project_generation(self, branch.cancellation.clone()).await {
+                    Ok(current) => current,
+                    Err(error) => return Ok(Err(error)),
+                };
+            if &current != generation.generation_id() {
                 return Err(StorageError::CurrentGenerationChanged);
             }
-            let freshness = *freshness;
             if freshness != IndexFreshness::Current && !allow_stale {
                 return Ok(Err(stale_index_error()));
             }
@@ -19689,7 +19688,7 @@ fn find_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
     let schema = json!({
         "by": {"type": "string", "enum": ["name", "content", "env", "sql", "build", "path", "reference", "bm25", "hybrid", "auto"], "description": "v1 axes name/content/env/sql plus additive build-context reads and explicit v2 exact-path/reference/BM25/hybrid routes."},
         "query": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "Exact-name mode also accepts quote-aware kind:/lang:/language:/path:/name:/sig:/signature:/callers-of:/callees-of:/depends-on:/centrality:/sort: qualifiers. Unknown or invalid qualifiers remain free text."},
-        "mode": {"type": "string", "enum": ["exact", "fuzzy", "semantic", "intent"], "description": "Name axis only."},
+        "mode": {"type": "string", "enum": ["exact", "fuzzy", "semantic", "intent"], "description": "Name axis only. Exact checks freshness after reading the returned page on each attempt. Fuzzy, semantic and intent report the source check taken before retrieval."},
         "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "Semantic name mode only: find stored-vector peers of one exact symbol."},
         "kind": {"type": "string", "enum": [
             "file", "module", "class", "struct", "union", "interface", "trait", "protocol",

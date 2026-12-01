@@ -88,7 +88,11 @@ changes use complete reconciliation. Preparation is included in the supervised
 Each publication checks the complete live source before and after the write.
 Query freshness reuses settled observations within the project owner. An
 exact-name lookup checks the live source against the generation that supplied
-the returned page. A batch of symbol excerpts shares one source observation.
+the returned page. A generation change discards that attempt's freshness
+observation. The retry observes source again after reading its own page.
+Fuzzy, intent and semantic find report the freshness observed before retrieval.
+A source edit or publication during retrieval can supersede that label.
+A batch of symbol excerpts shares one source observation.
 
 On Unix a directory listing can be reused when its device, inode, size,
 modification time and status-change time match and both times preceded the
@@ -97,6 +101,16 @@ Moving a file across directories refreshes both parents. Every observation
 reloads Git, repository, parent and project ignore rules and the Git tracked
 set. The cache holds names and source-policy decisions made independently of
 those rules. Replacing the project policy or its limits starts a new observation.
+
+Directory reuse relies on POSIX directory timestamp behavior. Creating, deleting
+or renaming an entry must update its parent's modification or status-change time.
+Some overlayfs, FUSE and network mounts can expose unchanged or cached directory
+times after an entry changes. A lagging file-server clock can also make a recent
+change appear older than the two-second window. On such a checkout, set
+`"reuseQueryDirectoryListings": false` in `.codevetra/config.json`. Each query
+then reads directory entries from the filesystem, including during closing
+checks. The default is `true`. File-content hash reuse has its own stamp checks.
+Indexing, sync and publication verification always perform full discovery.
 
 The owner charges up to 16 MiB for listings within its 64 MiB modeled source
 observation budget. A directory costs 256 bytes plus its native path. Each

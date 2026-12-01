@@ -857,6 +857,7 @@ dependencies = [
  "tree-sitter-typescript",
  "tree-sitter-wgsl-bevy",
  "unicode-ident",
+ "walkdir",
 ]
 
 [[package]]

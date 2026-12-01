@@ -4,14 +4,13 @@
 use super::{DirectoryScan, QueryDiscovery, check_cancelled};
 use crate::discovery::{
     DiscoveredSource, NestedDirectoryDiscovery, SourceCollector, SourceDiscoveryError,
-    SourceDiscoveryOptions, SourceExclusionEvidence, WalkRequest, has_ignore_marker,
-    read_gitmodule_paths, walk_builder,
+    SourceDiscoveryOptions, SourceExclusionEvidence, WalkIgnores, WalkRequest, has_ignore_marker,
+    read_gitmodule_paths,
 };
 use codevetra_domain::NormalizedPath;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Arc,
     time::SystemTime,
 };
 
@@ -28,7 +27,7 @@ pub struct DiscoveryWitness {
 
 pub(super) struct DirectoryInventory {
     nested: BTreeSet<PathBuf>,
-    walks: BTreeMap<PathBuf, Arc<BTreeSet<PathBuf>>>,
+    walks: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     walk_order: Vec<PathBuf>,
     tracked: BTreeMap<PathBuf, GitInput>,
     available: u64,
@@ -86,14 +85,12 @@ impl DirectoryInventory {
             self.charge(walk.root)?;
             self.charge(walk.root)?;
             self.walk_order.push(walk.root.to_owned());
-            self.walks.insert(walk.root.to_owned(), Arc::default());
+            self.walks.insert(walk.root.to_owned(), BTreeSet::new());
         }
-        Arc::make_mut(
-            self.walks
-                .get_mut(walk.root)
-                .ok_or(SourceDiscoveryError::Walk)?,
-        )
-        .insert(path.to_owned());
+        self.walks
+            .get_mut(walk.root)
+            .ok_or(SourceDiscoveryError::Walk)?
+            .insert(path.to_owned());
         Ok(())
     }
 }
@@ -115,7 +112,7 @@ impl QueryDiscovery {
     fn scan(&self) -> DirectoryScan<'_> {
         DirectoryScan {
             previous: self,
-            next: Self::new(self.root.clone(), self.limits),
+            next: self.empty(),
             cutoff: SystemTime::now().checked_sub(crate::RACY_WRITE_WINDOW),
             recording: None,
         }
@@ -222,12 +219,9 @@ impl DirectoryInventory {
             };
             let before = collector.start_walk();
             let filter = collector.walk_filter(request);
-            let mut matcher = walk_builder(repository)
-                .build_matchers()
-                .pop()
-                .ok_or(SourceDiscoveryError::Walk)?;
+            let mut matcher = WalkIgnores::new(repository)?;
             let mut edges = 0_usize;
-            for directory in directories.iter() {
+            for directory in directories {
                 verify_directory(directory, cancelled)?;
                 let result = scan.walk_directory(
                     &mut collector,
@@ -250,7 +244,7 @@ impl DirectoryInventory {
             }
             if collector.alternate_exhausted {
                 collector.rewind_walk(before);
-                collector.sorted_walk(request, Some(directories.clone()), cancelled, |_| {})?;
+                collector.sorted_walk(request, Some(directories), cancelled, |_| {})?;
             } else if edges.checked_add(1) != Some(directories.len()) {
                 return Err(SourceDiscoveryError::Changed);
             }

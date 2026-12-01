@@ -76,3 +76,4 @@ use tree_sitter_slang as _;
 use tree_sitter_typescript as _;
 use tree_sitter_wgsl_bevy as _;
 use unicode_ident as _;
+use walkdir as _;

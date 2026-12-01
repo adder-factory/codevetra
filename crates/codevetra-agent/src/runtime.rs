@@ -156,8 +156,8 @@ impl ProjectRuntime {
         self.status_observing(cancellation, false).await
     }
 
-    /// Compare live source with the current publication. Settled directory
-    /// listings and file hashes can be reused under the same admission policy.
+    /// Compare live source with the current publication. Settled file hashes
+    /// and, when configured, directory listings can be reused under the same policy.
     /// Ignore rules, tracked paths, file sizes and source stamps are checked
     /// on every observation.
     /// # Errors

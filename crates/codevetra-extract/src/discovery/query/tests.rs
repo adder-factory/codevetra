@@ -1,12 +1,35 @@
 use super::*;
+#[path = "../../../test_support/settled_stamps.rs"]
+mod settled_stamps;
+
 use crate::{DiscoveryPolicy, RACY_WRITE_WINDOW};
 use std::process::Command;
-use std::{
-    error::Error,
-    time::{Duration, Instant},
-};
+use std::{error::Error, time::Instant};
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+// A scan using this cutoff can only record listings whose actual mtime and
+// ctime are already older than the production window before the next edit.
+fn settled_directories(root: &Path) -> Result<SystemTime, Box<dyn Error>> {
+    let mut pending = vec![root.to_owned()];
+    let mut stamps = Vec::new();
+    while let Some(dir) = pending.pop() {
+        stamps.push(
+            SourceStamp::directory(&fs::symlink_metadata(&dir)?)
+                .ok_or("missing directory stamp")?,
+        );
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() && !internal_name(&entry.file_name()) {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(settled_stamps::settled_cutoff(
+        RACY_WRITE_WINDOW,
+        |cutoff| stamps.iter().all(|s| s.settled(cutoff)),
+    )?)
+}
 
 struct Tree {
     fixture: tempfile::TempDir,
@@ -33,12 +56,29 @@ impl Tree {
         self.fixture.path().join(relative)
     }
 
+    fn assert_listing_changed(&self, dirs: &[&str]) -> TestResult {
+        for relative in dirs {
+            let path = self.query.root.canonical_path().join(relative);
+            let old = &self
+                .query
+                .directories
+                .get(&path)
+                .ok_or("missing fixture listing")?
+                .stamp;
+            let new = SourceStamp::directory(&fs::symlink_metadata(&path)?)
+                .ok_or("missing directory stamp")?;
+            assert_ne!(
+                old.directory_times(),
+                new.directory_times(),
+                "namespace mutation must advance directory mtime or ctime for {relative}"
+            );
+        }
+        Ok(())
+    }
+
     fn observe(&mut self, expected: &[&str]) -> TestResult {
-        // A zero window lets these freshly constructed directories settle in
-        // this fixture. A separate test exercises the production window.
-        let (files, evidence, next) = self
-            .query
-            .discover_before(Some(SystemTime::now()), &mut || false)?;
+        let cutoff = settled_directories(self.fixture.path())?;
+        let (files, evidence, next) = self.query.discover_before(Some(cutoff), &mut || false)?;
         let (full, exclusions) = self
             .query
             .root
@@ -62,9 +102,44 @@ impl Tree {
 }
 
 #[test]
+fn disabling_listing_reuse_rereads_every_directory_at_both_request_fences() -> TestResult {
+    let tree = Tree::warm()?;
+    let mut query =
+        QueryDiscovery::with_listing_reuse(tree.query.root.clone(), tree.query.limits, false);
+    // Even an existing complete, settled inventory cannot authorize reuse.
+    query.directories = tree.query.directories;
+    let (files, exclusions, first, witness) = query.observe(|| false)?;
+    assert_eq!(first.reads, 8);
+    assert_eq!(first.retained_bytes(), 0);
+    assert!(first.directories.is_empty());
+    let (verified, evidence, last) = first.verify(&witness, || false)?;
+    assert_eq!((verified, evidence), (files, exclusions));
+    assert_eq!(last.reads, 8);
+    assert_eq!(last.retained_bytes(), 0);
+    assert!(last.directories.is_empty());
+    Ok(())
+}
+
+#[test]
+fn fixture_membership_edits_start_after_the_recorded_directory_stamp_has_settled() -> TestResult {
+    let tree = Tree::warm()?;
+    let cutoff = SystemTime::now()
+        .checked_sub(RACY_WRITE_WINDOW)
+        .ok_or("missing timestamp cutoff")?;
+    assert!(
+        tree.query
+            .directories
+            .values()
+            .all(|listing| listing.stamp.settled(cutoff))
+    );
+    Ok(())
+}
+
+#[test]
 fn deleted_file_disappears_without_rereading_unchanged_children() -> TestResult {
     let mut tree = Tree::warm()?;
     fs::remove_file(tree.path("a/old.rs"))?;
+    tree.assert_listing_changed(&["a"])?;
     tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
     assert_eq!(tree.query.reads, 1);
     Ok(())
@@ -76,6 +151,7 @@ fn new_file_and_new_directory_are_discovered() -> TestResult {
     fs::write(tree.path("b/new.rs"), "pub fn new() {}")?;
     fs::create_dir(tree.path("a/child"))?;
     fs::write(tree.path("a/child/new.rs"), "pub fn another() {}")?;
+    tree.assert_listing_changed(&["a", "b"])?;
     tree.observe(&[
         "a/child/new.rs",
         "a/deep/keep.rs",
@@ -92,6 +168,7 @@ fn renamed_files_and_directories_replace_the_old_paths() -> TestResult {
     let mut tree = Tree::warm()?;
     fs::rename(tree.path("a/deep"), tree.path("a/moved"))?;
     fs::rename(tree.path("b/stay.rs"), tree.path("b/renamed.rs"))?;
+    tree.assert_listing_changed(&["a", "b"])?;
     tree.observe(&["a/moved/keep.rs", "a/old.rs", "b/renamed.rs"])?;
     assert_eq!(tree.query.reads, 3);
     Ok(())
@@ -101,6 +178,7 @@ fn renamed_files_and_directories_replace_the_old_paths() -> TestResult {
 fn rename_across_directories_refreshes_both_parents() -> TestResult {
     let mut tree = Tree::warm()?;
     fs::rename(tree.path("a/old.rs"), tree.path("b/new.rs"))?;
+    tree.assert_listing_changed(&["a", "b"])?;
     tree.observe(&["a/deep/keep.rs", "b/new.rs", "b/stay.rs"])?;
     assert_eq!(tree.query.reads, 2);
     Ok(())
@@ -125,6 +203,9 @@ fn edited_ignore_inputs_apply_through_cached_directories_with_unchanged_mtime() 
         assert_eq!(fs::metadata(tree.path(""))?.modified()?, mtime);
         tree.observe(&["a/old.rs", "b/stay.rs"])?;
         fs::remove_file(path)?;
+        if ignore != ".git/info/exclude" {
+            tree.assert_listing_changed(&[""])?;
+        }
         tree.observe(&["a/deep/keep.rs", "a/old.rs", "b/stay.rs"])?;
     }
     Ok(())
@@ -134,12 +215,14 @@ fn edited_ignore_inputs_apply_through_cached_directories_with_unchanged_mtime() 
 fn empty_marker_updates_and_symlink_replacements_prune_cached_descendants() -> TestResult {
     let mut tree = Tree::warm()?;
     fs::write(tree.path("a/.codevetraignore"), "")?;
+    tree.assert_listing_changed(&["a"])?;
     tree.observe(&["b/stay.rs"])?;
     fs::write(tree.path("a/.codevetraignore"), "old.rs\n")?;
     tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
     let outside = tempfile::tempdir()?;
     fs::rename(tree.path("a"), outside.path().join("a"))?;
     std::os::unix::fs::symlink(outside.path().join("a"), tree.path("a"))?;
+    tree.assert_listing_changed(&[""])?;
     tree.observe(&["b/stay.rs"])?;
     Ok(())
 }
@@ -193,7 +276,7 @@ fn measure_directory_discovery_on_unchanged_and_edited_trees() -> TestResult {
     }
     let root = SourceRoot::open(fixture.path())?;
     let limits = DiscoveryLimits::new(30_000, 16 * 1_048_576)?;
-    std::thread::sleep(RACY_WRITE_WINDOW + Duration::from_millis(100));
+    settled_directories(root.canonical_path())?;
     let (_, _, warm, _) = QueryDiscovery::new(root.clone(), limits).observe(|| false)?;
     for edited in [false, true] {
         if edited {
@@ -253,6 +336,7 @@ fn tracked_membership_and_nested_repository_policy_are_checked_live() -> TestRes
     )?;
     tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
     git(&tree.path("b"), &["init", "--quiet"])?;
+    tree.assert_listing_changed(&["b"])?;
     let policy = DiscoveryPolicy::new(&[], crate::NestedRepositoryPolicy::new(true, false))?;
     tree.query = QueryDiscovery::new(
         SourceRoot::open_with_policy(tree.fixture.path(), policy)?,
@@ -260,6 +344,7 @@ fn tracked_membership_and_nested_repository_policy_are_checked_live() -> TestRes
     );
     tree.observe(&["a/deep/keep.rs"])?;
     fs::write(tree.path(".gitmodules"), "[submodule \"part\"]\npath = b\n")?;
+    tree.assert_listing_changed(&[""])?;
     tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
     Ok(())
 }
@@ -337,7 +422,7 @@ fn exhausting_listing_storage_keeps_discovery_and_cancellation_complete() -> Tes
     let mut scan = DirectoryScan {
         previous,
         next: QueryDiscovery::new(previous.root.clone(), previous.limits),
-        cutoff: Some(SystemTime::now()),
+        cutoff: Some(settled_directories(previous.root.canonical_path())?),
         recording: None,
     };
     scan.next.retained = CACHE_BYTES - 1;
@@ -375,7 +460,7 @@ fn normalized_aliases_keep_the_full_walks_deterministic_size() -> TestResult {
     let mut scan = DirectoryScan {
         previous: &empty,
         next: QueryDiscovery::new(root.clone(), limits),
-        cutoff: Some(SystemTime::now()),
+        cutoff: Some(settled_directories(root.canonical_path())?),
         recording: None,
     };
     let mut collector =
@@ -408,6 +493,7 @@ fn a_closing_fence_rejects_new_subtrees_and_keeps_the_original_root_and_memory_b
     let (original, _, cached, witness) = tree.query.observe(|| false)?;
     assert_eq!(cached.verify(&witness, || false)?.0, original);
     fs::create_dir(tree.path("a/new"))?;
+    tree.assert_listing_changed(&["a"])?;
     // A literal Unix name can contain a parent component after CodeVetra path
     // normalization. A fresh discovery would reach and reject this directory.
     fs::create_dir(tree.path("a/new").join(r"invalid\..\child"))?;
@@ -489,6 +575,7 @@ fn closing_validation_rechecks_linked_worktree_excludes_and_newly_tracked_paths(
     fs::write(checkout.join("hidden.rs"), "pub fn hidden() {}\n")?;
     let limits = DiscoveryLimits::new(10, 65_536)?;
     let root = SourceRoot::open(&checkout)?;
+    settled_directories(root.canonical_path())?;
     let (files, _, cached, witness) =
         QueryDiscovery::new(root.clone(), limits).observe(|| false)?;
     assert_eq!(

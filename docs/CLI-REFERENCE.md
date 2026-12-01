@@ -84,6 +84,12 @@ operator output.
 rows with freshness and truncation; `--compact` remains an independent exact-
 name JSON payload modifier and is still passed unchanged to the retrieval tool.
 
+Exact-name find checks live source after reading the returned generation's
+page. If publication changes the generation during the lookup, each retry
+performs its own source check. For fuzzy, intent and semantic find, `freshness`
+describes the observation taken before retrieval. Edits or publications during
+retrieval can supersede that observation before the response arrives.
+
 ### Index failure reporting
 
 A successful index lists omitted canonical source items in `skipped_items`.

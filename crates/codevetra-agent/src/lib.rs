@@ -760,7 +760,7 @@ pub struct ProjectStatus {
     pub snapshot: Option<ProjectSnapshot>,
     /// Current supported-source manifest digest.
     pub live_source_revision: ContentDigest,
-    /// True only when the durable generation recorded this exact manifest and digest contract.
+    /// At this observation, the live manifest and running contract matched the publication in this snapshot.
     pub fresh: bool,
     /// Coverage of the generation in this snapshot.
     #[serde(flatten)]
@@ -1367,7 +1367,7 @@ where
         retain_scip_overlay.then(|| codevetra_indexer::NativeObservedManifest::new(exclusions));
     let reuse = next
         .as_ref()
-        .map(|next| source_scan::ObservationReuse::new(root, previous, next, &files));
+        .map(|_| source_scan::ObservationReuse::new(root, previous, &files));
     source_scan::HashScan {
         root: &source_root,
         files: &files,

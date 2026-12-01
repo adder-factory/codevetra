@@ -37,6 +37,11 @@ impl SourceStamp {
             .flatten()
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) fn directory_times(&self) -> ((i64, i64), (i64, i64)) {
+        (self.modified, self.changed)
+    }
+
     #[cfg(unix)]
     #[expect(
         clippy::unnecessary_wraps,

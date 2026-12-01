@@ -7,20 +7,19 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
 use codevetra_domain::NormalizedPath;
-use ignore::{
-    DirEntry, WalkBuilder,
-    gitignore::{Gitignore, GitignoreBuilder},
-};
+use ignore::gitignore::Gitignore;
 use thiserror::Error;
 
 use crate::{DiscoveryPolicy, SourceRoot};
 mod git;
 use git::git_output;
+mod markers;
+use markers::{WalkIgnores, compile_ignore_marker, ignore_marker_carries_patterns};
 mod query;
 mod stamp;
 pub use query::{DiscoveryWitness, QueryDiscovery};
@@ -448,44 +447,43 @@ impl<'a> SourceCollector<'a> {
     fn sorted_walk(
         &mut self,
         input: WalkRequest<'_>,
-        known: Option<Arc<BTreeSet<PathBuf>>>,
+        known: Option<&BTreeSet<PathBuf>>,
         cancelled: &mut impl FnMut() -> bool,
         mut directory: impl FnMut(&Path),
     ) -> Result<(), SourceDiscoveryError> {
         let walk_root = input.root;
         let prefix = input.prefix;
         let filter = self.walk_filter(input);
-        let mut builder = walk_builder(walk_root);
-        let count = known.as_ref().map(|dirs| dirs.len());
-        let unexpected = Arc::new(AtomicBool::new(false));
-        let changed = unexpected.clone();
-        builder.filter_entry(move |entry| {
-            if !filter.includes(entry) {
-                return false;
-            }
-            if known.as_ref().is_some_and(|dirs| {
-                entry.file_type().is_some_and(|kind| kind.is_dir()) && !dirs.contains(entry.path())
-            }) {
-                changed.store(true, Ordering::Relaxed);
-                return false;
-            }
-            true
-        });
+        let mut matcher = WalkIgnores::new(walk_root)?;
+        let mut walk = walkdir::WalkDir::new(walk_root)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter();
         let mut visited = 0_usize;
-        for entry in builder.build() {
+        while let Some(entry) = walk.next() {
             if cancelled() {
                 return Err(SourceDiscoveryError::Cancelled);
             }
             let entry = entry.map_err(|_| SourceDiscoveryError::Walk)?;
-            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            let kind = entry.file_type();
+            if entry.depth() != 0
+                && (matcher.ignores(entry.path(), kind.is_dir())?
+                    || !filter.includes_path(entry.path(), entry.file_name(), kind.is_dir()))
+            {
+                if kind.is_dir() {
+                    walk.skip_current_dir();
+                }
+                continue;
+            }
+            if kind.is_dir() {
+                if known.is_some_and(|dirs| !dirs.contains(entry.path())) {
+                    return Err(SourceDiscoveryError::Changed);
+                }
                 directory(entry.path());
                 visited += 1;
                 continue;
             }
-            if !entry
-                .file_type()
-                .is_some_and(|file_type| file_type.is_file())
-            {
+            if !kind.is_file() {
                 continue;
             }
             let local = entry
@@ -496,7 +494,7 @@ impl<'a> SourceCollector<'a> {
             let metadata = entry.metadata().map_err(|_| SourceDiscoveryError::Walk)?;
             self.add(raw.as_str(), metadata.len())?;
         }
-        if unexpected.load(Ordering::Relaxed) || count.is_some_and(|expected| visited != expected) {
+        if known.is_some_and(|dirs| visited != dirs.len()) {
             return Err(SourceDiscoveryError::Changed);
         }
         Ok(())
@@ -905,18 +903,6 @@ struct WalkFilter {
     excluded_trees: Arc<AtomicU64>,
 }
 
-fn walk_builder(root: &Path) -> WalkBuilder {
-    let mut builder = WalkBuilder::new(root);
-    builder
-        .standard_filters(true)
-        .hidden(false)
-        .follow_links(false)
-        .sort_by_file_name(std::cmp::Ord::cmp)
-        .add_custom_ignore_filename(".cartographignore")
-        .add_custom_ignore_filename(CODEVETRA_IGNORE_MARKER);
-    builder
-}
-
 fn internal_name(name: &OsStr) -> bool {
     name == GIT_DIRECTORY
         || name == CODEVETRA_DIRECTORY
@@ -925,15 +911,6 @@ fn internal_name(name: &OsStr) -> bool {
 }
 
 impl WalkFilter {
-    fn includes(&self, entry: &DirEntry) -> bool {
-        entry.depth() == 0
-            || self.includes_path(
-                entry.path(),
-                entry.file_name(),
-                entry.file_type().is_some_and(|kind| kind.is_dir()),
-            )
-    }
-
     fn includes_path(&self, absolute: &Path, name: &OsStr, is_directory: bool) -> bool {
         if internal_name(name) || (is_directory && has_ignore_marker(absolute)) {
             return false;
@@ -1015,20 +992,6 @@ fn ignore_marker_path(directory: &Path) -> std::path::PathBuf {
     }
 }
 
-/// Compile a directory's pattern `.codevetraignore` into a gitignore matcher.
-fn compile_ignore_marker(directory: &Path) -> Option<Gitignore> {
-    let marker = ignore_marker_path(directory);
-    let metadata = fs::metadata(&marker).ok()?;
-    if !metadata.is_file() || !ignore_marker_carries_patterns(&marker, metadata.len()) {
-        return None;
-    }
-    let mut builder = GitignoreBuilder::new(directory);
-    if builder.add(&marker).is_some() {
-        return None;
-    }
-    builder.build().ok()
-}
-
 /// Whether this directory carries an empty `.codevetraignore` tree marker.
 ///
 /// An empty marker keeps its v1 meaning: exclude this directory tree outright.
@@ -1038,19 +1001,6 @@ fn has_ignore_marker(directory: &Path) -> bool {
     let marker = ignore_marker_path(directory);
     fs::metadata(&marker).is_ok_and(|metadata| {
         metadata.is_file() && !ignore_marker_carries_patterns(&marker, metadata.len())
-    })
-}
-
-/// Whether a marker file holds at least one non-comment pattern line.
-fn ignore_marker_carries_patterns(marker: &Path, byte_size: u64) -> bool {
-    if byte_size == 0 || byte_size > MAX_IGNORE_MARKER_BYTES {
-        return false;
-    }
-    fs::read_to_string(marker).is_ok_and(|contents| {
-        contents.lines().any(|line| {
-            let line = line.trim();
-            !line.is_empty() && !line.starts_with('#')
-        })
     })
 }
 
@@ -1066,6 +1016,21 @@ mod tests {
 
     use super::*;
     use crate::NestedRepositoryPolicy;
+
+    #[test]
+    fn a_marker_that_grows_past_its_reported_size_cannot_admit_patterns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        let fixture = tempdir()?;
+        let path = fixture.path().join(CODEVETRA_IGNORE_MARKER);
+        fs::write(&path, "keep.rs\n")?;
+        let observed = fs::metadata(&path)?.len();
+        let mut writer = fs::OpenOptions::new().append(true).open(&path)?;
+        writer.write_all(&vec![b'x'; usize::try_from(MAX_IGNORE_MARKER_BYTES)?])?;
+        drop(writer);
+        assert!(!ignore_marker_carries_patterns(&path, observed));
+        Ok(())
+    }
 
     const DISCOVERY_FILES: usize = 32;
     const DISCOVERY_PATH_BYTES: u64 = 64 * 1024;

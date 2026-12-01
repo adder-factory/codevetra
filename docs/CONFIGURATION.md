@@ -98,6 +98,7 @@ The file is optional. A representative v2 configuration is:
   "languages": ["typescript", "python", "rust"],
   "include": ["src/**", "tests/**"],
   "exclude": ["vendor/**", "generated/**"],
+  "reuseQueryDirectoryListings": true,
   "maxFileSize": 5242880,
   "maxAstDepth": 256,
   "maxGenerationBytes": 1073741824,
@@ -140,6 +141,7 @@ The file is optional. A representative v2 configuration is:
 | `languages` | Stable language-mode allowlist; empty means every supported mode | all |
 | `include` | Project-relative glob allowlist; omitted means all admitted paths. At most 4,096 patterns of at most 4,096 bytes each | omitted |
 | `exclude` | Additional project-relative glob exclusions. At most 4,096 patterns of at most 4,096 bytes each | `[]` plus built-in exclusions |
+| `reuseQueryDirectoryListings` | Boolean. Set to `false` to force full directory reads for query freshness on filesystems with unreliable directory timestamps. Takes effect on the next query. See [performance tuning](PERF-TUNING.md) | `true` |
 | `maxFileSize` | Per-source byte ceiling, 1 byte through 32 MiB | 32 MiB (the maximum) |
 | `maxAstDepth` | Defensive syntax-tree depth ceiling, 64 through 1024; overflow retains a partial file and reports its exact path | `256` |
 | `maxGenerationBytes` | CodeVetra-process canonical/resolver ceiling, 1 byte through the hard maximum of 8 GiB; out-of-range errors name this field and range | 1 GiB |

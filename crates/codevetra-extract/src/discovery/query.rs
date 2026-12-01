@@ -3,8 +3,8 @@
 
 use super::{
     DiscoveredSource, DiscoveryLimits, SourceCollector, SourceDiscoveryError,
-    SourceDiscoveryOptions, SourceExclusionEvidence, SourceRoot, SourceStamp, WalkRequest,
-    internal_name, is_internal_path, policy_excludes, prefixed_path, walk_builder,
+    SourceDiscoveryOptions, SourceExclusionEvidence, SourceRoot, SourceStamp, WalkIgnores,
+    WalkRequest, internal_name, is_internal_path, policy_excludes, prefixed_path,
 };
 use codevetra_domain::NormalizedPath;
 mod witness;
@@ -30,6 +30,7 @@ pub struct QueryDiscovery {
     limits: DiscoveryLimits,
     directories: HashMap<PathBuf, Listing>,
     retained: usize,
+    reuse_listings: bool,
     #[cfg(test)]
     reads: usize,
 }
@@ -101,14 +102,30 @@ impl QueryDiscovery {
     /// Start an empty observation bound to this exact root, policy and limits.
     #[must_use]
     pub fn new(root: SourceRoot, limits: DiscoveryLimits) -> Self {
+        Self::with_listing_reuse(root, limits, true)
+    }
+
+    /// Set whether directory stamps can certify listings. Disabling reuse
+    /// enumerates every visited directory on all observations and closing checks.
+    #[must_use]
+    pub fn with_listing_reuse(
+        root: SourceRoot,
+        limits: DiscoveryLimits,
+        reuse_listings: bool,
+    ) -> Self {
         Self {
             root,
             limits,
             directories: HashMap::new(),
             retained: 0,
+            reuse_listings,
             #[cfg(test)]
             reads: 0,
         }
+    }
+
+    fn empty(&self) -> Self {
+        Self::with_listing_reuse(self.root.clone(), self.limits, self.reuse_listings)
     }
 
     /// True when the canonical source root and discovery ceilings still match.
@@ -138,7 +155,7 @@ impl QueryDiscovery {
             let (files, evidence) = self
                 .root
                 .discover_with_evidence(SourceDiscoveryOptions::new(self.limits, cancelled))?;
-            return Ok((files, evidence, Self::new(self.root.clone(), self.limits)));
+            return Ok((files, evidence, self.empty()));
         }
         let cutoff = SystemTime::now().checked_sub(super::RACY_WRITE_WINDOW);
         self.discover_before(cutoff, &mut cancelled)
@@ -151,7 +168,7 @@ impl QueryDiscovery {
     ) -> Result<(Vec<DiscoveredSource>, SourceExclusionEvidence, Self), SourceDiscoveryError> {
         let mut scan = DirectoryScan {
             previous: self,
-            next: Self::new(self.root.clone(), self.limits),
+            next: self.empty(),
             cutoff,
             recording: None,
         };
@@ -197,8 +214,12 @@ impl DirectoryScan<'_> {
         if !metadata.is_dir() {
             return Err(SourceDiscoveryError::Walk);
         }
-        let stamp = SourceStamp::directory(&metadata)
-            .filter(|stamp| self.cutoff.is_some_and(|cutoff| stamp.settled(cutoff)));
+        let stamp = self
+            .cutoff
+            .filter(|_| self.previous.reuse_listings)
+            .and_then(|cutoff| {
+                SourceStamp::directory(&metadata).filter(|stamp| stamp.settled(cutoff))
+            });
         if let Some(stamp) = &stamp
             && let Some(listing) = self
                 .next
@@ -314,10 +335,7 @@ impl DirectoryScan<'_> {
         request: WalkRequest<'_>,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), SourceDiscoveryError> {
-        let mut matcher = walk_builder(request.root)
-            .build_matchers()
-            .pop()
-            .ok_or(SourceDiscoveryError::Walk)?;
+        let mut matcher = WalkIgnores::new(request.root)?;
         let filter = collector.walk_filter(request);
         let mut stack = vec![request.root.to_path_buf()];
         while let Some(directory) = stack.pop() {
@@ -345,14 +363,11 @@ impl DirectoryScan<'_> {
         &mut self,
         collector: &mut SourceCollector<'_>,
         filter: &super::WalkFilter,
-        matcher: &mut ignore::IncrementalIgnore,
+        matcher: &mut WalkIgnores,
         directory: &Path,
         cancelled: &mut impl FnMut() -> bool,
         mut child_directory: impl FnMut(PathBuf) -> Result<(), SourceDiscoveryError>,
     ) -> Result<(), SourceDiscoveryError> {
-        let relative = directory
-            .strip_prefix(&filter.root)
-            .map_err(|_| SourceDiscoveryError::Walk)?;
         let parent = directory
             .strip_prefix(collector.project_root)
             .map_err(|_| SourceDiscoveryError::Walk)?;
@@ -361,9 +376,7 @@ impl DirectoryScan<'_> {
             match entry {
                 Entry::Directory(name) => {
                     let child = directory.join(name);
-                    if !matcher.matched(relative.join(name), true).is_ignore()
-                        && filter.includes_path(&child, name, true)
-                    {
+                    if !matcher.ignores(&child, true)? && filter.includes_path(&child, name, true) {
                         child_directory(child)?;
                     }
                 }
@@ -372,9 +385,9 @@ impl DirectoryScan<'_> {
                     path,
                     supported,
                 } => {
-                    if !matcher.matched(relative.join(name), false).is_ignore() {
+                    let physical = directory.join(name);
+                    if !matcher.ignores(&physical, false)? {
                         let path = path.as_ref().map_err(|error| *error)?;
-                        let physical = directory.join(name);
                         let alias =
                             cfg!(unix) && physical.as_os_str().as_encoded_bytes().contains(&b'\\');
                         let ignored = if alias {

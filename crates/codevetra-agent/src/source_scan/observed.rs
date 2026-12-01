@@ -19,8 +19,9 @@ use codevetra_extract::{
 };
 use std::{
     collections::{HashMap, hash_map::Entry},
+    mem::DropGuard,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -96,7 +97,8 @@ impl ObservationPolicy {
 /// directory inventory with live rules before reading any source.
 #[derive(Default)]
 pub(crate) struct QuerySourceScope {
-    state: Mutex<Option<Result<Arc<ScopedSource>, crate::ProjectError>>>,
+    state: Mutex<ScopeState>,
+    published: Condvar,
     #[cfg(test)]
     before_validation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -117,17 +119,65 @@ impl QuerySourceScope {
     }
 }
 
+#[derive(Default)]
+enum ScopeState {
+    #[default]
+    Empty,
+    Initializing,
+    Ready(Result<Arc<ScopedSource>, crate::ProjectError>),
+}
+
 struct ScopedSource {
     policy: ObservationPolicy,
     witness: DiscoveryWitness,
 }
 
 impl QuerySourceScope {
+    /// Only blocking workers wait here. An initializer leaves the critical
+    /// section before it observes the checkout; waiters retain their own stop.
+    fn claim(
+        &self,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<Option<Arc<ScopedSource>>, crate::ProjectError> {
+        loop {
+            if cancelled() {
+                return Err(crate::ProjectError::RequestCancelled);
+            }
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| crate::ProjectError::SourceScanFailed)?;
+            match &*state {
+                ScopeState::Empty => {
+                    *state = ScopeState::Initializing;
+                    return Ok(None);
+                }
+                ScopeState::Ready(result) => return result.clone().map(Some),
+                ScopeState::Initializing => {
+                    drop(
+                        self.published
+                            .wait_timeout(state, Duration::from_millis(10))
+                            .map_err(|_| crate::ProjectError::SourceScanFailed)?,
+                    );
+                }
+            }
+        }
+    }
+
+    fn publish(&self, result: Result<Arc<ScopedSource>, crate::ProjectError>) {
+        // The only poisoned state that can reach here is a failed initializer.
+        // Readers of a poisoned lock keep reporting a source-scan failure.
+        if let Ok(mut state) = self.state.lock() {
+            *state = ScopeState::Ready(result);
+        }
+        self.published.notify_all();
+    }
+
     fn files(
         &self,
         current: &QueryDiscovery,
         policy: &ObservationPolicy,
-        cancelled: impl FnMut() -> bool,
+        mut cancelled: impl FnMut() -> bool,
     ) -> Result<
         (
             Vec<DiscoveredSource>,
@@ -136,45 +186,46 @@ impl QuerySourceScope {
         ),
         crate::ProjectError,
     > {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| crate::ProjectError::SourceScanFailed)?;
-        if let Some(recorded) = state.clone() {
-            drop(state);
-            let recorded = recorded?;
+        if let Some(recorded) = self.claim(&mut cancelled)? {
             if &recorded.policy != policy {
                 return Err(crate::ProjectError::QuerySourceChanged);
             }
             #[cfg(test)]
-            if let Some(action) = self
-                .before_validation
-                .lock()
-                .map_err(|_| crate::ProjectError::SourceScanFailed)?
-                .take()
             {
-                action();
+                let action = self
+                    .before_validation
+                    .lock()
+                    .map_err(|_| crate::ProjectError::SourceScanFailed)?
+                    .take();
+                if let Some(action) = action {
+                    action();
+                }
             }
             return current
                 .verify(&recorded.witness, cancelled)
                 .map_err(query_scan_error);
         }
+        let fallback = DropGuard::new(self, |scope| {
+            scope.publish(Err(crate::ProjectError::SourceScanFailed));
+        });
         #[cfg(test)]
         self.discoveries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (files, exclusions, next, witness) =
-            match current.observe(cancelled).map_err(query_scan_error) {
-                Ok(observed) => observed,
-                Err(error) => {
-                    *state = Some(Err(error.clone()));
-                    return Err(error);
-                }
-            };
-        *state = Some(Ok(Arc::new(ScopedSource {
-            policy: policy.clone(),
-            witness,
-        })));
-        Ok((files, exclusions, next))
+        let result = match current.observe(cancelled).map_err(query_scan_error) {
+            Ok((files, exclusions, next, witness)) => {
+                self.publish(Ok(Arc::new(ScopedSource {
+                    policy: policy.clone(),
+                    witness,
+                })));
+                Ok((files, exclusions, next))
+            }
+            Err(error) => {
+                self.publish(Err(error.clone()));
+                Err(error)
+            }
+        };
+        DropGuard::dismiss(fallback);
+        result
     }
 }
 
@@ -202,7 +253,6 @@ pub(crate) struct ObservedSources {
     files: HashMap<NormalizedPath, ObservedFile>,
     retained_bytes: usize,
     maximum_retained_bytes: usize,
-    racy_write_window: Duration,
 }
 
 impl ObservedSources {
@@ -214,15 +264,7 @@ impl ObservedSources {
             discovery: None,
             retained_bytes: 0,
             maximum_retained_bytes: MAXIMUM_RETAINED_BYTES,
-            racy_write_window: RACY_WRITE_WINDOW,
         }
-    }
-
-    /// Let a test observe files it has just written.
-    #[cfg(all(test, unix))]
-    pub(crate) const fn with_racy_write_window(mut self, window: Duration) -> Self {
-        self.racy_write_window = window;
-        self
     }
 
     /// Replace one recorded hash to prove a later scan reused it.
@@ -257,10 +299,14 @@ impl ObservedSources {
         crate::ProjectError,
     > {
         let empty;
-        let discovery = match previous.and_then(|prior| prior.discovery.as_ref()) {
+        let reuse = self.policy.settings.reuse_query_directory_listings();
+        let discovery = match previous
+            .filter(|_| reuse)
+            .and_then(|prior| prior.discovery.as_ref())
+        {
             Some(cached) if cached.matches_root(root, limits) => cached,
             _ => {
-                empty = QueryDiscovery::new(root.clone(), limits);
+                empty = QueryDiscovery::with_listing_reuse(root.clone(), limits, reuse);
                 &empty
             }
         };
@@ -269,7 +315,7 @@ impl ObservedSources {
             None => discovery.discover(cancelled).map_err(query_scan_error)?,
         };
         self.retained_bytes = next.retained_bytes();
-        self.discovery = Some(next);
+        self.discovery = reuse.then_some(next);
         Ok((files, evidence))
     }
 
@@ -305,9 +351,13 @@ impl ObservationCache {
     }
 
     pub(crate) fn replace(&self, next: ObservedSources) {
-        if let Ok(mut latest) = self.0.lock() {
-            *latest = Some(Arc::new(next));
-        }
+        let next = Arc::new(next);
+        let previous = self
+            .0
+            .lock()
+            .ok()
+            .and_then(|mut latest| latest.replace(next));
+        drop(previous);
     }
 }
 
@@ -325,10 +375,9 @@ impl<'a> ObservationReuse<'a> {
     pub(crate) fn new(
         root: &'a Path,
         previous: Option<&'a ObservedSources>,
-        next: &ObservedSources,
         files: &[DiscoveredSource],
     ) -> Self {
-        let cutoff = SystemTime::now().checked_sub(next.racy_write_window);
+        let cutoff = SystemTime::now().checked_sub(RACY_WRITE_WINDOW);
         let mut reuse = Self {
             root,
             previous,
@@ -390,6 +439,104 @@ mod tests {
     }
 
     #[test]
+    fn request_coordination_is_unlocked_during_discovery_and_verification()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        std::fs::write(fixture.path().join("lib.rs"), "pub fn example() {}\n")?;
+        let discovery = QueryDiscovery::new(
+            SourceRoot::open(fixture.path())?,
+            DiscoveryLimits::new(32, 65536)?,
+        );
+        let scope = QuerySourceScope::default();
+        for _ in 0..2 {
+            scope.files(&discovery, &policy(128), || {
+                assert!(
+                    scope.state.try_lock().is_ok(),
+                    "request lock held at source I/O checkpoint"
+                );
+                false
+            })?;
+        }
+        assert_eq!(scope.discovery_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_consumer_can_cancel_while_the_initializer_is_reading()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let discovery = QueryDiscovery::new(
+            SourceRoot::open(root.path())?,
+            DiscoveryLimits::new(10, 65_536)?,
+        );
+        let scope = QuerySourceScope::default();
+        let policy = policy(128);
+        std::thread::scope(|threads| -> Result<(), Box<dyn std::error::Error>> {
+            let (started, reading) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let (scope, policy, discovery) = (&scope, &policy, &discovery);
+            let initializer = threads.spawn(move || {
+                let mut started = Some(started);
+                scope
+                    .files(discovery, policy, || {
+                        if scope.discovery_count() == 1
+                            && let Some(started) = started.take()
+                        {
+                            return started.send(()).is_err()
+                                || resume.recv_timeout(Duration::from_secs(5)).is_err();
+                        }
+                        false
+                    })
+                    .map(|_| ())
+            });
+            reading.recv_timeout(Duration::from_secs(5))?;
+            let mut checks = 0;
+            let result = scope.files(discovery, policy, || {
+                checks += 1;
+                checks > 1
+            });
+            release.send(())?;
+            initializer.join().map_err(|_| "initializer panicked")??;
+            assert!(matches!(result, Err(crate::ProjectError::RequestCancelled)));
+            scope.files(discovery, policy, || false)?;
+            assert_eq!(scope.discovery_count(), 1);
+            Ok(())
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changing_query_directory_reuse_takes_effect_without_reindexing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("lib.rs"), "fn example() {}\n")?;
+        let runtime = crate::ProjectRuntime::open(root.path()).await?;
+        runtime.index(crate::IndexOptions::default()).await?;
+        let fresh = || runtime.freshness_status(crate::ProjectCancellation::new());
+        let original = fresh().await?;
+        assert!(original.fresh);
+        let has_directory_cache = || {
+            let cache = runtime.native.observations.clone();
+            tokio::task::spawn_blocking(move || cache.latest().map(|set| set.discovery.is_some()))
+        };
+        assert_eq!(has_directory_cache().await?, Some(true));
+        let config = root.path().join(".codevetra/config.json");
+        std::fs::write(&config, r#"{"reuseQueryDirectoryListings":false}"#)?;
+        let full = fresh().await?;
+        assert!(full.fresh);
+        assert_eq!(full.live_source_revision, original.live_source_revision);
+        assert_eq!(has_directory_cache().await?, Some(false));
+        let changed = root.path().join("new.rs");
+        std::fs::write(&changed, "fn new() {}\n")?;
+        assert!(!fresh().await?.fresh);
+        std::fs::remove_file(changed)?;
+        assert!(fresh().await?.fresh);
+        std::fs::write(&config, r#"{"reuseQueryDirectoryListings":true}"#)?;
+        assert!(fresh().await?.fresh);
+        assert_eq!(has_directory_cache().await?, Some(true));
+        Ok(())
+    }
+
+    #[test]
     fn equivalent_exclusions_cannot_hide_invalid_replacement_admission() {
         let one = "a".repeat(4096);
         let observed = ObservationPolicy::new(
@@ -429,9 +576,11 @@ mod tests {
             NormalizedPath::parse("src/a.rs")?,
             14,
         )];
-        let next = ObservedSources::new(policy(10));
-        let reuse = ObservationReuse::new(root.path(), None, &next, &files);
-        // Just written: inside the racy window, so it must be read and not recorded.
+        let reuse = ObservationReuse {
+            cutoff: Some(std::fs::metadata(root.path().join("src/a.rs"))?.modified()?),
+            ..ObservationReuse::new(root.path(), None, &files)
+        };
+        // A stamp at the cutoff is racy even if the test is descheduled.
         assert_eq!(reuse.stamp(files[0].path()), None);
         let latest = Arc::new(ObservedSources::new(policy(10)));
         assert!(ObservedSources::matching(Some(Arc::clone(&latest)), &policy(10)).is_some());
@@ -448,23 +597,25 @@ mod tests {
         std::fs::write(root.path().join("src/a.rs"), "pub fn a() {}\n")?;
         std::fs::write(outside.path().join("b.rs"), "pub fn b() {}\n")?;
         std::os::unix::fs::symlink(outside.path(), root.path().join("linked"))?;
-        let before = FileStamp::read(&root.path().join("src/a.rs")).ok_or("no stamp")?;
-        // Same length, rewritten in place: the status-change time must advance.
-        std::thread::sleep(Duration::from_millis(100));
-        std::fs::write(root.path().join("src/a.rs"), "pub fn b() {}\n")?;
-        let after = FileStamp::read(&root.path().join("src/a.rs")).ok_or("no stamp")?;
-        assert_ne!(before, after);
+        let file = root.path().join("src/a.rs");
+        let before = FileStamp::read(&file).ok_or("no stamp")?;
+        let linked = FileStamp::read(&outside.path().join("b.rs")).ok_or("no target stamp")?;
+        super::super::settled_stamps::settled_cutoff(RACY_WRITE_WINDOW, |cutoff| {
+            before.settled(cutoff) && linked.settled(cutoff)
+        })?;
         let files = vec![
             DiscoveredSource::new(NormalizedPath::parse("src/a.rs")?, 14),
             DiscoveredSource::new(NormalizedPath::parse("linked/b.rs")?, 14),
         ];
-        let next = ObservedSources::new(policy(10)).with_racy_write_window(Duration::ZERO);
-        let reuse = ObservationReuse {
-            cutoff: SystemTime::now().checked_add(Duration::from_secs(1)),
-            ..ObservationReuse::new(root.path(), None, &next, &files)
-        };
+        let reuse = ObservationReuse::new(root.path(), None, &files);
         assert!(reuse.stamp(files[0].path()).is_some());
         assert_eq!(reuse.stamp(files[1].path()), None);
+        // Keep inode, size and mtime fixed so only ctime can invalidate the hash.
+        let modified = std::fs::metadata(&file)?.modified()?;
+        std::fs::write(&file, "pub fn b() {}\n")?;
+        std::fs::File::open(&file)?.set_modified(modified)?;
+        assert_eq!(std::fs::metadata(&file)?.modified()?, modified);
+        assert_ne!(before, FileStamp::read(&file).ok_or("no stamp")?);
         Ok(())
     }
 
@@ -484,7 +635,7 @@ mod tests {
         let mut sources = ObservedSources::new(policy(10));
         sources.record(path.clone(), observed.clone());
         let files = vec![DiscoveredSource::new(path.clone(), 14)];
-        let reuse = ObservationReuse::new(root.path(), Some(&sources), &sources, &files);
+        let reuse = ObservationReuse::new(root.path(), Some(&sources), &files);
         assert!(reuse.previous(&path, &stamp).is_some());
         std::fs::write(root.path().join("b.rs"), "pub fn a() {}\n")?;
         let moved = FileStamp::read(&root.path().join("b.rs")).ok_or("no stamp")?;

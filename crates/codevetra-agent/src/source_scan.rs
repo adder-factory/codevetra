@@ -1,6 +1,10 @@
 //! Joined, bounded source hashing. Query scans recheck the namespace and may
 //! reuse hashes for settled files. Publication observes every byte afresh.
 
+#[cfg(all(test, unix))]
+#[path = "../../codevetra-extract/test_support/settled_stamps.rs"]
+mod settled_stamps;
+
 mod audit;
 mod observed;
 pub(crate) use audit::AuditCorpus;
@@ -458,10 +462,18 @@ mod tests {
             discovery_policy: policy.discovery.clone(),
             index_policy: policy.index,
         };
-        let empty = || {
-            super::ObservedSources::new(policy.observation_policy())
-                .with_racy_write_window(Duration::ZERO)
-        };
+        let stamps = (0..64)
+            .map(|i| {
+                super::observed::FileStamp::read(
+                    &root.path().join(format!("nested/file_{i:03}.rs")),
+                )
+                .ok_or("no file stamp")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        super::settled_stamps::settled_cutoff(codevetra_extract::RACY_WRITE_WINDOW, |cutoff| {
+            stamps.iter().all(|s| s.settled(cutoff))
+        })?;
+        let empty = || super::ObservedSources::new(policy.observation_policy());
         let full = source_revision_with_options(request(&policy), || false)?;
         let (first, observed) =
             source_revision_observing(request(&policy), Some((None, empty())), || false)?;
@@ -494,12 +506,14 @@ mod tests {
         assert_eq!(captured.digest, full.digest);
         assert!(captured.captures.contains_key(&forged));
         // An in-place rewrite of equal length changes the stamp and is read in full.
-        // Exceed coarse kernel timestamp granularity before rewriting.
-        std::thread::sleep(Duration::from_millis(100));
         std::fs::write(
             root.path().join("nested/file_007.rs"),
             "pub fn value_8() -> u32 { 7 }\n",
         )?;
+        assert_ne!(
+            Some(stamps[7]),
+            super::observed::FileStamp::read(&root.path().join(forged.as_str()))
+        );
         let changed = source_revision_with_options(request(&policy), || false)?;
         assert_ne!(changed.digest, full.digest);
         let (observed_change, _) =

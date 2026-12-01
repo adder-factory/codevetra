@@ -91,7 +91,8 @@ pub struct RocksQueryResult {
     pub generation_id: codevetra_domain::GenerationId,
     /// Source and policy identity of that generation.
     pub source_revision: codevetra_domain::ContentDigest,
-    /// Live source matched the pinned revision at both source fences.
+    /// For this native Rocks query, live source matched the pinned revision at
+    /// both its opening and closing checks.
     pub fresh: bool,
     /// Bounded operation-specific evidence.
     #[serde(flatten)]
