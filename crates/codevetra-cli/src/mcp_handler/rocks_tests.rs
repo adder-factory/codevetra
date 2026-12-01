@@ -1375,17 +1375,33 @@ async fn stale_source_audits_retain_generation_identity_without_unverified_class
             json!({"symbol":"target","newName":"renamed","allowStale":true}),
         ),
     ] {
-        let result = super::super::CoreTools(&handler.handler)
-            .dispatch(super::super::DispatchRequest {
+        let core = super::super::CoreTools(&handler.handler);
+        let dispatch = |arguments| {
+            core.dispatch(super::super::DispatchRequest {
                 call: ToolCall {
                     name: tool.into(),
-                    arguments: serde_json::from_value(args)?,
+                    arguments,
                 },
                 context: ToolCallContext::local(Duration::from_secs(30)),
                 cancellation: cancellation.clone(),
                 macro_stack: Vec::new(),
             })
-            .await?;
+        };
+        let mut arguments = serde_json::from_value::<Map<String, Value>>(args)?;
+        arguments.insert("allowStale".into(), Value::Bool(false));
+        let strict = dispatch(arguments.clone())
+            .await
+            .err()
+            .ok_or("strict audit accepted stale source")?;
+        assert_eq!(strict.code().as_str(), "not_ready", "{tool}");
+        assert_eq!(
+            strict.wire_message(),
+            "CodeVetra index is stale; synchronize it or explicitly set allowStale to true",
+            "{tool}"
+        );
+        assert!(strict.diagnostic().is_none(), "{tool}");
+        arguments.insert("allowStale".into(), Value::Bool(true));
+        let result = dispatch(arguments).await?;
         let reply = result
             .structured_content()
             .ok_or("missing audit evidence")?;
@@ -1412,6 +1428,32 @@ async fn stale_source_audits_retain_generation_identity_without_unverified_class
     }
     handler.close().await?;
     Ok(())
+}
+
+#[test]
+fn strict_import_and_rename_generation_changes_use_the_release_stale_message() {
+    use super::super::{import_audit_error, rename_plan_error};
+    use codevetra_agent::{ImportAuditError, RenamePlanError};
+
+    for error in [
+        import_audit_error(ImportAuditError::GenerationChanged, false),
+        rename_plan_error(RenamePlanError::GenerationChanged, false),
+    ] {
+        assert_eq!(error.code().as_str(), "not_ready");
+        assert_eq!(
+            error.wire_message(),
+            "CodeVetra index is stale; synchronize it or explicitly set allowStale to true"
+        );
+        assert!(error.diagnostic().is_none());
+    }
+    assert_eq!(
+        import_audit_error(ImportAuditError::EvidenceMismatch, false).wire_message(),
+        "Import classification requires a fresh unchanged source generation; synchronize and retry"
+    );
+    assert_eq!(
+        rename_plan_error(RenamePlanError::EvidenceMismatch, false).wire_message(),
+        "Rename planning requires a fresh unchanged source generation; synchronize and retry"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

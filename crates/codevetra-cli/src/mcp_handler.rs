@@ -9607,15 +9607,15 @@ impl ImportsInput {
         source: ImportAuditSource,
     ) -> Result<ImportAuditOptions, ToolError> {
         Ok(ImportAuditOptions::new(usize::from(self.limit))
-            .map_err(import_audit_error)?
+            .map_err(evidence_operation_error)?
             .with_source(source)
             .with_target(self.target)
             .with_extension_missing(optional_bool(arguments, "extMissing")?)
             .with_dynamic(optional_bool(arguments, "dynamic")?)
             .with_path_filter(optional_text(arguments, "pathFilter")?)
-            .map_err(import_audit_error)?
+            .map_err(evidence_operation_error)?
             .with_language(optional_text(arguments, "language")?)
-            .map_err(import_audit_error)?
+            .map_err(evidence_operation_error)?
             .with_exclude_fixtures(optional_bool(arguments, "excludeFixtures")?.unwrap_or(true)))
     }
 }
@@ -10117,8 +10117,7 @@ impl InsightTools<'_> {
                     }),
                 );
             }
-            Err(ImportAuditError::SourceChanged) => return Err(stale_index_error()),
-            Err(error) => return Err(import_audit_error(error)),
+            Err(error) => return Err(import_audit_error(error, input.allow_stale)),
         };
         fresh_json_result(
             observed_freshness(
@@ -12192,7 +12191,8 @@ impl SummaryReviewTools<'_> {
             .plan_rename(RenamePlanRequest {
                 project_id: project_id.clone(),
                 definition: symbol.clone(),
-                options: RenamePlanOptions::new(limit, doc_limit).map_err(rename_plan_error)?,
+                options: RenamePlanOptions::new(limit, doc_limit)
+                    .map_err(|error| rename_plan_error(error, allow_stale))?,
                 cancellation: cancellation.clone(),
             })
             .await;
@@ -12209,8 +12209,7 @@ impl SummaryReviewTools<'_> {
                     }),
                 );
             }
-            Err(RenamePlanError::SourceChanged) => return Err(stale_index_error()),
-            Err(error) => return Err(rename_plan_error(error)),
+            Err(error) => return Err(rename_plan_error(error, allow_stale)),
         };
         let freshness = observed_freshness(
             plan.digest_version == codevetra_domain::GenerationDigestVersion::CURRENT,
@@ -16584,19 +16583,23 @@ fn status_feature_readiness(request: &IndexedStatusRequest, parts: &StatusReadin
     })
 }
 
-fn status_layer_findings<Error>(
+fn status_layer_findings(
     biomarkers_enabled: bool,
-    layers: Result<LayerAnalysisReport, Error>,
-) -> Result<Vec<Value>, ToolError> {
+    layers: Result<LayerAnalysisReport, LayerAnalysisError>,
+) -> Result<Option<Vec<Value>>, ToolError> {
     if !biomarkers_enabled {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
-    layers
-        .map_err(internal_error)?
-        .into_violations()
-        .into_iter()
-        .map(layer_finding_value)
-        .collect()
+    match layers {
+        Ok(report) => report
+            .into_violations()
+            .into_iter()
+            .map(layer_finding_value)
+            .collect::<Result<_, _>>()
+            .map(Some),
+        Err(LayerAnalysisError::SourceChanged) => Ok(None),
+        Err(error) => Err(internal_error(error)),
+    }
 }
 
 async fn load_status_features(
@@ -16716,10 +16719,9 @@ async fn load_status_structural_readiness(
         )),
     );
     let layer_findings = status_layer_findings(biomarkers_enabled, layers)?;
-    let (biomarker_stats, biomarker_page) = match findings {
+    let (mut biomarker_stats, biomarker_page) = match findings {
         Ok(Some((stats, rows))) => (
-            serde_json::to_value(merge_layer_finding_stats(stats, layer_findings.len())?)
-                .map_err(internal_error)?,
+            merge_layer_finding_stats(stats, layer_findings.as_ref().map_or(0, Vec::len))?,
             Some(rows),
         ),
         Ok(None) if biomarkers_enabled => (status_biomarker_stats_pending(), None),
@@ -16727,6 +16729,10 @@ async fn load_status_structural_readiness(
         Err(error) if request.options.top_biomarkers > 0 => return Err(internal_error(error)),
         Err(error) => (status_biomarker_stats_unavailable(&error), None),
     };
+    if layer_findings.is_none() {
+        biomarker_stats["projectLayerAnalysis"] =
+            json!({"state": "unavailable", "reason": "source_changed"});
+    }
     let numerical = numerical.map_err(|error| status_phase_error("numerical", started, &error))?;
     let numerical_freshness = if request.status.fresh {
         IndexFreshness::Current
@@ -16743,7 +16749,7 @@ async fn load_status_structural_readiness(
         biomarker_page,
         numerical: serde_json::to_value(numerical).map_err(internal_error)?,
         numerical_state,
-        layer_findings,
+        layer_findings: layer_findings.unwrap_or_default(),
     })
 }
 
@@ -16960,6 +16966,11 @@ async fn status_attempt(
             }));
         }
     };
+    #[cfg(test)]
+    handler
+        .session_trace
+        .pause_at("status-source-observed")
+        .await;
     let source_settings =
         load_project_source_settings(handler.runtime.project_root_for_host_operations())
             .map_err(project_llm_error)?;
@@ -26091,7 +26102,9 @@ impl From<ImportAuditError> for EvidenceFailure {
         match error {
             ImportAuditError::NotIndexed => Self::NotReady(NO_PUBLISHED_INDEX),
             ImportAuditError::InvalidOptions => Self::InvalidArguments,
-            ImportAuditError::SourceChanged | ImportAuditError::EvidenceMismatch => Self::NotReady(
+            ImportAuditError::SourceChanged
+            | ImportAuditError::GenerationChanged
+            | ImportAuditError::EvidenceMismatch => Self::NotReady(
                 "Import classification requires a fresh unchanged source generation; synchronize and retry",
             ),
             ImportAuditError::EvidenceLimit => {
@@ -26107,14 +26120,27 @@ impl From<ImportAuditError> for EvidenceFailure {
     }
 }
 
-fn import_audit_error(error: ImportAuditError) -> ToolError {
+fn import_audit_error(error: ImportAuditError, allow_stale: bool) -> ToolError {
+    if !allow_stale
+        && matches!(
+            error,
+            ImportAuditError::SourceChanged | ImportAuditError::GenerationChanged
+        )
+    {
+        return stale_index_error();
+    }
     evidence_operation_error(error)
 }
 
-fn rename_plan_error(error: RenamePlanError) -> ToolError {
+fn rename_plan_error(error: RenamePlanError, allow_stale: bool) -> ToolError {
     match error {
         RenamePlanError::InvalidOptions => invalid_arguments(),
-        RenamePlanError::SourceChanged | RenamePlanError::EvidenceMismatch => safe_error(
+        RenamePlanError::SourceChanged | RenamePlanError::GenerationChanged if !allow_stale => {
+            stale_index_error()
+        }
+        RenamePlanError::SourceChanged
+        | RenamePlanError::GenerationChanged
+        | RenamePlanError::EvidenceMismatch => safe_error(
             ToolErrorCode::NotReady,
             "Rename planning requires a fresh unchanged source generation; synchronize and retry",
         ),
@@ -31314,6 +31340,124 @@ pub fn target(value: u32) -> u32 {
         assert!(error.wire_message().contains("deadline after"));
         assert!(error.wire_message().ends_with(" ms"));
         assert!(!error.wire_message().contains("private-operation"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_retains_indexed_evidence_when_layer_source_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempfile::tempdir()?;
+        std::fs::create_dir(project.path().join(".codevetra"))?;
+        std::fs::write(
+            project.path().join(".codevetra/config.json"),
+            r#"{"enableBiomarkers":true,"layers":[{"name":"app","paths":["*.ts"]}]}"#,
+        )?;
+        std::fs::write(
+            project.path().join("main.ts"),
+            "function sum(a, b, c, d, e) { return a + b + c + d + e; }\n\
+             function yes() { return true; }\n\
+             function no() { return false; }\n",
+        )?;
+        let runtime = Arc::new(ProjectRuntime::open(project.path()).await?);
+        runtime
+            .index(IndexOptions::default().with_history_refresh(false))
+            .await?;
+        let handler = CodeVetraMcpHandler::new(runtime.clone())?;
+        let args = serde_json::from_value::<Map<String, Value>>(json!({"topBiomarkers":1}))?;
+        let status = || {
+            Box::pin(status_tool(
+                &handler,
+                args.clone(),
+                ProjectCancellation::new().with_query_scope(),
+            ))
+        };
+        for cached in [false, true] {
+            if cached {
+                runtime
+                    .database()
+                    .refresh_current_structural_findings(
+                        runtime.database().project_id(),
+                        Duration::from_secs(30),
+                    )
+                    .await?;
+            }
+            let original = status().await?;
+            let original = original
+                .structured_content()
+                .ok_or("missing initial status")?;
+            assert_eq!(
+                original["featureReadiness"]["biomarkers"]["state"],
+                if cached { "ready" } else { "pending" }
+            );
+            if cached {
+                let score = original["featureReadiness"]["biomarkers"]["codeHealthScore"]
+                    .as_f64()
+                    .ok_or("native health score")?;
+                assert!(
+                    score.fract() > 0.0,
+                    "expected a fractional score, got {score}"
+                );
+            }
+            let pause = Arc::new(TracePause {
+                stage: "status-source-observed",
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            *handler.session_trace.pause.lock().await = Some(pause.clone());
+            let edit = async {
+                tokio::time::timeout(Duration::from_secs(5), pause.entered.notified()).await?;
+                let changed =
+                    std::fs::write(project.path().join("added.ts"), "export const added = 1;\n");
+                pause.release.notify_one();
+                changed?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let (reply, edited) = tokio::join!(status(), edit);
+            edited?;
+            let reply = reply?;
+            let reply = reply
+                .structured_content()
+                .ok_or("missing status after edit")?;
+            assert_eq!(
+                reply["featureReadiness"]["biomarkers"]["projectLayerAnalysis"],
+                json!({"state":"unavailable","reason":"source_changed"})
+            );
+            assert_eq!(reply["project"]["fresh"], true);
+            for field in [
+                "project",
+                "inventory",
+                "languages",
+                "rollups",
+                "graph",
+                "storage",
+                "version",
+            ] {
+                assert_eq!(reply[field], original[field], "{field}");
+            }
+            let mut readiness = reply["featureReadiness"].clone();
+            readiness["biomarkers"]
+                .as_object_mut()
+                .ok_or("biomarker readiness")?
+                .remove("projectLayerAnalysis");
+            assert_eq!(readiness, original["featureReadiness"]);
+            *handler.session_trace.pause.lock().await = None;
+            std::fs::remove_file(project.path().join("added.ts"))?;
+        }
+        handler.shutdown().await;
+        runtime.shutdown().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn status_layer_configuration_and_storage_failures_remain_errors() {
+        for error in [
+            LayerAnalysisError::InvalidConfiguration,
+            LayerAnalysisError::StorageUnavailable,
+        ] {
+            assert_eq!(
+                status_layer_findings(true, Err(error)),
+                Err(ToolError::internal())
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

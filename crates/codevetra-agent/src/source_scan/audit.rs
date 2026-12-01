@@ -17,18 +17,29 @@ impl AuditManifest {
     pub(crate) async fn verify<E: From<ProjectError>>(
         &self,
         runtime: &crate::ProjectRuntime,
-        expected: &str,
-        cancellation: crate::ProjectCancellation,
+        expected_generation: &codevetra_domain::GenerationId,
+        expected_source: &str,
+        cancellation: &crate::ProjectCancellation,
         evidence_mismatch: E,
+        generation_changed: E,
     ) -> Result<(), E> {
         if cancellation.is_cancelled() {
             return Err(ProjectError::RequestCancelled.into());
         }
-        let closing = runtime.scan_source(None, cancellation).await?;
-        if self.revision.as_str() != expected || closing.digest != self.revision {
+        let closing = runtime.scan_source(None, cancellation.clone()).await?;
+        if self.revision.as_str() != expected_source || closing.digest != self.revision {
             return Err(ProjectError::QuerySourceChanged.into());
         }
         if !self.coordinates_match {
+            // The reference lookup can observe a newer publication than the opening
+            // snapshot. Only diagnose bad coordinates while that snapshot is current.
+            let snapshot = runtime.published_snapshot(cancellation).await?;
+            let current = snapshot
+                .as_ref()
+                .and_then(|project| project.current.as_ref());
+            if current.is_none_or(|current| &current.generation_id != expected_generation) {
+                return Err(generation_changed);
+            }
             return Err(evidence_mismatch);
         }
         Ok(())
@@ -144,6 +155,78 @@ mod tests {
     use codevetra_db::{CurrentGenerationLookup, ExactTextLookup, rocks::StorageRequest};
     use std::time::Duration;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audits_distinguish_republication_of_the_same_bytes_from_invalid_coordinates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("lib.rs"), "pub fn target() {}\n")?;
+        let control = StorageRequest::new(Duration::from_secs(30))?;
+        let native = RocksProjectRuntime::open(root.path(), &control).await?;
+        native.index(RocksIndexOptions::default(), &control).await?;
+        let runtime = ProjectRuntime::from_native(native.clone());
+        let project = native.database().project_id();
+        for rename in [false, true] {
+            let current = native.status(&control).await?.current.ok_or("generation")?;
+            let target = native
+                .database()
+                .exact_current_symbols_by_name(ExactTextLookup::new(
+                    CurrentGenerationLookup::new(project, &current.generation_id),
+                    "target",
+                    1,
+                ))
+                .await?
+                .pop()
+                .ok_or("target")?;
+            let cancellation = ProjectCancellation::new().with_query_scope();
+            let scope = cancellation.query_scope.as_ref().ok_or("request scope")?;
+            let writer = native.clone();
+            let request = control.clone();
+            let handle = tokio::runtime::Handle::current();
+            scope.before_next_validation(move || {
+                let replacement = handle
+                    .block_on(writer.index(
+                        RocksIndexOptions {
+                            force: true,
+                            ..RocksIndexOptions::default()
+                        },
+                        &request,
+                    ))
+                    .unwrap_or_else(|e| panic!("republish: {e}"));
+                assert_ne!(replacement.revision.generation_id, current.generation_id);
+                assert_eq!(
+                    replacement.revision.source_revision,
+                    current.source_revision
+                );
+            });
+            if rename {
+                let error = runtime
+                    .plan_rename(RenamePlanRequest {
+                        project_id: project.clone(),
+                        definition: target,
+                        options: RenamePlanOptions::new(10, 10)?,
+                        cancellation,
+                    })
+                    .await
+                    .err()
+                    .ok_or("rename accepted a replaced generation")?;
+                assert_eq!(error, RenamePlanError::GenerationChanged);
+            } else {
+                let error = runtime
+                    .audit_imports(ImportAuditRequest::new(
+                        project.clone(),
+                        ImportAuditOptions::default(),
+                        cancellation,
+                    ))
+                    .await
+                    .err()
+                    .ok_or("imports accepted a replaced generation")?;
+                assert_eq!(error, ImportAuditError::GenerationChanged);
+            }
+        }
+        native.shutdown().await?;
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn replacing_an_enumerated_source_with_a_dangling_symlink_is_membership_drift()
@@ -211,12 +294,58 @@ mod tests {
             manifest
                 .verify(
                     &runtime,
+                    &indexed.revision.generation_id,
                     indexed.revision.source_revision.as_str(),
-                    cancellation,
-                    ImportAuditError::EvidenceMismatch
+                    &cancellation,
+                    ImportAuditError::EvidenceMismatch,
+                    ImportAuditError::GenerationChanged,
                 )
                 .await,
             Err(ImportAuditError::EvidenceMismatch)
+        );
+        let replacement = native
+            .index(
+                RocksIndexOptions {
+                    force: true,
+                    ..RocksIndexOptions::default()
+                },
+                &control,
+            )
+            .await?;
+        assert_ne!(
+            replacement.revision.generation_id,
+            indexed.revision.generation_id
+        );
+        assert_eq!(
+            replacement.revision.source_revision,
+            indexed.revision.source_revision
+        );
+        let import = manifest
+            .verify(
+                &runtime,
+                &indexed.revision.generation_id,
+                indexed.revision.source_revision.as_str(),
+                &cancellation,
+                ImportAuditError::EvidenceMismatch,
+                ImportAuditError::GenerationChanged,
+            )
+            .await;
+        let rename = manifest
+            .verify(
+                &runtime,
+                &indexed.revision.generation_id,
+                indexed.revision.source_revision.as_str(),
+                &cancellation,
+                RenamePlanError::EvidenceMismatch,
+                RenamePlanError::GenerationChanged,
+            )
+            .await;
+        assert_eq!(
+            (import, rename),
+            (
+                Err(ImportAuditError::GenerationChanged),
+                Err(RenamePlanError::GenerationChanged)
+            )
         );
         native.shutdown().await?;
         Ok(())

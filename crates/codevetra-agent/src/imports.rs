@@ -311,7 +311,10 @@ pub enum ImportAuditError {
     #[error("the source changed during the import audit")]
     /// The observed source inventory or digest changed.
     SourceChanged,
-    /// Indexed evidence could not be reconciled with its generation or source coordinates.
+    /// The publication that admitted this audit was replaced.
+    #[error("the published generation changed during the import audit")]
+    GenerationChanged,
+    /// Indexed evidence could not be reconciled with its source coordinates.
     #[error("indexed import evidence does not match the admitted generation")]
     EvidenceMismatch,
     #[error("the import audit exceeded its explicit evidence bound")]
@@ -389,7 +392,12 @@ impl ProjectRuntime {
             self.database()
                 .current_import_evidence(input.project_id)
                 .await
-                .map_err(|_| ImportAuditError::StorageUnavailable)?
+                .map_err(|error| match error {
+                    codevetra_db::StorageError::CurrentGenerationChanged => {
+                        ImportAuditError::GenerationChanged
+                    }
+                    _ => ImportAuditError::StorageUnavailable,
+                })?
         } else {
             Vec::new()
         };
@@ -427,9 +435,11 @@ impl ProjectRuntime {
             .manifest
             .verify(
                 self,
+                &current.generation_id,
                 &current.source_revision,
-                input.cancellation.clone(),
+                &input.cancellation,
                 ImportAuditError::EvidenceMismatch,
+                ImportAuditError::GenerationChanged,
             )
             .await?;
         let after = self
@@ -445,7 +455,7 @@ impl ProjectRuntime {
                 })
         });
         if !unchanged {
-            return Err(ImportAuditError::EvidenceMismatch);
+            return Err(ImportAuditError::GenerationChanged);
         }
         Ok((scanned, current.digest_version))
     }

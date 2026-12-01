@@ -137,7 +137,10 @@ pub enum RenamePlanError {
     #[error("source changed during rename planning")]
     /// The observed source inventory or digest changed.
     SourceChanged,
-    /// Indexed evidence could not be reconciled with its generation or source coordinates.
+    /// The publication that supplied the definition or references was replaced.
+    #[error("the published generation changed during rename planning")]
+    GenerationChanged,
+    /// Indexed evidence could not be reconciled with its source coordinates.
     #[error("indexed rename evidence does not match the admitted generation")]
     EvidenceMismatch,
     #[error("rename planning was cancelled")]
@@ -178,13 +181,13 @@ impl ProjectRuntime {
             .project_snapshot_by_root(self.root_identity())
             .await
             .map_err(|_| RenamePlanError::StorageUnavailable)?
-            .ok_or(RenamePlanError::EvidenceMismatch)?;
+            .ok_or(RenamePlanError::GenerationChanged)?;
         let generation_fence = rename_generation(&before, &project_id, &definition)?;
         let references = self
             .database()
             .current_rename_reference_evidence(&project_id, definition.symbol_id())
             .await
-            .map_err(|_| RenamePlanError::StorageUnavailable)?;
+            .map_err(|error| map_storage_error(&error))?;
         let exact_reference_count = u64::try_from(references.len()).unwrap_or(u64::MAX);
         let permit = tokio::select! {
             biased;
@@ -222,9 +225,11 @@ impl ProjectRuntime {
         scan.manifest
             .verify(
                 self,
+                &generation_fence.generation_id,
                 &generation_fence.source_revision,
-                cancellation.clone(),
+                &cancellation,
                 RenamePlanError::EvidenceMismatch,
+                RenamePlanError::GenerationChanged,
             )
             .await?;
         let mentions = attach_enclosing_symbols(EnclosingSymbolRequest {
@@ -241,7 +246,7 @@ impl ProjectRuntime {
             .await
             .map_err(|_| RenamePlanError::StorageUnavailable)?;
         if !rename_snapshot_matches(after.as_ref(), &generation_fence) {
-            return Err(RenamePlanError::EvidenceMismatch);
+            return Err(RenamePlanError::GenerationChanged);
         }
         let mut exact_references = scan.references;
         exact_references.truncate(usize::from(options.reference_limit));
@@ -291,9 +296,12 @@ fn rename_generation(
     let current = snapshot
         .current
         .as_ref()
-        .ok_or(RenamePlanError::EvidenceMismatch)?;
-    if snapshot.project_id != *project_id || definition.generation_id() != &current.generation_id {
+        .ok_or(RenamePlanError::GenerationChanged)?;
+    if snapshot.project_id != *project_id {
         return Err(RenamePlanError::EvidenceMismatch);
+    }
+    if definition.generation_id() != &current.generation_id {
+        return Err(RenamePlanError::GenerationChanged);
     }
     Ok(RenameGenerationFence {
         admission: current.source_admission.clone(),
@@ -621,7 +629,7 @@ fn bounded_text(value: &str, maximum: usize) -> String {
 
 fn map_storage_error(error: &StorageError) -> RenamePlanError {
     match error {
-        StorageError::CurrentGenerationChanged => RenamePlanError::EvidenceMismatch,
+        StorageError::CurrentGenerationChanged => RenamePlanError::GenerationChanged,
         _ => RenamePlanError::StorageUnavailable,
     }
 }

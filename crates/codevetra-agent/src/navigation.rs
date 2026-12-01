@@ -262,7 +262,7 @@ impl NavigationReport {
         }
     }
 
-    /// Record a redacted provider failure; native evidence is retained.
+    /// Discard evidence derived from changed source while retaining provider request metrics.
     fn discard_changed_source(&mut self) {
         self.stop = NavigationStop::StaleEvidence;
         self.decisions.clear();
@@ -270,6 +270,7 @@ impl NavigationReport {
         self.source_windows.clear();
     }
 
+    /// Record a redacted provider failure; native evidence is retained.
     fn provider_unavailable(&mut self, error: JevError) {
         self.stop = NavigationStop::ProviderUnavailable;
         self.provider_error_detail = Some(error.to_string());
