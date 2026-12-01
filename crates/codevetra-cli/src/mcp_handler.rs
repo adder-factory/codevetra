@@ -1498,8 +1498,6 @@ struct FilesExecution<'context, 'input> {
     freshness: IndexFreshness,
     arguments: &'input Map<String, Value>,
     low_tokens: bool,
-    allow_stale: bool,
-    cancellation: &'context ProjectCancellation,
 }
 
 struct FileSurfacePresentation {
@@ -1762,19 +1760,11 @@ struct NodeSymbolRequest<'context> {
     parsed: &'context ParsedNode,
     project_id: &'context ProjectId,
     freshness: IndexFreshness,
-    cancellation: &'context ProjectCancellation,
+    source: Option<codevetra_agent::SymbolSourceContext>,
     biomarkers_enabled: bool,
     centrality: &'context NodeCentrality,
     requested: String,
     symbol: CurrentSymbolRecord,
-}
-
-struct NodeSourceRequest<'context> {
-    handler: &'context CodeVetraMcpHandler,
-    parsed: &'context ParsedNode,
-    freshness: IndexFreshness,
-    cancellation: &'context ProjectCancellation,
-    symbol: &'context CurrentSymbolRecord,
 }
 
 struct NodeSourceEvidence {
@@ -2992,6 +2982,7 @@ enum AdminJobStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum AdminJobFailure {
+    IgnoreMarkerTooLarge,
     ProjectUnavailable,
     DatabaseUnavailable,
     SourceUnavailable,
@@ -3112,7 +3103,7 @@ impl AdminJobView {
                             reason: "job_report_limit",
                             limit: "1 MiB",
                             scope: "terminal_report",
-                            next_action: "Request a smaller bounded operation",
+                            next_action: "Request a smaller bounded operation".to_owned(),
                         }),
                         ..running
                     };
@@ -3153,7 +3144,7 @@ impl AdminJobView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AdminJobFileFailure {
-    path: NormalizedPath,
+    path: String,
     reason: &'static str,
     description: &'static str,
 }
@@ -3164,7 +3155,7 @@ struct AdminJobFailureDetail {
     reason: &'static str,
     limit: &'static str,
     scope: &'static str,
-    next_action: &'static str,
+    next_action: String,
 }
 
 struct ActiveAdminJob {
@@ -3489,7 +3480,8 @@ const fn project_error_class(error: &ProjectError) -> ProjectErrorClass {
         ProjectError::EnrichmentReadFailed
         | ProjectError::EnrichmentWriteFailed
         | ProjectError::EnrichmentDataInvalid => ProjectErrorClass::Enrichment,
-        ProjectError::IndexFailed
+        ProjectError::IgnoreMarkerTooLarge(_)
+        | ProjectError::IndexFailed
         | ProjectError::IndexStageFailed { .. }
         | ProjectError::IndexStageFailedWithReason { .. }
         | ProjectError::IndexStageFileFailed { .. }
@@ -3504,6 +3496,7 @@ const fn project_error_class(error: &ProjectError) -> ProjectErrorClass {
         ProjectError::RetrievalOperationFailed
         | ProjectError::RetrievalFailed { .. }
         | ProjectError::SourceChangedDuringIndex
+        | ProjectError::QuerySourceChanged
         | ProjectError::ScipOverlayInvalid
         | ProjectError::InvalidOptions
         | ProjectError::ProjectConfiguration(_)
@@ -3532,6 +3525,7 @@ const fn admin_job_failure(error: &ProjectError) -> AdminJobFailure {
 
 const fn admin_job_index_failure(error: &ProjectError) -> AdminJobFailure {
     match error {
+        ProjectError::IgnoreMarkerTooLarge(_) => AdminJobFailure::IgnoreMarkerTooLarge,
         ProjectError::IndexStageFailed { stage } => admin_job_stage_failure(*stage),
         ProjectError::IndexStageFailedWithReason { stage, reason } => {
             admin_job_reason_failure(*stage, *reason)
@@ -3564,7 +3558,8 @@ const fn admin_job_general_failure(error: &ProjectError) -> AdminJobFailure {
         ProjectError::SourceScanFailed
         | ProjectError::SymbolNotFound
         | ProjectError::FileNotFound
-        | ProjectError::SourceContextUnavailable => AdminJobFailure::SourceUnavailable,
+        | ProjectError::SourceContextUnavailable
+        | ProjectError::QuerySourceChanged => AdminJobFailure::SourceUnavailable,
         ProjectError::SourceChangedDuringIndex => AdminJobFailure::SourceChangedDuringIndex,
         ProjectError::InvalidOptions
         | ProjectError::ProjectConfiguration(_)
@@ -3577,22 +3572,37 @@ const fn admin_job_general_failure(error: &ProjectError) -> AdminJobFailure {
 }
 
 fn admin_job_file_failure(error: &ProjectError) -> Option<AdminJobFileFailure> {
+    if let ProjectError::IgnoreMarkerTooLarge(marker) = error {
+        return marker.project_filename().map(|path| AdminJobFileFailure {
+            path: path.to_owned(),
+            reason: codevetra_agent::IgnoreMarkerLimit::CODE,
+            description: codevetra_agent::IgnoreMarkerLimit::ACTION,
+        });
+    }
     let ProjectError::IndexStageFileFailed { failure, .. } = error else {
         return None;
     };
     Some(AdminJobFileFailure {
-        path: failure.path().clone(),
+        path: failure.path().as_str().to_owned(),
         reason: failure.reason().as_str(),
         description: failure.reason().description(),
     })
 }
 
 fn admin_job_failure_detail(error: &ProjectError) -> Option<AdminJobFailureDetail> {
+    if let ProjectError::IgnoreMarkerTooLarge(marker) = error {
+        return Some(AdminJobFailureDetail {
+            reason: codevetra_agent::IgnoreMarkerLimit::CODE,
+            limit: "1 MiB",
+            scope: "source discovery",
+            next_action: marker.to_string(),
+        });
+    }
     crate::error_codes::is_generation_capacity_failure(error).then_some(AdminJobFailureDetail {
         reason: PipelineFailureReason::GenerationCapacityExceeded.as_str(),
         limit: crate::error_codes::GENERATION_CAPACITY_LIMIT,
         scope: crate::error_codes::GENERATION_CAPACITY_SCOPE,
-        next_action: crate::error_codes::GENERATION_CAPACITY_NEXT_ACTION,
+        next_action: crate::error_codes::GENERATION_CAPACITY_NEXT_ACTION.to_owned(),
     })
 }
 
@@ -4796,7 +4806,7 @@ impl CoreTools<'_> {
                 call,
                 context: context.clone(),
                 macro_stack,
-                cancellation: cancellation.signal(),
+                cancellation: cancellation.signal().with_query_scope(),
             }),
         );
         tokio::pin!(operation);
@@ -4929,6 +4939,20 @@ impl CoreTools<'_> {
     }
 
     async fn dispatch(&self, request: DispatchRequest) -> Result<ToolResult, ToolError> {
+        if matches!(request.call.name.as_str(), PROPOSE_RENAME_TOOL | NODE_TOOL)
+            || (request.call.name == FILES_TOOL
+                && request.call.arguments.get("format").and_then(Value::as_str) == Some("read"))
+        {
+            let database = self.runtime.database();
+            if database
+                .current_generation_record(database.project_id())
+                .await
+                .map_err(internal_error)?
+                .is_none()
+            {
+                return Err(safe_error(ToolErrorCode::NotReady, NO_PUBLISHED_INDEX));
+            }
+        }
         let group = dispatch_group(&request.call.name)?;
         match group {
             DispatchGroup::Context => Box::pin(dispatch_context_tools(self, request)).await,
@@ -6876,46 +6900,45 @@ impl FindTools<'_> {
         cancellation: ProjectCancellation,
     ) -> Result<ToolResult, ToolError> {
         let parsed = parse_find_request(&arguments)?;
-        let (project_id, freshness) =
-            current_project_for_evidence(self, cancellation.clone(), parsed.allow_stale).await?;
-        self.run_find_axis(
-            parsed.axis,
-            FindExecution {
-                project_id: &project_id,
+        let project_id = self.runtime.database().project_id();
+        let execution = async {
+            let (_, freshness) =
+                current_project_for_evidence(self, cancellation.clone(), parsed.allow_stale)
+                    .await?;
+            Ok::<_, ToolError>(FindExecution {
+                project_id,
                 freshness,
                 arguments: parsed.arguments,
                 limit: parsed.limit,
-                cancellation,
-            },
-            parsed.low_tokens,
-        )
-        .await
-    }
-
-    async fn run_find_axis(
-        &self,
-        axis: FindAxis,
-        request: FindExecution<'_>,
-        low_tokens: bool,
-    ) -> Result<ToolResult, ToolError> {
-        match axis {
-            FindAxis::Name => FindNameTools(self.0).find_name(request, low_tokens).await,
-            FindAxis::Content => FindSourceTools(self.0).find_content(request).await,
+                cancellation: cancellation.clone(),
+            })
+        };
+        match parsed.axis {
+            FindAxis::Name => {
+                FindNameTools(self.0)
+                    .find_name(&parsed, cancellation.clone())
+                    .await
+            }
+            FindAxis::Content => FindSourceTools(self.0).find_content(execution.await?).await,
             FindAxis::Environment | FindAxis::Sql | FindAxis::Build => {
                 FindSourceTools(self.0)
-                    .find_source_references(request, axis)
+                    .find_source_references(execution.await?, parsed.axis)
                     .await
             }
             FindAxis::Auto | FindAxis::Hybrid => {
                 FindPrimitiveTools(self.0)
-                    .find_ranked(request, axis, low_tokens)
+                    .find_ranked(execution.await?, parsed.axis, parsed.low_tokens)
                     .await
             }
-            FindAxis::Path => FindPrimitiveTools(self.0).find_path(request).await,
-            FindAxis::Reference => FindPrimitiveTools(self.0).find_reference(request).await,
+            FindAxis::Path => FindPrimitiveTools(self.0).find_path(execution.await?).await,
+            FindAxis::Reference => {
+                FindPrimitiveTools(self.0)
+                    .find_reference(execution.await?)
+                    .await
+            }
             FindAxis::Bm25 => {
                 FindPrimitiveTools(self.0)
-                    .find_bm25(request, low_tokens)
+                    .find_bm25(execution.await?, parsed.low_tokens)
                     .await
             }
         }
@@ -7131,44 +7154,44 @@ fn compact_bm25_hits(hits: &[SearchHit]) -> Value {
 impl FindNameTools<'_> {
     async fn find_name(
         &self,
-        request: FindExecution<'_>,
-        low_tokens: bool,
+        request: &ParsedFindRequest<'_>,
+        cancellation: ProjectCancellation,
     ) -> Result<ToolResult, ToolError> {
-        let FindExecution {
-            project_id,
-            freshness,
-            arguments,
-            limit,
-            cancellation,
-        } = request;
-        let (mode, parsed) = parse_find_name(arguments, limit, low_tokens)?;
-        let since = parsed.since;
+        let arguments = request.arguments;
+        let project_id = self.runtime.database().project_id();
+        let (mode, parsed) = parse_find_name(arguments, request.limit, request.low_tokens)?;
         let branch = FindNameBranch {
             project_id,
             arguments,
             cancellation: &cancellation,
             parsed: &parsed,
         };
-        let (evidence, freshness) = match mode {
-            FindNameMode::Exact => self.find_name_exact(branch).await?,
-            FindNameMode::Fuzzy => (self.find_name_fuzzy(branch).await?, freshness),
-            FindNameMode::Intent => (self.find_name_intent(branch).await?, freshness),
-            FindNameMode::Semantic => (self.find_name_semantic(branch).await?, freshness),
+        // Non-exact name modes label their opening source observation.
+        let freshness = async {
+            current_project_for_evidence(self, cancellation.clone(), request.allow_stale)
+                .await
+                .map(|(_, freshness)| freshness)
         };
-        if mode == FindNameMode::Exact {
-            return fresh_cursor_json_result(
-                FreshCursorRequest {
-                    handler: self,
-                    tool: FIND_TOOL,
-                    project_id,
-                    arguments,
-                    requested_since: since,
-                    freshness,
-                },
-                &evidence,
-            )
-            .await;
-        }
+        let (freshness, evidence) = match mode {
+            FindNameMode::Exact => {
+                let (evidence, freshness) = self.find_name_exact(branch).await?;
+                return fresh_cursor_json_result(
+                    FreshCursorRequest {
+                        handler: self,
+                        tool: FIND_TOOL,
+                        project_id,
+                        arguments,
+                        requested_since: parsed.since,
+                        freshness,
+                    },
+                    &evidence,
+                )
+                .await;
+            }
+            FindNameMode::Fuzzy => (freshness.await?, self.find_name_fuzzy(branch).await?),
+            FindNameMode::Intent => (freshness.await?, self.find_name_intent(branch).await?),
+            FindNameMode::Semantic => (freshness.await?, self.find_name_semantic(branch).await?),
+        };
         fresh_json_result(freshness, &evidence)
     }
 
@@ -7238,15 +7261,24 @@ impl FindNameTools<'_> {
             let page = database.qualified_current_symbols(request).await?;
             #[cfg(test)]
             self.session_trace.pause_at("find-name-complete").await;
-            // Retry the complete evidence read when publication races its
-            // source scan. Product errors (including stale source) are terminal;
-            // only the typed generation fence admits another bounded attempt.
+            // Every attempt observes live source after its own page read. The
+            // request revalidates the captured directory inventory on retries.
+            let latest = database
+                .current_generation_record(branch.project_id)
+                .await?;
+            if latest.as_ref().map(CurrentGenerationRecord::generation_id)
+                != Some(generation.generation_id())
+            {
+                return Err(StorageError::CurrentGenerationChanged);
+            }
+            #[cfg(test)]
+            self.session_trace.pause_at("find-name-before-source").await;
             let (_, current, freshness) =
                 match current_project_generation(self, branch.cancellation.clone()).await {
                     Ok(current) => current,
                     Err(error) => return Ok(Err(error)),
                 };
-            if current != *generation.generation_id() {
+            if &current != generation.generation_id() {
                 return Err(StorageError::CurrentGenerationChanged);
             }
             if freshness != IndexFreshness::Current && !allow_stale {
@@ -7256,10 +7288,9 @@ impl FindNameTools<'_> {
         })
         .await
         .map_err(|error| match error {
-            StorageError::GenerationNotFound => safe_error(
-                ToolErrorCode::NotReady,
-                "CodeVetra has no published project generation",
-            ),
+            StorageError::GenerationNotFound => {
+                safe_error(ToolErrorCode::NotReady, NO_PUBLISHED_INDEX)
+            }
             StorageError::CurrentGenerationChanged => safe_error(
                 ToolErrorCode::Conflict,
                 "CodeVetra generation changed repeatedly during name lookup; retry the read",
@@ -7699,25 +7730,28 @@ impl FilesTools<'_> {
             reject_present(&arguments, &["byteOffset", "byteLimit", "sourceHandle"])?;
         }
         let allow_stale = optional_bool(&arguments, "allowStale")?.unwrap_or(false);
-        let (project_id, freshness) =
-            current_project_for_evidence(self, cancellation.clone(), allow_stale).await?;
-        let execution = FilesExecution {
-            project_id: &project_id,
-            freshness,
-            arguments: &arguments,
-            low_tokens,
-            allow_stale,
-            cancellation: &cancellation,
+        let execution = async {
+            let (_, freshness) =
+                current_project_for_evidence(self, cancellation.clone(), allow_stale).await?;
+            Ok::<_, ToolError>(FilesExecution {
+                project_id: self.runtime.database().project_id(),
+                freshness,
+                arguments: &arguments,
+                low_tokens,
+            })
         };
         match format {
-            FilesFormat::Symbols => self.files_symbols(execution).await,
-            FilesFormat::Dependencies => self.files_dependencies(execution).await,
-            FilesFormat::Read => self.files_read(execution).await,
+            FilesFormat::Symbols => self.files_symbols(execution.await?).await,
+            FilesFormat::Dependencies => self.files_dependencies(execution.await?).await,
+            FilesFormat::Read => {
+                self.files_read(&arguments, low_tokens, allow_stale, &cancellation)
+                    .await
+            }
             FilesFormat::Module
             | FilesFormat::Tree
             | FilesFormat::Flat
             | FilesFormat::Grouped
-            | FilesFormat::Summary => self.files_surface(execution, format).await,
+            | FilesFormat::Summary => self.files_surface(execution.await?, format).await,
         }
     }
 
@@ -7892,9 +7926,15 @@ impl FilesTools<'_> {
         files_result(execution.freshness, &evidence, execution.low_tokens)
     }
 
-    async fn files_read(&self, execution: FilesExecution<'_, '_>) -> Result<ToolResult, ToolError> {
+    async fn files_read(
+        &self,
+        arguments: &Map<String, Value>,
+        low_tokens: bool,
+        allow_stale: bool,
+        cancellation: &ProjectCancellation,
+    ) -> Result<ToolResult, ToolError> {
         reject_present(
-            execution.arguments,
+            arguments,
             &[
                 "dir",
                 "pattern",
@@ -7911,29 +7951,24 @@ impl FilesTools<'_> {
                 "language",
             ],
         )?;
-        if execution.arguments.contains_key("sourceHandle") {
-            return source_reuse::recover(
-                self.0,
-                execution.arguments,
-                execution.cancellation.clone(),
-            )
-            .await;
+        if arguments.contains_key("sourceHandle") {
+            return source_reuse::recover(self.0, arguments, cancellation.clone()).await;
         }
         let path = self
             .runtime
             .normalized_project_path(required_bounded_text(
-                execution.arguments,
+                arguments,
                 "file",
                 CONTEXT_ANCHOR_MAXIMUM_BYTES,
             )?)
             .map_err(|error| project_error(&error))?;
         let line_offset = optional_integer(
-            execution.arguments,
+            arguments,
             "lineOffset",
             NumericBounds::new(0_u32, 0_u32, RANGE_MAXIMUM_LINE),
         )?;
         let line_limit = optional_integer(
-            execution.arguments,
+            arguments,
             "lineLimit",
             NumericBounds::new(
                 1,
@@ -7941,43 +7976,40 @@ impl FilesTools<'_> {
                 FILE_SOURCE_MAXIMUM_LINE_LIMIT,
             ),
         )?;
-        let options = if execution.arguments.contains_key("byteOffset")
-            || execution.arguments.contains_key("byteLimit")
-        {
-            reject_present(execution.arguments, &["lineOffset", "lineLimit"])?;
-            FileSourceOptions::bytes(
-                optional_integer(
-                    execution.arguments,
-                    "byteOffset",
-                    NumericBounds::new(0_u64, 0, u64::MAX),
-                )?,
-                optional_integer(
-                    execution.arguments,
-                    "byteLimit",
-                    NumericBounds::new(
-                        1_u32,
-                        FILE_SOURCE_DEFAULT_BYTE_LIMIT,
-                        FILE_SOURCE_MAXIMUM_BYTE_LIMIT,
-                    ),
-                )?,
-            )
-        } else {
-            FileSourceOptions::new(line_offset, line_limit)
-        }
-        .map_err(|error| project_error(&error))?;
+        let options =
+            if arguments.contains_key("byteOffset") || arguments.contains_key("byteLimit") {
+                reject_present(arguments, &["lineOffset", "lineLimit"])?;
+                FileSourceOptions::bytes(
+                    optional_integer(
+                        arguments,
+                        "byteOffset",
+                        NumericBounds::new(0_u64, 0, u64::MAX),
+                    )?,
+                    optional_integer(
+                        arguments,
+                        "byteLimit",
+                        NumericBounds::new(
+                            1_u32,
+                            FILE_SOURCE_DEFAULT_BYTE_LIMIT,
+                            FILE_SOURCE_MAXIMUM_BYTE_LIMIT,
+                        ),
+                    )?,
+                )
+            } else {
+                FileSourceOptions::new(line_offset, line_limit)
+            }
+            .map_err(|error| project_error(&error))?;
         let source = self
             .runtime
             .file_source_with_cancellation(
                 FileSourceRequest::new(path, options),
-                execution.cancellation.clone(),
+                cancellation.clone(),
             )
             .await
             .map_err(|error| project_error(&error))?;
-        if !source.fresh() && !execution.allow_stale {
-            return Err(stale_index_error());
-        }
+        let freshness = observed_freshness(source.fresh(), allow_stale)?;
         let evidence = json!({"format": "read", "source": source});
-        files_result(execution.freshness, &evidence, execution.low_tokens)
+        files_result(freshness, &evidence, low_tokens)
     }
 
     async fn files_surface(
@@ -8762,20 +8794,23 @@ impl GraphTools<'_> {
         let options = ReviewOptions::new("HEAD")
             .and_then(|options| options.with_max_changed_files(REVIEW_MAXIMUM_FILES))
             .map_err(review_error)?;
-        let review = self
-            .runtime
-            .review_with_cancellation(&options, cancellation)
-            .await
-            .map_err(review_error)?;
+        let comparison = codevetra_agent::discover_git_comparison(
+            self.runtime.project_root_for_host_operations(),
+            &options,
+        )
+        .await
+        .map_err(review_error)?;
+        if cancellation.is_cancelled() {
+            return Err(project_error(&ProjectError::RequestCancelled));
+        }
         Ok(AffectedFileInputs {
-            values: review
-                .comparison()
+            values: comparison
                 .files()
                 .iter()
                 .map(|file| file.path().as_str().to_owned())
                 .collect(),
             derived_from_git: true,
-            git_truncated: review.comparison().truncated(),
+            git_truncated: comparison.truncated(),
         })
     }
 
@@ -9958,13 +9993,13 @@ impl InsightTools<'_> {
         cancellation: ProjectCancellation,
     ) -> Result<ToolResult, ToolError> {
         let input = ImportsInput::parse(&arguments)?;
-        let (project_id, freshness) =
-            current_project_for_evidence(self, cancellation.clone(), input.allow_stale).await?;
         let string_imports_enabled =
             load_project_source_settings(self.runtime.project_root_for_host_operations())
                 .map_err(project_llm_error)?
                 .enable_string_imports();
         if input.requested_source == ImportAuditSource::Literal && !string_imports_enabled {
+            let (_, freshness) =
+                current_project_for_evidence(self, cancellation, input.allow_stale).await?;
             return fresh_json_result(
                 freshness,
                 &json!({
@@ -9985,10 +10020,26 @@ impl InsightTools<'_> {
         let options = input.audit_options(&arguments, source)?;
         let report = self
             .runtime
-            .audit_imports(ImportAuditRequest::new(project_id, options, cancellation))
+            .audit_imports(ImportAuditRequest::new(
+                self.runtime.database().project_id().clone(),
+                options,
+                cancellation,
+            ))
             .await
-            .map_err(import_audit_error)?;
-        fresh_json_result(freshness, &report)
+            .map_err(|error| {
+                if error == ImportAuditError::SourceChanged && !input.allow_stale {
+                    stale_index_error()
+                } else {
+                    import_audit_error(error)
+                }
+            })?;
+        fresh_json_result(
+            observed_freshness(
+                report.digest_version == codevetra_domain::GenerationDigestVersion::CURRENT,
+                input.allow_stale,
+            )?,
+            &report,
+        )
     }
 
     async fn note(
@@ -12039,13 +12090,12 @@ impl SummaryReviewTools<'_> {
             NumericBounds::new(0, 30, INSIGHT_MAXIMUM_LIMIT),
         )?;
         let allow_stale = optional_bool(&arguments, "allowStale")?.unwrap_or(false);
-        let (project_id, freshness) =
-            current_project_for_evidence(self, cancellation.clone(), allow_stale).await?;
-        let symbol = resolve_unique_symbol(self, &project_id, symbol_name).await?;
+        let project_id = self.runtime.database().project_id();
+        let symbol = resolve_unique_symbol(self, project_id, symbol_name).await?;
         let collisions = self
             .retrieval
             .exact_name(
-                &project_id,
+                project_id,
                 ExactTextQuery::new(new_name, 20).map_err(|_| invalid_arguments())?,
             )
             .await
@@ -12053,13 +12103,23 @@ impl SummaryReviewTools<'_> {
         let plan = self
             .runtime
             .plan_rename(RenamePlanRequest {
-                project_id,
+                project_id: project_id.clone(),
                 definition: symbol,
                 options: RenamePlanOptions::new(limit, doc_limit).map_err(rename_plan_error)?,
                 cancellation: cancellation.clone(),
             })
             .await
-            .map_err(rename_plan_error)?;
+            .map_err(|error| {
+                if error == RenamePlanError::SourceChanged && !allow_stale {
+                    stale_index_error()
+                } else {
+                    rename_plan_error(error)
+                }
+            })?;
+        let freshness = observed_freshness(
+            plan.digest_version == codevetra_domain::GenerationDigestVersion::CURRENT,
+            allow_stale,
+        )?;
         let plan = self
             .runtime
             .decision_triage_rename(plan, &cancellation)
@@ -14647,6 +14707,7 @@ const fn project_query_error_reason(error: &ProjectError) -> &'static str {
         ProjectError::SymbolNotFound => "symbol_not_found",
         ProjectError::FileNotFound => "file_not_found",
         ProjectError::SourceContextUnavailable => "source_context_unavailable",
+        ProjectError::QuerySourceChanged => "query_source_changed",
         ProjectError::EmbeddingConfigurationUnavailable => "embedding_configuration_unavailable",
         ProjectError::EmbeddingOperationFailed => "embedding_operation_failed",
         ProjectError::NoPublishedGeneration => "no_published_generation",
@@ -17126,29 +17187,81 @@ async fn load_node_centrality(
     })
 }
 
-async fn node_source_evidence(
-    request: NodeSourceRequest<'_>,
+async fn node_source_contexts(
+    handler: &CodeVetraMcpHandler,
+    parsed: &ParsedNode,
+    generation: &CurrentGenerationRecord,
+    resolution: &NodeResolution,
+    cancellation: &ProjectCancellation,
+) -> Result<
+    (
+        IndexFreshness,
+        BTreeMap<SymbolId, codevetra_agent::SymbolSourceContext>,
+    ),
+    ToolError,
+> {
+    if !parsed.source.include_code || resolution.records.is_empty() {
+        let (_, current, freshness) = current_project_generation_for_evidence(
+            handler,
+            cancellation.clone(),
+            parsed.allow_stale,
+        )
+        .await?;
+        if current != *generation.generation_id() {
+            return Err(safe_error(
+                ToolErrorCode::Conflict,
+                "CodeVetra generation changed during node lookup",
+            ));
+        }
+        return Ok((freshness, BTreeMap::new()));
+    }
+    let requests = resolution
+        .records
+        .iter()
+        .map(|(_, symbol)| {
+            SourceContextRequest::new(symbol.symbol_id().clone(), parsed.source_options)
+        })
+        .collect();
+    let contexts = handler
+        .runtime
+        .source_context_batch_with_cancellation(
+            generation.generation_id(),
+            requests,
+            cancellation.clone(),
+        )
+        .await
+        .map_err(|error| project_error(&error))?;
+    if contexts.len() != resolution.records.len() {
+        return Err(project_error(&ProjectError::SourceContextUnavailable));
+    }
+    let freshness = observed_freshness(
+        contexts
+            .iter()
+            .all(codevetra_agent::SymbolSourceContext::fresh),
+        parsed.allow_stale,
+    )?;
+    Ok((
+        freshness,
+        contexts
+            .into_iter()
+            .map(|c| (c.symbol().symbol_id().clone(), c))
+            .collect(),
+    ))
+}
+
+fn node_source_evidence(
+    parsed: &ParsedNode,
+    freshness: IndexFreshness,
+    context: Option<&codevetra_agent::SymbolSourceContext>,
 ) -> Result<NodeSourceEvidence, ToolError> {
-    let source = if request.parsed.source.include_code {
-        let context = request
-            .handler
-            .runtime
-            .source_context_with_cancellation(
-                SourceContextRequest::new(
-                    request.symbol.symbol_id().clone(),
-                    request.parsed.source_options,
-                ),
-                request.cancellation.clone(),
-            )
-            .await
-            .map_err(|error| project_error(&error))?;
+    let source = if let Some(context) = context {
         let mut value = serde_json::to_value(context).map_err(internal_error)?;
         apply_node_source_window(
             &mut value,
             NodeSourceWindow {
-                detail: request.parsed.detail,
-                line_offset: request.parsed.line_offset,
-                line_limit: request.parsed.line_limit,
+                detail: parsed.detail,
+                line_offset: parsed.line_offset,
+                line_limit: parsed.line_limit,
             },
         )?;
         Some(value)
@@ -17161,8 +17274,8 @@ async fn node_source_evidence(
         .and_then(Value::as_bool)
     {
         Some(true) => "approximate_live_slice_from_indexed_range",
-        Some(false) if request.parsed.source.live_source => "indexed_file_matches_live_source",
-        _ if request.parsed.source.live_source && request.freshness != IndexFreshness::Current => {
+        Some(false) if parsed.source.live_source => "indexed_file_matches_live_source",
+        _ if parsed.source.live_source && freshness != IndexFreshness::Current => {
             "stale_source_unavailable"
         }
         _ => "not_needed",
@@ -17269,14 +17382,7 @@ async fn node_biomarker_evidence(
 }
 
 async fn node_symbol_evidence(request: NodeSymbolRequest<'_>) -> Result<Value, ToolError> {
-    let source = node_source_evidence(NodeSourceRequest {
-        handler: request.handler,
-        parsed: request.parsed,
-        freshness: request.freshness,
-        cancellation: request.cancellation,
-        symbol: &request.symbol,
-    })
-    .await?;
+    let source = node_source_evidence(request.parsed, request.freshness, request.source.as_ref())?;
     let related = node_related_evidence(NodeRelatedRequest {
         handler: request.handler,
         parsed: request.parsed,
@@ -17370,28 +17476,24 @@ async fn node_tool(
         ],
     )?;
     let parsed = parse_node_arguments(&arguments)?;
-    let (project_id, freshness) =
-        current_project_for_evidence(handler, cancellation.clone(), parsed.allow_stale).await?;
+    let project_id = handler.runtime.database().project_id();
     let generation = handler
         .runtime
         .database()
-        .current_generation_record(&project_id)
+        .current_generation_record(project_id)
         .await
         .map_err(internal_error)?
-        .ok_or_else(|| {
-            safe_error(
-                ToolErrorCode::NotReady,
-                "CodeVetra has no published project generation",
-            )
-        })?;
+        .ok_or_else(|| safe_error(ToolErrorCode::NotReady, NO_PUBLISHED_INDEX))?;
     let resolution = resolve_node_records(NodeResolutionRequest {
         handler,
         parsed: &parsed,
-        project_id: &project_id,
+        project_id,
         generation: &generation,
         cancellation: &cancellation,
     })
     .await?;
+    let (freshness, mut contexts) =
+        node_source_contexts(handler, &parsed, &generation, &resolution, &cancellation).await?;
     let biomarkers_enabled =
         load_project_source_settings(handler.runtime.project_root_for_host_operations())
             .map_err(project_llm_error)?
@@ -17399,7 +17501,7 @@ async fn node_tool(
     let centrality = load_node_centrality(NodeCentralityRequest {
         handler,
         parsed: &parsed,
-        project_id: &project_id,
+        project_id,
         generation: &generation,
         records: &resolution.records,
     })
@@ -17410,9 +17512,9 @@ async fn node_tool(
             node_symbol_evidence(NodeSymbolRequest {
                 handler,
                 parsed: &parsed,
-                project_id: &project_id,
+                project_id,
                 freshness,
-                cancellation: &cancellation,
+                source: contexts.remove(symbol.symbol_id()),
                 biomarkers_enabled,
                 centrality: &centrality,
                 requested,
@@ -19594,7 +19696,7 @@ fn find_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
     let schema = json!({
         "by": {"type": "string", "enum": ["name", "content", "env", "sql", "build", "path", "reference", "bm25", "hybrid", "auto"], "description": "v1 axes name/content/env/sql plus additive build-context reads and explicit v2 exact-path/reference/BM25/hybrid routes."},
         "query": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "Exact-name mode also accepts quote-aware kind:/lang:/language:/path:/name:/sig:/signature:/callers-of:/callees-of:/depends-on:/centrality:/sort: qualifiers. Unknown or invalid qualifiers remain free text."},
-        "mode": {"type": "string", "enum": ["exact", "fuzzy", "semantic", "intent"], "description": "Name axis only."},
+        "mode": {"type": "string", "enum": ["exact", "fuzzy", "semantic", "intent"], "description": "Name axis only. Exact checks freshness after reading the returned page on each attempt. Fuzzy, semantic and intent report the source check taken before retrieval."},
         "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "Semantic name mode only: find stored-vector peers of one exact symbol."},
         "kind": {"type": "string", "enum": [
             "file", "module", "class", "struct", "union", "interface", "trait", "protocol",
@@ -21065,7 +21167,7 @@ fn playbook_tool(arguments: &Map<String, Value>) -> Result<ToolResult, ToolError
 
 fn admin_definition() -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "action": {"type": "string", "description": "Index and sync report skipped source items. Doctor reports project.fresh, project.complete, counts of skipped items, failed and skipped parses and unindexable files, bounded skipped-item samples and the last failed generation. Embed requires a published generation.", "enum": [
+        "action": {"type": "string", "description": "Index and sync report skipped source items. An ignore marker above 1 MiB stops discovery with ignore_marker_too_large and identifies the file to shorten. Doctor reports project.fresh, project.complete, counts of skipped items, failed and skipped parses and unindexable files, bounded skipped-item samples and the last failed generation. Embed requires a published generation.", "enum": [
             "init", "sync", "biomarkers-refresh", "index",
             "embed-only", "build-similarity-edges",
             "embedding-audit", "embedding-cleanup", "scip-export",
@@ -25642,6 +25744,16 @@ fn invalid_arguments() -> ToolError {
     )
 }
 
+fn observed_freshness(fresh: bool, allow_stale: bool) -> Result<IndexFreshness, ToolError> {
+    if fresh {
+        Ok(IndexFreshness::Current)
+    } else if allow_stale {
+        Ok(IndexFreshness::Stale)
+    } else {
+        Err(stale_index_error())
+    }
+}
+
 fn stale_index_error() -> ToolError {
     safe_error(
         ToolErrorCode::NotReady,
@@ -25748,6 +25860,7 @@ fn dependency_audit_error(error: DependencyAuditError) -> ToolError {
 }
 
 enum EvidenceFailure {
+    IgnoreMarkerTooLarge(codevetra_agent::IgnoreMarkerLimit),
     InvalidArguments,
     NotReady(&'static str),
     Unavailable(&'static str),
@@ -25757,6 +25870,7 @@ enum EvidenceFailure {
 impl From<FileDriftError> for EvidenceFailure {
     fn from(error: FileDriftError) -> Self {
         match error {
+            FileDriftError::IgnoreMarkerTooLarge(marker) => Self::IgnoreMarkerTooLarge(marker),
             FileDriftError::InvalidOptions => Self::InvalidArguments,
             FileDriftError::NotIndexed => {
                 Self::NotReady("File drift requires a published project generation")
@@ -25774,6 +25888,7 @@ impl From<FileDriftError> for EvidenceFailure {
 
 fn evidence_operation_error(error: impl Into<EvidenceFailure>) -> ToolError {
     match error.into() {
+        EvidenceFailure::IgnoreMarkerTooLarge(marker) => ignore_marker_limit_error(&marker),
         EvidenceFailure::InvalidArguments => invalid_arguments(),
         EvidenceFailure::NotReady(message) => safe_error(ToolErrorCode::NotReady, message),
         EvidenceFailure::Unavailable(message) => safe_error(ToolErrorCode::Unavailable, message),
@@ -25840,6 +25955,7 @@ fn issue_history_index_error(error: IssueHistoryIndexError) -> ToolError {
 impl From<ImportAuditError> for EvidenceFailure {
     fn from(error: ImportAuditError) -> Self {
         match error {
+            ImportAuditError::NotIndexed => Self::NotReady(NO_PUBLISHED_INDEX),
             ImportAuditError::InvalidOptions => Self::InvalidArguments,
             ImportAuditError::SourceChanged => Self::NotReady(
                 "Import classification requires a fresh unchanged source generation; synchronize and retry",
@@ -26023,6 +26139,9 @@ fn diff_review_error(error: DiffReviewError) -> ToolError {
 }
 
 fn project_error(error: &ProjectError) -> ToolError {
+    if let ProjectError::IgnoreMarkerTooLarge(marker) = error {
+        return ignore_marker_limit_error(marker);
+    }
     match project_error_class(error) {
         ProjectErrorClass::Lookup | ProjectErrorClass::Embedding => project_lookup_error(error),
         ProjectErrorClass::Enrichment | ProjectErrorClass::Operation => {
@@ -26077,6 +26196,10 @@ fn project_operation_error(error: &ProjectError) -> ToolError {
             RetrievalFailureCause::InvalidEvidence,
         ),
         ProjectError::RetrievalFailed { stage, cause } => context_failure_error(*stage, *cause),
+        ProjectError::QuerySourceChanged => safe_error(
+            ToolErrorCode::Conflict,
+            "Source membership changed during the query. Retry the read.",
+        ),
         ProjectError::SourceChangedDuringIndex => safe_error(
             ToolErrorCode::Unavailable,
             "Source changed repeatedly while CodeVetra was indexing; retry after the active writes settle",
@@ -26280,6 +26403,24 @@ fn biomarker_refresh_storage_error(error: StorageError) -> ToolError {
         ),
         error => internal_error(error),
     }
+}
+
+fn ignore_marker_limit_error(marker: &codevetra_agent::IgnoreMarkerLimit) -> ToolError {
+    let message = marker.to_string();
+    if message.len() <= ToolError::MAXIMUM_SAFE_MESSAGE_BYTES {
+        return safe_error(ToolErrorCode::NotReady, message);
+    }
+    let name = marker
+        .project_path()
+        .and_then(|path| path.as_str().rsplit('/').next())
+        .unwrap_or("ignore marker");
+    safe_error(
+        ToolErrorCode::NotReady,
+        format!(
+            "Oversized {name}. Please {}. Run codevetra index --format json for the full project-relative path.",
+            codevetra_agent::IgnoreMarkerLimit::ACTION
+        ),
+    )
 }
 
 fn safe_error(code: ToolErrorCode, message: impl Into<String>) -> ToolError {

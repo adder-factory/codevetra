@@ -248,6 +248,21 @@ impl DecisionProvider for ChangedSource<'_> {
     }
 }
 
+struct AddsSource<'a>(&'a std::path::Path);
+impl DecisionProvider for AddsSource<'_> {
+    fn decide(
+        &self,
+        _: &Value,
+        questions: &BTreeMap<String, JevQuestion>,
+    ) -> impl Future<Output = Result<JevDecision, JevError>> {
+        assert!(std::fs::write(self.0.join("added.rs"), "pub fn added() {}\n").is_ok());
+        let Some(JevQuestion::Choice { criteria, .. }) = questions.get("next") else {
+            panic!("missing choice");
+        };
+        std::future::ready(Ok(response("finish", criteria)))
+    }
+}
+
 /// First-round relevance for every candidate; at least `RELEVANCE_READ`, so
 /// each one is planned as a read.
 const FAN_OUT_RELEVANT: f64 = 0.9;
@@ -406,6 +421,27 @@ async fn live_navigation_preserves_evidence_on_outage_and_fences_cancellation_so
     verify_stop_conditions(&runtime, &project, &packet).await;
     verify_cancel_and_deadline(&runtime, &project, &packet).await;
     verify_native_evidence_and_candidate_kinds(&runtime, &project, &packet).await;
+    let cancellation = ProjectCancellation::new().with_query_scope();
+    let scope = cancellation
+        .query_scope
+        .clone()
+        .unwrap_or_else(|| panic!("missing query scope"));
+    assert!(
+        runtime
+            .freshness_status(cancellation.clone())
+            .await
+            .unwrap_or_else(|e| panic!("opening source: {e}"))
+            .fresh
+    );
+    let request = NavigationRequest::new(&project, "find entry_point implementation", &packet)
+        .unwrap_or_else(|e| panic!("request: {e}"));
+    let mut adding = Navigator::new(&runtime, request, cancellation);
+    assert_matches!(
+        adding.run_bounded(&AddsSource(root.path())).await,
+        Err(ProjectError::SourceContextUnavailable)
+    );
+    assert_eq!(scope.discovery_count(), 1);
+    assert!(std::fs::remove_file(root.path().join("added.rs")).is_ok());
     let mut nav = navigator(&runtime, &project, &packet);
     let changed = nav.run_bounded(&ChangedSource { root: root.path() }).await;
     assert_matches!(
@@ -438,10 +474,23 @@ async fn verify_fan_out_round(
         calls: AtomicUsize::new(0),
         judged: AtomicUsize::new(0),
     };
-    let mut nav = navigator(runtime, project, packet);
+    let cancellation = ProjectCancellation::new().with_query_scope();
+    let scope = cancellation
+        .query_scope
+        .clone()
+        .unwrap_or_else(|| panic!("missing query scope"));
+    let opening = runtime
+        .freshness_status(cancellation.clone())
+        .await
+        .unwrap_or_else(|e| panic!("opening source: {e}"));
+    assert!(opening.fresh);
+    let request = NavigationRequest::new(project, "find entry_point implementation", packet)
+        .unwrap_or_else(|e| panic!("request: {e}"));
+    let mut nav = Navigator::new(runtime, request, cancellation);
     nav.run_bounded(&provider)
         .await
         .unwrap_or_else(|e| panic!("fan-out navigation: {e}"));
+    assert_eq!(scope.discovery_count(), 1);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     assert_eq!(nav.ledger.report.stop, NavigationStop::Finished);
     assert_eq!(nav.ledger.report.decision_requests.len(), 2);

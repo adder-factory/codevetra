@@ -84,6 +84,12 @@ operator output.
 rows with freshness and truncation; `--compact` remains an independent exact-
 name JSON payload modifier and is still passed unchanged to the retrieval tool.
 
+Exact-name find checks live source after reading the returned generation's
+page. If publication changes the generation during the lookup, each retry
+performs its own source check. For fuzzy, intent and semantic find, `freshness`
+describes the observation taken before retrieval. Edits or publications during
+retrieval can supersede that observation before the response arrives.
+
 ### Index failure reporting
 
 A successful index lists omitted canonical source items in `skipped_items`.
@@ -137,8 +143,9 @@ Before the first publication, `embed` reports `no_published_generation` and
 does not contact the model endpoint.
 
 A non-recoverable file-local index failure keeps the previous generation visible
-and reports one exact normalized project-relative path plus an allowlisted
-reason. Text escapes control characters in the path. `index --format json` exits
+and reports a project-relative path plus an allowlisted reason. For an
+oversized ignore marker, the diagnostic preserves the physical spelling,
+including a literal Unix backslash. Text escapes control characters in the path. `index --format json` exits
 nonzero and writes a structured `error` object to stderr:
 
 | Field | Contents |
@@ -172,6 +179,7 @@ reported setting and run an explicit index to clear that circuit. See
 
 | `code` | Meaning |
 | --- | --- |
+| `ignore_marker_too_large` | Shorten the named `.codevetraignore` or `.cartographignore` file to at most 1 MiB (1,048,576 bytes), then retry |
 | `lease_busy` | Retryable. Another admitted native writer owns the project. Wait for it to finish or cancel its exact admin job; reads continue against the last complete revision |
 | `index_failed` with message `CodeVetra project status is unavailable` | The bounded current-publication or live-source observation failed; freshness is unverified |
 | `index_cleanup_failed` (as `code`, alone) | The pre-reservation recovery of abandoned staging generations itself failed for a reason other than contention |

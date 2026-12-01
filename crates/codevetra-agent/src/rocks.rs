@@ -142,6 +142,8 @@ impl RocksIndexOptions {
 /// Exact current revision and its complete live-source comparison.
 #[derive(Clone, Debug, Serialize)]
 pub struct RocksStatus {
+    #[serde(skip)]
+    pub(crate) observed_admission: crate::source_scan::ObservationPolicy,
     /// Active native runtime.
     pub storage: &'static str,
     /// Native engine version.
@@ -304,7 +306,7 @@ pub struct RocksProjectRuntime {
     indexing: Mutex<Option<incremental::WarmGraph>>,
     operations: std::sync::Mutex<operations::OperationRegistry>,
     /// Latest settled source observations of a query freshness scan.
-    observations: ObservationCache,
+    pub(super) observations: Arc<ObservationCache>,
 }
 
 impl RocksProjectRuntime {
@@ -381,7 +383,7 @@ impl RocksProjectRuntime {
             source_pause: std::sync::Mutex::new(None),
             indexing: Mutex::new(None),
             operations: std::sync::Mutex::new(operations::OperationRegistry::default()),
-            observations: ObservationCache::default(),
+            observations: Arc::default(),
         }))
     }
 
@@ -405,6 +407,7 @@ impl RocksProjectRuntime {
         }
     }
 
+    #[cfg(test)]
     async fn scan(
         &self,
         request: &StorageRequest,
@@ -422,19 +425,8 @@ impl RocksProjectRuntime {
         retain_overlay: bool,
         admission: SourceAdmission,
     ) -> Result<(SourceRevision, ProjectSourcePolicy), RocksProjectError> {
-        self.scan_observing(request, retain_overlay, admission, false)
+        self.scan_observing(request, retain_overlay, admission, false, None)
             .await
-    }
-
-    /// Rediscover and stamp every file, reusing the hash of each file whose
-    /// stamp is unchanged since the previous freshness scan.
-    async fn scan_reusing(
-        &self,
-        request: &StorageRequest,
-    ) -> Result<(SourceRevision, ProjectSourcePolicy), RocksProjectError> {
-        let current = self.current(request).await?;
-        let admission = SourceAdmission::inherited(current.map(|(revision, _)| revision));
-        self.scan_observing(request, false, admission, true).await
     }
 
     async fn scan_observing(
@@ -443,6 +435,7 @@ impl RocksProjectRuntime {
         retain_overlay: bool,
         admission: SourceAdmission,
         reuse: bool,
+        scope: Option<Arc<crate::source_scan::QuerySourceScope>>,
     ) -> Result<(SourceRevision, ProjectSourcePolicy), RocksProjectError> {
         request.check()?;
         let permit = tokio::select! {
@@ -457,18 +450,18 @@ impl RocksProjectRuntime {
             .lock()
             .map_err(|_| ProjectError::SourceScanFailed)?
             .clone();
-        let latest = reuse.then(|| self.observations.latest());
-        let (source, policy, observed) = run_source_worker(move || {
+        let cache = reuse.then(|| self.observations.clone());
+        run_source_worker(move || {
             let _permit = permit;
             #[cfg(test)]
             if let Some(pause) = pause {
                 pause.wait()?;
             }
             let policy = admission.policy(&root)?;
-            let observation_policy = latest.map(|latest| {
+            let observation_policy = cache.as_ref().map(|cache| {
                 let observation_policy = policy.observation_policy();
                 (
-                    ObservedSources::matching(latest, &observation_policy),
+                    ObservedSources::matching(cache.latest(), &observation_policy),
                     observation_policy,
                 )
             });
@@ -482,6 +475,7 @@ impl RocksProjectRuntime {
                 });
                 source_revision_observing(
                     SourceRevisionRequest {
+                        scope: scope.as_deref(),
                         root: &root,
                         capture_paths: &BTreeSet::new(),
                         retain_scip_overlay: retain_overlay,
@@ -495,13 +489,13 @@ impl RocksProjectRuntime {
                     || control.check().is_err(),
                 )
             })?;
-            Ok((source, policy, observed))
+            if let (Some(cache), Some(observed)) = (cache, observed) {
+                cache.replace(observed);
+            }
+            Ok((source, policy))
         })
-        .await?;
-        if let Some(observed) = observed {
-            self.observations.replace(observed);
-        }
-        Ok((source, policy))
+        .await
+        .map_err(Into::into)
     }
 
     async fn current(
@@ -541,7 +535,7 @@ impl RocksProjectRuntime {
         &self,
         request: &StorageRequest,
     ) -> Result<RocksStatus, RocksProjectError> {
-        self.status_observing(request, false).await
+        self.status_observing(request, false, None).await
     }
 
     /// Compare live source with the current graph; with `reuse`, unchanged
@@ -550,13 +544,27 @@ impl RocksProjectRuntime {
         &self,
         request: &StorageRequest,
         reuse: bool,
+        scope: Option<Arc<crate::source_scan::QuerySourceScope>>,
     ) -> Result<RocksStatus, RocksProjectError> {
-        let (source, _) = if reuse {
-            self.scan_reusing(request).await?
-        } else {
-            self.scan(request, false).await?
-        };
+        let admission =
+            SourceAdmission::inherited(self.current(request).await?.map(|(revision, _)| revision));
+        let (source, policy) = self
+            .scan_observing(request, false, admission, reuse, scope)
+            .await?;
+        let observed_admission = crate::source_scan::ObservationPolicy::new(
+            policy.origin.0,
+            policy.origin.1,
+            policy
+                .maximum_file_bytes
+                .unwrap_or(DEFAULT_MAX_SOURCE_BYTES),
+        );
         let current = self.current(request).await?;
+        if current.as_ref().is_some_and(|(revision, _)| {
+            !observed_admission
+                .admits_publication(&revision.run_excludes, revision.maximum_file_bytes)
+        }) {
+            return Err(RocksError::GenerationChanged.into());
+        }
         let fresh = current.as_ref().is_some_and(|(revision, _)| {
             revision.source_revision == source.digest
                 && revision.digest_version == Some(GenerationDigestVersion::CURRENT)
@@ -580,6 +588,7 @@ impl RocksProjectRuntime {
             crate::IndexCompleteness::default()
         };
         Ok(RocksStatus {
+            observed_admission,
             completeness,
             storage: "rocksdb",
             engine_version: codevetra_db::rocks::ENGINE_VERSION,
@@ -627,6 +636,9 @@ impl RocksProjectRuntime {
                     ProjectError::IndexStageFailed { stage }
                     | ProjectError::IndexStageFailedWithReason { stage, .. } => {
                         (stage.as_str(), None)
+                    }
+                    ProjectError::IgnoreMarkerTooLarge(marker) => {
+                        ("discover", marker.project_path().cloned())
                     }
                     ProjectError::SourceScanFailed => ("discover", None),
                     ProjectError::SourceChangedDuringIndex => ("verify_source", None),

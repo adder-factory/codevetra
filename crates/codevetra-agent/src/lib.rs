@@ -24,9 +24,9 @@ use codevetra_db::{
     CodeVetraDatabase, HistoryRefreshReport, IssueHistoryRefreshReport, ProjectSnapshot,
 };
 use codevetra_domain::{
-    ContentDigest, GenerationDigestVersion, NormalizedPath, ProjectId, SourceManifestDigestBuilder,
-    project_root_identity,
+    ContentDigest, NormalizedPath, ProjectId, SourceManifestDigestBuilder, project_root_identity,
 };
+pub use codevetra_extract::IgnoreMarkerLimit;
 use codevetra_extract::{
     DiscoveryLimits, DiscoveryPolicy, NestedRepositoryPolicy, SourceDiscoveryOptions, SourceLimits,
     SourceRoot,
@@ -761,7 +761,7 @@ pub struct ProjectStatus {
     pub snapshot: Option<ProjectSnapshot>,
     /// Current supported-source manifest digest.
     pub live_source_revision: ContentDigest,
-    /// True only when the durable generation recorded this exact manifest and digest contract.
+    /// At this observation, the live manifest and running contract matched the publication in this snapshot.
     pub fresh: bool,
     /// Coverage of the generation in this snapshot.
     #[serde(flatten)]
@@ -787,6 +787,7 @@ pub struct ProjectSourceIdentity {
 /// Cloneable cooperative cancellation signal for project scans and long operations.
 #[derive(Clone)]
 pub struct ProjectCancellation {
+    query_scope: Option<Arc<source_scan::QuerySourceScope>>,
     sender: watch::Sender<bool>,
     #[cfg(test)]
     trace_cancel_after: Option<usize>,
@@ -827,11 +828,28 @@ impl ProjectCancellation {
         let (sender, _) = watch::channel(false);
         Self {
             sender,
+            query_scope: None,
             #[cfg(test)]
             trace_cancel_after: None,
             index_supervisor: Arc::new(RwLock::new(None)),
             reserved_generation: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Give the cooperating reads in this query one generation- and policy-bound
+    /// namespace. Start a new scope for each independent tool invocation.
+    #[must_use]
+    pub fn with_query_scope(mut self) -> Self {
+        self.query_scope.get_or_insert_with(Arc::default);
+        self
+    }
+
+    fn child_query_control(&self) -> Self {
+        Self {
+            query_scope: self.query_scope.clone(),
+            ..Self::new()
+        }
+        .with_query_scope()
     }
 
     /// Request cancellation. Repeated calls are idempotent.
@@ -906,6 +924,10 @@ fn saturating_increment(counter: &AtomicU64) {
 }
 
 struct SourceScanRequest {
+    observations: Option<(
+        Arc<source_scan::ObservationCache>,
+        source_scan::ObservationPolicy,
+    )>,
     root: PathBuf,
     permits: Arc<Semaphore>,
     counters: Arc<SourceScanCounters>,
@@ -919,6 +941,7 @@ struct SourceScanRequest {
 
 async fn scan_source_path(input: SourceScanRequest) -> Result<SourceRevision, ProjectError> {
     let SourceScanRequest {
+        observations,
         root,
         permits,
         counters,
@@ -948,13 +971,17 @@ async fn scan_source_path(input: SourceScanRequest) -> Result<SourceRevision, Pr
         // permit in the async caller would allow a dropped request to start a
         // second scan while the first worker was still unwinding.
         let _permit = permit;
-        source_scan::retry_complete_scan(|| {
+        let previous = observations.as_ref().and_then(|(cache, policy)| {
+            source_scan::ObservedSources::matching(cache.latest(), policy)
+        });
+        let (revision, next) = source_scan::retry_complete_scan(|| {
             if worker_cancellation.is_cancelled() || worker_control.check().is_err() {
                 return Err(ProjectError::RequestCancelled);
             }
             saturating_increment(&counters.observations);
-            source_revision_with_options(
+            source_revision_observing(
                 SourceRevisionRequest {
+                    scope: worker_cancellation.query_scope.as_deref(),
                     root: &root,
                     capture_paths: &capture_paths,
                     retain_scip_overlay,
@@ -962,12 +989,22 @@ async fn scan_source_path(input: SourceScanRequest) -> Result<SourceRevision, Pr
                     discovery_policy: discovery_policy.clone(),
                     index_policy,
                 },
+                observations.as_ref().map(|(_, policy)| {
+                    (
+                        previous.as_deref(),
+                        source_scan::ObservedSources::new(policy.clone()),
+                    )
+                }),
                 || {
                     saturating_increment(&counters.checkpoints);
                     worker_cancellation.is_cancelled() || worker_control.check().is_err()
                 },
             )
-        })
+        })?;
+        if let (Some((cache, _)), Some(next)) = (observations, next) {
+            cache.replace(next);
+        }
+        Ok(revision)
     })
     .await;
     match result {
@@ -1047,6 +1084,32 @@ struct ProjectSourcePolicy {
 }
 
 impl ProjectSourcePolicy {
+    fn published(
+        root: &Path,
+        admission: Option<&codevetra_db::GenerationSourceAdmission>,
+    ) -> Result<Self, ProjectError> {
+        let excludes = admission.map_or(
+            &[][..],
+            codevetra_db::GenerationSourceAdmission::run_excludes,
+        );
+        let ceiling =
+            admission.and_then(codevetra_db::GenerationSourceAdmission::maximum_file_bytes);
+        if !codevetra_db::rocks::GraphPublicationInput::valid_stored_admission(excludes, ceiling) {
+            return Err(ProjectError::InvalidOptions);
+        }
+        let mut policy = project_source_policy_with_excludes(root, excludes)?;
+        if let Some(limit) = ceiling {
+            policy.maximum_file_bytes = Some(
+                limit.min(
+                    policy
+                        .maximum_file_bytes
+                        .unwrap_or(DEFAULT_MAX_SOURCE_BYTES),
+                ),
+            );
+        }
+        Ok(policy)
+    }
+
     /// Every input that decides an unchanged file's observation under this policy.
     fn observation_policy(&self) -> source_scan::ObservationPolicy {
         source_scan::ObservationPolicy::new(
@@ -1223,6 +1286,7 @@ where
     let source_policy = project_source_policy(root)?;
     source_revision_with_options(
         SourceRevisionRequest {
+            scope: None,
             root,
             capture_paths: &capture_path.into_iter().cloned().collect(),
             retain_scip_overlay: false,
@@ -1237,6 +1301,7 @@ where
 }
 
 struct SourceRevisionRequest<'path> {
+    scope: Option<&'path source_scan::QuerySourceScope>,
     root: &'path Path,
     capture_paths: &'path BTreeSet<NormalizedPath>,
     retain_scip_overlay: bool,
@@ -1269,6 +1334,7 @@ where
     Cancel: FnMut() -> bool + Send,
 {
     let SourceRevisionRequest {
+        scope,
         root,
         capture_paths,
         retain_scip_overlay,
@@ -1280,9 +1346,19 @@ where
         .map_err(|_| ProjectError::ProjectRootUnavailable)?;
     let discovery = discovery_limits()?;
     let source_limits = source_limits_with_max(max_source_bytes)?;
-    let (files, exclusions) = source_root
-        .discover_with_evidence(SourceDiscoveryOptions::new(discovery, &mut cancelled))
-        .map_err(|_| ProjectError::SourceScanFailed)?;
+    // Publication always rediscovers and reads every file. Captured query paths
+    // still require their exact bytes, even when the namespace can be reused.
+    let (previous, mut next) = match observations {
+        Some((previous, next)) if !retain_scip_overlay => (previous, Some(next)),
+        _ => (None, None),
+    };
+    let (files, exclusions) = if let Some(next) = &mut next {
+        next.discover(previous, &source_root, discovery, scope, &mut cancelled)?
+    } else {
+        source_root
+            .discover_with_evidence(SourceDiscoveryOptions::new(discovery, &mut cancelled))
+            .map_err(source_scan::discovery_error)?
+    };
     let mut manifest_entries = reserved_manifest(files.len())?;
     let mut v1_manifest_entries = reserved_manifest(files.len())?;
     let mut captures = SourceCaptures::default();
@@ -1290,16 +1366,9 @@ where
     let mut source_bytes = 0_u64;
     let mut native_manifest =
         retain_scip_overlay.then(|| codevetra_indexer::NativeObservedManifest::new(exclusions));
-    // Captures need bytes and native retention needs snapshots: neither reuses.
-    let (previous, mut next) = match observations {
-        Some((previous, next)) if capture_paths.is_empty() && !retain_scip_overlay => {
-            (previous, Some(next))
-        }
-        _ => (None, None),
-    };
     let reuse = next
         .as_ref()
-        .map(|next| source_scan::ObservationReuse::new(root, previous, next, &files));
+        .map(|_| source_scan::ObservationReuse::new(root, previous, &files));
     source_scan::HashScan {
         root: &source_root,
         files: &files,
@@ -1344,11 +1413,7 @@ where
     let source_digest = finish_source_manifest(&manifest_entries)?;
     let v1_source_manifest = finish_source_manifest(&v1_manifest_entries)?;
     let overlay = read_scip_overlay(root, retain_scip_overlay, &mut cancelled)?;
-    let source_and_overlay_digest = overlay.digest.as_ref().map_or_else(
-        || source_digest.clone(),
-        |overlay_digest| source_overlay_digest(&source_digest, overlay_digest),
-    );
-    let digest = source_index_policy_digest(&source_and_overlay_digest, index_policy);
+    let digest = observed_index_digest(&source_digest, &overlay, index_policy);
     Ok((
         SourceRevision {
             digest,
@@ -1362,6 +1427,32 @@ where
             native_manifest,
         },
         next,
+    ))
+}
+
+fn observed_index_digest(
+    manifest: &ContentDigest,
+    overlay: &ScipOverlayRead,
+    policy: SourceIndexPolicy,
+) -> ContentDigest {
+    let combined = overlay
+        .digest
+        .as_ref()
+        .map(|digest| source_overlay_digest(manifest, digest));
+    source_index_policy_digest(combined.as_ref().unwrap_or(manifest), policy)
+}
+
+/// Complete a query's manifest from the exact bytes used to produce its evidence.
+fn query_manifest_revision(
+    root: &Path,
+    manifest: &ContentDigest,
+    policy: SourceIndexPolicy,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<ContentDigest, ProjectError> {
+    Ok(observed_index_digest(
+        manifest,
+        &read_scip_overlay(root, false, cancelled)?,
+        policy,
     ))
 }
 
@@ -1659,6 +1750,9 @@ fn monotonic_millis(duration: Duration) -> u64 {
 /// Credential-safe project service failures.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ProjectError {
+    /// The named ignore marker exceeded discovery's bounded input policy.
+    #[error(transparent)]
+    IgnoreMarkerTooLarge(IgnoreMarkerLimit),
     /// Project root is missing, inaccessible, or not a directory.
     #[error("CodeVetra project root is unavailable")]
     ProjectRootUnavailable,
@@ -1711,6 +1805,9 @@ pub enum ProjectError {
     /// Every bounded post-build reconciliation observed another source change.
     #[error("CodeVetra source changed during every bounded index reconciliation attempt")]
     SourceChangedDuringIndex,
+    /// An admitted path, directory boundary or policy changed during a query's temporal fence.
+    #[error("CodeVetra source membership changed during the query")]
+    QuerySourceChanged,
     /// Durable project status could not be read.
     #[error("CodeVetra project status is unavailable")]
     StatusFailed,

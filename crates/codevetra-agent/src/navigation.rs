@@ -369,7 +369,7 @@ impl<'a> Navigator<'a> {
             runtime,
             ledger: NavigationLedger::new(&request),
             request,
-            cancellation: ProjectCancellation::new(),
+            cancellation: cancellation.child_query_control(),
             caller_cancellation: cancellation,
         }
     }
@@ -400,6 +400,10 @@ impl<'a> Navigator<'a> {
             self.check_source().await
         }))
         .await
+        .map_err(|error| match error {
+            ProjectError::QuerySourceChanged => ProjectError::SourceContextUnavailable,
+            other => other,
+        })
     }
 
     async fn hydrate_candidates(&mut self) -> Result<(), ProjectError> {
@@ -556,8 +560,8 @@ impl<'a> Navigator<'a> {
         }
         .await;
         if executed.is_err() {
-            // A failed lookup is recoverable only if source and generation still match.
-            self.check_source().await?;
+            // Ending this round reaches the closing source and generation fence
+            // before the recoverable lookup outcome can be returned.
             self.ledger.report.stop = NavigationStop::RetrievalUnavailable;
             return Ok(false);
         }

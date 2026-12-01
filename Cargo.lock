@@ -831,6 +831,7 @@ dependencies = [
  "codevetra-domain",
  "globset",
  "ignore",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -856,6 +857,7 @@ dependencies = [
  "tree-sitter-typescript",
  "tree-sitter-wgsl-bevy",
  "unicode-ident",
+ "walkdir",
 ]
 
 [[package]]

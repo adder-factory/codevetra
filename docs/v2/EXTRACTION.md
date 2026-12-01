@@ -126,6 +126,16 @@ importer applies the same language boundary.
 Discovery follows Git-compatible ignore rules and has file/path/manifest byte
 ceilings. Local CodeVetra state, Git internals, build outputs, and ignored
 paths do not enter the supported-source revision.
+CodeVetra reads each canonical or legacy ignore marker under a 1 MiB ceiling,
+including when the file grows during the read. An oversized marker stops
+discovery with `ignore_marker_too_large`. The diagnostic identifies its
+project-relative path or its location in an ancestor directory.
+
+Query freshness can reuse an individual directory's entries under its recorded
+source policy. It reapplies ignore rules and tracked-file admission on every
+observation, including rules outside the checkout. File size and content
+freshness remain separate from directory membership. The [performance
+guide](../PERF-TUNING.md) gives the stamp and memory bounds.
 
 ## Complete source revision
 

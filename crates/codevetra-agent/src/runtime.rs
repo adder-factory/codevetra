@@ -4,18 +4,44 @@ use codevetra_db::rocks::RetentionPolicy;
 use std::future::Future;
 
 use super::{
-    Arc, CodeVetraDatabase, ContentDigest, Duration, GenerationDigestVersion,
-    GenerationRetentionStatus, HistoryIndexError, HistoryIndexOptions, HistoryIndexStatus,
-    IndexAdmissionReconciliation, IndexFailure, IndexLiveSource, IndexOptions, IndexPublication,
-    IndexReport, Instant, IssueHistoryIndexError, IssueHistoryIndexOptions,
-    IssueHistoryIndexRequest, IssueHistoryIndexStatus, MAX_CONCURRENT_SOURCE_SCANS,
-    NativeBuildProgress, Path, PathBuf, PipelineFailureReason, PipelineStage, ProjectCancellation,
-    ProjectError, ProjectId, ProjectSourceIdentity, ProjectStatus, RocksIndexOptions,
-    RocksMaintenanceReport, RocksProjectError, RocksProjectRuntime, Semaphore, SourceDriftPolicy,
-    SourceScanCounters, history_unavailable_reason, issue_history_unavailable_reason,
-    load_project_source_settings, monotonic_millis, project_root_identity, source_revision,
+    Arc, CodeVetraDatabase, ContentDigest, Duration, GenerationRetentionStatus, HistoryIndexError,
+    HistoryIndexOptions, HistoryIndexStatus, IndexAdmissionReconciliation, IndexFailure,
+    IndexLiveSource, IndexOptions, IndexPublication, IndexReport, Instant, IssueHistoryIndexError,
+    IssueHistoryIndexOptions, IssueHistoryIndexRequest, IssueHistoryIndexStatus,
+    MAX_CONCURRENT_SOURCE_SCANS, NativeBuildProgress, Path, PathBuf, PipelineFailureReason,
+    PipelineStage, ProjectCancellation, ProjectError, ProjectId, ProjectSourceIdentity,
+    ProjectStatus, RocksIndexOptions, RocksMaintenanceReport, RocksProjectError,
+    RocksProjectRuntime, Semaphore, SourceDriftPolicy, SourceScanCounters,
+    history_unavailable_reason, issue_history_unavailable_reason, load_project_source_settings,
+    monotonic_millis, project_root_identity, source_revision,
 };
 use codevetra_db::rocks::{RocksError, StorageRequest};
+
+fn query_publication_changed() -> ProjectError {
+    ProjectError::RetrievalFailed {
+        stage: crate::RetrievalFailureStage::Retrieval,
+        cause: crate::RetrievalFailureCause::GenerationChanged,
+    }
+}
+
+fn snapshot_freshness(
+    current: Option<&codevetra_db::ProjectCurrentGeneration>,
+    source: &crate::RocksStatus,
+) -> Result<bool, ProjectError> {
+    let Some(generation) = current else {
+        return Ok(false);
+    };
+    if !source.observed_admission.admits_publication(
+        generation.source_admission.run_excludes(),
+        generation.source_admission.maximum_file_bytes(),
+    ) {
+        return Err(query_publication_changed());
+    }
+    Ok(
+        generation.source_revision == source.live_source_revision.as_str()
+            && generation.digest_version == codevetra_domain::GenerationDigestVersion::CURRENT,
+    )
+}
 
 /// Whole-operation budget of one index request: the source scan, every native
 /// stage, graph preparation, publication and source verification, including
@@ -130,17 +156,18 @@ impl ProjectRuntime {
         self.status_observing(cancellation, false).await
     }
 
-    /// Query-side status: rediscover and stamp every source file, reusing the
-    /// content hash of each file whose stamp is unchanged since the previous
-    /// freshness scan. A file written within the racy-write window, below a
-    /// symlinked directory, or whose stamp differs is read in full.
+    /// Compare live source with the current publication. Settled file hashes
+    /// and, when configured, directory listings can be reused under the same policy.
+    /// Ignore rules, tracked paths, file sizes and source stamps are checked
+    /// on every observation.
     /// # Errors
     /// Rejects failed bounded native reads, source scans or requested cancellation.
     pub async fn freshness_status(
         &self,
         cancellation: ProjectCancellation,
     ) -> Result<ProjectStatus, ProjectError> {
-        self.status_observing(cancellation, true).await
+        self.status_observing(cancellation.with_query_scope(), true)
+            .await
     }
 
     async fn status_observing(
@@ -150,7 +177,9 @@ impl ProjectRuntime {
     ) -> Result<ProjectStatus, ProjectError> {
         let request = CodeVetraDatabase::request_control(Duration::from_secs(30))
             .map_err(|_| ProjectError::StatusFailed)?;
-        let operation = self.native.status_observing_owned(&request, reuse);
+        let operation =
+            self.native
+                .status_in_scope(&request, reuse, cancellation.query_scope.clone());
         tokio::pin!(operation);
         let source = tokio::select! {
             biased;
@@ -160,7 +189,12 @@ impl ProjectRuntime {
             },
             result = &mut operation => result,
         }
-        .map_err(|error| classify_native_error(&error))?;
+        .map_err(|error| match error {
+            RocksProjectError::Storage(RocksError::GenerationChanged) => {
+                query_publication_changed()
+            }
+            other => classify_native_error(&other),
+        })?;
         let snapshot = self
             .database
             .project_snapshot_by_root(&self.root_identity)
@@ -172,10 +206,7 @@ impl ProjectRuntime {
         let current = snapshot
             .as_ref()
             .and_then(|project| project.current.as_ref());
-        let fresh = current.is_some_and(|generation| {
-            generation.source_revision == source.live_source_revision.as_str()
-                && generation.digest_version == GenerationDigestVersion::CURRENT
-        });
+        let fresh = snapshot_freshness(current, &source)?;
         Ok(ProjectStatus {
             completeness: crate::IndexCompleteness::from_generation(current),
             snapshot,
@@ -483,6 +514,9 @@ pub(super) fn classify_native_error(error: &RocksProjectError) -> ProjectError {
         RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Storage(error)) => {
             native_storage_error(*error)
         }
+        RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Native(
+            codevetra_indexer::NativePipelineError::IgnoreMarkerTooLarge(marker),
+        )) => ProjectError::IgnoreMarkerTooLarge(marker.clone()),
         RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Native(error)) => {
             if matches!(
                 error,
@@ -661,6 +695,68 @@ mod tests {
             )),
             ProjectError::RequestCancelled
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod query_race_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_digest_classifies_an_identical_republication_and_rejects_a_different_admission()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempfile::tempdir()?;
+        std::fs::write(project.path().join("lib.rs"), "pub fn target() {}\n")?;
+        let control = StorageRequest::new(Duration::from_secs(30))?;
+        let native = RocksProjectRuntime::open(project.path(), &control).await?;
+        let runtime = ProjectRuntime::from_native(native.clone());
+        std::fs::write(
+            project.path().join(".codevetra/config.json"),
+            r#"{"maxFileSize":128}"#,
+        )?;
+        let initial = native.index(RocksIndexOptions::default(), &control).await?;
+        let opening = native.status_observing_owned(&control, true).await?;
+        let forced = native
+            .index(
+                RocksIndexOptions {
+                    force: true,
+                    maximum_file_bytes: Some(1024),
+                    ..RocksIndexOptions::default()
+                },
+                &control,
+            )
+            .await?;
+        assert_ne!(
+            initial.revision.generation_id,
+            forced.revision.generation_id
+        );
+        let identical = runtime
+            .database
+            .project_snapshot_by_root(runtime.root_identity())
+            .await?
+            .ok_or("missing snapshot")?;
+        assert!(snapshot_freshness(identical.current.as_ref(), &opening)?);
+        native
+            .index(
+                RocksIndexOptions {
+                    force: true,
+                    additional_excludes: Some(vec!["held.rs".into()]),
+                    ..RocksIndexOptions::default()
+                },
+                &control,
+            )
+            .await?;
+        let changed = runtime
+            .database
+            .project_snapshot_by_root(runtime.root_identity())
+            .await?
+            .ok_or("missing snapshot")?;
+        assert_eq!(
+            snapshot_freshness(changed.current.as_ref(), &opening),
+            Err(query_publication_changed())
+        );
+        native.shutdown().await?;
         Ok(())
     }
 }

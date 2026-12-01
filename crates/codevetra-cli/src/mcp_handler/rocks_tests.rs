@@ -1198,6 +1198,72 @@ async fn name_lookup_retry_checks_the_actual_returned_generations_live_freshness
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_name_retry_observes_edits_after_the_first_source_observation() -> TestResult {
+    for allow_stale in [true, false] {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("lib.rs");
+        std::fs::write(&file, "pub fn original() {}\n")?;
+        let request = StorageRequest::new(Duration::from_secs(30))?;
+        let native = RocksProjectRuntime::open(root.path(), &request).await?;
+        native
+            .index(codevetra_agent::RocksIndexOptions::default(), &request)
+            .await?;
+        let handler = RocksHandler::new(native.clone(), false)?;
+        let pause = |stage| {
+            Arc::new(super::super::TracePause {
+                stage,
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            })
+        };
+        let before_source = pause("find-name-before-source");
+        let retry_lookup = pause("find-name-lookup");
+        *handler.handler.session_trace.pause.lock().await = Some(before_source.clone());
+        let read = handler.call(
+            ToolCall {
+                name: "codevetra_find".into(),
+                arguments: serde_json::from_value(
+                    json!({"by":"name","query":"replacement","allowStale":allow_stale}),
+                )?,
+            },
+            ToolCallContext::local(Duration::from_secs(30)),
+        );
+        let edit = async {
+            tokio::time::timeout(Duration::from_secs(5), before_source.entered.notified()).await?;
+            std::fs::write(&file, "pub fn replacement() {}\n")?;
+            native
+                .index(codevetra_agent::RocksIndexOptions::default(), &request)
+                .await?;
+            *handler.handler.session_trace.pause.lock().await = Some(retry_lookup.clone());
+            before_source.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), retry_lookup.entered.notified()).await?;
+            std::fs::write(&file, "pub fn newer_unpublished_replacement() {}\n")?;
+            *handler.handler.session_trace.pause.lock().await = None;
+            retry_lookup.release.notify_one();
+            TestResult::Ok(())
+        };
+        let (result, edited) =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(read, edit) })
+                .await?;
+        edited?;
+        if allow_stale {
+            let result = result?;
+            let evidence = result.structured_content().ok_or("missing evidence")?;
+            assert_eq!(evidence["evidence"]["rows"][0]["name"], "replacement");
+            assert_eq!(evidence["freshness"], "stale");
+        } else {
+            let error = result.err().ok_or("stale source accepted")?;
+            assert_eq!(
+                error.to_string(),
+                super::super::stale_index_error().to_string()
+            );
+        }
+        handler.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_wrapper_drains_cancelled_trace_initialization_without_a_late_session()
 -> TestResult {
     cancel_trace_stage("initialize").await
