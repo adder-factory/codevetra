@@ -6,6 +6,97 @@ use super::{
 const MANIFEST: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
 
 #[test]
+fn a_textual_assertion_in_a_grandparent_fences_only_its_own_arguments() {
+    let file = "src/numbers/tests.rs";
+    let facts = build_capability_generation(
+        &[
+            ("Cargo.toml", MANIFEST),
+            (
+                "src/lib.rs",
+                "macro_rules! assert { ($($t:tt)*) => { () }; } mod numbers;",
+            ),
+            (
+                "src/numbers.rs",
+                "pub fn classify() -> bool { true } #[cfg(test)] mod tests;",
+            ),
+            (
+                file,
+                r"use super::*;
+fn local() -> bool { true }
+fn same_file() { assert!(local()); }
+fn qualified_operand() { assert!(super::classify()); }
+fn grouped() { assert!({ local() }); }
+fn nested() { assert_eq!((assert!(local()), true), ((), classify())); }
+fn nested_trivia() { assert_eq!(assert /* name */ ! /* args */ (local()), ()); }
+fn nested_qualified() { assert_eq!(std /* path */ :: assert /* name */ ! (local()), ()); }
+fn qualified_macro() { std::assert!(classify()); }
+fn other_macro() { assert_eq!(classify(), true); }
+fn outside() { assert!(local()); classify(); }",
+            ),
+        ],
+        false,
+    );
+    for (owner, name) in [
+        ("same_file", "local"),
+        ("qualified_operand", "super::classify"),
+        ("grouped", "local"),
+        ("nested", "local"),
+        ("nested_trivia", "local"),
+        ("outside", "local"),
+    ] {
+        assert_unresolved(&facts, (file, owner, name, ReferenceKind::Calls));
+    }
+    for owner in ["qualified_macro", "other_macro", "outside", "nested"] {
+        let caller = capability_symbol(&facts, file, owner);
+        let target = capability_symbol(&facts, "src/numbers.rs", "classify");
+        let site =
+            CapabilityReferenceQuery::new(&facts, caller).named("classify", ReferenceKind::Calls);
+        assert_eq!(
+            site.target_symbol_id.as_ref(),
+            Some(&target.symbol_id),
+            "{owner}"
+        );
+    }
+    let caller = capability_symbol(&facts, file, "nested_qualified");
+    let local = capability_symbol(&facts, file, "local");
+    let site = CapabilityReferenceQuery::new(&facts, caller).named("local", ReferenceKind::Calls);
+    assert_eq!(site.target_symbol_id.as_ref(), Some(&local.symbol_id));
+}
+
+#[test]
+fn an_unproven_module_parent_cannot_clear_a_possible_textual_assertion() {
+    let file = "src/alternate.rs";
+    for (definition, standard) in [
+        ("", true),
+        ("macro_rules! assert { ($($t:tt)*) => { () }; }", false),
+    ] {
+        let root = format!("{definition} #[cfg(test)] #[path = \"alternate.rs\"] mod checks;");
+        let facts = build_capability_generation(
+            &[
+                ("Cargo.toml", MANIFEST),
+                ("src/lib.rs", &root),
+                (
+                    file,
+                    "fn local() -> bool { true } fn bare() { assert!(local()); } fn qualified() { std::assert!(local()); }",
+                ),
+            ],
+            false,
+        );
+        let local = capability_symbol(&facts, file, "local");
+        for (owner, expected) in [("bare", standard), ("qualified", true)] {
+            let caller = capability_symbol(&facts, file, owner);
+            let site =
+                CapabilityReferenceQuery::new(&facts, caller).named("local", ReferenceKind::Calls);
+            assert_eq!(
+                site.target_symbol_id.as_ref(),
+                expected.then_some(&local.symbol_id),
+                "{owner} {definition}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rust_unrelated_patterns_keep_bare_child_and_alias_calls_in_impl_methods() {
     for pattern in [
         "let (value,) = (1,);",

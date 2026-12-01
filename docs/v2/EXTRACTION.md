@@ -419,7 +419,11 @@ Implemented language-level behavior includes:
   expressions passed to the standard `assert!`, `assert_eq!`, `assert_ne!`
   and their debug variants. The resolver checks the macro's lexical imports,
   glob providers, crate-root macro exports and textual ancestors for a competing
-  definition. Ordinary functions and modules can share a macro’s name. An
+  definition. A textual override in a declaring file keeps references inside
+  the bare assertion’s arguments unresolved, including in out-of-line modules.
+  If the declaring parent is unknown, any indexed file that could supply that
+  macro keeps the arguments unresolved.
+  Ordinary functions and modules can share a macro’s name. An
   opaque expansion can export a replacement at the crate root, and a conditional
   `macro_use` can import one. A `std` or `core` qualifier on a re-export is
   checked against the declaring package’s dependencies and lexical

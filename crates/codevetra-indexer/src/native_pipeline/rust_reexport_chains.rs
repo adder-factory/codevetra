@@ -1034,7 +1034,7 @@ where
     textual_macro_clear(index, (scope, root, name), cancelled)
 }
 
-fn textual_macro_clear<Cancel>(
+pub(super) fn textual_macro_clear<Cancel>(
     index: &ResolutionIndex,
     (mut scope, root, name): (ModuleScope<'_>, &super::FileId, &str),
     cancelled: &mut Cancel,

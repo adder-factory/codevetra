@@ -12,9 +12,19 @@ use super::{
     usize_to_u64,
 };
 
+const ASSERTIONS: [&str; 6] = [
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+];
+
 #[derive(Default)]
 pub(super) struct ImplScopes {
     pub(super) has_trait_receivers: bool,
+    possible_textual_assertions: [bool; ASSERTIONS.len()],
     test_items: HashMap<FileId, Vec<(u64, u64)>>,
     exported_macros: HashMap<String, macro_exports::MacroRoots>,
     files: HashMap<FileId, FileScopes>,
@@ -81,6 +91,7 @@ pub(super) fn metadata_binding(language: &str, binding: &ExtractedImportBinding)
                 | "<rust-unrepresented-locals>"
                 | "<rust-opaque-macro>"
                 | "<rust-assert-expression-arguments>"
+                | "<rust-textual-assertion>"
                 | "<rust-opaque-root-macro>"
                 | "<rust-opaque-block-macro>"
                 | "<rust-opaque-macro-import>"
@@ -168,12 +179,13 @@ where
     if scopes_empty(&scopes) {
         return Ok(());
     }
-    target
-        .index
-        .languages
-        .rust_paths
-        .use_scopes
-        .has_trait_receivers |= !scopes.trait_receivers.is_empty();
+    let all = &mut target.index.languages.rust_paths.use_scopes;
+    all.has_trait_receivers |= !scopes.trait_receivers.is_empty();
+    let possible_expansion =
+        scopes.root_macro || scopes.macro_import || !scopes.standard_items.is_empty();
+    for (possible, name) in all.possible_textual_assertions.iter_mut().zip(ASSERTIONS) {
+        *possible |= possible_expansion || scopes.defined_macros.contains_key(name);
+    }
     sort_scopes(&mut scopes, cancelled)?;
     target.budget.charge(
         RESOLUTION_MAP_NODE_ALLOWANCE
@@ -471,7 +483,8 @@ fn retain_binding(
             scopes.macro_import = true;
             Ok(())
         }
-        "<rust-test-compilation>"
+        "<rust-textual-assertion>"
+        | "<rust-test-compilation>"
         | "<rust-block-use>"
         | "<rust-inline-file-module>"
         | "<rust-scoped-module-glob>"
@@ -514,18 +527,9 @@ fn retain_macro_arguments(
     (scopes, binding): (&mut FileScopes, &ExtractedImportBinding),
     imports: &MacroImports<'_>,
 ) -> Result<(), StageItemFailure> {
+    let name = binding.local_name.as_str();
     if binding.module_specifier == "<rust-assert-expression-arguments>"
-        && matches!(
-            binding.local_name.as_str(),
-            "std"
-                | "core"
-                | "assert"
-                | "assert_eq"
-                | "assert_ne"
-                | "debug_assert"
-                | "debug_assert_eq"
-                | "debug_assert_ne"
-        )
+        && (matches!(name, "std" | "core") || ASSERTIONS.contains(&name))
         && may_be_standard(binding, imports)
     {
         if matches!(binding.local_name.as_str(), "std" | "core") {
@@ -906,6 +910,79 @@ fn file_scopes<'index>(
     file: &FileId,
 ) -> Option<&'index FileScopes> {
     index.languages.rust_paths.use_scopes.files.get(file)
+}
+
+#[derive(Default)]
+pub(super) struct ShadowedAssertions(Vec<(u64, u64)>);
+
+impl ShadowedAssertions {
+    /// Check textual ancestry once per bare assertion spelling in this file.
+    pub(super) fn for_file<Cancel>(
+        (index, budget): (&ResolutionIndex, &mut super::ResolveBudget),
+        input: &super::FileReferencesInput<'_>,
+        cancelled: &mut Cancel,
+    ) -> Result<Self, StageItemFailure>
+    where
+        Cancel: FnMut() -> bool,
+    {
+        let mut result = Self::default();
+        let mut shadowed = index
+            .languages
+            .rust_paths
+            .use_scopes
+            .possible_textual_assertions;
+        if input.identity.language != "rust" || !shadowed.contains(&true) {
+            return Ok(result);
+        }
+        let file = &input.identity.file_id;
+        let scope = super::rust_inline_modules::ModuleScope {
+            file,
+            inline: "",
+            module: None,
+        };
+        // Without a proven declaring parent, any indexed textual provider is
+        // possible. An owned file can narrow this to its own ancestor chain.
+        if let Some(root) = super::rust_root_ownership::root(index, file) {
+            for (possible, name) in shadowed.iter_mut().zip(ASSERTIONS) {
+                if *possible {
+                    *possible = !super::rust_reexport_chains::textual_macro_clear(
+                        index,
+                        (scope, root, name),
+                        cancelled,
+                    )?;
+                }
+            }
+        }
+        if !shadowed.contains(&true) {
+            return Ok(result);
+        }
+        for binding in &input.import_bindings {
+            if cancelled() {
+                return Err(StageItemFailure);
+            }
+            if !matches!(
+                binding.module_specifier.as_str(),
+                "<rust-textual-assertion>"
+                    | "<rust-assert-expression-arguments>"
+                    | "<rust-opaque-macro>"
+            ) {
+                continue;
+            }
+            if ASSERTIONS
+                .iter()
+                .zip(shadowed)
+                .any(|(&name, blocked)| blocked && name == binding.local_name)
+            {
+                push_scope(budget, (&mut result.0, binding))?;
+            }
+        }
+        merge_block_scopes(&mut result.0, cancelled)?;
+        Ok(result)
+    }
+
+    pub(super) fn contains(&self, span: super::SourceSpan) -> bool {
+        contains_span(&self.0, (span.start_byte(), span.end_byte()))
+    }
 }
 
 fn contains_span(scopes: &[(u64, u64)], span: (u64, u64)) -> bool {

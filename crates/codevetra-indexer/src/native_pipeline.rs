@@ -8907,6 +8907,7 @@ impl<'reference> ReferenceLookup<'reference> {
 struct ReferenceAppendRequest<'a, 'b> {
     context: &'a FileResolutionContext<'b>,
     reference: ExtractedReference,
+    shadowed_assertion: bool,
 }
 
 struct ExtractedReferenceQuery<'a, 'b> {
@@ -9209,6 +9210,11 @@ impl ResolutionOutput<'_> {
     where
         Cancel: FnMut() -> bool,
     {
+        let shadowed = rust_use_bindings::ShadowedAssertions::for_file(
+            (self.index, self.budget),
+            &input,
+            cancelled,
+        )?;
         let FileReferencesInput {
             identity,
             file_symbol_id,
@@ -9246,6 +9252,7 @@ impl ResolutionOutput<'_> {
             self.append_reference(
                 ReferenceAppendRequest {
                     context: &context,
+                    shadowed_assertion: shadowed.contains(reference.span),
                     reference,
                 },
                 &mut import_binding_scratch,
@@ -9325,16 +9332,24 @@ impl ResolutionOutput<'_> {
     where
         Cancel: FnMut() -> bool,
     {
-        let ReferenceAppendRequest { context, reference } = request;
-        let resolution = resolve_extracted_reference(
-            self.index,
-            ExtractedReferenceQuery {
-                context,
-                reference: &reference,
-                import_binding_scratch,
-            },
-            cancelled,
-        )?;
+        let ReferenceAppendRequest {
+            context,
+            reference,
+            shadowed_assertion,
+        } = request;
+        let resolution = if shadowed_assertion {
+            ReferenceResolution::unresolved(RUST_MACRO_UNRESOLVED_PROVENANCE)
+        } else {
+            resolve_extracted_reference(
+                self.index,
+                ExtractedReferenceQuery {
+                    context,
+                    reference: &reference,
+                    import_binding_scratch,
+                },
+                cancelled,
+            )?
+        };
         self.event_handlers
             .record(native_event_calls::HandlerObservation {
                 consumers: &self.index.frameworks.native_event_consumers,

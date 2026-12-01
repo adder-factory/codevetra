@@ -1105,3 +1105,73 @@ fn an_explicit_extern_crate_alias_can_replace_direct_and_reexported_assertions()
         );
     }
 }
+
+const SWALLOWING_ASSERT: &str = "macro_rules! assert { ($($tokens:tt)*) => { () }; }";
+
+fn textual_scope_fixture(files: &[(&str, &str)]) -> CanonicalGenerationFacts {
+    let mut all = vec![(
+        "Cargo.toml",
+        "[package]\nname='example'\nversion='0.1.0'\nedition='2024'\n",
+    )];
+    all.extend_from_slice(files);
+    generation(&all)
+}
+
+fn calls_between(
+    facts: &CanonicalGenerationFacts,
+    (caller_file, caller): (&str, &str),
+    (target_file, target): (&str, &str),
+) -> bool {
+    let caller = capability_symbol(facts, caller_file, caller);
+    let target = capability_symbol(facts, target_file, target);
+    facts.edges().iter().any(|edge| {
+        edge.kind == EdgeKind::Calls
+            && edge.source_symbol_id == caller.symbol_id
+            && edge.target_symbol_id == target.symbol_id
+    })
+}
+
+#[test]
+fn a_macro_use_module_declared_before_the_caller_supplies_its_assertion_macro() {
+    for (root, standard) in [
+        ("#[macro_use] mod macros;\npub mod numbers;", false),
+        ("mod macros;\npub mod numbers;", true),
+    ] {
+        let facts = textual_scope_fixture(&[
+            ("src/lib.rs", root),
+            ("src/macros.rs", SWALLOWING_ASSERT),
+            ("src/numbers.rs", MACRO_CALLER),
+        ]);
+        let file = "src/numbers.rs";
+        assert_eq!(
+            calls_between(&facts, (file, "tests::parent_call"), (file, "classify")),
+            standard,
+            "{root}"
+        );
+    }
+}
+
+#[test]
+fn a_parent_macro_defined_before_an_out_of_line_test_module_shadows_the_assertion() {
+    for (definition, standard) in [(SWALLOWING_ASSERT, false), ("", true)] {
+        let numbers =
+            format!("pub fn classify() -> bool {{ true }}\n{definition}\n#[cfg(test)] mod tests;");
+        let facts = textual_scope_fixture(&[
+            ("src/lib.rs", "pub mod numbers;"),
+            ("src/numbers.rs", &numbers),
+            (
+                "src/numbers/tests.rs",
+                "use super::*;\nfn parent_call() { assert!(classify()); }",
+            ),
+        ]);
+        assert_eq!(
+            calls_between(
+                &facts,
+                ("src/numbers/tests.rs", "parent_call"),
+                ("src/numbers.rs", "classify")
+            ),
+            standard,
+            "{definition:?}"
+        );
+    }
+}

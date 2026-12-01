@@ -150,6 +150,12 @@ fn opaque_macro(
     } else {
         expression_macro_arguments(builder, (node, tokens))?
     };
+    if standard.is_none()
+        && let Some(path) = node.child_by_field_name("macro")
+        && let Some(name) = super::super::rust_macro::bare_assertion(builder.context.text(path))
+    {
+        super::super::rust_macro::textual_assertion(builder, tokens, name)?;
+    }
     builder.emit_import_binding(ExtractedImportBinding {
         kind: ImportBindingKind::Namespace,
         module_specifier: marker.to_owned(),
@@ -189,17 +195,9 @@ fn expression_macro_arguments(
     // These standard macros evaluate expressions at their caller. Pattern
     // macros and closures can introduce value bindings inside the token tree.
     let expression = arguments == FlatArguments::Expressions
-        && matches!(
-            leaf,
-            Some(
-                "assert"
-                    | "assert_eq"
-                    | "assert_ne"
-                    | "debug_assert"
-                    | "debug_assert_eq"
-                    | "debug_assert_ne"
-            )
-        );
+        && leaf
+            .and_then(super::super::rust_macro::bare_assertion)
+            .is_some();
     let marker = if expression && standard.is_some() {
         "<rust-assert-expression-arguments>"
     } else {
