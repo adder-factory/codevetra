@@ -302,7 +302,9 @@ The key contract, correction policy and current disposition counts are in the
 
 Generation freshness includes the native generation-digest contract, so a
 change to the facts an existing language publishes needs a new contract;
-otherwise an unchanged checkout keeps reporting fresh with the old facts. V37
+otherwise an unchanged checkout keeps reporting fresh with the old facts. V39
+scopes Rust inline imports, restricted re-exports and name-only method calls.
+V38 follows named and glob re-exports through Rust facades. V37
 refines source-health evidence, lexical type variables and shell library
 bindings. The V36 contract adds same-impl Rust call evidence and symbol-level test ownership. The
 V35 contract counts numeric syntax wrappers for the same source span once, retaining

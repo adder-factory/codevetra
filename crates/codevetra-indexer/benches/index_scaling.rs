@@ -29,11 +29,10 @@ use std::{
 };
 
 type BenchResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
-// V38 identity for the frozen fixture; its inputs and fingerprint stay fixed.
-// An independent wire encoder reproduced V25, V27, V30, V31, V32, V33, V34 V35 and V36 before deriving V37.
-// The fixture is TypeScript, so V38 changes only the hash domain; its row counts still hold.
+// Independent encoding of the TypeScript fixture reproduces its V38 digest
+// and yields this V39 identity with identical rows.
 const EXPECTED_LOGICAL_DIGEST: &str =
-    "e5633b50eb20f4882059651f65df80e2e83f3f197f8d77803b64b007f0b45fda";
+    "b039cad68c1ec0de5f53736c9a3bd64acc5989d85033be93797fd6a21b687d42";
 const NATIVE_WORKER_POLICY: WorkerPolicy = WorkerPolicy {
     threads: 2,
     pending_jobs: 32,

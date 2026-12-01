@@ -56,6 +56,63 @@ fn literal_path(attribute: &str) -> Option<&str> {
     .then_some(value)
 }
 
+/// Mark only AST items whose attributes require test compilation. A module
+/// name used for test discovery does not establish dependency availability.
+pub(super) fn test_context(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    node: Node<'_>,
+) -> Result<(), ExtractError> {
+    if node.kind() == "inner_attribute_item" {
+        if let Some(scope) = node.parent()
+            && matches!(scope.kind(), "source_file" | "declaration_list" | "block")
+            && crate::walk::rust_test_attributes::requires_test_compilation(
+                node,
+                builder.context.source(),
+            )?
+        {
+            return emit_test_scope(builder, scope);
+        }
+        return Ok(());
+    }
+    if !node.kind().ends_with("_item") || node.kind() == "attribute_item" {
+        return Ok(());
+    }
+    let mut previous = node.prev_named_sibling();
+    for _ in 0..MAX_ADJACENT_ATTRIBUTE_NODES {
+        let Some(attribute) = previous else {
+            break;
+        };
+        builder.context.ensure_active()?;
+        previous = attribute.prev_named_sibling();
+        if attribute.is_extra() {
+            continue;
+        }
+        if attribute.kind() != "attribute_item" {
+            break;
+        }
+        if crate::walk::rust_test_attributes::requires_test_compilation(
+            attribute,
+            builder.context.source(),
+        )? {
+            return emit_test_scope(builder, node);
+        }
+    }
+    Ok(())
+}
+
+fn emit_test_scope(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    node: Node<'_>,
+) -> Result<(), ExtractError> {
+    builder.emit_import_binding(ExtractedImportBinding {
+        kind: ImportBindingKind::Namespace,
+        module_specifier: "<rust-test-compilation>".to_owned(),
+        imported_name: "*".to_owned(),
+        local_name: "*".to_owned(),
+        span: crate::walk::syntax::span_for(node)?,
+    })
+}
+
 pub(super) fn file_module(
     builder: &mut ExtractionBuilder<'_, '_>,
     node: Node<'_>,
@@ -85,7 +142,10 @@ pub(super) fn module_glob(
     builder: &mut ExtractionBuilder<'_, '_>,
     node: Node<'_>,
 ) -> Result<(), ExtractError> {
-    if node.kind() != "use_declaration" || !inline_scope(builder, node)? {
+    if node.kind() != "use_declaration"
+        || !(node.parent().is_some_and(|parent| parent.kind() == "block")
+            || inline_scope(builder, node)?)
+    {
         return Ok(());
     }
     let Some(argument) = node.child_by_field_name("argument") else {
@@ -107,7 +167,93 @@ pub(super) fn module_glob(
     })
 }
 
-fn inline_scope(
+/// Retain the defining block for local declarations. A byte range inside
+/// the same function cannot distinguish competing bindings in sibling blocks.
+pub(super) fn local_item(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    node: Node<'_>,
+) -> Result<(), ExtractError> {
+    if node.kind().ends_with("_item")
+        && node.child_by_field_name("name").is_some()
+        && let Some(block) = node.parent().filter(|parent| parent.kind() == "block")
+    {
+        return block_marker(builder, (node, block, "<rust-block-item>"));
+    }
+    Ok(())
+}
+
+fn block_marker(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    (node, block, marker): (Node<'_>, Node<'_>, &str),
+) -> Result<(), ExtractError> {
+    builder.emit_import_binding(ExtractedImportBinding {
+        kind: ImportBindingKind::Namespace,
+        module_specifier: marker.to_owned(),
+        imported_name: crate::walk::syntax::span_for(node)?
+            .start_byte()
+            .to_string(),
+        local_name: "*".to_owned(),
+        span: crate::walk::syntax::span_for(block)?,
+    })
+}
+
+pub(super) fn use_declaration(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    node: Node<'_>,
+) -> Result<(), ExtractError> {
+    if let Some(block) = node.parent().filter(|parent| parent.kind() == "block") {
+        block_marker(builder, (node, block, "<rust-block-use>"))?;
+    }
+    use_restriction(builder, node)
+}
+
+/// Keep the exact ancestor named by a restricted `use`. The resolver validates
+/// that it belongs to the declaring module's own chain of parents.
+fn use_restriction(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    node: Node<'_>,
+) -> Result<(), ExtractError> {
+    let Some(visibility) =
+        super::named_children(node).find(|child| child.kind() == "visibility_modifier")
+    else {
+        return Ok(());
+    };
+    if visibility.has_error()
+        || visibility.byte_range().len() > 1_024
+        || builder.context.text(visibility) == "pub(crate)"
+    {
+        return Ok(());
+    }
+    let imported_name = if let Some(scope) = super::named_children(visibility).find(|child| {
+        matches!(
+            child.kind(),
+            "self" | "super" | "crate" | "scoped_identifier" | "identifier"
+        )
+    }) {
+        let Some(path) = super::qualified_path::lookup_name(builder, scope)? else {
+            return Ok(());
+        };
+        path
+    } else if builder.context.text(visibility) == "pub"
+        && node
+            .child_by_field_name("argument")
+            .is_some_and(|argument| argument.kind() == "use_wildcard")
+        && !builder.owners.is_empty()
+    {
+        "pub".to_owned()
+    } else {
+        return Ok(());
+    };
+    builder.emit_import_binding(ExtractedImportBinding {
+        kind: ImportBindingKind::Namespace,
+        module_specifier: "<rust-use-visibility>".to_owned(),
+        local_name: "*".to_owned(),
+        imported_name,
+        span: crate::walk::syntax::span_for(node)?,
+    })
+}
+
+pub(super) fn inline_scope(
     builder: &mut ExtractionBuilder<'_, '_>,
     node: Node<'_>,
 ) -> Result<bool, ExtractError> {

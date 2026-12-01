@@ -24,6 +24,7 @@ pub(super) struct TypeIndex {
 pub(super) struct Owner {
     pub(super) name: String,
     pub(super) kind: SymbolKind,
+    pub(super) visibility: Option<super::Visibility>,
     pub(super) static_member: bool,
     pub(super) parameter_count: u32,
     pub(super) source_scope: Option<(FileId, u64, u64)>,
@@ -87,6 +88,7 @@ where
             Owner {
                 name: try_clone_text(name)?,
                 kind: symbol.kind,
+                visibility: symbol.visibility,
                 static_member: symbol.execution.static_member,
                 parameter_count: symbol.health.parameter_count,
                 source_scope: rust_source.then(|| {

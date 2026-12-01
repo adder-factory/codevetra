@@ -1,9 +1,9 @@
-//! Paths through a facade module's file-level `use` declarations.
+//! Paths through a facade module's `use` declarations.
 //!
 //! A module can re-export another module's items by name
 //! (`pub(crate) use other::item;`) or by glob (`pub use other::module::*;`).
 //! A path that continues through such a binding resolves the imported path
-//! from the facade's own root scope, so chains across modules and workspace
+//! from the facade's declaring scope, so chains across modules and workspace
 //! crates reach the single definition they name. A declared namesake shadows
 //! every import; an explicit binding shadows globs; an opaque item macro may
 //! declare a namesake, so it fences globs. Globs must name proven modules and
@@ -11,11 +11,12 @@
 //! private reach and ambiguity abstain to the remaining tiers.
 
 use super::{
-    FileId, HashMap, ImportBindingKind, ImportBindingSelection, ImportResolution, NativeFileFacts,
+    HashMap, ImportBindingKind, ImportBindingSelection, ImportResolution, NativeFileFacts,
     RESOLUTION_MAP_NODE_ALLOWANCE, RUST_QUALIFIED_PATH_PROVENANCE, RUST_WORKSPACE_CRATE_PROVENANCE,
     ReferenceDispatch, ReferenceKind, ResolutionIndex, ResolutionIndexTarget, ResolutionRequest,
-    ResolvedTarget, SourceSpan, StageItemFailure, SymbolKind, rust_inline_modules::ModuleScope,
-    rust_path_resolution::ModuleLookup, size_of, try_clone_text, usize_to_u64,
+    ResolvedTarget, SourceSpan, StageItemFailure, SymbolId, SymbolKind,
+    rust_inline_modules::ModuleScope, rust_path_resolution::ModuleLookup, size_of, try_clone_text,
+    usize_to_u64,
 };
 
 /// Facade hops one path may follow before it abstains.
@@ -26,14 +27,24 @@ const MAXIMUM_PATH_BYTES: usize = 1_024;
 
 #[derive(Default)]
 pub(super) struct ReexportIndex {
-    files: HashMap<FileId, FileUses>,
+    modules: HashMap<SymbolId, ModuleUses>,
+    blocks: HashMap<SymbolId, Vec<BlockUses>>,
 }
 
 #[derive(Default)]
-struct FileUses {
+struct ModuleUses {
     /// `None` marks conflicting bindings of one name, such as cfg alternatives.
     named: HashMap<String, Option<UseEdge>>,
     globs: Vec<UseEdge>,
+    opaque_glob: bool,
+}
+
+type BlockRange = (u64, u64);
+type FileBlocks = HashMap<BlockRange, (SymbolId, ModuleUses)>;
+
+struct BlockUses {
+    range: BlockRange,
+    uses: ModuleUses,
 }
 
 struct UseEdge {
@@ -44,13 +55,14 @@ struct UseEdge {
 }
 
 /// Who may name an item through a binding, from its `use` visibility.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Reach {
     /// `pub use`: every crate that can reach the facade module.
     Public,
     /// `pub(crate) use`: the facade's own crate.
     Crate,
-    /// Any other visibility: the facade module's own subtree at most.
+    /// An explicitly named ancestor of the declaring module.
+    Restricted(String),
+    /// Private and `pub(self)` bindings.
     Module,
 }
 
@@ -59,15 +71,34 @@ enum Reach {
 pub(super) struct Walk {
     hops: usize,
     expansions: usize,
-    exhausted: bool,
+    blocked: bool,
 }
 
-/// A file-level `use` declaration: its byte span, argument text and reach.
+impl Walk {
+    fn enter(&mut self) -> bool {
+        if self.hops >= MAXIMUM_HOPS || self.expansions >= MAXIMUM_EXPANSIONS {
+            self.blocked = true;
+            return false;
+        }
+        self.hops += 1;
+        self.expansions += 1;
+        true
+    }
+
+    fn abstain(&mut self) -> Option<ResolvedTarget> {
+        self.blocked = true;
+        None
+    }
+}
+
+/// An import symbol and its matching visibility marker share a declaration span.
 struct Declaration<'file> {
+    id: &'file SymbolId,
+    block: Option<BlockRange>,
     start: u64,
     end: u64,
     argument: &'file str,
-    crate_visible: bool,
+    restriction: Option<&'file str>,
 }
 
 pub(super) fn index_file<Cancel>(
@@ -78,56 +109,160 @@ pub(super) fn index_file<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    if !file.import_bindings.iter().any(candidate_binding) {
+    if file.import_bindings.is_empty() {
         return Ok(());
     }
     let declarations = declarations(target, file, cancelled)?;
-    let mut uses = FileUses::default();
+    let mut blocks = FileBlocks::new();
     for binding in &file.import_bindings {
         if cancelled() {
             return Err(StageItemFailure);
         }
-        if !candidate_binding(binding)
-            || !super::rust_local_types::root_declaration(
-                target.index,
-                (&file.file.file_id, binding.span),
-            )
-        {
+        if binding.module_specifier != "<rust-scoped-module-glob>" && !candidate_binding(binding) {
             continue;
         }
         let Some(declaration) = enclosing_declaration(&declarations, binding.span) else {
             continue;
         };
-        let reach = binding_reach(binding, declaration);
-        if binding.local_name == "*" {
-            retain_glob(target, (&mut uses, binding, declaration, reach))?;
+        let owner = target.index.parents.get(declaration.id);
+        let uses = if let Some(range) = declaration.block {
+            let Some(owner) = owner else {
+                continue;
+            };
+            block_uses(&mut blocks, (range, owner), target.budget)?
         } else {
-            retain_named(target, (&mut uses, binding, reach))?;
+            let key = match owner {
+                Some(id)
+                    if target
+                        .index
+                        .qualtype
+                        .owners
+                        .get(id)
+                        .is_some_and(|owner| owner.kind == SymbolKind::Module) =>
+                {
+                    id
+                }
+                Some(_) => continue,
+                None => target
+                    .index
+                    .file_symbols
+                    .get(&file.file.file_id)
+                    .ok_or(StageItemFailure)?,
+            };
+            let modules = &mut target.index.languages.rust_paths.reexports.modules;
+            module_entry(modules, key, target.budget)?
+        };
+        let reach = binding_reach(target.budget, binding, declaration)?;
+        if binding.local_name == "*" {
+            retain_glob(target.budget, (uses, binding, declaration, reach))?;
+        } else {
+            retain_named(target.budget, (uses, binding, reach))?;
         }
     }
-    if uses.named.is_empty() && uses.globs.is_empty() {
-        return Ok(());
+    index_blocks(target, blocks, cancelled)
+}
+
+fn module_entry<'a>(
+    modules: &'a mut HashMap<SymbolId, ModuleUses>,
+    key: &SymbolId,
+    budget: &mut super::ResolveBudget,
+) -> Result<&'a mut ModuleUses, StageItemFailure> {
+    if !modules.contains_key(key) {
+        budget.charge(
+            RESOLUTION_MAP_NODE_ALLOWANCE
+                + usize_to_u64(size_of::<(SymbolId, ModuleUses)>() + key.as_str().len()),
+        )?;
+        modules.try_reserve(1).map_err(|_| StageItemFailure)?;
+        modules.insert(key.clone(), ModuleUses::default());
     }
+    modules.get_mut(key).ok_or(StageItemFailure)
+}
+
+fn block_uses<'a>(
+    blocks: &'a mut FileBlocks,
+    (range, owner): (BlockRange, &SymbolId),
+    budget: &mut super::ResolveBudget,
+) -> Result<&'a mut ModuleUses, StageItemFailure> {
+    if !blocks.contains_key(&range) {
+        budget.charge(
+            RESOLUTION_MAP_NODE_ALLOWANCE
+                + usize_to_u64(
+                    size_of::<(BlockRange, (SymbolId, ModuleUses))>() + owner.as_str().len(),
+                ),
+        )?;
+        blocks.try_reserve(1).map_err(|_| StageItemFailure)?;
+        blocks.insert(range, (owner.clone(), ModuleUses::default()));
+    }
+    let (stored, uses) = blocks.get_mut(&range).ok_or(StageItemFailure)?;
+    if stored != owner {
+        return Err(StageItemFailure);
+    }
+    Ok(uses)
+}
+
+fn index_blocks<Cancel>(
+    target: &mut ResolutionIndexTarget<'_>,
+    blocks: FileBlocks,
+    cancelled: &mut Cancel,
+) -> Result<(), StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let mut sorted = Vec::new();
     target.budget.charge(
-        RESOLUTION_MAP_NODE_ALLOWANCE
-            + usize_to_u64(size_of::<(FileId, FileUses)>() + file.file.file_id.as_str().len()),
+        usize_to_u64(blocks.len())
+            .saturating_mul(usize_to_u64(
+                size_of::<(BlockRange, (SymbolId, ModuleUses))>(),
+            )),
     )?;
-    let files = &mut target.index.languages.rust_paths.reexports.files;
-    files.try_reserve(1).map_err(|_| StageItemFailure)?;
-    files.insert(file.file.file_id.clone(), uses);
+    sorted
+        .try_reserve_exact(blocks.len())
+        .map_err(|_| StageItemFailure)?;
+    sorted.extend(blocks);
+    sorted.sort_unstable_by_key(|(range, _)| *range);
+    let by_owner = &mut target.index.languages.rust_paths.reexports.blocks;
+    for (range, (owner, uses)) in sorted {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if !by_owner.contains_key(&owner) {
+            target.budget.charge(
+                RESOLUTION_MAP_NODE_ALLOWANCE
+                    + usize_to_u64(size_of::<(SymbolId, Vec<BlockUses>)>() + owner.as_str().len()),
+            )?;
+            by_owner.try_reserve(1).map_err(|_| StageItemFailure)?;
+            by_owner.insert(owner.clone(), Vec::new());
+        }
+        let scopes = by_owner.get_mut(&owner).ok_or(StageItemFailure)?;
+        let cap = scopes.capacity();
+        scopes.try_reserve(1).map_err(|_| StageItemFailure)?;
+        target.budget.charge(
+            usize_to_u64(scopes.capacity() - cap)
+                .saturating_mul(usize_to_u64(size_of::<BlockUses>())),
+        )?;
+        scopes.push(BlockUses { range, uses });
+    }
     Ok(())
 }
 
-/// How far a `use` binding is visible: an exact `pub` re-export from anywhere,
-/// `pub(crate)` within its crate, anything else only inside its module.
-fn binding_reach(binding: &super::ExtractedImportBinding, declaration: &Declaration<'_>) -> Reach {
-    if binding.kind == ImportBindingKind::ReExportNamed {
+fn binding_reach(
+    budget: &mut super::ResolveBudget,
+    binding: &super::ExtractedImportBinding,
+    declaration: &Declaration<'_>,
+) -> Result<Reach, StageItemFailure> {
+    Ok(if binding.kind == ImportBindingKind::ReExportNamed {
         Reach::Public
-    } else if declaration.crate_visible {
-        Reach::Crate
     } else {
-        Reach::Module
-    }
+        match declaration.restriction {
+            Some("pub") => Reach::Public,
+            Some("crate") => Reach::Crate,
+            None | Some("self") => Reach::Module,
+            Some(path) => {
+                budget.charge(usize_to_u64(path.len()))?;
+                Reach::Restricted(try_clone_text(path)?)
+            }
+        }
+    })
 }
 
 fn candidate_binding(binding: &super::ExtractedImportBinding) -> bool {
@@ -136,12 +271,9 @@ fn candidate_binding(binding: &super::ExtractedImportBinding) -> bool {
         ImportBindingKind::Namespace | ImportBindingKind::ReExportNamed
     ) && !binding.module_specifier.starts_with("./")
         && !super::explicit_edge_resolution::metadata_binding("rust", binding)
-        && !binding.module_specifier.contains("r#")
-        && !binding.local_name.contains("r#")
-        && binding.module_specifier.len() <= MAXIMUM_PATH_BYTES
 }
 
-/// File-level `use` declarations in source order, from their import symbols.
+/// Module and local `use` declarations in source order, from their import symbols.
 fn declarations<'file, Cancel>(
     target: &mut ResolutionIndexTarget<'_>,
     file: &'file NativeFileFacts,
@@ -163,13 +295,46 @@ where
             .charge(usize_to_u64(size_of::<Declaration<'_>>()))?;
         declarations.try_reserve(1).map_err(|_| StageItemFailure)?;
         declarations.push(Declaration {
+            id: &symbol.input.symbol_id,
+            block: None,
             start: symbol.input.start_byte,
             end: symbol.input.end_byte,
             argument: &symbol.name,
-            crate_visible: symbol.declaration_syntax == super::DeclarationSyntax::RustCrateVisible,
+            restriction: (symbol.declaration_syntax == super::DeclarationSyntax::RustCrateVisible)
+                .then_some("crate"),
         });
     }
     declarations.sort_unstable_by_key(|declaration| (declaration.start, declaration.end));
+    for binding in &file.import_bindings {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if binding.module_specifier == "<rust-block-use>" {
+            let start = binding
+                .imported_name
+                .parse::<u64>()
+                .map_err(|_| StageItemFailure)?;
+            if let Ok(pos) = declarations.binary_search_by_key(&start, |item| item.start) {
+                let item = &mut declarations[pos];
+                let range = (binding.span.start_byte(), binding.span.end_byte());
+                if range.0 > item.start
+                    || range.1 < item.end
+                    || item.block.is_some_and(|old| old != range)
+                {
+                    return Err(StageItemFailure);
+                }
+                item.block = Some(range);
+            }
+        }
+        if binding.module_specifier == "<rust-use-visibility>"
+            && let Ok(position) = declarations.binary_search_by_key(
+                &(binding.span.start_byte(), binding.span.end_byte()),
+                |declaration| (declaration.start, declaration.end),
+            )
+        {
+            declarations[position].restriction = Some(&binding.imported_name);
+        }
+    }
     Ok(declarations)
 }
 
@@ -185,52 +350,72 @@ fn enclosing_declaration<'a, 'file>(
 }
 
 fn retain_named(
-    target: &mut ResolutionIndexTarget<'_>,
-    (uses, binding, reach): (&mut FileUses, &super::ExtractedImportBinding, Reach),
+    budget: &mut super::ResolveBudget,
+    (uses, binding, reach): (&mut ModuleUses, &super::ExtractedImportBinding, Reach),
 ) -> Result<(), StageItemFailure> {
-    if let Some(existing) = uses.named.get_mut(&binding.local_name) {
+    let name = binding
+        .local_name
+        .rsplit("::")
+        .next()
+        .unwrap_or(&binding.local_name);
+    let name = super::rust_path_guards::raw_name(name);
+    if let Some(existing) = uses.named.get_mut(name) {
         *existing = None;
         return Ok(());
     }
-    target.budget.charge(
+    let supported = binding.module_specifier.len() <= MAXIMUM_PATH_BYTES
+        && !binding.module_specifier.contains("r#")
+        && !binding.local_name.contains("r#");
+    let path_bytes = if supported {
+        binding.module_specifier.len()
+    } else {
+        0
+    };
+    budget.charge(
         RESOLUTION_MAP_NODE_ALLOWANCE
-            + usize_to_u64(
-                size_of::<(String, Option<UseEdge>)>()
-                    + binding.local_name.len()
-                    + binding.module_specifier.len(),
-            ),
+            + usize_to_u64(size_of::<(String, Option<UseEdge>)>() + name.len() + path_bytes),
     )?;
     uses.named.try_reserve(1).map_err(|_| StageItemFailure)?;
-    uses.named.insert(
-        try_clone_text(&binding.local_name)?,
+    let edge = if supported {
         Some(UseEdge {
             path: try_clone_text(&binding.module_specifier)?,
             span: binding.span,
             reach,
-        }),
-    );
+        })
+    } else {
+        // The local spelling still shadows globs and the extern prelude.
+        None
+    };
+    uses.named.insert(try_clone_text(name)?, edge);
     Ok(())
 }
 
 /// Only a whole-declaration glob (`use path::*;`) keeps its exact module; a
 /// glob nested in a use list is not retained.
 fn retain_glob(
-    target: &mut ResolutionIndexTarget<'_>,
+    budget: &mut super::ResolveBudget,
     (uses, binding, declaration, reach): (
-        &mut FileUses,
+        &mut ModuleUses,
         &super::ExtractedImportBinding,
         &Declaration<'_>,
         Reach,
     ),
 ) -> Result<(), StageItemFailure> {
-    let Some(module) = binding
-        .module_specifier
-        .strip_suffix("::*")
-        .filter(|module| !module.is_empty() && declaration.argument == binding.module_specifier)
-    else {
+    let path = if binding.module_specifier == "<rust-scoped-module-glob>" {
+        binding.imported_name.as_str()
+    } else {
+        binding.module_specifier.as_str()
+    };
+    let Some(module) = path.strip_suffix("::*").filter(|module| {
+        !module.is_empty()
+            && declaration.argument == path
+            && path.len() <= MAXIMUM_PATH_BYTES
+            && !path.contains("r#")
+    }) else {
+        uses.opaque_glob = true;
         return Ok(());
     };
-    target.budget.charge(
+    budget.charge(
         RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<UseEdge>() + module.len()),
     )?;
     uses.globs.try_reserve(1).map_err(|_| StageItemFailure)?;
@@ -243,7 +428,7 @@ fn retain_glob(
 }
 
 /// Resolve a path whose longest proven module prefix continues through one of
-/// that module's file-level `use` bindings.
+/// that module's `use` bindings.
 pub(super) fn resolve<Cancel>(
     index: &ResolutionIndex,
     (request, path, walk): (&ResolutionRequest<'_>, &str, &mut Walk),
@@ -252,7 +437,7 @@ pub(super) fn resolve<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    if index.languages.rust_paths.reexports.files.is_empty()
+    if index.languages.rust_paths.reexports.modules.is_empty()
         || path.len() > MAXIMUM_PATH_BYTES
         || path.contains("r#")
     {
@@ -261,8 +446,8 @@ where
     let Some((scope, rest)) = proven_prefix(index, (request, path), cancelled)? else {
         return Ok(None);
     };
-    let target = through(index, (request, scope, rest, walk), cancelled)?;
-    if walk.exhausted {
+    let target = through(index, (Hop::new(request, scope, rest), walk), cancelled)?;
+    if walk.blocked {
         return Ok(None);
     }
     Ok(target
@@ -275,6 +460,216 @@ where
             };
             target
         }))
+}
+
+/// Resolve a lexical import at an inline call site before the file's import
+/// and project-name fallbacks. A binding conflict in this module is decisive.
+pub(super) fn inline_binding<Cancel>(
+    index: &ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    cancelled: &mut Cancel,
+) -> Result<Option<super::ReferenceResolution>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if request.owner.is_none() || super::rust_path_resolution::local_path(request.name) {
+        return Ok(None);
+    }
+    let Some(scope) = super::rust_inline_modules::enclosing(index, request, cancelled)? else {
+        return Ok(None);
+    };
+    let Some(uses) = scope
+        .module
+        .and_then(|id| index.languages.rust_paths.reexports.modules.get(id))
+    else {
+        return Ok(None);
+    };
+    let head = request.name.split("::").next().unwrap_or(request.name);
+    if !uses.named.contains_key(head) && uses.globs.is_empty() && !uses.opaque_glob
+        || super::rust_uniform_paths::declared_head(index, (scope, request.name), cancelled)?
+    {
+        return Ok(None);
+    }
+    let mut walk = Walk::default();
+    let unshadowed =
+        super::rust_local_types::scoped_use_proven(index, (request, scope.module), cancelled)?
+            && super::rust_use_bindings::unshadowed(index, (request, Some(scope)), cancelled)?;
+    let target = if unshadowed {
+        let mut hop = Hop::new(request, scope, request.name);
+        hop.lexical = true;
+        through(index, (hop, &mut walk), cancelled)?
+    } else {
+        walk.abstain()
+    };
+    // An unbound name in proven glob modules leaves later resolver tiers
+    // available, including the Rust prelude. Conflicts stay authoritative.
+    if target.is_none() && !walk.blocked && !uses.named.contains_key(head) {
+        return Ok(None);
+    }
+    let target = target
+        .filter(|target| !walk.blocked && super::reference_kind_admits(request.kind, target.kind));
+    Ok(Some(target.map_or_else(
+        || super::ReferenceResolution::unresolved(super::UNRESOLVED_IMPORT_PROVENANCE),
+        |mut target| {
+            target.provenance = super::IMPORT_BINDING_PROVENANCE;
+            super::ReferenceResolution::resolved(target)
+        },
+    )))
+}
+
+/// A clean miss yields to the remaining language and exact import/path
+/// tiers. A unique declaration elsewhere is insufficient scope evidence.
+pub(super) fn permits_name_guess<Cancel>(
+    index: &ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if request.language != "rust"
+        || request.dispatch != ReferenceDispatch::Static
+        || request.owner.is_none()
+        || super::rust_path_resolution::local_path(request.name)
+    {
+        return Ok(true);
+    }
+    let Some(module) = super::rust_inline_modules::enclosing(index, request, cancelled)?
+        .and_then(|scope| scope.module)
+    else {
+        return Ok(true);
+    };
+    let imports = &index.languages.rust_paths.reexports;
+    if imports
+        .modules
+        .get(module)
+        .is_some_and(ModuleUses::has_globs)
+    {
+        return Ok(false);
+    }
+    if let Some(blocks) = request.owner.and_then(|owner| imports.blocks.get(owner)) {
+        for block in blocks {
+            if cancelled() {
+                return Err(StageItemFailure);
+            }
+            if block.contains(request) && block.uses.has_globs() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Check the callable's actual blocks from the call site outward. Callable
+/// locals and parameters are checked before reaching the enclosing module.
+pub(super) fn block_reference<Cancel>(
+    index: &ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    cancelled: &mut Cancel,
+) -> Result<Option<super::ReferenceResolution>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if request.language != "rust"
+        || request.dispatch != ReferenceDispatch::Static
+        || request.name.len() > MAXIMUM_PATH_BYTES
+        || request.name.starts_with("::")
+        || super::rust_path_resolution::local_path(request.name)
+    {
+        return Ok(None);
+    }
+    let Some(blocks) = request
+        .owner
+        .and_then(|id| index.languages.rust_paths.reexports.blocks.get(id))
+    else {
+        return Ok(None);
+    };
+    let Some(scope) = super::rust_inline_modules::enclosing(index, request, cancelled)? else {
+        return Ok(None);
+    };
+    if scope.module.is_none() {
+        return Ok(None);
+    }
+    let mut hop = Hop::new(request, scope, request.name);
+    hop.lexical = true;
+    let mut walk = Walk::default();
+    for block in blocks.iter().rev() {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if !block.applies(request, hop.head) {
+            continue;
+        }
+        if let Some(resolution) = from_block(index, (hop, block, &mut walk), cancelled)? {
+            return Ok(Some(resolution));
+        }
+    }
+    Ok(None)
+}
+
+fn from_block<Cancel>(
+    index: &ResolutionIndex,
+    (hop, block, walk): (Hop<'_, '_>, &BlockUses, &mut Walk),
+    cancelled: &mut Cancel,
+) -> Result<Option<super::ReferenceResolution>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let request = hop.request;
+    let scope = hop.facade;
+    let module = scope.module.ok_or(StageItemFailure)?;
+    let relation = super::rust_use_bindings::ImportBlock {
+        range: block.range,
+        named: block.uses.named.contains_key(hop.head),
+    };
+    if let Some(local) =
+        super::lexical_before_module(index, (request, module, relation), cancelled)?
+    {
+        return super::declaration_resolution::prefer_definition(
+            index,
+            (request, local),
+            cancelled,
+        )
+        .map(Some);
+    }
+    if !super::rust_local_types::block_use_proven(index, (request, module, relation), cancelled)?
+        || !super::rust_use_bindings::unshadowed_at(
+            index,
+            (request, Some(scope), Some(relation)),
+            cancelled,
+        )?
+    {
+        return Ok(Some(super::ReferenceResolution::unresolved(
+            super::UNRESOLVED_IMPORT_PROVENANCE,
+        )));
+    }
+    if let Some(mut target) = follow_bindings(index, (hop, &block.uses, &mut *walk), cancelled)?
+        .filter(|target| !walk.blocked && super::reference_kind_admits(request.kind, target.kind))
+    {
+        target.provenance = super::IMPORT_BINDING_PROVENANCE;
+        return Ok(Some(super::ReferenceResolution::resolved(target)));
+    }
+    if walk.blocked || block.uses.named.contains_key(hop.head) {
+        return Ok(Some(super::ReferenceResolution::unresolved(
+            super::UNRESOLVED_IMPORT_PROVENANCE,
+        )));
+    }
+    Ok(None)
+}
+
+impl ModuleUses {
+    fn has_globs(&self) -> bool {
+        !self.globs.is_empty() || self.opaque_glob
+    }
+}
+
+impl BlockUses {
+    fn contains(&self, request: &ResolutionRequest<'_>) -> bool {
+        self.range.0 <= request.span.start_byte() && request.span.end_byte() <= self.range.1
+    }
+    fn applies(&self, request: &ResolutionRequest<'_>, head: &str) -> bool {
+        self.contains(request) && (self.uses.named.contains_key(head) || self.uses.has_globs())
+    }
 }
 
 /// The longest module prefix of `path` proven for the requester, and the rest.
@@ -309,41 +704,110 @@ where
 #[derive(Clone, Copy)]
 struct Hop<'a, 'request> {
     request: &'a ResolutionRequest<'request>,
-    facade: &'a FileId,
+    facade: ModuleScope<'a>,
     head: &'a str,
     tail: &'a str,
+    lexical: bool,
 }
 
-/// Continue `rest` through the bindings of a proven file-root module scope.
+impl<'a, 'request> Hop<'a, 'request> {
+    fn new(
+        request: &'a ResolutionRequest<'request>,
+        facade: ModuleScope<'a>,
+        rest: &'a str,
+    ) -> Self {
+        let (head, tail) = rest.split_once("::").unwrap_or((rest, ""));
+        Self {
+            request,
+            facade,
+            head,
+            tail,
+            lexical: false,
+        }
+    }
+}
+
+/// Continue `rest` through the bindings of a proven module scope.
 fn through<Cancel>(
     index: &ResolutionIndex,
-    (request, scope, rest, walk): (&ResolutionRequest<'_>, ModuleScope<'_>, &str, &mut Walk),
+    (hop, walk): (Hop<'_, '_>, &mut Walk),
     cancelled: &mut Cancel,
 ) -> Result<Option<ResolvedTarget>, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
-    if scope.module.is_some() || !scope.inline.is_empty() {
-        return Ok(None);
-    }
-    let Some(uses) = index.languages.rust_paths.reexports.files.get(scope.file) else {
+    let scope = hop.facade;
+    let Some(uses) = module_uses(index, scope) else {
         return Ok(None);
     };
-    let (head, tail) = rest.split_once("::").unwrap_or((rest, ""));
-    if super::rust_uniform_paths::declared_head(index, (scope, head), cancelled)? {
-        return Ok(None);
+    if super::rust_uniform_paths::declared_head(index, (scope, hop.head), cancelled)? {
+        return Ok(walk.abstain());
     }
-    let hop = Hop {
-        request,
-        facade: scope.file,
-        head,
-        tail,
-    };
-    match uses.named.get(head) {
+    follow_bindings(index, (hop, uses, walk), cancelled)
+}
+
+fn follow_bindings<Cancel>(
+    index: &ResolutionIndex,
+    (hop, uses, walk): (Hop<'_, '_>, &ModuleUses, &mut Walk),
+    cancelled: &mut Cancel,
+) -> Result<Option<ResolvedTarget>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    match uses.named.get(hop.head) {
         Some(Some(edge)) => named(index, (hop, edge, walk), cancelled),
-        Some(None) => Ok(None),
+        Some(None) => Ok(walk.abstain()),
+        None if uses.opaque_glob => Ok(walk.abstain()),
         None => globs(index, (hop, &uses.globs, walk), cancelled),
     }
+}
+
+fn module_uses<'a>(index: &'a ResolutionIndex, scope: ModuleScope<'_>) -> Option<&'a ModuleUses> {
+    let key = scope
+        .module
+        .or_else(|| index.file_symbols.get(scope.file))?;
+    index.languages.rust_paths.reexports.modules.get(key)
+}
+
+/// An external crate is eligible after a glob miss only if no provider can
+/// supply the path head. A proven module whose requested leaf is missing still
+/// shadows the external crate. Negative proof spends the same walk budget.
+fn globs_lack_head<Cancel>(
+    index: &ResolutionIndex,
+    (scope, head, walk): (ModuleScope<'_>, &str, &mut Walk),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if super::rust_use_bindings::root_macro(index, scope.file)
+        || super::rust_uniform_paths::declared_head(index, (scope, head), cancelled)?
+    {
+        return Ok(false);
+    }
+    let Some(uses) = module_uses(index, scope) else {
+        return Ok(true);
+    };
+    if uses.opaque_glob || uses.named.contains_key(head) {
+        return Ok(false);
+    }
+    for edge in &uses.globs {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        let Some(module) = bound_module(index, (scope, edge.span, &edge.path), cancelled)? else {
+            return Ok(false);
+        };
+        if !walk.enter() {
+            return Ok(false);
+        }
+        let absent = globs_lack_head(index, (module, head, &mut *walk), cancelled);
+        walk.hops -= 1;
+        if !absent? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// An explicit binding shadows every glob of its module.
@@ -355,14 +819,20 @@ fn named<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    if !reachable(index, (hop.request, hop.facade, edge.reach)) {
-        return Ok(None);
+    if !reachable(index, (hop, edge), cancelled)? {
+        return Ok(walk.abstain());
     }
     let Some(path) = joined_path(&[&edge.path, hop.tail])? else {
-        walk.exhausted = true;
-        return Ok(None);
+        return Ok(walk.abstain());
     };
-    expand(index, (hop.facade, edge.span, &path, walk), cancelled)
+    let query = (hop.facade, edge.span, path.as_str(), &mut *walk);
+    let result = if hop.lexical {
+        // A lexical named import selects the initial path, just as at file scope.
+        from_declaration(index, query, cancelled)?
+    } else {
+        expand(index, query, cancelled)?
+    };
+    Ok(result.or_else(|| walk.abstain()))
 }
 
 /// Every glob must be reachable and name a proven module; those providing the
@@ -375,101 +845,200 @@ fn globs<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    if edges.is_empty() || super::rust_use_bindings::root_macro(index, hop.facade) {
+    if edges.is_empty() {
         return Ok(None);
     }
-    let mut selected: Option<ResolvedTarget> = None;
+    if super::rust_use_bindings::root_macro(index, hop.facade.file) {
+        return Ok(walk.abstain());
+    }
+    // The existing two-hop `super::*` proof can identify an inline parent
+    // even when the physical file has no known crate root.
+    if hop.lexical
+        && let [edge] = edges
+        && edge.path == "super"
+        && reachable(index, (hop, edge), cancelled)?
+        && let Some(target) =
+            super::rust_scoped_modules::resolve_glob(index, hop.request, cancelled)?
+    {
+        return Ok(Some(target));
+    }
+    let mut selected: Option<(&UseEdge, ResolvedTarget)> = None;
     for edge in edges {
         if cancelled() {
             return Err(StageItemFailure);
         }
-        if !reachable(index, (hop.request, hop.facade, edge.reach))
-            || !glob_module(index, (hop.facade, edge), cancelled)?
-        {
-            return Ok(None);
+        if !reachable(index, (hop, edge), cancelled)? {
+            return Ok(walk.abstain());
         }
+        let Some(provider) = bound_module(index, (hop.facade, edge.span, &edge.path), cancelled)?
+        else {
+            return Ok(walk.abstain());
+        };
         let Some(path) = joined_path(&[&edge.path, hop.head, hop.tail])? else {
-            walk.exhausted = true;
-            return Ok(None);
+            return Ok(walk.abstain());
         };
         let target = expand(index, (hop.facade, edge.span, &path, walk), cancelled)?;
-        if walk.exhausted {
-            return Ok(None);
+        if walk.blocked {
+            return Ok(walk.abstain());
         }
         let Some(target) = target else {
+            if !globs_lack_head(index, (provider, hop.head, walk), cancelled)? {
+                return Ok(walk.abstain());
+            }
             continue;
         };
-        if selected
-            .as_ref()
-            .is_some_and(|selected| selected.symbol_id != target.symbol_id)
+        if let Some((prior, retained)) = &selected
+            && (retained.symbol_id != target.symbol_id
+                || !hop.tail.is_empty()
+                    && !same_glob_head(index, (hop, prior, edge, walk), cancelled)?)
         {
-            return Ok(None);
+            return Ok(walk.abstain());
         }
-        selected = Some(target);
+        selected = Some((edge, target));
     }
-    Ok(selected)
+    Ok(selected.map(|(_, target)| target))
 }
 
-/// Whether the requester may name an item through a binding of `facade`.
-fn reachable(index: &ResolutionIndex, query: (&ResolutionRequest<'_>, &FileId, Reach)) -> bool {
-    let (request, facade, reach) = query;
-    if reach == Reach::Public {
-        return true;
-    }
-    let Some(root) = super::rust_root_ownership::root(index, facade) else {
-        return false;
-    };
-    if super::rust_root_ownership::root(index, request.file_id) != Some(root) {
-        return false;
-    }
-    reach == Reach::Crate
-        || index.modules.files.get(facade).is_some_and(|facade| {
-            request.file_path == facade.path
-                || super::rust_parent_module_contains(request.file_path, &facade.path)
-        })
-}
-
-/// A glob counts only when its module is proven from the facade's root scope.
-fn glob_module<Cancel>(
+/// Agreement on a leaf is insufficient if the providers bind different
+/// module or type heads. A repeated import of the same module is identical.
+fn same_glob_head<Cancel>(
     index: &ResolutionIndex,
-    (facade, edge): (&FileId, &UseEdge),
+    (hop, first, second, walk): (Hop<'_, '_>, &UseEdge, &UseEdge, &mut Walk),
     cancelled: &mut Cancel,
 ) -> Result<bool, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
-    let Some(context) = index.modules.files.get(facade) else {
+    if first.path == second.path {
+        return Ok(true);
+    }
+    let mut identity = None;
+    for edge in [first, second] {
+        let Some(path) = joined_path(&[&edge.path, hop.head])? else {
+            return Ok(false);
+        };
+        let id =
+            if let Some(scope) = bound_module(index, (hop.facade, edge.span, &path), cancelled)? {
+                scope
+                    .module
+                    .or_else(|| index.file_symbols.get(scope.file))
+                    .cloned()
+            } else {
+                expand(index, (hop.facade, edge.span, &path, walk), cancelled)?
+                    .map(|target| target.symbol_id)
+            };
+        let Some(id) = id else {
+            return Ok(false);
+        };
+        if identity.as_ref().is_some_and(|previous| previous != &id) {
+            return Ok(false);
+        }
+        identity = Some(id);
+    }
+    Ok(!walk.blocked)
+}
+
+/// Whether the requester may name an item through a binding of `facade`.
+fn reachable<Cancel>(
+    index: &ResolutionIndex,
+    (hop, edge): (Hop<'_, '_>, &UseEdge),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let scope = match &edge.reach {
+        Reach::Public => return Ok(true),
+        Reach::Crate => {
+            return Ok(super::rust_path_visibility::crate_visible(
+                index,
+                (hop.request, hop.facade),
+            ));
+        }
+        Reach::Module => hop.facade,
+        Reach::Restricted(path) => {
+            if !super::rust_path_resolution::local_path(path) {
+                return Ok(false);
+            }
+            let context = index
+                .modules
+                .files
+                .get(hop.facade.file)
+                .ok_or(StageItemFailure)?;
+            let declaring = facade_request((hop.facade, &context.path, edge.span, path));
+            let ModuleLookup::Known(scope) =
+                super::rust_path_resolution::module_file(index, (&declaring, path), cancelled)?
+            else {
+                return Ok(false);
+            };
+            if !super::rust_path_visibility::declaration_visible(
+                index,
+                (&declaring, scope, None),
+                cancelled,
+            )? {
+                return Ok(false);
+            }
+            scope
+        }
+    };
+    super::rust_path_visibility::declaration_visible(index, (hop.request, scope, None), cancelled)
+}
+
+/// A glob counts only when its module is proven from the declaring scope.
+fn bound_module<'a, Cancel>(
+    index: &'a ResolutionIndex,
+    (facade, span, path): (ModuleScope<'_>, SourceSpan, &str),
+    cancelled: &mut Cancel,
+) -> Result<Option<ModuleScope<'a>>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let Some(context) = index.modules.files.get(facade.file) else {
         return Err(StageItemFailure);
     };
-    let request = facade_request((facade, &context.path, edge.span, &edge.path));
-    let anchor = super::rust_uniform_paths::anchor(index, (&request, &edge.path), cancelled)?;
-    let Some(module) = anchor.path(&edge.path) else {
-        return Ok(false);
+    let request = facade_request((facade, &context.path, span, path));
+    let anchor = super::rust_uniform_paths::anchor(index, (&request, path), cancelled)?;
+    let Some(module) = anchor.path(path) else {
+        return Ok(None);
     };
     let request = ResolutionRequest {
         name: module,
         ..request
     };
-    Ok(matches!(
-        super::rust_path_resolution::module_file(index, (&request, module), cancelled)?,
-        ModuleLookup::Known(_)
-    ))
+    Ok(
+        match super::rust_path_resolution::module_file(index, (&request, module), cancelled)? {
+            ModuleLookup::Known(scope) => Some(scope),
+            _ => None,
+        },
+    )
 }
 
-/// Resolve `path` as the facade's file-level `use` declaration names it.
+/// Resolve `path` from the module that declared the binding.
 fn expand<Cancel>(
     index: &ResolutionIndex,
-    (facade, span, path, walk): (&FileId, SourceSpan, &str, &mut Walk),
+    (facade, span, path, walk): (ModuleScope<'_>, SourceSpan, &str, &mut Walk),
     cancelled: &mut Cancel,
 ) -> Result<Option<ResolvedTarget>, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
-    if walk.hops >= MAXIMUM_HOPS || walk.expansions >= MAXIMUM_EXPANSIONS {
-        walk.exhausted = true;
+    if !walk.enter() {
         return Ok(None);
     }
-    let Some(context) = index.modules.files.get(facade) else {
+    let result = from_declaration(index, (facade, span, path, walk), cancelled);
+    walk.hops -= 1;
+    result
+}
+
+fn from_declaration<Cancel>(
+    index: &ResolutionIndex,
+    (facade, span, path, walk): (ModuleScope<'_>, SourceSpan, &str, &mut Walk),
+    cancelled: &mut Cancel,
+) -> Result<Option<ResolvedTarget>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let Some(context) = index.modules.files.get(facade.file) else {
         return Err(StageItemFailure);
     };
     let request = facade_request((facade, &context.path, span, path));
@@ -481,31 +1050,29 @@ where
         name: path,
         ..request
     };
-    walk.hops += 1;
-    walk.expansions += 1;
     let resolution = super::rust_path_resolution::resolve_reexported_target(
         index,
         (&request, path, &mut *walk),
         cancelled,
     );
-    walk.hops -= 1;
     Ok(match resolution? {
         ImportResolution::Resolved(target) => Some(target),
-        ImportResolution::NotBound | ImportResolution::Unresolved => None,
+        ImportResolution::NotBound => None,
+        ImportResolution::Unresolved => walk.abstain(),
     })
 }
 
-/// A file-level `use` declaration resolves from its module's root scope with
+/// A `use` declaration resolves from its own module with
 /// import semantics; the original reference kind is checked at the end.
 fn facade_request<'a>(
-    (facade, path, span, name): (&'a FileId, &'a str, SourceSpan, &'a str),
+    (facade, path, span, name): (ModuleScope<'a>, &'a str, SourceSpan, &'a str),
 ) -> ResolutionRequest<'a> {
     ResolutionRequest {
-        file_id: facade,
+        file_id: facade.file,
         file_path: path,
         language: "rust",
         import_bindings: ImportBindingSelection::empty(),
-        owner: None,
+        owner: facade.module,
         name,
         dispatch: ReferenceDispatch::Static,
         kind: ReferenceKind::Imports,

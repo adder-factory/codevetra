@@ -36,6 +36,8 @@ pub(super) fn unrepresented_bindings(
     builder: &mut ExtractionBuilder<'_, '_>,
     node: Node<'_>,
 ) -> Result<(), ExtractError> {
+    super::rust_module_scopes::local_item(builder, node)?;
+    super::rust_module_scopes::test_context(builder, node)?;
     super::rust_module_scopes::file_module(builder, node)?;
     super::rust_module_scopes::module_glob(builder, node)?;
     if node.kind() == "macro_definition" {
@@ -72,13 +74,31 @@ pub(super) fn unrepresented_binding(
         name.clear();
         name.push('*');
     }
+    // The declaration span still fences the original file-scope tiers.
+    // Block imports additionally need the interval in which the local binds.
+    let visibility = local_visibility(node)
+        .map_or_else(|| "*".to_owned(), |(start, end)| format!("{start}:{end}"));
     builder.emit_import_binding(ExtractedImportBinding {
         kind: ImportBindingKind::Namespace,
         module_specifier: "<rust-unrepresented-locals>".to_owned(),
-        imported_name: "*".to_owned(),
+        imported_name: visibility,
         local_name: name,
         span: crate::walk::syntax::span_for(node)?,
     })
+}
+
+fn local_visibility(node: Node<'_>) -> Option<(usize, usize)> {
+    let scope = match node.kind() {
+        "let_declaration" => {
+            let parent = node.parent().filter(|parent| parent.kind() == "block")?;
+            return Some((node.end_byte(), parent.end_byte()));
+        }
+        "parameter" => node.parent()?.parent()?.child_by_field_name("body")?,
+        "closure_expression" | "for_expression" => node.child_by_field_name("body")?,
+        "match_arm" => node,
+        _ => return None,
+    };
+    Some((scope.start_byte(), scope.end_byte()))
 }
 
 fn standard_macro_definition(
@@ -341,12 +361,24 @@ pub(super) fn plain_impl(
     builder: &mut ExtractionBuilder<'_, '_>,
     node: Node<'_>,
 ) -> Result<(), ExtractError> {
-    if node.has_error()
-        || !lifetime_parameters_only(builder, node)?
-        || node
-            .parent()
-            .is_none_or(|parent| parent.kind() != "source_file")
+    if node.has_error() || !lifetime_parameters_only(builder, node)? {
+        return Ok(());
+    }
+    if node
+        .parent()
+        .is_none_or(|parent| parent.kind() != "source_file")
     {
+        if super::rust_module_scopes::inline_scope(builder, node)?
+            && let Some(module) = builder.owners.last()
+        {
+            builder.emit_import_binding(ExtractedImportBinding {
+                kind: ImportBindingKind::Namespace,
+                module_specifier: "<rust-plain-inline-impl>".to_owned(),
+                imported_name: builder.context.copy_text(module.as_str())?,
+                local_name: "*".to_owned(),
+                span: crate::walk::syntax::span_for(node)?,
+            })?;
+        }
         return Ok(());
     }
     if node.child_by_field_name("trait").is_none()
@@ -362,6 +394,25 @@ pub(super) fn plain_impl(
         }
     }
     emit_impl_scope(builder, node, "<rust-plain-root-impl>")
+}
+
+pub(super) fn trait_receiver(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    method: Node<'_>,
+) -> Result<(), ExtractError> {
+    if method
+        .parent()
+        .and_then(|body| body.parent())
+        .is_some_and(|owner| {
+            (owner.kind() == "impl_item" && owner.child_by_field_name("trait").is_some())
+                || (owner.kind() == "trait_item"
+                    && super::rust_visibility(builder, owner)
+                        == Some(codevetra_domain::Visibility::Public))
+        })
+    {
+        emit_impl_scope(builder, method, "<rust-trait-receiver-method>")?;
+    }
+    Ok(())
 }
 
 fn emit_impl_scope(

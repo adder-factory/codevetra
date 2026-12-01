@@ -41,7 +41,7 @@ where
     }
     // The existing use proof includes name-aware generics, nearer items,
     // statement/item macros, and the exact root-impl source scope.
-    if !super::rust_local_types::use_scope_proven(index, request, cancelled)?
+    if !super::rust_local_types::scoped_use_proven(index, (request, scope.module), cancelled)?
         || !super::rust_use_bindings::unshadowed(index, (request, Some(scope)), cancelled)?
     {
         return Ok(Anchor::Unproven);
