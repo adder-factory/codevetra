@@ -229,9 +229,12 @@ codevetra status . --format json
 
 For a manually managed owner, stop that project's `watch` or serving process
 cooperatively, upgrade, then start it again through its service manager. Start
-the new owner before reconnecting MCP hosts. Verify the status report's version
-as well as the client's `--version`; a new client can still proxy to an older
-owner. See the [CLI upgrade reference](docs/CLI-REFERENCE.md).
+the new owner before reconnecting MCP hosts. If the upgrade reports
+`projectReconciliation.index.state=owner_outdated`, the serving process could
+not confirm the installed version and generation contract. The report identifies
+the owner by PID and version when available. Stop it or restart its agent host
+with the installed binary, then rerun the same upgrade command to resume.
+See the [CLI upgrade reference](docs/CLI-REFERENCE.md).
 
 ## Platform and database support
 

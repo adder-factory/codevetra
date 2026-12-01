@@ -1083,6 +1083,7 @@ printf '%s\n' "$2" >> "$0.calls"
             State {
                 loaded: true,
                 running: true,
+                pid: None,
             },
         )
         .await?;

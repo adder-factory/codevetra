@@ -295,9 +295,20 @@ async fn managed_watcher_logs_idle_exit_and_releases_the_owner() -> Result<(), B
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watch_exits_successfully_when_an_mcp_primary_is_serving() -> Result<(), Box<dyn Error>> {
+async fn watch_names_the_syncing_owner_and_exits_successfully() -> Result<(), Box<dyn Error>> {
     let project = tempfile::tempdir()?;
-    let host = McpProcess::open(project.path(), &["serve", "--mcp", "--no-auto-sync"]).await?;
+    let (mut host, stdin) = owner(
+        project.path(),
+        &[
+            "serve",
+            "--mcp",
+            "--no-startup-sync",
+            "--disable-tool",
+            "codevetra_status",
+        ],
+    )
+    .await?;
+    let pid = host.id().ok_or("missing owner pid")?;
     let result = tokio::time::timeout(
         Duration::from_secs(5),
         command(project.path(), &["watch"]).output(),
@@ -308,7 +319,105 @@ async fn watch_exits_successfully_when_an_mcp_primary_is_serving() -> Result<(),
         "watch failed: {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    host.close().await
+    let stderr = std::str::from_utf8(&result.stderr)?;
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    for detail in ["owner", "sync", env!("CARGO_PKG_VERSION"), &pid.to_string()] {
+        assert!(stderr.contains(detail), "{stderr:?}");
+    }
+    assert_eq!(result.stdout.as_slice(), b"");
+    assert!(host.try_wait()?.is_none());
+    drop(stdin);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(20), host.wait())
+            .await??
+            .success()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_status_scopes_an_owner_biomarker_hint_to_the_selected_project()
+-> Result<(), Box<dyn Error>> {
+    let cwd = tempfile::tempdir()?;
+    let project = "engine's repo";
+    let root = cwd.path().join(project);
+    std::fs::create_dir(&root)?;
+    std::fs::write(
+        root.join("example.ts"),
+        "export function answer() { return 42; }\n",
+    )?;
+    cli(&root, &["index", "--format", "json"]).await?;
+    let mut host = McpProcess::open(&root, &["serve", "--mcp", "--no-auto-sync"]).await?;
+    let mcp = host
+        .call("codevetra_status", json!({"verbose":true}))
+        .await?;
+    let status = cli(
+        cwd.path(),
+        &["status", "-p", project, "--verbose", "--json"],
+    )
+    .await?;
+    host.close().await?;
+
+    let hint = "/featureReadiness/biomarkers/nextAction";
+    assert_eq!(
+        mcp["result"]["structuredContent"]
+            .pointer(hint)
+            .and_then(Value::as_str),
+        Some("Run codevetra admin biomarkers-refresh --no-dry-run --confirm")
+    );
+    assert!(status["client"]["owner"].is_object());
+    assert_eq!(
+        status.pointer(hint).and_then(Value::as_str),
+        Some(
+            r"codevetra admin biomarkers-refresh --project-path 'engine'\''s repo' --no-dry-run --confirm"
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_watch_handoffs_let_the_serving_watcher_exit_when_idle()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    let mut primary = command(root, &["watch", "--idle-exit", "2s"])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut ready = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        BufReader::new(primary.stdout.take().ok_or("missing readiness pipe")?)
+            .read_line(&mut ready),
+    )
+    .await??;
+    assert_eq!(serde_json::from_str::<Value>(&ready)?["owner"], "ready");
+    let mut handoffs = 0;
+    let while_probed = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let mut probe = command(root, &["watch", "--idle-exit", "1s"]);
+            tokio::select! {
+                biased;
+                status = primary.wait() => return status,
+                output = probe.output() => {
+                    let output = output?;
+                    assert!(output.status.success());
+                    if output.stdout.is_empty() {
+                        handoffs += 1;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await;
+    // Reap the original owner even when a regression kept renewing its timer.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), primary.wait())
+            .await??
+            .success()
+    );
+    assert!(while_probed?.is_ok_and(|status| status.success()) && handoffs >= 2);
+    Ok(())
 }
 
 async fn wait_fresh(root: &Path, name: &str) -> Result<(), Box<dyn Error>> {

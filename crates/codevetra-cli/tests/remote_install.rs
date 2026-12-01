@@ -1,6 +1,9 @@
 //! End-to-end managed SSH installation and preservation using isolated host configuration.
 
 mod dependency_ownership;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "remote_install/owner_upgrade.rs"]
+mod owner_upgrade;
 
 use std::{error::Error, fs, path::Path, process::Command};
 
@@ -119,19 +122,7 @@ fn upgrade_without_a_watcher_completes_with_an_uninspectable_service_directory()
             .contains("watcher registration directory")
     );
 
-    let (relative_dir, extension) = if cfg!(target_os = "macos") {
-        ("Library/Application Support/CodeVetra/Watchers", "plist")
-    } else {
-        (".config/systemd/user", "service")
-    };
-    let unit_dir = clean_home.path().join(relative_dir);
-    fs::create_dir_all(&unit_dir)?;
-    let root = project.path().canonicalize()?;
-    let hash = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
-    let unit = unit_dir.join(format!(
-        "com.adder-factory.codevetra.{}.{extension}",
-        &hash[..32]
-    ));
+    let unit = watcher_unit(clean_home.path(), project.path())?;
     fs::write(&unit, "foreign definition")?;
     fs::set_permissions(&unit, fs::Permissions::from_mode(0o600))?;
     let denied = upgrade.output()?;
@@ -147,6 +138,23 @@ fn upgrade_without_a_watcher_completes_with_an_uninspectable_service_directory()
     );
     assert_eq!(fs::read_to_string(unit)?, "foreign definition");
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn watcher_unit(home: &Path, project: &Path) -> std::io::Result<std::path::PathBuf> {
+    let (relative_dir, extension) = if cfg!(target_os = "macos") {
+        ("Library/Application Support/CodeVetra/Watchers", "plist")
+    } else {
+        (".config/systemd/user", "service")
+    };
+    let unit_dir = home.join(relative_dir);
+    fs::create_dir_all(&unit_dir)?;
+    let root = project.canonicalize()?;
+    let hash = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
+    Ok(unit_dir.join(format!(
+        "com.adder-factory.codevetra.{}.{extension}",
+        &hash[..32]
+    )))
 }
 
 #[test]

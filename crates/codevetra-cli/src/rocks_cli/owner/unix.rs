@@ -63,6 +63,7 @@ enum Reply {
 pub(crate) struct OwnerClient {
     stream: UnixStream,
     project: String,
+    pub(super) peer: super::OwnerPeer,
 }
 
 impl OwnerClient {
@@ -88,10 +89,21 @@ impl OwnerClient {
             }
             _ => return Err(unavailable()),
         };
-        if stream.peer_cred().map_err(|_| unavailable())?.uid() != uid {
+        let credentials = stream.peer_cred().map_err(|_| unavailable())?;
+        if credentials.uid() != uid {
             return Err("native project owner identity could not be verified".to_owned());
         }
-        Ok(Some(Self { stream, project }))
+        let peer = super::OwnerPeer {
+            pid: credentials
+                .pid()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .and_then(std::num::NonZeroU32::new),
+        };
+        Ok(Some(Self {
+            stream,
+            project,
+            peer,
+        }))
     }
 
     pub(crate) async fn call_owned(
@@ -513,6 +525,27 @@ impl OwnerConnection {
             let _ =
                 tokio::time::timeout(IO_TIMEOUT, write_frame(&mut stream, &reply, RESPONSE_BYTES))
                     .await;
+            return;
+        }
+        if request.tool == super::VERSION_PROBE {
+            if request.arguments.is_empty() && request.tool_ceiling.is_none() {
+                let reply = Reply::Ok {
+                    owner_instance,
+                    result: ToolResult::text(env!("CARGO_PKG_VERSION")).with_structured_content(
+                        Map::from_iter([(
+                            "generationDigestVersion".to_owned(),
+                            Value::from(
+                                codevetra_domain::GenerationDigestVersion::CURRENT.database_value(),
+                            ),
+                        )]),
+                    ),
+                };
+                let _ = tokio::time::timeout(
+                    IO_TIMEOUT,
+                    write_frame(&mut stream, &reply, RESPONSE_BYTES),
+                )
+                .await;
+            }
             return;
         }
         let Some((call, context)) = request.admit(handler.as_ref()) else {
