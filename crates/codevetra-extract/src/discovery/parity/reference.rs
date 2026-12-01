@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Read as _,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -92,7 +92,6 @@ fn repositories(
     ignores: IgnoreFiles,
 ) -> Result<BTreeMap<NormalizedPath, bool>, Error> {
     let root = case.source.canonical_path();
-    let policy = case.source.discovery_policy();
     let module_file = root.join(".gitmodules");
     let modules = match fs::metadata(&module_file) {
         Ok(meta) if meta.is_file() => {
@@ -131,41 +130,55 @@ fn repositories(
         if count > max_dirs {
             return Err(Error::Limit);
         }
-        let mut entries = fs::read_dir(dir)
-            .map_err(|_| Error::Walk)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| Error::Walk)?;
-        entries.sort_unstable_by_key(fs::DirEntry::file_name);
-        for entry in entries.into_iter().rev() {
-            if !entry.file_type().map_err(|_| Error::Walk)?.is_dir() {
-                continue;
-            }
-            let path = entry.path();
-            let rel = path.strip_prefix(root).map_err(|_| Error::Walk)?;
-            let normalized = NormalizedPath::parse(rel.to_str().ok_or(Error::NonUtf8Path)?)
-                .map_err(|_| Error::InvalidPath)?;
-            if normalized
-                .as_str()
-                .split('/')
-                .next()
-                .is_some_and(|n| internal(n.as_ref()))
-                || excluded(policy, &normalized, true)
-                || ignores.prunes_tree(&path)
-            {
-                continue;
-            }
-            if fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file() || m.is_dir()) {
-                let admitted = if submodules.contains(&normalized) {
-                    policy.index_submodules()
-                } else {
-                    policy.index_embedded_repositories()
-                };
-                roots.insert(normalized, admitted);
-            }
-            dirs.push(path);
-        }
+        collect_repository_children(case, dir, ignores, &submodules, &mut roots, &mut dirs)?;
     }
     Ok(roots)
+}
+
+fn collect_repository_children(
+    case: &Case,
+    dir: PathBuf,
+    ignores: IgnoreFiles,
+    submodules: &BTreeSet<NormalizedPath>,
+    roots: &mut BTreeMap<NormalizedPath, bool>,
+    dirs: &mut Vec<PathBuf>,
+) -> Result<(), Error> {
+    let root = case.source.canonical_path();
+    let policy = case.source.discovery_policy();
+    let mut entries = fs::read_dir(dir)
+        .map_err(|_| Error::Walk)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Error::Walk)?;
+    entries.sort_unstable_by_key(fs::DirEntry::file_name);
+    for entry in entries.into_iter().rev() {
+        if !entry.file_type().map_err(|_| Error::Walk)?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path.strip_prefix(root).map_err(|_| Error::Walk)?;
+        let normalized = NormalizedPath::parse(rel.to_str().ok_or(Error::NonUtf8Path)?)
+            .map_err(|_| Error::InvalidPath)?;
+        if normalized
+            .as_str()
+            .split('/')
+            .next()
+            .is_some_and(|n| internal(n.as_ref()))
+            || excluded(policy, &normalized, true)
+            || ignores.prunes_tree(&path)
+        {
+            continue;
+        }
+        if fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file() || m.is_dir()) {
+            let admitted = if submodules.contains(&normalized) {
+                policy.index_submodules()
+            } else {
+                policy.index_embedded_repositories()
+            };
+            roots.insert(normalized, admitted);
+        }
+        dirs.push(path);
+    }
+    Ok(())
 }
 
 struct Collector<'a> {
@@ -234,35 +247,7 @@ impl Collector<'_> {
         }
         let walker = builder
             .filter_entry(move |entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                let dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-                if internal(entry.file_name()) || (dir && ignores.prunes_tree(entry.path())) {
-                    return false;
-                }
-                let Ok(relative) = entry.path().strip_prefix(&root) else {
-                    return true;
-                };
-                let Some(path) = relative
-                    .to_str()
-                    .and_then(|p| NormalizedPath::parse(p).ok())
-                else {
-                    return true;
-                };
-                if dir && nested.contains(&path) {
-                    return false;
-                }
-                if dir && policy.has_exclude_negations() {
-                    return true;
-                }
-                if excluded(&policy, &path, dir) {
-                    if dir {
-                        trees.fetch_add(1, Ordering::Relaxed);
-                    }
-                    return false;
-                }
-                true
+                Self::includes_walk_entry(entry, &root, &policy, &nested, ignores, &trees)
             })
             .build();
         for entry in walker {
@@ -276,6 +261,45 @@ impl Collector<'_> {
             }
         }
         self.restore_tracked(directory)
+    }
+
+    fn includes_walk_entry(
+        entry: &ignore::DirEntry,
+        root: &Path,
+        policy: &DiscoveryPolicy,
+        nested: &BTreeSet<NormalizedPath>,
+        ignores: IgnoreFiles,
+        trees: &AtomicU64,
+    ) -> bool {
+        if entry.depth() == 0 {
+            return true;
+        }
+        let dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        if internal(entry.file_name()) || (dir && ignores.prunes_tree(entry.path())) {
+            return false;
+        }
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            return true;
+        };
+        let Some(path) = relative
+            .to_str()
+            .and_then(|p| NormalizedPath::parse(p).ok())
+        else {
+            return true;
+        };
+        if dir && nested.contains(&path) {
+            return false;
+        }
+        if dir && policy.has_exclude_negations() {
+            return true;
+        }
+        if excluded(policy, &path, dir) {
+            if dir {
+                trees.fetch_add(1, Ordering::Relaxed);
+            }
+            return false;
+        }
+        true
     }
 
     fn restore_tracked(&mut self, directory: &Path) -> Result<(), Error> {

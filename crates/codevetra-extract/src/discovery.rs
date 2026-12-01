@@ -502,11 +502,9 @@ impl<'a> SourceCollector<'a> {
         cancelled: &mut impl FnMut() -> bool,
         mut directory: impl FnMut(&Path),
     ) -> Result<(), SourceDiscoveryError> {
-        let walk_root = input.root;
-        let prefix = input.prefix;
         let filter = self.walk_filter(input);
-        let mut matcher = WalkIgnores::new(self.project_root, walk_root)?;
-        let mut walk = walkdir::WalkDir::new(walk_root)
+        let mut matcher = WalkIgnores::new(self.project_root, input.root)?;
+        let mut walk = walkdir::WalkDir::new(input.root)
             .follow_links(false)
             .sort_by_file_name()
             .into_iter();
@@ -526,34 +524,47 @@ impl<'a> SourceCollector<'a> {
                 }
                 continue;
             }
-            if kind.is_dir() {
-                if known.is_some_and(|dirs| !dirs.contains(entry.path())) {
-                    return Err(SourceDiscoveryError::Changed);
-                }
-                directory(entry.path());
+            self.collect_sorted_entry(input, &entry, known, |path| {
+                directory(path);
                 visited += 1;
-                continue;
-            }
-            if !kind.is_file() {
-                continue;
-            }
-            let local = entry
-                .path()
-                .strip_prefix(walk_root)
-                .map_err(|_| SourceDiscoveryError::Walk)?;
-            let raw = prefixed_path(prefix, local)?;
-            let metadata = entry
-                .metadata()
-                .map_err(|error| listed_walk_error(&error))?;
-            if !metadata.is_file() {
-                return Err(SourceDiscoveryError::Changed);
-            }
-            self.add(raw, metadata.len())?;
+            })?;
         }
         if known.is_some_and(|dirs| visited != dirs.len()) {
             return Err(SourceDiscoveryError::Changed);
         }
         Ok(())
+    }
+
+    fn collect_sorted_entry(
+        &mut self,
+        input: WalkRequest<'_>,
+        entry: &walkdir::DirEntry,
+        known: Option<&BTreeSet<PathBuf>>,
+        directory: impl FnOnce(&Path),
+    ) -> Result<(), SourceDiscoveryError> {
+        let kind = entry.file_type();
+        if kind.is_dir() {
+            if known.is_some_and(|dirs| !dirs.contains(entry.path())) {
+                return Err(SourceDiscoveryError::Changed);
+            }
+            directory(entry.path());
+            return Ok(());
+        }
+        if !kind.is_file() {
+            return Ok(());
+        }
+        let local = entry
+            .path()
+            .strip_prefix(input.root)
+            .map_err(|_| SourceDiscoveryError::Walk)?;
+        let raw = prefixed_path(input.prefix, local)?;
+        let metadata = entry
+            .metadata()
+            .map_err(|error| listed_walk_error(&error))?;
+        if !metadata.is_file() {
+            return Err(SourceDiscoveryError::Changed);
+        }
+        self.add(raw, metadata.len())
     }
 
     fn collect_tracked<Cancel>(
@@ -814,25 +825,7 @@ where
         if scanned > maximum_directories {
             return Err(SourceDiscoveryError::Limit);
         }
-        let mut children = if let Some(query) = query.as_deref_mut() {
-            query.child_directories(&directory, cancelled)?
-        } else {
-            let mut children = Vec::new();
-            for entry in fs::read_dir(&directory).map_err(|_| SourceDiscoveryError::Walk)? {
-                let entry = entry.map_err(|_| SourceDiscoveryError::Walk)?;
-                if cancelled() {
-                    return Err(SourceDiscoveryError::Cancelled);
-                }
-                if entry
-                    .file_type()
-                    .map_err(|_| SourceDiscoveryError::Walk)?
-                    .is_dir()
-                {
-                    children.push(entry.path());
-                }
-            }
-            children
-        };
+        let mut children = nested_child_directories(&directory, query.as_deref_mut(), cancelled)?;
         children.sort_unstable();
         for path in children.into_iter().rev() {
             if cancelled() {
@@ -851,6 +844,31 @@ where
         .into_iter()
         .map(|(path, kind)| NestedRepository { path, kind })
         .collect())
+}
+
+fn nested_child_directories(
+    directory: &Path,
+    query: Option<&mut query::DirectoryScan<'_>>,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<PathBuf>, SourceDiscoveryError> {
+    if let Some(query) = query {
+        return query.child_directories(directory, cancelled);
+    }
+    let mut children = Vec::new();
+    for entry in fs::read_dir(directory).map_err(|_| SourceDiscoveryError::Walk)? {
+        let entry = entry.map_err(|_| SourceDiscoveryError::Walk)?;
+        if cancelled() {
+            return Err(SourceDiscoveryError::Cancelled);
+        }
+        if entry
+            .file_type()
+            .map_err(|_| SourceDiscoveryError::Walk)?
+            .is_dir()
+        {
+            children.push(entry.path());
+        }
+    }
+    Ok(children)
 }
 
 struct NestedDirectoryDiscovery<'a> {
