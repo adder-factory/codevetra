@@ -232,37 +232,29 @@ impl ProjectRuntime {
             if !report.has_capacity(steps, request.maximum_steps) {
                 break;
             }
-            let mut contexts = match self
-                .source_context_batch_if_current_with_cancellation(
-                    &report.generation,
-                    vec![SourceContextRequest::new(
-                        id,
-                        SourceContextOptions::new(0, MAXIMUM_SOURCE_WINDOW_BYTES)?,
-                    )],
-                    cancellation.clone(),
-                )
+            let context = match self
+                .trace_target_context(id, &report.generation, &cancellation)
                 .await
             {
-                Ok(Some(contexts)) => contexts,
-                Ok(None) => return Err(ProjectError::SourceContextUnavailable),
                 Err(ProjectError::QuerySourceChanged) => {
                     report.stale_source();
                     break;
                 }
                 Err(error) => return Err(error),
+                Ok(None) => {
+                    report.unknown("missing_target_definition");
+                    continue;
+                }
+                Ok(Some(context)) if !context.fresh() => {
+                    report.stale_source();
+                    break;
+                }
+                Ok(Some(context)) if context.representation() != SourceRepresentation::Full => {
+                    report.unknown("body_exceeds_source_window_or_unavailable");
+                    continue;
+                }
+                Ok(Some(context)) => context,
             };
-            let Some(context) = contexts.pop() else {
-                report.unknown("missing_target_definition");
-                continue;
-            };
-            if !context.fresh() {
-                report.stale_source();
-                break;
-            }
-            if context.representation() != SourceRepresentation::Full {
-                report.unknown("body_exceeds_source_window_or_unavailable");
-                continue;
-            }
             let symbol = context.symbol().clone();
             let boundaries = self.trace_boundaries(&project_id, &symbol, report).await?;
             let remaining = request.maximum_steps - steps;
@@ -305,6 +297,26 @@ impl ProjectRuntime {
             }
         }
         Ok(project_id)
+    }
+
+    async fn trace_target_context(
+        &self,
+        id: SymbolId,
+        generation: &GenerationId,
+        cancellation: &ProjectCancellation,
+    ) -> Result<Option<crate::SymbolSourceContext>, ProjectError> {
+        let mut contexts = self
+            .source_context_batch_if_current_with_cancellation(
+                generation,
+                vec![SourceContextRequest::new(
+                    id,
+                    SourceContextOptions::new(0, MAXIMUM_SOURCE_WINDOW_BYTES)?,
+                )],
+                cancellation.clone(),
+            )
+            .await?
+            .ok_or(ProjectError::SourceContextUnavailable)?;
+        Ok(contexts.pop())
     }
 
     async fn trace_identity(

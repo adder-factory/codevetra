@@ -92,7 +92,7 @@ async fn repin_registered(
     installed: &str,
     replacement_timeout: Duration,
 ) -> Result<WatcherRepin, String> {
-    let mut target = crate::upgrade::ManagedTarget::new(executable, installed);
+    let target = crate::upgrade::ManagedTarget::new(executable, installed);
     if registration.removal_pending() {
         registration = finish_remove(registration, manager).await?;
     }
@@ -101,54 +101,9 @@ async fn repin_registered(
     }
     let state = manager.inspect(&registration).await?;
     if state.running {
-        let deadline = tokio::time::Instant::now() + crate::upgrade::SOURCE_VERIFICATION_TIMEOUT;
-        let (identity, decision) =
-            serving_binary(&registration, manager, state, target, deadline).await?;
-        target.contract = Some(match decision {
-            ManagedBinary::Newer(conflict) => return Ok(WatcherRepin::Newer(conflict)),
-            ManagedBinary::Unverified
-                if identity
-                    .manager_pid
-                    .zip(identity.socket_pid)
-                    .is_some_and(|(manager, socket)| manager != socket) =>
-            {
-                return Ok(WatcherRepin::ExternalOwner(identity));
-            }
-            ManagedBinary::Unverified => return Ok(WatcherRepin::Pending(identity)),
-            ManagedBinary::Current(_) if !registration.changed()? => {
-                if registration.resume_pending {
-                    manager.apply(Operation::Reload, &registration).await?;
-                    write(registration, Registration::clear_resume).await?;
-                }
-                return Ok(WatcherRepin::Ready(None));
-            }
-            ManagedBinary::Current(required) | ManagedBinary::NeedsUpgrade(required) => required,
-        });
-        // Record the existing service's resume intent before the final PID
-        // fence so no filesystem write separates that fence from the stop.
-        let previously_pending = registration.resume_pending;
-        registration = write(registration, Registration::mark_resume).await?;
-        let fence = async {
-            let (latest, _) =
-                observe_identity(&registration, manager.inspect(&registration).await?).await?;
-            Ok::<_, String>(latest)
-        }
-        .await;
-        if fence.as_ref() != Ok(&identity) {
-            if !previously_pending {
-                write(registration, Registration::clear_resume)
-                    .await
-                    .map_err(|cleanup| {
-                        let cause = fence
-                            .as_ref()
-                            .err()
-                            .map_or("watcher owner changed", String::as_str);
-                        format!("{cause}. Clearing the unissued restart marker failed ({cleanup}).")
-                    })?;
-            }
-            return fence.map(WatcherRepin::Pending);
-        }
-    } else if state.loaded && (registration.changed()? || registration.resume_pending) {
+        return repin_running(registration, manager, state, target, replacement_timeout).await;
+    }
+    if state.loaded && (registration.changed()? || registration.resume_pending) {
         // A parked unit can be started externally while its definition is
         // being inspected. A newly running process needs its own restart proof.
         let latest = manager.inspect(&registration).await?;
@@ -157,6 +112,73 @@ async fn repin_registered(
             return Ok(WatcherRepin::Pending(identity));
         }
     }
+    apply_repin(registration, manager, state, target, replacement_timeout).await
+}
+
+async fn repin_running(
+    mut registration: Registration,
+    manager: &Manager,
+    state: State,
+    mut target: crate::upgrade::ManagedTarget<'_>,
+    replacement_timeout: Duration,
+) -> Result<WatcherRepin, String> {
+    let deadline = tokio::time::Instant::now() + crate::upgrade::SOURCE_VERIFICATION_TIMEOUT;
+    let (identity, decision) =
+        serving_binary(&registration, manager, state, target, deadline).await?;
+    target.contract = Some(match decision {
+        ManagedBinary::Newer(conflict) => return Ok(WatcherRepin::Newer(conflict)),
+        ManagedBinary::Unverified
+            if identity
+                .manager_pid
+                .zip(identity.socket_pid)
+                .is_some_and(|(manager, socket)| manager != socket) =>
+        {
+            return Ok(WatcherRepin::ExternalOwner(identity));
+        }
+        ManagedBinary::Unverified => return Ok(WatcherRepin::Pending(identity)),
+        ManagedBinary::Current(_) if !registration.changed()? => {
+            if registration.resume_pending {
+                manager.apply(Operation::Reload, &registration).await?;
+                write(registration, Registration::clear_resume).await?;
+            }
+            return Ok(WatcherRepin::Ready(None));
+        }
+        ManagedBinary::Current(required) | ManagedBinary::NeedsUpgrade(required) => required,
+    });
+    // Record the existing service's resume intent before the final PID
+    // fence so no filesystem write separates that fence from the stop.
+    let previously_pending = registration.resume_pending;
+    registration = write(registration, Registration::mark_resume).await?;
+    let fence = async {
+        let (latest, _) =
+            observe_identity(&registration, manager.inspect(&registration).await?).await?;
+        Ok::<_, String>(latest)
+    }
+    .await;
+    if fence.as_ref() != Ok(&identity) {
+        if !previously_pending {
+            write(registration, Registration::clear_resume)
+                .await
+                .map_err(|cleanup| {
+                    let cause = fence
+                        .as_ref()
+                        .err()
+                        .map_or("watcher owner changed", String::as_str);
+                    format!("{cause}. Clearing the unissued restart marker failed ({cleanup}).")
+                })?;
+        }
+        return fence.map(WatcherRepin::Pending);
+    }
+    apply_repin(registration, manager, state, target, replacement_timeout).await
+}
+
+async fn apply_repin(
+    registration: Registration,
+    manager: &Manager,
+    state: State,
+    target: crate::upgrade::ManagedTarget<'_>,
+    replacement_timeout: Duration,
+) -> Result<WatcherRepin, String> {
     let starting = state.running || registration.resume_pending;
     let registration = configure(registration, manager, state, Intent::Upgrade).await?;
     if starting {
@@ -441,14 +463,20 @@ async fn configure(
     // A previous write may have succeeded before daemon-reload failed.
     manager.apply(Operation::Reload, &r).await?;
     if r.resume_pending || (intent == Intent::Start && !state.running) {
-        if r.backend == registration::Backend::Launchd && (unload || !state.loaded) {
-            manager.apply(Operation::Load, &r).await?;
-        } else {
-            manager.apply(Operation::Start, &r).await?;
-        }
+        manager
+            .apply(start_operation(r.backend, state, unload), &r)
+            .await?;
         r = write(r, Registration::clear_resume).await?;
     }
     Ok(r)
+}
+
+fn start_operation(backend: registration::Backend, state: State, unloaded: bool) -> Operation {
+    if backend == registration::Backend::Launchd && (unloaded || !state.loaded) {
+        Operation::Load
+    } else {
+        Operation::Start
+    }
 }
 
 #[cfg(test)]

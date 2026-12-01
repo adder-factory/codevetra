@@ -428,7 +428,11 @@ mod tests {
             .pop()
             .ok_or("missing target")?;
         for rename in [false, true] {
-            for change in [None, Some(false), Some(true)] {
+            for edit in [
+                None,
+                Some((&file, "pub fn newer() {}\n")),
+                Some((&marker, "lib.rs\n")),
+            ] {
                 std::fs::write(&file, original)?;
                 std::fs::write(&marker, "other.rs\n")?;
                 let cancellation = ProjectCancellation::new().with_query_scope();
@@ -436,20 +440,10 @@ mod tests {
                     .query_scope
                     .clone()
                     .ok_or("missing request scope")?;
-                if let Some(ignore) = change {
-                    let edited = if ignore { marker.clone() } else { file.clone() };
+                if let Some((path, replacement)) = edit {
+                    let edited = path.clone();
                     scope.before_next_validation(move || {
-                        assert!(
-                            std::fs::write(
-                                edited,
-                                if ignore {
-                                    "lib.rs\n"
-                                } else {
-                                    "pub fn newer() {}\n"
-                                }
-                            )
-                            .is_ok()
-                        );
+                        assert!(std::fs::write(edited, replacement).is_ok());
                     });
                 }
                 if rename {
@@ -461,14 +455,7 @@ mod tests {
                             cancellation,
                         })
                         .await;
-                    if change.is_some() {
-                        assert!(
-                            matches!(result, Err(RenamePlanError::SourceChanged)),
-                            "{result:?}"
-                        );
-                    } else {
-                        assert_eq!(serde_json::to_value(result?)?["skippedLargeFiles"], 1);
-                    }
+                    assert_corpus_rename_result(result, edit.is_some())?;
                 } else {
                     let result = runtime
                         .audit_imports(ImportAuditRequest::new(
@@ -477,22 +464,50 @@ mod tests {
                             cancellation,
                         ))
                         .await;
-                    if change.is_some() {
-                        assert!(
-                            matches!(result, Err(ImportAuditError::SourceChanged)),
-                            "{result:?}"
-                        );
-                    } else {
-                        assert_eq!(
-                            serde_json::to_value(result?)?["sourceRevision"],
-                            indexed.revision.source_revision.as_str()
-                        );
-                    }
+                    assert_corpus_import_result(
+                        result,
+                        edit.is_some(),
+                        indexed.revision.source_revision.as_str(),
+                    )?;
                 }
                 assert_eq!(scope.discovery_count(), 1);
             }
         }
         native.shutdown().await?;
+        Ok(())
+    }
+
+    fn assert_corpus_rename_result(
+        result: Result<crate::RenamePlan, RenamePlanError>,
+        changed: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if changed {
+            assert!(
+                matches!(result, Err(RenamePlanError::SourceChanged)),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(serde_json::to_value(result?)?["skippedLargeFiles"], 1);
+        }
+        Ok(())
+    }
+
+    fn assert_corpus_import_result(
+        result: Result<crate::ImportAuditReport, ImportAuditError>,
+        changed: bool,
+        source_revision: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if changed {
+            assert!(
+                matches!(result, Err(ImportAuditError::SourceChanged)),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(
+                serde_json::to_value(result?)?["sourceRevision"],
+                source_revision
+            );
+        }
         Ok(())
     }
 }
