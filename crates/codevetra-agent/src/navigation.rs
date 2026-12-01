@@ -238,6 +238,12 @@ pub struct NavigationReport {
 }
 
 impl NavigationReport {
+    /// True when source changed and only the immutable packet can be returned.
+    #[must_use]
+    pub fn stale_evidence(&self) -> bool {
+        self.stop == NavigationStop::StaleEvidence
+    }
+
     fn new(stop: NavigationStop, generation_id: Option<GenerationId>) -> Self {
         Self {
             model: JEV_MODEL,
@@ -257,6 +263,13 @@ impl NavigationReport {
     }
 
     /// Record a redacted provider failure; native evidence is retained.
+    fn discard_changed_source(&mut self) {
+        self.stop = NavigationStop::StaleEvidence;
+        self.decisions.clear();
+        self.candidates.clear();
+        self.source_windows.clear();
+    }
+
     fn provider_unavailable(&mut self, error: JevError) {
         self.stop = NavigationStop::ProviderUnavailable;
         self.provider_error_detail = Some(error.to_string());
@@ -299,8 +312,8 @@ impl ProjectRuntime {
     /// Let an optional Jev provider select bounded reads from native evidence.
     /// Source text and the user's question are disclosed only after project opt-in.
     /// # Errors
-    /// Cancellation, source changes and generation changes abort rather than
-    /// returning a mixed-generation result. Provider outages retain native evidence.
+    /// Cancellation and generation changes abort. Source drift discards the provider's
+    /// navigation and leaves the pinned packet available with stale evidence.
     pub async fn navigate(
         &self,
         request: NavigationRequest<'_>,
@@ -396,14 +409,19 @@ impl<'a> Navigator<'a> {
             // full source check still rejects any edit made during navigation.
             self.check_generation().await?;
             self.hydrate_candidates().await?;
-            self.run(provider).await?;
-            self.check_source().await
+            let outcome = async {
+                self.run(provider).await?;
+                self.check_source().await
+            }
+            .await;
+            if matches!(outcome, Err(ProjectError::QuerySourceChanged)) {
+                self.check_generation().await?;
+                self.ledger.report.discard_changed_source();
+                return Ok(());
+            }
+            outcome
         }))
         .await
-        .map_err(|error| match error {
-            ProjectError::QuerySourceChanged => ProjectError::SourceContextUnavailable,
-            other => other,
-        })
     }
 
     async fn hydrate_candidates(&mut self) -> Result<(), ProjectError> {
@@ -456,18 +474,19 @@ impl<'a> Navigator<'a> {
     }
 
     async fn check_source(&self) -> Result<(), ProjectError> {
-        let status = self
+        let (snapshot, fresh) = self
             .runtime
-            .freshness_status(self.cancellation.clone())
+            .query_snapshot(self.cancellation.clone())
             .await?;
-        if !status.fresh
-            || status.snapshot.as_ref().is_none_or(|snapshot| {
-                &snapshot.project_id != self.request.project_id
-                    || snapshot.current.as_ref().map(|g| &g.generation_id)
-                        != self.ledger.report.generation_id.as_ref()
-            })
-        {
+        if snapshot.as_ref().is_none_or(|snapshot| {
+            &snapshot.project_id != self.request.project_id
+                || snapshot.current.as_ref().map(|g| &g.generation_id)
+                    != self.ledger.report.generation_id.as_ref()
+        }) {
             return Err(ProjectError::SourceContextUnavailable);
+        }
+        if !fresh {
+            return Err(ProjectError::QuerySourceChanged);
         }
         Ok(())
     }
@@ -615,7 +634,7 @@ impl<'a> Navigator<'a> {
             )
             .await?;
         if sources.iter().any(|source| !source.fresh()) {
-            return Err(ProjectError::SourceContextUnavailable);
+            return Err(ProjectError::QuerySourceChanged);
         }
         self.ledger.report.source_windows.extend(sources);
         Ok(())

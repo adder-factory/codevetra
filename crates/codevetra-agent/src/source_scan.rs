@@ -7,7 +7,7 @@ mod settled_stamps;
 
 mod audit;
 mod observed;
-pub(crate) use audit::AuditCorpus;
+pub(crate) use audit::{AuditCorpus, AuditManifest};
 
 pub(crate) use observed::{
     ObservationCache, ObservationPolicy, ObservationReuse, ObservedFile, ObservedSources,
@@ -23,6 +23,36 @@ use std::{
     collections::BTreeSet,
     sync::{Mutex, mpsc},
 };
+
+/// A changed checkout proves the query is stale but supplies no verified live bytes.
+pub(super) fn stable_query_source<T>(
+    source: Result<T, ProjectError>,
+) -> Result<Option<T>, ProjectError> {
+    match source {
+        Ok(observation) => Ok(Some(observation)),
+        Err(ProjectError::QuerySourceChanged) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+// A listed regular file was within the byte ceiling. An absence or replacement
+// at its actual read is source drift, even if the pathname is restored.
+fn listed_source<T>(
+    source: Result<Option<T>, SourceReadError>,
+    query: bool,
+) -> Result<Option<T>, ProjectError> {
+    match source {
+        Ok(Some(snapshot)) => Ok(Some(snapshot)),
+        Err(SourceReadError::UnsupportedLanguage) => Ok(None),
+        Ok(None) | Err(SourceReadError::NotRegularFile | SourceReadError::SourceTooLarge)
+            if query =>
+        {
+            Err(ProjectError::QuerySourceChanged)
+        }
+        Err(SourceReadError::Cancelled) if query => Err(ProjectError::RequestCancelled),
+        Ok(None) | Err(_) => Err(ProjectError::SourceScanFailed),
+    }
+}
 
 pub(crate) fn discovery_error(
     error: codevetra_extract::SourceDiscoveryError,
@@ -237,13 +267,15 @@ impl HashScan<'_> {
                 stamp: Some(stamp),
             }));
         }
-        let snapshot = match self.root.read_with_cancellation(
-            file.path(),
-            SourceReadOptions::new(self.limits, &mut cancelled),
-        ) {
-            Ok(snapshot) => snapshot,
-            Err(SourceReadError::UnsupportedLanguage) => return Ok(None),
-            Err(_) => return Err(ProjectError::SourceScanFailed),
+        let Some(snapshot) = listed_source(
+            self.root.read_listed_with_cancellation(
+                file.path(),
+                SourceReadOptions::new(self.limits, &mut cancelled),
+            ),
+            self.reuse.is_some(),
+        )?
+        else {
+            return Ok(None);
         };
         capture(&snapshot)?;
         Ok(Some(Observation {

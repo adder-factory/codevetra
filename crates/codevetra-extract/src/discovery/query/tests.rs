@@ -78,6 +78,40 @@ impl Tree {
 }
 
 #[test]
+fn a_listed_entry_disappearing_before_metadata_is_source_drift() -> TestResult {
+    let tree = Tree::new()?;
+    let root = tree.query.root.canonical_path();
+    let directory = root.join("b");
+    let mut listing = fs::read_dir(&directory)?;
+    let entry = listing.next().ok_or("empty fixture directory")??;
+    let Some(Entry::File { path: Ok(path), .. }) = Entry::from_entry(&tree.query.root, &entry)?
+    else {
+        return Err("source file was not enumerated".into());
+    };
+    fs::remove_file(entry.path())?;
+    let mut collector =
+        SourceCollector::new(root, tree.query.root.discovery_policy(), tree.query.limits);
+    assert!(matches!(
+        collector.insert_walk_file(&path, &entry.path()),
+        Err(SourceDiscoveryError::Changed)
+    ));
+    let mut scan = DirectoryScan {
+        previous: &tree.query,
+        next: tree.query.empty(),
+        cutoff: None,
+        recording: None,
+    };
+    let directories = scan.child_directories(root, &mut || false)?;
+    assert!(directories.contains(&directory));
+    fs::remove_dir(&directory)?;
+    assert!(matches!(
+        scan.child_directories(&directory, &mut || false),
+        Err(SourceDiscoveryError::Changed)
+    ));
+    Ok(())
+}
+
+#[test]
 fn disabling_listing_reuse_rereads_every_directory_at_both_request_fences() -> TestResult {
     let tree = Tree::warm()?;
     let mut query =

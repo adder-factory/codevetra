@@ -67,7 +67,9 @@ impl Entry {
         root: &SourceRoot,
         entry: &fs::DirEntry,
     ) -> Result<Option<Self>, SourceDiscoveryError> {
-        let kind = entry.file_type().map_err(|_| SourceDiscoveryError::Walk)?;
+        let kind = entry
+            .file_type()
+            .map_err(|error| super::listed_entry_error(&error))?;
         let name = entry.file_name();
         if kind.is_dir() {
             return Ok(Some(Self::Directory(name)));
@@ -187,6 +189,15 @@ pub(super) struct DirectoryScan<'a> {
     recording: Option<DirectoryInventory>,
 }
 
+fn listed_directory_metadata(path: &Path) -> Result<fs::Metadata, SourceDiscoveryError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| super::listed_entry_error(&error))?;
+    if metadata.is_dir() {
+        Ok(metadata)
+    } else {
+        Err(SourceDiscoveryError::Changed)
+    }
+}
+
 impl DirectoryScan<'_> {
     fn visit(
         &mut self,
@@ -206,14 +217,9 @@ impl DirectoryScan<'_> {
             .skip(1)
             .take_while(|path| path.starts_with(root))
         {
-            if !fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_dir()) {
-                return Err(SourceDiscoveryError::Walk);
-            }
+            listed_directory_metadata(ancestor)?;
         }
-        let metadata = fs::symlink_metadata(directory).map_err(|_| SourceDiscoveryError::Walk)?;
-        if !metadata.is_dir() {
-            return Err(SourceDiscoveryError::Walk);
-        }
+        let metadata = listed_directory_metadata(directory)?;
         let stamp = self
             .cutoff
             .filter(|_| self.previous.reuse_listings)
@@ -255,9 +261,9 @@ impl DirectoryScan<'_> {
             .as_ref()
             .filter(|_| charge <= available)
             .map(|_| Vec::new());
-        for raw in fs::read_dir(directory).map_err(|_| SourceDiscoveryError::Walk)? {
+        for raw in fs::read_dir(directory).map_err(|error| super::listed_entry_error(&error))? {
             check_cancelled(cancelled)?;
-            let raw = raw.map_err(|_| SourceDiscoveryError::Walk)?;
+            let raw = raw.map_err(|error| super::listed_entry_error(&error))?;
             if let Some(entry) = Entry::from_entry(&self.next.root, &raw)? {
                 visit(&entry)?;
                 charge = charge.saturating_add(entry.charge());

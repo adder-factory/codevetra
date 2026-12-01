@@ -5987,6 +5987,33 @@ struct ExploreInput<'input> {
     navigation: NavigationPolicy,
 }
 
+impl ExploreInput<'_> {
+    fn source_windows(
+        &self,
+        freshness: IndexFreshness,
+        cancellation: ProjectCancellation,
+    ) -> ExploreSourceInput<'_> {
+        ExploreSourceInput {
+            task: self.query,
+            source_policy: self.source_policy,
+            freshness,
+            summary: self.summary || self.low_tokens,
+            max_files: self.max_files,
+            cancellation,
+        }
+    }
+
+    fn navigation_policy(&self) -> NavigationPolicy {
+        if self.low_tokens {
+            NavigationPolicy::LowTokens
+        } else if self.summary {
+            NavigationPolicy::Summary
+        } else {
+            self.navigation
+        }
+    }
+}
+
 fn parse_explore_input(arguments: &Map<String, Value>) -> Result<ExploreInput<'_>, ToolError> {
     reject_unknown(
         arguments,
@@ -6631,6 +6658,31 @@ impl ContextTools<'_> {
         }
     }
 
+    async fn explore_navigation(
+        &self,
+        project_id: &ProjectId,
+        task: &str,
+        packet: &ContextPacket,
+        policy: NavigationPolicy,
+        sources: Option<&codevetra_agent::SourceAllocation>,
+        cancellation: ProjectCancellation,
+    ) -> Result<codevetra_agent::NavigationReport, ToolError> {
+        let navigation_request = NavigationRequest::new(project_id, task, packet)
+            .map_err(|error| project_error(&error))?
+            .with_policy(policy);
+        let navigation_request = if let Some(allocation) = sources {
+            navigation_request
+                .with_source_allocation(allocation)
+                .map_err(|error| project_error(&error))?
+        } else {
+            navigation_request
+        };
+        self.runtime
+            .navigate(navigation_request, cancellation)
+            .await
+            .map_err(|error| project_error(&error))
+    }
+
     async fn explore(
         &self,
         arguments: Map<String, Value>,
@@ -6641,13 +6693,7 @@ impl ContextTools<'_> {
             current_project_for_evidence(self, cancellation.clone(), input.allow_stale).await?;
         let intent = TaskIntent::ArchitectureSurvey;
         let budget = ContextBudget::for_intent(intent);
-        let policy = if input.low_tokens {
-            NavigationPolicy::LowTokens
-        } else if input.summary {
-            NavigationPolicy::Summary
-        } else {
-            input.navigation
-        };
+        let policy = input.navigation_policy();
         let packet = retrieve_context_packet(
             self,
             ContextRetrievalInput {
@@ -6666,7 +6712,7 @@ impl ContextTools<'_> {
             },
         )
         .await?;
-        let packet = with_stale_overlay(
+        let mut packet = with_stale_overlay(
             self,
             packet,
             StaleOverlayInput {
@@ -6676,34 +6722,40 @@ impl ContextTools<'_> {
             },
         )
         .await?;
-        let sources = explore_source_windows(
+        let mut sources = explore_source_windows(
             self,
             &packet,
-            ExploreSourceInput {
-                task: input.query,
-                source_policy: input.source_policy,
-                freshness,
-                summary: input.summary || input.low_tokens,
-                max_files: input.max_files,
-                cancellation: cancellation.clone(),
-            },
+            input.source_windows(freshness, cancellation.clone()),
         )
         .await?;
-        let navigation_request = NavigationRequest::new(&project_id, input.query, &packet)
-            .map_err(|error| project_error(&error))?
-            .with_policy(policy);
-        let navigation_request = if let Some(allocation) = &sources {
-            navigation_request
-                .with_source_allocation(allocation)
-                .map_err(|error| project_error(&error))?
-        } else {
-            navigation_request
-        };
+        if sources
+            .as_ref()
+            .is_some_and(|allocation| allocation.windows.iter().any(|source| !source.fresh()))
+        {
+            if !input.allow_stale {
+                return Err(project_error(&ProjectError::SourceContextUnavailable));
+            }
+            packet = packet.with_stale_source();
+            sources = None;
+        }
         let navigation = self
-            .runtime
-            .navigate(navigation_request, cancellation)
-            .await
-            .map_err(|error| project_error(&error))?;
+            .explore_navigation(
+                &project_id,
+                input.query,
+                &packet,
+                policy,
+                sources.as_ref(),
+                cancellation,
+            )
+            .await?;
+        if navigation.stale_evidence() {
+            if !input.allow_stale {
+                return Err(project_error(&ProjectError::SourceContextUnavailable));
+            }
+            packet = packet.with_stale_source();
+            sources = None;
+        }
+        let freshness = packet.freshness();
         let packet = if input.low_tokens {
             compact_explore_packet(&packet)?
         } else {
@@ -9635,8 +9687,8 @@ impl InsightTools<'_> {
             allow_stale,
         } = parse_biomarker_request(&arguments)?;
         let layer_cancellation = cancellation.clone();
-        let (project_id, freshness) =
-            current_project_for_evidence(self, cancellation, allow_stale).await?;
+        let (project_id, generation_id, freshness) =
+            current_project_generation_for_evidence(self, cancellation, allow_stale).await?;
         let source_settings =
             load_project_source_settings(self.runtime.project_root_for_host_operations())
                 .map_err(project_llm_error)?;
@@ -9675,11 +9727,29 @@ impl InsightTools<'_> {
                 BiomarkerPresentation { format, low_tokens },
             );
         };
-        let layer_report = self
+        let layer_report = match self
             .runtime
-            .analyze_layers(&project_id, layer_cancellation)
+            .analyze_layers(&project_id, layer_cancellation.clone())
             .await
-            .map_err(internal_error)?;
+        {
+            Ok(report) => report,
+            Err(codevetra_agent::LayerAnalysisError::SourceChanged) if allow_stale => {
+                let pinned =
+                    stale_audit_generation(self, &generation_id, layer_cancellation).await?;
+                return biomarker_result(
+                    IndexFreshness::Stale,
+                    &json!({
+                        "mode": mode.as_str(), "state": "source_changed", "generationId": pinned.generation_id,
+                        "sourceRevision": pinned.source_revision, "indexedStructuralStats": stats,
+                    }),
+                    BiomarkerPresentation { format, low_tokens },
+                );
+            }
+            Err(codevetra_agent::LayerAnalysisError::SourceChanged) => {
+                return Err(stale_index_error());
+            }
+            Err(error) => return Err(internal_error(error)),
+        };
         let layer_coverage = json!({
             "state": if layer_report.configured() { "evaluated" } else { "not_configured" },
             "importsEvaluated": layer_report.imports_evaluated(),
@@ -10018,21 +10088,38 @@ impl InsightTools<'_> {
             input.requested_source
         };
         let options = input.audit_options(&arguments, source)?;
+        let project = self.runtime.database().project_id();
+        let before = self
+            .runtime
+            .database()
+            .current_generation_record(project)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(|| safe_error(ToolErrorCode::NotReady, NO_PUBLISHED_INDEX))?;
         let report = self
             .runtime
             .audit_imports(ImportAuditRequest::new(
-                self.runtime.database().project_id().clone(),
+                project.clone(),
                 options,
-                cancellation,
+                cancellation.clone(),
             ))
-            .await
-            .map_err(|error| {
-                if error == ImportAuditError::SourceChanged && !input.allow_stale {
-                    stale_index_error()
-                } else {
-                    import_audit_error(error)
-                }
-            })?;
+            .await;
+        let report = match report {
+            Ok(report) => report,
+            Err(ImportAuditError::SourceChanged) if input.allow_stale => {
+                let pinned =
+                    stale_audit_generation(self, before.generation_id(), cancellation).await?;
+                return fresh_json_result(
+                    IndexFreshness::Stale,
+                    &json!({
+                        "state": "source_changed", "source": source,
+                        "generationId": pinned.generation_id, "sourceRevision": pinned.source_revision
+                    }),
+                );
+            }
+            Err(ImportAuditError::SourceChanged) => return Err(stale_index_error()),
+            Err(error) => return Err(import_audit_error(error)),
+        };
         fresh_json_result(
             observed_freshness(
                 report.digest_version == codevetra_domain::GenerationDigestVersion::CURRENT,
@@ -12104,18 +12191,27 @@ impl SummaryReviewTools<'_> {
             .runtime
             .plan_rename(RenamePlanRequest {
                 project_id: project_id.clone(),
-                definition: symbol,
+                definition: symbol.clone(),
                 options: RenamePlanOptions::new(limit, doc_limit).map_err(rename_plan_error)?,
                 cancellation: cancellation.clone(),
             })
-            .await
-            .map_err(|error| {
-                if error == RenamePlanError::SourceChanged && !allow_stale {
-                    stale_index_error()
-                } else {
-                    rename_plan_error(error)
-                }
-            })?;
+            .await;
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(RenamePlanError::SourceChanged) if allow_stale => {
+                let pinned =
+                    stale_audit_generation(self, symbol.generation_id(), cancellation).await?;
+                return fresh_json_result(
+                    IndexFreshness::Stale,
+                    &json!({
+                        "state": "source_changed", "generationId": pinned.generation_id,
+                        "sourceRevision": pinned.source_revision, "definition": symbol, "newName": new_name
+                    }),
+                );
+            }
+            Err(RenamePlanError::SourceChanged) => return Err(stale_index_error()),
+            Err(error) => return Err(rename_plan_error(error)),
+        };
         let freshness = observed_freshness(
             plan.digest_version == codevetra_domain::GenerationDigestVersion::CURRENT,
             allow_stale,
@@ -12331,7 +12427,7 @@ impl SummaryReviewTools<'_> {
     ) -> Result<ToolResult, ToolError> {
         let input = parse_risk_review_input(&arguments)?;
         let layer_cancellation = cancellation.clone();
-        let (project_id, generation_id, freshness) =
+        let (project_id, generation_id, mut freshness) =
             current_project_generation_for_evidence(self, cancellation, input.allow_stale).await?;
         let (coverage_query, finding_query) = risk_review_queries(&input)?;
         let database = self.runtime.database();
@@ -12340,8 +12436,16 @@ impl SummaryReviewTools<'_> {
             database.current_structural_hotspots(&project_id, input.top_n),
             database.current_symbol_coverage(&project_id, &coverage_query),
             database.current_dead_code(&project_id, input.top_n, false),
-            self.runtime.analyze_layers(&project_id, layer_cancellation),
+            self.runtime
+                .analyze_layers(&project_id, layer_cancellation.clone()),
         );
+        if matches!(
+            layers,
+            Err(codevetra_agent::LayerAnalysisError::SourceChanged)
+        ) {
+            stale_audit_generation(self, &generation_id, layer_cancellation).await?;
+            freshness = observed_freshness(false, input.allow_stale)?;
+        }
         let mut lens_status = Map::new();
         let mut findings = risk_finding_values(findings, input.top_n, &mut lens_status)?;
         let RiskLayerFindingsOutput {
@@ -16793,6 +16897,7 @@ async fn observe_project_status(
         Ok(status) => Ok(ObservedProjectStatus::Verified(Box::new(status))),
         Err(
             error @ (ProjectError::ProjectConfiguration(_)
+            | ProjectError::QuerySourceChanged
             | ProjectError::SourceScanFailed
             | ProjectError::ProjectRootUnavailable
             | ProjectError::ScipOverlayInvalid),
@@ -16813,7 +16918,7 @@ async fn observe_project_status(
                 "complete":completeness.complete, "skipped_item_count":completeness.skipped_item_count,
                 "failed_parse_count":completeness.failed_parse_count, "skipped_parse_count":completeness.skipped_parse_count,
                 "unindexable_file_count":completeness.unindexable_file_count,
-                "freshness_state":"unavailable", "freshness_error":project_error_reason(&error)
+                "freshness_state":if error == ProjectError::QuerySourceChanged { "stale" } else { "unavailable" }, "freshness_error":project_error_reason(&error)
             })))
         }
         Err(error) => Err(project_error(&error)),
@@ -19296,12 +19401,12 @@ async fn current_project_generation(
     handler: &CodeVetraMcpHandler,
     cancellation: ProjectCancellation,
 ) -> Result<(ProjectId, GenerationId, IndexFreshness), ToolError> {
-    let status = handler
+    let (snapshot, fresh) = handler
         .runtime
-        .freshness_status(cancellation)
+        .query_snapshot(cancellation)
         .await
         .map_err(|error| project_error(&error))?;
-    let Some(snapshot) = status.snapshot else {
+    let Some(snapshot) = snapshot else {
         return Err(safe_error(ToolErrorCode::NotReady, NO_PROJECT_INDEX));
     };
     let current = snapshot
@@ -19310,12 +19415,41 @@ async fn current_project_generation(
     Ok((
         snapshot.project_id,
         current.generation_id,
-        if status.fresh {
+        if fresh {
             IndexFreshness::Current
         } else {
             IndexFreshness::Stale
         },
     ))
+}
+
+// Live classifications and edit spans require a complete matching corpus. Only
+// identify an unfinished audit as stale when its own publication is still current.
+async fn stale_audit_generation(
+    handler: &CodeVetraMcpHandler,
+    expected: &GenerationId,
+    cancellation: ProjectCancellation,
+) -> Result<codevetra_db::ProjectCurrentGeneration, ToolError> {
+    #[cfg(test)]
+    handler
+        .session_trace
+        .pause_at("stale-audit-generation")
+        .await;
+    let snapshot = handler
+        .runtime
+        .published_snapshot(&cancellation)
+        .await
+        .map_err(|error| project_error(&error))?;
+    let current = snapshot
+        .and_then(|snapshot| snapshot.current)
+        .ok_or_else(|| safe_error(ToolErrorCode::NotReady, NO_PUBLISHED_INDEX))?;
+    if &current.generation_id != expected {
+        return Err(context_failure_error(
+            RetrievalFailureStage::Retrieval,
+            RetrievalFailureCause::GenerationChanged,
+        ));
+    }
+    Ok(current)
 }
 
 async fn current_project_generation_for_evidence(
@@ -20468,7 +20602,7 @@ fn imports_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, To
         "excludeFixtures": {"type": "boolean", "default": true},
         "limit": {"type": "integer", "minimum": 1, "maximum": IMPORTS_MAXIMUM_LIMIT},
         "lowTokens": {"type": "boolean"},
-        "allowStale": {"type": "boolean"}
+        "allowStale": {"type": "boolean", "description": "Return the pinned generation with state source_changed when live lines cannot be verified."}
     });
     read_definition(ReadDefinition {
         name: IMPORTS_TOOL,
@@ -20508,7 +20642,7 @@ fn propose_rename_definition(
         "newName": {"type": "string", "minLength": 1, "maxLength": RENAME_MAXIMUM_NAME_BYTES},
         "limit": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAXIMUM_LIMIT},
         "docLimit": {"type": "integer", "minimum": 0, "maximum": INSIGHT_MAXIMUM_LIMIT},
-        "allowStale": {"type": "boolean"}
+        "allowStale": {"type": "boolean", "description": "Return the indexed definition with state source_changed when source changes during planning."}
     });
     read_definition(ReadDefinition {
         name: PROPOSE_RENAME_TOOL,
@@ -25957,7 +26091,7 @@ impl From<ImportAuditError> for EvidenceFailure {
         match error {
             ImportAuditError::NotIndexed => Self::NotReady(NO_PUBLISHED_INDEX),
             ImportAuditError::InvalidOptions => Self::InvalidArguments,
-            ImportAuditError::SourceChanged => Self::NotReady(
+            ImportAuditError::SourceChanged | ImportAuditError::EvidenceMismatch => Self::NotReady(
                 "Import classification requires a fresh unchanged source generation; synchronize and retry",
             ),
             ImportAuditError::EvidenceLimit => {
@@ -25980,7 +26114,7 @@ fn import_audit_error(error: ImportAuditError) -> ToolError {
 fn rename_plan_error(error: RenamePlanError) -> ToolError {
     match error {
         RenamePlanError::InvalidOptions => invalid_arguments(),
-        RenamePlanError::SourceChanged => safe_error(
+        RenamePlanError::SourceChanged | RenamePlanError::EvidenceMismatch => safe_error(
             ToolErrorCode::NotReady,
             "Rename planning requires a fresh unchanged source generation; synchronize and retry",
         ),
@@ -26196,10 +26330,7 @@ fn project_operation_error(error: &ProjectError) -> ToolError {
             RetrievalFailureCause::InvalidEvidence,
         ),
         ProjectError::RetrievalFailed { stage, cause } => context_failure_error(*stage, *cause),
-        ProjectError::QuerySourceChanged => safe_error(
-            ToolErrorCode::Conflict,
-            "Source membership changed during the query. Retry the read.",
-        ),
+        ProjectError::QuerySourceChanged => stale_index_error(),
         ProjectError::SourceChangedDuringIndex => safe_error(
             ToolErrorCode::Unavailable,
             "Source changed repeatedly while CodeVetra was indexing; retry after the active writes settle",

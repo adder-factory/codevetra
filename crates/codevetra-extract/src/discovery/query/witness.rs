@@ -309,14 +309,7 @@ impl DirectoryInventory {
 
 fn verify_directory(path: &Path, cancelled: &mut impl FnMut() -> bool) -> Result<()> {
     check_cancelled(cancelled)?;
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(SourceDiscoveryError::Changed),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err(SourceDiscoveryError::Changed)
-        }
-        Err(_) => Err(SourceDiscoveryError::Walk),
-    }
+    super::listed_directory_metadata(path).map(|_| ())
 }
 
 mod git;

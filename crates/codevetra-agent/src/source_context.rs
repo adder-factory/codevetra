@@ -166,7 +166,7 @@ pub struct FileSourceExcerpt {
 #[serde(rename_all = "camelCase")]
 pub struct FileSourceContext {
     file: CurrentFileRecord,
-    live_source_revision: ContentDigest,
+    live_source_revision: Option<ContentDigest>,
     fresh: bool,
     file_fresh: bool,
     excerpt: Option<FileSourceExcerpt>,
@@ -289,7 +289,7 @@ impl SourceExcerpt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SymbolSourceContext {
     symbol: CurrentSymbolRecord,
-    live_source_revision: ContentDigest,
+    live_source_revision: Option<ContentDigest>,
     fresh: bool,
     excerpt: Option<SourceExcerpt>,
     live_source: bool,
@@ -431,11 +431,11 @@ impl ProjectRuntime {
             return Ok(None);
         };
         let paths = symbols.iter().map(|symbol| symbol.path().clone()).collect();
-        let source = self
-            .scan_source_batch(paths, Some(&current.source_admission), cancellation.clone())
-            .await?;
-        let fresh = current.source_revision == source.digest.as_str()
-            && current.digest_version == GenerationDigestVersion::CURRENT;
+        let source = crate::source_scan::stable_query_source(
+            self.scan_source_batch(paths, Some(&current.source_admission), cancellation.clone())
+                .await,
+        )?;
+        let fresh = source_matches_generation(source.as_ref(), current);
         let mut contexts = Vec::new();
         contexts
             .try_reserve_exact(requests.len())
@@ -462,7 +462,7 @@ impl ProjectRuntime {
             contexts.push(build_symbol_source_context(SymbolSourceContextInput {
                 symbol: symbol.clone(),
                 indexed_file: &file,
-                source: &source,
+                source: source.as_ref(),
                 fresh,
                 options: request.options,
             })?);
@@ -561,9 +561,10 @@ impl ProjectRuntime {
         if symbol.generation_id() != &current.generation_id {
             return Ok(None);
         }
-        let source = self
-            .scan_source(Some(symbol.path().clone()), cancellation)
-            .await?;
+        let source = crate::source_scan::stable_query_source(
+            self.scan_source(Some(symbol.path().clone()), cancellation)
+                .await,
+        )?;
         if !self.generation_is_current(&before).await? {
             return if can_retry {
                 Ok(None)
@@ -581,13 +582,12 @@ impl ProjectRuntime {
             .await
             .map_err(|_| ProjectError::SourceContextUnavailable)?
             .ok_or(ProjectError::SourceContextUnavailable)?;
-        let fresh = current.source_revision == source.digest.as_str()
-            && current.digest_version == GenerationDigestVersion::CURRENT;
+        let fresh = source_matches_generation(source.as_ref(), current);
         Ok(Some(build_symbol_source_context(
             SymbolSourceContextInput {
                 symbol,
                 indexed_file: &indexed_file,
-                source: &source,
+                source: source.as_ref(),
                 fresh,
                 options,
             },
@@ -681,18 +681,20 @@ impl ProjectRuntime {
                 }
                 Ok(None) | Err(_) => return Err(ProjectError::SourceContextUnavailable),
             };
-            let source = self
-                .scan_source(Some(path.clone()), cancellation.clone())
-                .await?;
+            let source = crate::source_scan::stable_query_source(
+                self.scan_source(Some(path.clone()), cancellation.clone())
+                    .await,
+            )?;
             if !self.generation_is_current(&before).await? {
                 if attempt + 1 < SOURCE_CONTEXT_ATTEMPTS {
                     continue;
                 }
                 return Err(ProjectError::SourceContextUnavailable);
             }
-            let fresh = current.source_revision == source.digest.as_str()
-                && current.digest_version == GenerationDigestVersion::CURRENT;
-            let capture = source.captures.get(&path);
+            let fresh = source_matches_generation(source.as_ref(), current);
+            let capture = source
+                .as_ref()
+                .and_then(|source| source.captures.get(&path));
             let file_fresh =
                 capture.is_some_and(|capture| &capture.content_hash == file.content_hash());
             let excerpt = if file_fresh {
@@ -705,7 +707,7 @@ impl ProjectRuntime {
             };
             return Ok(FileSourceContext {
                 file,
-                live_source_revision: source.digest,
+                live_source_revision: source.map(|source| source.digest),
                 fresh,
                 file_fresh,
                 excerpt,
@@ -747,9 +749,17 @@ struct SourceContextAttempt<'a> {
 struct SymbolSourceContextInput<'a> {
     symbol: CurrentSymbolRecord,
     indexed_file: &'a CurrentFileRecord,
-    source: &'a crate::SourceRevision,
+    source: Option<&'a crate::SourceRevision>,
     fresh: bool,
     options: SourceContextOptions,
+}
+
+fn source_matches_generation(
+    source: Option<&crate::SourceRevision>,
+    current: &codevetra_db::ProjectCurrentGeneration,
+) -> bool {
+    current.digest_version == GenerationDigestVersion::CURRENT
+        && source.is_some_and(|source| current.source_revision == source.digest.as_str())
 }
 
 fn build_symbol_source_context(
@@ -762,10 +772,10 @@ fn build_symbol_source_context(
         fresh,
         options,
     } = input;
-    let capture = source.captures.get(symbol.path());
+    let capture = source.and_then(|source| source.captures.get(symbol.path()));
     let file_fresh =
         capture.is_some_and(|capture| &capture.content_hash == indexed_file.content_hash());
-    let live_source = !file_fresh && options.allow_stale_live_source;
+    let live_source = capture.is_some() && !file_fresh && options.allow_stale_live_source;
     let excerpt = if (file_fresh || live_source) && options.detail != SourceDetail::Outline {
         let captured = capture
             .map(|capture| capture.source.as_ref())
@@ -785,7 +795,7 @@ fn build_symbol_source_context(
             .representation(&symbol, excerpt.as_ref(), file_fresh);
     Ok(SymbolSourceContext {
         symbol,
-        live_source_revision: source.digest.clone(),
+        live_source_revision: source.map(|source| source.digest.clone()),
         fresh,
         excerpt,
         live_source,

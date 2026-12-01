@@ -170,6 +170,51 @@ impl ProjectRuntime {
             .await
     }
 
+    /// Read the published snapshot and its live freshness for indexed evidence.
+    /// A change to the request's source inventory leaves the snapshot readable and stale.
+    /// # Errors
+    /// Propagates storage, admission, cancellation and other source failures.
+    pub async fn query_snapshot(
+        &self,
+        cancellation: ProjectCancellation,
+    ) -> Result<(Option<codevetra_db::ProjectSnapshot>, bool), ProjectError> {
+        if let Some(status) = crate::source_scan::stable_query_source(
+            self.freshness_status(cancellation.clone()).await,
+        )? {
+            return Ok((status.snapshot, status.fresh));
+        }
+        Ok((self.published_snapshot(&cancellation).await?, false))
+    }
+
+    /// Read the current publication and validate its stored source admission.
+    /// # Errors
+    /// Propagates storage, cancellation, and invalid publication metadata.
+    pub async fn published_snapshot(
+        &self,
+        cancellation: &ProjectCancellation,
+    ) -> Result<Option<codevetra_db::ProjectSnapshot>, ProjectError> {
+        let snapshot = crate::cancellable_project_read(cancellation, async {
+            self.database
+                .project_snapshot_by_root(&self.root_identity)
+                .await
+                .map_err(|_| ProjectError::StatusFailed)
+        })
+        .await?;
+        if snapshot
+            .as_ref()
+            .and_then(|project| project.current.as_ref())
+            .is_some_and(|current| {
+                !codevetra_db::rocks::GraphPublicationInput::valid_stored_admission(
+                    current.source_admission.run_excludes(),
+                    current.source_admission.maximum_file_bytes(),
+                )
+            })
+        {
+            return Err(query_publication_changed());
+        }
+        Ok(snapshot)
+    }
+
     async fn status_observing(
         &self,
         cancellation: ProjectCancellation,

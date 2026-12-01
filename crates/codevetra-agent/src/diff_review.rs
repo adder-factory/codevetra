@@ -640,14 +640,14 @@ impl crate::ProjectRuntime {
         if let Some(filter) = input.path_filter.as_ref() {
             comparison.retain_path_filter(filter, input.options.max_changed_files);
         }
-        let status = self
-            .freshness_status(input.cancellation.clone())
+        let (snapshot, fresh) = self
+            .query_snapshot(input.cancellation.clone())
             .await
             .map_err(|error| map_project_error(&error))?;
-        let (project_id, freshness) = match status.snapshot {
+        let (project_id, freshness) = match snapshot {
             Some(snapshot) if snapshot.current.is_some() => (
                 Some(snapshot.project_id),
-                if status.fresh {
+                if fresh {
                     IndexFreshness::Current
                 } else {
                     IndexFreshness::Stale

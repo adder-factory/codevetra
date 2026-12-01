@@ -93,6 +93,19 @@ impl SourceRoot {
     where
         Cancel: FnMut() -> bool,
     {
+        self.read_listed_with_cancellation(path, options)?
+            .ok_or(SourceReadError::FileUnavailable)
+    }
+
+    /// Read an enumerated file. An absent path or parent at the actual read returns
+    /// `None`, even when another writer recreates the path immediately afterwards.
+    /// # Errors
+    /// Propagates cancellation, root escapes, invalid source, limits and other I/O failures.
+    pub fn read_listed_with_cancellation<Cancel: FnMut() -> bool>(
+        &self,
+        path: &NormalizedPath,
+        options: SourceReadOptions<Cancel>,
+    ) -> Result<Option<SourceSnapshot>, SourceReadError> {
         let SourceReadOptions {
             limits,
             mut cancelled,
@@ -100,7 +113,9 @@ impl SourceRoot {
         if cancelled() {
             return Err(SourceReadError::Cancelled);
         }
-        let (mut file, capacity) = self.open_source(path, limits)?;
+        let Some((mut file, capacity)) = self.open_source(path, limits)? else {
+            return Ok(None);
+        };
         let mut utf8 = Utf8Accumulator::with_capacity(capacity)?;
         let mut hasher = blake3::Hasher::new();
         let mut byte_size = 0_usize;
@@ -109,9 +124,9 @@ impl SourceRoot {
             if cancelled() {
                 return Err(SourceReadError::Cancelled);
             }
-            let read = file
-                .read(&mut chunk)
-                .map_err(|_| SourceReadError::FileUnavailable)?;
+            let Some(read) = existing_source(file.read(&mut chunk))? else {
+                return Ok(None);
+            };
             if read == 0 {
                 break;
             }
@@ -140,30 +155,35 @@ impl SourceRoot {
         if !self.discovery_policy.allows_language(snapshot.language()) {
             return Err(SourceReadError::UnsupportedLanguage);
         }
-        Ok(snapshot)
+        Ok(Some(snapshot))
     }
 
     fn open_source(
         &self,
         path: &NormalizedPath,
         limits: SourceLimits,
-    ) -> Result<(File, usize), SourceReadError> {
+    ) -> Result<Option<(File, usize)>, SourceReadError> {
         if !self.discovery_policy.supports_path(path.as_str()) {
             return Err(SourceReadError::UnsupportedLanguage);
         }
         if self.discovery_policy.excludes(path.as_str()) {
             return Err(SourceReadError::UnsupportedLanguage);
         }
-        let target = self.resolve_target(path)?;
-        let target_metadata =
-            fs::metadata(&target).map_err(|_| SourceReadError::FileUnavailable)?;
+        let Some(target) = self.resolve_target(path)? else {
+            return Ok(None);
+        };
+        let Some(target_metadata) = existing_source(fs::metadata(&target))? else {
+            return Ok(None);
+        };
         if !target_metadata.is_file() {
             return Err(SourceReadError::NotRegularFile);
         }
-        let file = File::open(&target).map_err(|_| SourceReadError::FileUnavailable)?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| SourceReadError::FileUnavailable)?;
+        let Some(file) = existing_source(File::open(&target))? else {
+            return Ok(None);
+        };
+        let Some(metadata) = existing_source(file.metadata())? else {
+            return Ok(None);
+        };
         if !metadata.is_file() {
             return Err(SourceReadError::NotRegularFile);
         }
@@ -176,7 +196,7 @@ impl SourceRoot {
         let capacity = usize::try_from(metadata.len())
             .unwrap_or(limits.max_source_bytes())
             .min(limits.max_source_bytes());
-        Ok((file, capacity))
+        Ok(Some((file, capacity)))
     }
 
     /// Locate a bounded set of sorted byte offsets in one streaming pass over
@@ -198,7 +218,9 @@ impl SourceRoot {
             limits,
             mut cancelled,
         } = options;
-        let (mut file, _) = self.open_source(path, limits)?;
+        let (mut file, _) = self
+            .open_source(path, limits)?
+            .ok_or(SourceReadError::FileUnavailable)?;
         let mut scan = ColumnScan {
             offsets,
             columns: Vec::with_capacity(offsets.len()),
@@ -238,13 +260,15 @@ impl SourceRoot {
         self.discovery_policy.duplicate_code_allowlisted(path)
     }
 
-    fn resolve_target(&self, path: &NormalizedPath) -> Result<PathBuf, SourceReadError> {
+    fn resolve_target(&self, path: &NormalizedPath) -> Result<Option<PathBuf>, SourceReadError> {
         let candidate = self.canonical.join(path.as_str());
-        let target = fs::canonicalize(candidate).map_err(|_| SourceReadError::FileUnavailable)?;
+        let Some(target) = existing_source(fs::canonicalize(candidate))? else {
+            return Ok(None);
+        };
         if !target.starts_with(self.canonical.as_path()) {
             return Err(SourceReadError::OutsideRoot);
         }
-        Ok(target)
+        Ok(Some(target))
     }
 
     pub(crate) fn canonical_path(&self) -> &Path {
@@ -359,6 +383,21 @@ pub enum SourceReadError {
     InvalidSnapshot,
 }
 
+fn existing_source<T>(result: std::io::Result<T>) -> Result<Option<T>, SourceReadError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err(SourceReadError::FileUnavailable),
+    }
+}
+
 fn map_snapshot_error(error: SnapshotError) -> SourceReadError {
     match error {
         SnapshotError::SourceTooLarge => SourceReadError::SourceTooLarge,
@@ -433,5 +472,22 @@ impl Utf8Accumulator {
         } else {
             Err(SourceReadError::InvalidSnapshot)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SourceReadError, existing_source};
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn missing_components_and_permission_failures_stay_distinct_for_listed_files() {
+        for kind in [ErrorKind::NotFound, ErrorKind::NotADirectory] {
+            assert_eq!(existing_source::<()>(Err(Error::from(kind))), Ok(None));
+        }
+        assert_eq!(
+            existing_source::<()>(Err(Error::from(ErrorKind::PermissionDenied))),
+            Err(SourceReadError::FileUnavailable)
+        );
     }
 }

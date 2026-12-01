@@ -16,7 +16,7 @@ use thiserror::Error;
 
 use crate::{
     ProjectCancellation, ProjectRuntime,
-    source_scan::{AuditCorpus, ObservationCache, QuerySourceScope},
+    source_scan::{AuditCorpus, AuditManifest, ObservationCache, QuerySourceScope},
 };
 
 const MAXIMUM_IMPORT_RESULTS: usize = 1_000;
@@ -308,9 +308,12 @@ pub enum ImportAuditError {
     #[error("the complete current source corpus could not be audited")]
     /// Required source evidence could not be read safely.
     SourceUnavailable,
-    #[error("the source or published generation changed during the import audit")]
-    /// Live source no longer matches the generation or digest fence.
+    #[error("the source changed during the import audit")]
+    /// The observed source inventory or digest changed.
     SourceChanged,
+    /// Indexed evidence could not be reconciled with its generation or source coordinates.
+    #[error("indexed import evidence does not match the admitted generation")]
+    EvidenceMismatch,
     #[error("the import audit exceeded its explicit evidence bound")]
     /// Admitted evidence exceeded its declared item ceiling.
     EvidenceLimit,
@@ -380,7 +383,7 @@ impl ProjectRuntime {
             .as_ref()
             .ok_or(ImportAuditError::NotIndexed)?;
         if before.project_id != *input.project_id {
-            return Err(ImportAuditError::SourceChanged);
+            return Err(ImportAuditError::EvidenceMismatch);
         }
         let imports = if input.source.includes_static() {
             self.database()
@@ -420,15 +423,15 @@ impl ProjectRuntime {
         })
         .await
         .map_err(|_| ImportAuditError::SourceUnavailable)??;
-        if input.cancellation.is_cancelled() {
-            return Err(ImportAuditError::Cancelled);
-        }
-        let closing = self.scan_source(None, input.cancellation.clone()).await?;
-        if closing.digest != scanned.source_revision
-            || scanned.source_revision.as_str() != current.source_revision
-        {
-            return Err(ImportAuditError::SourceChanged);
-        }
+        scanned
+            .manifest
+            .verify(
+                self,
+                &current.source_revision,
+                input.cancellation.clone(),
+                ImportAuditError::EvidenceMismatch,
+            )
+            .await?;
         let after = self
             .database()
             .project_snapshot_by_root(self.root_identity())
@@ -442,18 +445,18 @@ impl ProjectRuntime {
                 })
         });
         if !unchanged {
-            return Err(ImportAuditError::SourceChanged);
+            return Err(ImportAuditError::EvidenceMismatch);
         }
         Ok((scanned, current.digest_version))
     }
 }
 
 struct ScannedImports {
-    source_revision: ContentDigest,
+    manifest: AuditManifest,
     hits: Vec<ImportHit>,
 }
 
-fn finish_import_scan(source_revision: ContentDigest, mut hits: Vec<ImportHit>) -> ScannedImports {
+fn finish_import_scan(manifest: AuditManifest, mut hits: Vec<ImportHit>) -> ScannedImports {
     hits.sort_by(|left, right| {
         left.file
             .cmp(&right.file)
@@ -461,10 +464,7 @@ fn finish_import_scan(source_revision: ContentDigest, mut hits: Vec<ImportHit>) 
             .then_with(|| left.origin.cmp(&right.origin))
             .then_with(|| left.specifier.cmp(&right.specifier))
     });
-    ScannedImports {
-        source_revision,
-        hits,
-    }
+    ScannedImports { manifest, hits }
 }
 
 struct ImportScanInput<'scan> {
@@ -524,21 +524,23 @@ fn scan_import_corpus(
             .push(import);
     }
     let mut hits = Vec::new();
-    let (revision, _) = corpus.read(cancelled, |_, snapshot| {
-        scan_snapshot_imports(SnapshotImportScan {
-            root: input.root,
-            snapshot,
-            known_paths: &known_paths,
-            go_module: go_module.as_deref(),
-            imports_by_path: &mut imports_by_path,
-            source_filter: input.source_filter,
-            hits: &mut hits,
-        })
-    })?;
-    if !imports_by_path.is_empty() {
-        return Err(ImportAuditError::SourceChanged);
-    }
-    Ok(finish_import_scan(revision, hits))
+    let mut manifest = corpus.read(
+        cancelled,
+        &ImportAuditError::EvidenceMismatch,
+        |_, snapshot| {
+            scan_snapshot_imports(SnapshotImportScan {
+                root: input.root,
+                snapshot,
+                known_paths: &known_paths,
+                go_module: go_module.as_deref(),
+                imports_by_path: &mut imports_by_path,
+                source_filter: input.source_filter,
+                hits: &mut hits,
+            })
+        },
+    )?;
+    manifest.coordinates_match &= imports_by_path.is_empty();
+    Ok(finish_import_scan(manifest, hits))
 }
 
 struct SnapshotImportScan<'scan> {
@@ -591,15 +593,15 @@ fn scan_snapshot_imports(input: SnapshotImportScan<'_>) -> Result<(), ImportAudi
 }
 
 fn static_hit(input: StaticHitInput<'_>) -> Result<ImportHit, ImportAuditError> {
-    let start =
-        usize::try_from(input.import.start_byte()).map_err(|_| ImportAuditError::SourceChanged)?;
+    let start = usize::try_from(input.import.start_byte())
+        .map_err(|_| ImportAuditError::EvidenceMismatch)?;
     let end =
-        usize::try_from(input.import.end_byte()).map_err(|_| ImportAuditError::SourceChanged)?;
+        usize::try_from(input.import.end_byte()).map_err(|_| ImportAuditError::EvidenceMismatch)?;
     let signature = input
         .snapshot
         .source()
         .get(start..end)
-        .ok_or(ImportAuditError::SourceChanged)?
+        .ok_or(ImportAuditError::EvidenceMismatch)?
         .trim();
     let (signature, signature_truncated) = bounded_signature(signature);
     let dynamic = is_dynamic_import_signature(&signature);
@@ -678,7 +680,7 @@ fn build_report(
     ImportAuditReport {
         digest_version,
         source: options.source,
-        source_revision: scanned.source_revision,
+        source_revision: scanned.manifest.revision,
         total,
         matched,
         fixture_hits_excluded,
@@ -1458,7 +1460,7 @@ fn one_based_line(source: &str, start: usize) -> Result<u32, ImportAuditError> {
     let prefix = source
         .as_bytes()
         .get(..start)
-        .ok_or(ImportAuditError::SourceChanged)?;
+        .ok_or(ImportAuditError::EvidenceMismatch)?;
     let newlines = memchr_iter(b'\n', prefix).count();
     u32::try_from(newlines)
         .ok()

@@ -1805,8 +1805,8 @@ pub enum ProjectError {
     /// Every bounded post-build reconciliation observed another source change.
     #[error("CodeVetra source changed during every bounded index reconciliation attempt")]
     SourceChangedDuringIndex,
-    /// An admitted path, directory boundary or policy changed during a query's temporal fence.
-    #[error("CodeVetra source membership changed during the query")]
+    /// The source inventory, policy or content changed during a query's freshness check.
+    #[error("CodeVetra source changed during the query")]
     QuerySourceChanged,
     /// Durable project status could not be read.
     #[error("CodeVetra project status is unavailable")]

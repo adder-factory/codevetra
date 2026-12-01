@@ -436,19 +436,29 @@ async fn live_navigation_preserves_evidence_on_outage_and_fences_cancellation_so
     let request = NavigationRequest::new(&project, "find entry_point implementation", &packet)
         .unwrap_or_else(|e| panic!("request: {e}"));
     let mut adding = Navigator::new(&runtime, request, cancellation);
-    assert_matches!(
-        adding.run_bounded(&AddsSource(root.path())).await,
-        Err(ProjectError::SourceContextUnavailable)
+    adding
+        .run_bounded(&AddsSource(root.path()))
+        .await
+        .unwrap_or_else(|e| panic!("stale navigation: {e}"));
+    assert!(adding.ledger.report.stale_evidence());
+    assert_eq!(
+        adding.ledger.report.decision_requests,
+        [crate::decision_batch::fixture_request_metrics()]
+    );
+    assert_eq!(adding.ledger.report.source_windows, []);
+    assert!(adding.ledger.report.candidates.is_empty());
+    assert_eq!(
+        adding.ledger.report.generation_id.as_ref(),
+        packet
+            .generation()
+            .map(codevetra_search::GenerationEvidence::generation_id)
     );
     assert_eq!(scope.discovery_count(), 1);
     assert!(std::fs::remove_file(root.path().join("added.rs")).is_ok());
     let mut nav = navigator(&runtime, &project, &packet);
     let changed = nav.run_bounded(&ChangedSource { root: root.path() }).await;
-    assert_matches!(
-        changed,
-        Err(ProjectError::SourceContextUnavailable),
-        "changed source result: {changed:?}"
-    );
+    assert!(changed.is_ok(), "changed source result: {changed:?}");
+    assert!(nav.ledger.report.stale_evidence());
     runtime
         .index(crate::IndexOptions::default().with_history_refresh(false))
         .await

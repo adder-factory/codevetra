@@ -122,13 +122,11 @@ impl RocksProjectRuntime {
         scope: std::sync::Arc<crate::source_scan::QuerySourceScope>,
     ) -> Result<RocksQueryResult, RocksProjectError> {
         query.validate()?;
-        let opening = self
-            .status_observing(request, true, Some(scope.clone()))
-            .await?;
-        if !allow_stale && !opening.fresh {
+        let (opening, opening_fresh) = self.query_revision(request, scope.clone()).await?;
+        if !allow_stale && !opening_fresh {
             return Err(RocksProjectError::SourceChanged);
         }
-        let current = opening.current.ok_or(RocksProjectError::NotIndexed)?;
+        let current = opening.ok_or(RocksProjectError::NotIndexed)?;
         let evidence = self
             .store
             .with_request(request)
@@ -148,20 +146,12 @@ impl RocksProjectRuntime {
                 },
             )
             .await?;
-        let closing = self
-            .status_observing(request, true, Some(scope))
-            .await
-            .map_err(|error| match error {
-                RocksProjectError::Source(crate::ProjectError::QuerySourceChanged) => {
-                    RocksProjectError::SourceChanged
-                }
-                other => other,
-            })?;
+        let (closing, closing_fresh) = self.query_revision(request, scope).await?;
+        let fresh = opening_fresh && closing_fresh;
         if closing
-            .current
             .as_ref()
             .is_none_or(|observed| observed.generation_id != current.generation_id)
-            || closing.live_source_revision != opening.live_source_revision
+            || (!allow_stale && !fresh)
         {
             return Err(RocksProjectError::SourceChanged);
         }
@@ -169,9 +159,32 @@ impl RocksProjectRuntime {
             storage: "rocksdb",
             generation_id: current.generation_id,
             source_revision: current.source_revision,
-            fresh: opening.fresh,
+            fresh,
             evidence,
         })
+    }
+
+    async fn query_revision(
+        &self,
+        request: &StorageRequest,
+        scope: std::sync::Arc<crate::source_scan::QuerySourceScope>,
+    ) -> Result<(Option<super::StoredRevision>, bool), RocksProjectError> {
+        match self.status_observing(request, true, Some(scope)).await {
+            Ok(status) => Ok((status.current, status.fresh)),
+            Err(RocksProjectError::Source(crate::ProjectError::QuerySourceChanged)) => {
+                let current = self.current(request).await?.map(|(revision, _)| revision);
+                if current.as_ref().is_some_and(|revision| {
+                    !super::GraphPublicationInput::valid_stored_admission(
+                        &revision.run_excludes,
+                        revision.maximum_file_bytes,
+                    )
+                }) {
+                    return Err(RocksError::GenerationChanged.into());
+                }
+                Ok((current, false))
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -520,7 +533,117 @@ mod source_fence_tests {
     use crate::source_scan::QuerySourceScope;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_allow_stale_rejects_drift_between_its_two_source_fences()
+    async fn native_membership_drift_returns_pinned_evidence_only_with_stale_admission()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("lib.rs"), "pub fn target() {}\n")?;
+        let request = StorageRequest::new(std::time::Duration::from_secs(30))?;
+        let owner = RocksProjectRuntime::open(root.path(), &request).await?;
+        let published = owner
+            .index(crate::RocksIndexOptions::default(), &request)
+            .await?;
+        for allow in [true, false] {
+            let changed = root.path().join("added.rs");
+            let add = changed.clone();
+            let scope = std::sync::Arc::<QuerySourceScope>::default();
+            scope.before_next_validation(move || {
+                assert!(std::fs::write(add, "pub fn added() {}\n").is_ok());
+            });
+            let result = owner
+                .query_in_scope(
+                    RocksQuery::Name {
+                        query: "target".into(),
+                        limit: 1,
+                    },
+                    allow,
+                    &request,
+                    scope.clone(),
+                )
+                .await;
+            if allow {
+                let result = result?;
+                assert!(!result.fresh);
+                assert_eq!(result.generation_id, published.revision.generation_id);
+                assert_eq!(result.source_revision, published.revision.source_revision);
+                assert_eq!(result.evidence["results"][0]["qualified_name"], "target");
+            } else {
+                assert!(matches!(result, Err(RocksProjectError::SourceChanged)));
+            }
+            assert_eq!(scope.discovery_count(), 1);
+            std::fs::remove_file(changed)?;
+        }
+        owner.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_stale_admission_still_rejects_a_replaced_generation_at_the_closing_fence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::rocks::{
+            GraphBase, GraphBuild, GraphPolicy, NativeBuildProgress, SourceAdmission,
+        };
+        let project = tempfile::tempdir()?;
+        let original = project.path().join("lib.rs");
+        let added = project.path().join("added.rs");
+        std::fs::write(&original, "pub fn target() {}\n")?;
+        let control = StorageRequest::new(std::time::Duration::from_secs(30))?;
+        let owner = RocksProjectRuntime::open(project.path(), &control).await?;
+        let options = crate::RocksIndexOptions::default();
+        let indexed = owner.index(options.clone(), &control).await?;
+        std::fs::write(&added, "pub fn added() {}\n")?;
+        let admission = SourceAdmission::default();
+        let (source, policy) = owner
+            .scan_with_admission(&control, false, admission.clone())
+            .await?;
+        let (replacement, _, _) = owner
+            .build_graph(GraphBuild {
+                source,
+                policy,
+                options: &options,
+                base: GraphBase::Current(indexed.revision.generation_id),
+                request: &control,
+                progress: &NativeBuildProgress::default(),
+                admission: &admission,
+                publication_policy: GraphPolicy::default(),
+            })
+            .await?;
+        std::fs::remove_file(&added)?;
+        let scope = std::sync::Arc::<QuerySourceScope>::default();
+        let handle = tokio::runtime::Handle::current();
+        let writer = owner.clone();
+        let publication = control.clone();
+        scope.before_next_validation(move || {
+            assert!(std::fs::write(added, "pub fn added() {}\n").is_ok());
+            assert!(
+                handle
+                    .block_on(
+                        writer
+                            .store
+                            .with_request(&publication)
+                            .publish_graph(replacement)
+                    )
+                    .is_ok()
+            );
+        });
+        let read = owner
+            .query_in_scope(
+                RocksQuery::Name {
+                    query: "target".into(),
+                    limit: 1,
+                },
+                true,
+                &control,
+                scope.clone(),
+            )
+            .await;
+        assert!(matches!(read, Err(RocksProjectError::SourceChanged)));
+        assert_eq!(scope.discovery_count(), 1);
+        owner.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_allow_stale_preserves_indexed_rows_after_a_second_content_edit()
     -> Result<(), Box<dyn std::error::Error>> {
         let project = tempfile::tempdir()?;
         let path = project.path().join("lib.rs");
@@ -547,12 +670,11 @@ mod source_fence_tests {
         moving.before_next_validation(move || {
             assert!(std::fs::write(path, "pub fn latest() {}\n").is_ok());
         });
-        assert!(matches!(
-            owner
-                .query_in_scope(query, true, &control, moving.clone())
-                .await,
-            Err(RocksProjectError::SourceChanged)
-        ));
+        let pinned = owner
+            .query_in_scope(query, true, &control, moving.clone())
+            .await?;
+        assert!(!pinned.fresh);
+        assert_eq!(pinned.evidence["results"][0]["qualified_name"], "target");
         assert_eq!(moving.discovery_count(), 1);
         owner.shutdown().await?;
         Ok(())
