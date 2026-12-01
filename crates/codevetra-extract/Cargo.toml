@@ -79,6 +79,9 @@ tree-sitter-typescript.workspace = true
 tree-sitter-wgsl-bevy.workspace = true
 unicode-ident.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

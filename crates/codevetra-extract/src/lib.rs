@@ -41,8 +41,9 @@ mod walk;
 pub use budget::{native_extraction_reservation, native_output_limit, native_read_reservation};
 pub use codevetra_domain::{SymbolExecutionFlags, SymbolExportFlags, SymbolImplementationFlags};
 pub use discovery::{
-    DiscoveredSource, DiscoveryLimits, DiscoveryLimitsError, SourceDiscoveryError,
-    SourceDiscoveryOptions, SourceExclusionEvidence,
+    DiscoveredSource, DiscoveryLimits, DiscoveryLimitsError, DiscoveryWitness, QueryDiscovery,
+    RACY_WRITE_WINDOW, SourceDiscoveryError, SourceDiscoveryOptions, SourceExclusionEvidence,
+    SourceStamp,
 };
 pub use discovery_policy::{
     DiscoveryPolicy, DiscoveryPolicyError, NestedRepositoryPolicy, V1_DEFAULT_EXCLUDES,

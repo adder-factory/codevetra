@@ -1,13 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs,
     io::Read,
     mem::size_of,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -19,6 +19,12 @@ use ignore::{
 use thiserror::Error;
 
 use crate::{DiscoveryPolicy, SourceRoot};
+mod git;
+use git::git_output;
+mod query;
+mod stamp;
+pub use query::{DiscoveryWitness, QueryDiscovery};
+pub use stamp::{RACY_WRITE_WINDOW, SourceStamp};
 
 const LEGACY_DIRECTORY: &str = ".cartograph";
 const CODEVETRA_DIRECTORY: &str = ".codevetra";
@@ -208,6 +214,14 @@ impl SourceRoot {
     where
         Cancel: FnMut() -> bool,
     {
+        self.discover_sources(options, None)
+    }
+
+    fn discover_sources<Cancel: FnMut() -> bool>(
+        &self,
+        options: SourceDiscoveryOptions<Cancel>,
+        mut query: Option<&mut query::DirectoryScan<'_>>,
+    ) -> Result<(Vec<DiscoveredSource>, SourceExclusionEvidence), SourceDiscoveryError> {
         let SourceDiscoveryOptions {
             limits,
             mut cancelled,
@@ -226,6 +240,7 @@ impl SourceRoot {
                 policy,
                 limits,
             },
+            query.as_deref_mut(),
             &mut cancelled,
         )?;
         let nested_roots = nested
@@ -239,9 +254,10 @@ impl SourceRoot {
                 prefix: None,
                 nested_roots: &nested_roots,
             },
+            query.as_deref_mut(),
             &mut cancelled,
         )?;
-        collector.collect_tracked(root, None, &mut cancelled)?;
+        collector.collect_tracked(root, None, query.as_deref_mut(), &mut cancelled)?;
         for repository in nested {
             if !repository.allowed(policy) {
                 continue;
@@ -253,9 +269,15 @@ impl SourceRoot {
                     prefix: Some(&repository.path),
                     nested_roots: &nested_roots,
                 },
+                query.as_deref_mut(),
                 &mut cancelled,
             )?;
-            collector.collect_tracked(&nested_root, Some(&repository.path), &mut cancelled)?;
+            collector.collect_tracked(
+                &nested_root,
+                Some(&repository.path),
+                query.as_deref_mut(),
+                &mut cancelled,
+            )?;
         }
         collector.finish()
     }
@@ -267,6 +289,9 @@ pub enum SourceDiscoveryError {
     /// Parent, sibling, or deadline cancellation interrupted the walk.
     #[error("native source discovery was cancelled")]
     Cancelled,
+    /// A previously observed query namespace or its admission policy changed.
+    #[error("observed source membership changed during the query")]
+    Changed,
     /// An entry could not be read safely and a partial index was refused.
     #[error("native source discovery could not read the project tree")]
     Walk,
@@ -284,14 +309,24 @@ pub enum SourceDiscoveryError {
     ResourceLimit,
 }
 
+struct CollectedFile {
+    bytes: u64,
+    walk: usize,
+}
+
 struct SourceCollector<'a> {
     project_root: &'a Path,
     policy: &'a DiscoveryPolicy,
     limits: DiscoveryLimits,
-    sources: BTreeMap<NormalizedPath, DiscoveredSource>,
+    sources: BTreeMap<NormalizedPath, CollectedFile>,
+    walk: usize,
+    alternate_spellings: BTreeMap<NormalizedPath, Box<Path>>,
+    alternate_bytes: usize,
+    alternate_limit: usize,
+    alternate_exhausted: bool,
     retained_bytes: u64,
     /// One compiled matcher per directory carrying a pattern `.codevetraignore`.
-    marker_matchers: BTreeMap<PathBuf, Option<Gitignore>>,
+    marker_matchers: BTreeMap<PathBuf, Option<Arc<Gitignore>>>,
     excluded_paths: u64,
     excluded_trees: Arc<AtomicU64>,
 }
@@ -310,6 +345,11 @@ impl<'a> SourceCollector<'a> {
             policy,
             limits,
             sources: BTreeMap::new(),
+            walk: 0,
+            alternate_spellings: BTreeMap::new(),
+            alternate_bytes: 0,
+            alternate_limit: query::CACHE_BYTES,
+            alternate_exhausted: false,
             retained_bytes: 0,
             marker_matchers: BTreeMap::new(),
             excluded_paths: 0,
@@ -323,65 +363,125 @@ impl<'a> SourceCollector<'a> {
     /// not go through the walker, so both paths must agree or an exclusion
     /// silently stops holding for tracked files.
     fn ignored_by_marker_patterns(&mut self, relative: &Path) -> bool {
-        let mut directory = self.project_root.to_path_buf();
-        let mut ancestors = vec![directory.clone()];
-        if let Some(parent) = relative.parent() {
-            for component in parent.components() {
-                directory.push(component);
-                ancestors.push(directory.clone());
-            }
-        }
         let absolute = self.project_root.join(relative);
-        for ancestor in ancestors {
+        let parent = relative.parent().unwrap_or(Path::new(""));
+        self.marker_patterns(parent).iter().any(|matcher| {
+            matcher
+                .matched_path_or_any_parents(&absolute, false)
+                .is_ignore()
+        })
+    }
+
+    fn marker_patterns(&mut self, parent: &Path) -> Vec<Arc<Gitignore>> {
+        let mut rules = Vec::new();
+        for ancestor in parent.ancestors() {
+            let directory = self.project_root.join(ancestor);
             let matcher = self
                 .marker_matchers
-                .entry(ancestor.clone())
-                .or_insert_with(|| compile_ignore_marker(&ancestor));
-            if let Some(matcher) = matcher.as_ref()
-                && matcher
-                    .matched_path_or_any_parents(&absolute, false)
-                    .is_ignore()
-            {
-                return true;
+                .entry(directory.clone())
+                .or_insert_with(|| compile_ignore_marker(&directory).map(Arc::new));
+            if let Some(matcher) = matcher {
+                rules.push(matcher.clone());
             }
         }
-        false
+        rules
+    }
+
+    fn walk_filter(&self, input: WalkRequest<'_>) -> WalkFilter {
+        WalkFilter {
+            root: input.root.to_path_buf(),
+            prefix: input.prefix.cloned(),
+            policy: self.policy.clone(),
+            nested_roots: input.nested_roots.clone(),
+            excluded_trees: Arc::clone(&self.excluded_trees),
+        }
     }
 
     fn collect_walk<Cancel>(
         &mut self,
         input: WalkRequest<'_>,
+        query: Option<&mut query::DirectoryScan<'_>>,
         cancelled: &mut Cancel,
     ) -> Result<(), SourceDiscoveryError>
     where
         Cancel: FnMut() -> bool,
     {
-        let WalkRequest {
-            root: walk_root,
-            prefix,
-            nested_roots,
-        } = input;
-        let mut builder = WalkBuilder::new(walk_root);
-        let filter = WalkFilter {
-            root: walk_root.to_path_buf(),
-            prefix: prefix.cloned(),
-            policy: self.policy.clone(),
-            nested_roots: nested_roots.clone(),
-            excluded_trees: Arc::clone(&self.excluded_trees),
-        };
-        builder
-            .standard_filters(true)
-            .hidden(false)
-            .follow_links(false)
-            .sort_by_file_name(std::cmp::Ord::cmp)
-            .add_custom_ignore_filename(".cartographignore")
-            .add_custom_ignore_filename(CODEVETRA_IGNORE_MARKER)
-            .filter_entry(move |entry| filter.includes(entry));
+        let before = self.start_walk();
+        if let Some(query) = query {
+            let result = query.collect_walk(self, input, cancelled);
+            if !self.alternate_exhausted {
+                return result;
+            }
+            self.rewind_walk(before);
+            return self.sorted_walk(input, None, cancelled, |dir| {
+                query.record_directory(input, dir);
+            });
+        }
+        self.sorted_walk(input, None, cancelled, |_| {})
+    }
+
+    // Only one repository walk is rewound if its bounded alternate-spelling
+    // scratch fills. Earlier repositories, tracked evidence and limits survive.
+    fn start_walk(&mut self) -> (u64, u64, u64) {
+        self.walk += 1;
+        self.alternate_spellings.clear();
+        self.alternate_bytes = 0;
+        self.alternate_exhausted = false;
+        (
+            self.retained_bytes,
+            self.excluded_paths,
+            self.excluded_trees.load(Ordering::Relaxed),
+        )
+    }
+
+    fn rewind_walk(&mut self, before: (u64, u64, u64)) {
+        self.sources.retain(|_, file| file.walk != self.walk);
+        self.alternate_spellings.clear();
+        self.alternate_bytes = 0;
+        self.alternate_exhausted = false;
+        self.retained_bytes = before.0;
+        self.excluded_paths = before.1;
+        self.excluded_trees.store(before.2, Ordering::Relaxed);
+        self.marker_matchers.clear();
+    }
+
+    fn sorted_walk(
+        &mut self,
+        input: WalkRequest<'_>,
+        known: Option<Arc<BTreeSet<PathBuf>>>,
+        cancelled: &mut impl FnMut() -> bool,
+        mut directory: impl FnMut(&Path),
+    ) -> Result<(), SourceDiscoveryError> {
+        let walk_root = input.root;
+        let prefix = input.prefix;
+        let filter = self.walk_filter(input);
+        let mut builder = walk_builder(walk_root);
+        let count = known.as_ref().map(|dirs| dirs.len());
+        let unexpected = Arc::new(AtomicBool::new(false));
+        let changed = unexpected.clone();
+        builder.filter_entry(move |entry| {
+            if !filter.includes(entry) {
+                return false;
+            }
+            if known.as_ref().is_some_and(|dirs| {
+                entry.file_type().is_some_and(|kind| kind.is_dir()) && !dirs.contains(entry.path())
+            }) {
+                changed.store(true, Ordering::Relaxed);
+                return false;
+            }
+            true
+        });
+        let mut visited = 0_usize;
         for entry in builder.build() {
             if cancelled() {
                 return Err(SourceDiscoveryError::Cancelled);
             }
             let entry = entry.map_err(|_| SourceDiscoveryError::Walk)?;
+            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                directory(entry.path());
+                visited += 1;
+                continue;
+            }
             if !entry
                 .file_type()
                 .is_some_and(|file_type| file_type.is_file())
@@ -396,6 +496,9 @@ impl<'a> SourceCollector<'a> {
             let metadata = entry.metadata().map_err(|_| SourceDiscoveryError::Walk)?;
             self.add(raw.as_str(), metadata.len())?;
         }
+        if unexpected.load(Ordering::Relaxed) || count.is_some_and(|expected| visited != expected) {
+            return Err(SourceDiscoveryError::Changed);
+        }
         Ok(())
     }
 
@@ -403,6 +506,7 @@ impl<'a> SourceCollector<'a> {
         &mut self,
         repository_root: &Path,
         prefix: Option<&NormalizedPath>,
+        query: Option<&mut query::DirectoryScan<'_>>,
         cancelled: &mut Cancel,
     ) -> Result<(), SourceDiscoveryError>
     where
@@ -413,20 +517,37 @@ impl<'a> SourceCollector<'a> {
             .max_retained_path_bytes
             .saturating_mul(TRACKED_PATH_OUTPUT_MULTIPLIER)
             .clamp(MINIMUM_GIT_PATH_OUTPUT_BYTES, MAX_GIT_PATH_OUTPUT_BYTES);
-        let Some(paths) = git_tracked_paths(repository_root, maximum_output, cancelled)? else {
-            return Ok(());
-        };
+        let paths = git_tracked_paths(repository_root, maximum_output, cancelled)?;
+        self.add_tracked(
+            repository_root,
+            prefix,
+            paths.as_deref().unwrap_or_default(),
+            cancelled,
+        )?;
+        if let Some(scan) = query {
+            scan.record_tracked(repository_root, paths, maximum_output);
+        }
+        Ok(())
+    }
+
+    fn add_tracked(
+        &mut self,
+        repository_root: &Path,
+        prefix: Option<&NormalizedPath>,
+        paths: &[String],
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<(), SourceDiscoveryError> {
         for local in paths {
             if cancelled() {
                 return Err(SourceDiscoveryError::Cancelled);
             }
-            let raw = prefixed_path(prefix, Path::new(&local))?;
+            let raw = prefixed_path(prefix, Path::new(local))?;
             // The walk already admitted this exact path under this collector's
             // policy. A duplicate never updates its row or exclusion evidence.
             if self.sources.contains_key(&raw) {
                 continue;
             }
-            let actual = repository_root.join(&local);
+            let actual = repository_root.join(local);
             let metadata = match fs::symlink_metadata(actual) {
                 Ok(metadata) if metadata.file_type().is_file() => metadata,
                 Ok(_) | Err(_) => continue,
@@ -453,7 +574,11 @@ impl<'a> SourceCollector<'a> {
         if !self.policy.supports_path(path.as_str()) {
             return Ok(());
         }
-        let source = DiscoveredSource::new(path.clone(), byte_size);
+        self.insert(path, byte_size)
+    }
+
+    fn insert(&mut self, path: NormalizedPath, byte_size: u64) -> Result<(), SourceDiscoveryError> {
+        let source = DiscoveredSource::new(path, byte_size);
         let next_retained = self
             .retained_bytes
             .checked_add(source.modeled_retained_bytes())
@@ -463,8 +588,70 @@ impl<'a> SourceCollector<'a> {
         {
             return Err(SourceDiscoveryError::Limit);
         }
-        self.sources.insert(path, source);
+        self.sources.insert(
+            source.path,
+            CollectedFile {
+                bytes: byte_size,
+                walk: self.walk,
+            },
+        );
         self.retained_bytes = next_retained;
+        Ok(())
+    }
+
+    // Unix permits literal backslashes. Several physical spellings can normalize
+    // to one identity. Keep the first sorted walk entry, including across Git passes.
+    fn insert_walk_file(
+        &mut self,
+        path: &NormalizedPath,
+        physical: &Path,
+    ) -> Result<(), SourceDiscoveryError> {
+        let relative = physical
+            .strip_prefix(self.project_root)
+            .map_err(|_| SourceDiscoveryError::Walk)?;
+        let canonical = Path::new(path.as_str());
+        let alternate = cfg!(unix) && relative.as_os_str().as_encoded_bytes().contains(&b'\\');
+        let previous = self.sources.get(path);
+        if let Some(prior) = previous
+            && (prior.walk != self.walk
+                || relative
+                    >= self
+                        .alternate_spellings
+                        .get(path)
+                        .map_or(canonical, AsRef::as_ref))
+        {
+            return Ok(());
+        }
+        let metadata = fs::symlink_metadata(physical).map_err(|_| SourceDiscoveryError::Walk)?;
+        if !metadata.is_file() {
+            return Err(SourceDiscoveryError::Walk);
+        }
+        if previous.is_none() {
+            self.insert(path.clone(), metadata.len())?;
+            if !alternate {
+                return Ok(());
+            }
+        }
+        let record = self
+            .sources
+            .get_mut(path)
+            .ok_or(SourceDiscoveryError::Walk)?;
+        let old_bytes = self
+            .alternate_spellings
+            .remove(path)
+            .map_or(0, |old| 128 + path.as_str().len() + old.as_os_str().len());
+        self.alternate_bytes -= old_bytes;
+        if alternate {
+            let cost = 128 + path.as_str().len() + relative.as_os_str().len();
+            if cost > self.alternate_limit.saturating_sub(self.alternate_bytes) {
+                self.alternate_exhausted = true;
+                return Err(SourceDiscoveryError::ResourceLimit);
+            }
+            self.alternate_bytes += cost;
+            self.alternate_spellings
+                .insert(path.clone(), relative.into());
+        }
+        record.bytes = metadata.len();
         Ok(())
     }
 
@@ -475,7 +662,11 @@ impl<'a> SourceCollector<'a> {
         output
             .try_reserve_exact(self.sources.len())
             .map_err(|_| SourceDiscoveryError::ResourceLimit)?;
-        output.extend(self.sources.into_values());
+        output.extend(
+            self.sources
+                .into_iter()
+                .map(|(path, file)| DiscoveredSource::new(path, file.bytes)),
+        );
         Ok((
             output,
             SourceExclusionEvidence {
@@ -515,6 +706,7 @@ impl NestedRepository {
 
 fn find_nested_repositories<Cancel>(
     input: NestedRepositoryScan<'_>,
+    mut query: Option<&mut query::DirectoryScan<'_>>,
     cancelled: &mut Cancel,
 ) -> Result<Vec<NestedRepository>, SourceDiscoveryError>
 where
@@ -549,16 +741,35 @@ where
         if scanned > maximum_directories {
             return Err(SourceDiscoveryError::Limit);
         }
-        let mut entries = fs::read_dir(&directory)
-            .map_err(|_| SourceDiscoveryError::Walk)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| SourceDiscoveryError::Walk)?;
-        entries.sort_unstable_by_key(fs::DirEntry::file_name);
-        for entry in entries.into_iter().rev() {
+        let mut children = if let Some(query) = query.as_deref_mut() {
+            query.child_directories(&directory, cancelled)?
+        } else {
+            let mut entries = fs::read_dir(&directory)
+                .map_err(|_| SourceDiscoveryError::Walk)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| SourceDiscoveryError::Walk)?;
+            entries.sort_unstable_by_key(fs::DirEntry::file_name);
+            let mut children = Vec::new();
+            for entry in entries {
+                if cancelled() {
+                    return Err(SourceDiscoveryError::Cancelled);
+                }
+                if entry
+                    .file_type()
+                    .map_err(|_| SourceDiscoveryError::Walk)?
+                    .is_dir()
+                {
+                    children.push(entry.path());
+                }
+            }
+            children
+        };
+        children.sort_unstable();
+        for path in children.into_iter().rev() {
             if cancelled() {
                 return Err(SourceDiscoveryError::Cancelled);
             }
-            let Some((path, normalized, kind)) = discovery.candidate(&entry)? else {
+            let Some((normalized, kind)) = discovery.candidate(&path)? else {
                 continue;
             };
             if let Some(kind) = kind {
@@ -582,14 +793,8 @@ struct NestedDirectoryDiscovery<'a> {
 impl NestedDirectoryDiscovery<'_> {
     fn candidate(
         &self,
-        entry: &fs::DirEntry,
-    ) -> Result<Option<(PathBuf, NormalizedPath, Option<NestedRepositoryKind>)>, SourceDiscoveryError>
-    {
-        let file_type = entry.file_type().map_err(|_| SourceDiscoveryError::Walk)?;
-        if !file_type.is_dir() || file_type.is_symlink() {
-            return Ok(None);
-        }
-        let path = entry.path();
+        path: &Path,
+    ) -> Result<Option<(NormalizedPath, Option<NestedRepositoryKind>)>, SourceDiscoveryError> {
         let relative = path
             .strip_prefix(self.root)
             .map_err(|_| SourceDiscoveryError::Walk)?;
@@ -598,12 +803,12 @@ impl NestedDirectoryDiscovery<'_> {
             NormalizedPath::parse(raw).map_err(|_| SourceDiscoveryError::InvalidPath)?;
         if is_internal_path(&normalized)
             || policy_excludes(self.policy, &normalized, true)
-            || has_ignore_marker(&path)
+            || has_ignore_marker(path)
         {
             return Ok(None);
         }
-        let kind = nested_repository_kind(&path, &normalized, self.submodules);
-        Ok(Some((path, normalized, kind)))
+        let kind = nested_repository_kind(path, &normalized, self.submodules);
+        Ok(Some((normalized, kind)))
     }
 }
 
@@ -669,54 +874,15 @@ fn git_tracked_paths<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    let Ok(mut child) = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "-z", "--cached"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+    let Some(output) = git_output(
+        root,
+        &["ls-files", "-z", "--cached"],
+        maximum_output,
+        cancelled,
+    )?
     else {
         return Ok(None);
     };
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(None);
-    };
-    let mut output = Vec::new();
-    let mut chunk = vec![0_u8; 64 * 1024];
-    loop {
-        if cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(SourceDiscoveryError::Cancelled);
-        }
-        let read = stdout
-            .read(&mut chunk)
-            .map_err(|_| SourceDiscoveryError::Walk)?;
-        if read == 0 {
-            break;
-        }
-        let next = output
-            .len()
-            .checked_add(read)
-            .ok_or(SourceDiscoveryError::Limit)?;
-        if u64::try_from(next).unwrap_or(u64::MAX) > maximum_output {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(SourceDiscoveryError::Limit);
-        }
-        output
-            .try_reserve(read)
-            .map_err(|_| SourceDiscoveryError::ResourceLimit)?;
-        output.extend_from_slice(&chunk[..read]);
-    }
-    let status = child.wait().map_err(|_| SourceDiscoveryError::Walk)?;
-    if !status.success() {
-        return Ok(None);
-    }
     let mut paths = Vec::new();
     for raw in output
         .split(|byte| *byte == 0)
@@ -739,26 +905,40 @@ struct WalkFilter {
     excluded_trees: Arc<AtomicU64>,
 }
 
+fn walk_builder(root: &Path) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .standard_filters(true)
+        .hidden(false)
+        .follow_links(false)
+        .sort_by_file_name(std::cmp::Ord::cmp)
+        .add_custom_ignore_filename(".cartographignore")
+        .add_custom_ignore_filename(CODEVETRA_IGNORE_MARKER);
+    builder
+}
+
+fn internal_name(name: &OsStr) -> bool {
+    name == GIT_DIRECTORY
+        || name == CODEVETRA_DIRECTORY
+        || name == LEGACY_DIRECTORY
+        || name == CODEVETRA_ADMISSION_LOCK
+}
+
 impl WalkFilter {
     fn includes(&self, entry: &DirEntry) -> bool {
-        if entry.depth() == 0 {
-            return true;
-        }
-        let name = entry.file_name();
-        if name == GIT_DIRECTORY
-            || name == CODEVETRA_DIRECTORY
-            || name == LEGACY_DIRECTORY
-            || name == CODEVETRA_ADMISSION_LOCK
-        {
+        entry.depth() == 0
+            || self.includes_path(
+                entry.path(),
+                entry.file_name(),
+                entry.file_type().is_some_and(|kind| kind.is_dir()),
+            )
+    }
+
+    fn includes_path(&self, absolute: &Path, name: &OsStr, is_directory: bool) -> bool {
+        if internal_name(name) || (is_directory && has_ignore_marker(absolute)) {
             return false;
         }
-        let is_directory = entry
-            .file_type()
-            .is_some_and(|file_type| file_type.is_dir());
-        if is_directory && has_ignore_marker(entry.path()) {
-            return false;
-        }
-        let Ok(local) = entry.path().strip_prefix(&self.root) else {
+        let Ok(local) = absolute.strip_prefix(&self.root) else {
             return true;
         };
         let Ok(path) = prefixed_path(self.prefix.as_ref(), local) else {

@@ -33,11 +33,11 @@ impl SourceAdmission {
     }
 
     pub(super) fn policy(&self, root: &Path) -> Result<ProjectSourcePolicy, ProjectError> {
+        if !GraphPublicationInput::valid_stored_admission(&self.excludes, self.ceiling) {
+            return Err(ProjectError::InvalidOptions);
+        }
         let mut policy = project_source_policy_with_excludes(root, &self.excludes)?;
         if let Some(ceiling) = self.ceiling {
-            if !(1..=32 * 1_048_576).contains(&ceiling) {
-                return Err(ProjectError::InvalidOptions);
-            }
             policy.maximum_file_bytes = Some(
                 policy
                     .maximum_file_bytes

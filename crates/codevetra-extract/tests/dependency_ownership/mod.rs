@@ -49,6 +49,8 @@ use blake3 as _;
 use codevetra_domain as _;
 use globset as _;
 use ignore as _;
+#[cfg(unix)]
+use rustix as _;
 use serde as _;
 use serde_json as _;
 use tempfile as _;

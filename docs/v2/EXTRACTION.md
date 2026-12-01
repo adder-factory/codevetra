@@ -127,6 +127,12 @@ Discovery follows Git-compatible ignore rules and has file/path/manifest byte
 ceilings. Local CodeVetra state, Git internals, build outputs, and ignored
 paths do not enter the supported-source revision.
 
+Query freshness can reuse an individual directory's entries under its recorded
+source policy. It reapplies ignore rules and tracked-file admission on every
+observation, including rules outside the checkout. File size and content
+freshness remain separate from directory membership. The [performance
+guide](../PERF-TUNING.md) gives the stamp and memory bounds.
+
 ## Complete source revision
 
 Freshness is the digest of an exact file count followed by normalized

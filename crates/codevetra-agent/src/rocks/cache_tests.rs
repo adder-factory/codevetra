@@ -127,3 +127,58 @@ async fn increasing_configured_file_limit_invalidates_the_graph_and_explicit_ove
     runtime.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_discovery_reloads_run_exclusions_configuration_and_file_sizes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("lib.rs"), "pub fn active() {}\n")?;
+    std::fs::write(root.path().join("other.rs"), "pub fn hidden() {}\n")?;
+    let request = StorageRequest::new(Duration::from_secs(60))?;
+    let runtime = RocksProjectRuntime::open(root.path(), &request).await?;
+    runtime
+        .index(
+            RocksIndexOptions {
+                additional_excludes: Some(vec!["other.rs".to_owned()]),
+                ..RocksIndexOptions::default()
+            },
+            &request,
+        )
+        .await?;
+    let status = || runtime.status_observing_owned(&request, true);
+    assert!(status().await?.fresh);
+    std::fs::write(root.path().join("other.rs"), "pub fn still_excluded() {}\n")?;
+    assert!(status().await?.fresh);
+    std::fs::write(
+        root.path().join(".codevetra/config.json"),
+        r#"{"maxFileSize":8}"#,
+    )?;
+    let capped = status().await?;
+    assert!(!capped.fresh);
+    assert_eq!(
+        capped.live_source_revision,
+        runtime.status(&request).await?.live_source_revision
+    );
+    std::fs::write(root.path().join("lib.rs"), "fn a(){}")?;
+    let smaller = status().await?;
+    assert_ne!(smaller.live_source_revision, capped.live_source_revision);
+    assert_eq!(
+        smaller.live_source_revision,
+        runtime.status(&request).await?.live_source_revision
+    );
+    std::fs::write(root.path().join(".codevetra/config.json"), "{}")?;
+    runtime
+        .index(
+            RocksIndexOptions {
+                additional_excludes: Some(vec![]),
+                ..RocksIndexOptions::default()
+            },
+            &request,
+        )
+        .await?;
+    assert!(status().await?.fresh);
+    std::fs::remove_file(root.path().join("other.rs"))?;
+    assert!(!status().await?.fresh);
+    runtime.shutdown().await?;
+    Ok(())
+}

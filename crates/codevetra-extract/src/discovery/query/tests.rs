@@ -1,0 +1,539 @@
+use super::*;
+use crate::{DiscoveryPolicy, RACY_WRITE_WINDOW};
+use std::process::Command;
+use std::{
+    error::Error,
+    time::{Duration, Instant},
+};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+struct Tree {
+    fixture: tempfile::TempDir,
+    query: QueryDiscovery,
+}
+
+impl Tree {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        for directory in ["a/deep", "b"] {
+            fs::create_dir_all(fixture.path().join(directory))?;
+        }
+        for file in ["a/deep/keep.rs", "a/old.rs", "b/stay.rs"] {
+            fs::write(fixture.path().join(file), b"pub fn example() {}\n")?;
+        }
+        let root = SourceRoot::open(fixture.path())?;
+        Ok(Self {
+            fixture,
+            query: QueryDiscovery::new(root, DiscoveryLimits::new(100, 65_536)?),
+        })
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.fixture.path().join(relative)
+    }
+
+    fn observe(&mut self, expected: &[&str]) -> TestResult {
+        // A zero window lets these freshly constructed directories settle in
+        // this fixture. A separate test exercises the production window.
+        let (files, evidence, next) = self
+            .query
+            .discover_before(Some(SystemTime::now()), &mut || false)?;
+        let (full, exclusions) = self
+            .query
+            .root
+            .discover_with_evidence(SourceDiscoveryOptions::new(self.query.limits, || false))?;
+        assert_eq!(
+            files.iter().map(|f| f.path().as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!((files, evidence), (full, exclusions));
+        self.query = next;
+        Ok(())
+    }
+
+    fn warm() -> Result<Self, Box<dyn Error>> {
+        let mut tree = Self::new()?;
+        tree.observe(&["a/deep/keep.rs", "a/old.rs", "b/stay.rs"])?;
+        tree.observe(&["a/deep/keep.rs", "a/old.rs", "b/stay.rs"])?;
+        assert_eq!(tree.query.reads, 0);
+        Ok(tree)
+    }
+}
+
+#[test]
+fn deleted_file_disappears_without_rereading_unchanged_children() -> TestResult {
+    let mut tree = Tree::warm()?;
+    fs::remove_file(tree.path("a/old.rs"))?;
+    tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
+    assert_eq!(tree.query.reads, 1);
+    Ok(())
+}
+
+#[test]
+fn new_file_and_new_directory_are_discovered() -> TestResult {
+    let mut tree = Tree::warm()?;
+    fs::write(tree.path("b/new.rs"), "pub fn new() {}")?;
+    fs::create_dir(tree.path("a/child"))?;
+    fs::write(tree.path("a/child/new.rs"), "pub fn another() {}")?;
+    tree.observe(&[
+        "a/child/new.rs",
+        "a/deep/keep.rs",
+        "a/old.rs",
+        "b/new.rs",
+        "b/stay.rs",
+    ])?;
+    assert_eq!(tree.query.reads, 3);
+    Ok(())
+}
+
+#[test]
+fn renamed_files_and_directories_replace_the_old_paths() -> TestResult {
+    let mut tree = Tree::warm()?;
+    fs::rename(tree.path("a/deep"), tree.path("a/moved"))?;
+    fs::rename(tree.path("b/stay.rs"), tree.path("b/renamed.rs"))?;
+    tree.observe(&["a/moved/keep.rs", "a/old.rs", "b/renamed.rs"])?;
+    assert_eq!(tree.query.reads, 3);
+    Ok(())
+}
+
+#[test]
+fn rename_across_directories_refreshes_both_parents() -> TestResult {
+    let mut tree = Tree::warm()?;
+    fs::rename(tree.path("a/old.rs"), tree.path("b/new.rs"))?;
+    tree.observe(&["a/deep/keep.rs", "b/new.rs", "b/stay.rs"])?;
+    assert_eq!(tree.query.reads, 2);
+    Ok(())
+}
+
+#[test]
+fn edited_ignore_inputs_apply_through_cached_directories_with_unchanged_mtime() -> TestResult {
+    for ignore in [
+        ".gitignore",
+        ".ignore",
+        ".cartographignore",
+        ".codevetraignore",
+        ".git/info/exclude",
+    ] {
+        let mut tree = Tree::new()?;
+        fs::create_dir_all(tree.path(".git/info"))?;
+        let path = tree.path(ignore);
+        fs::write(&path, "a/old.rs\n")?;
+        tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
+        let mtime = fs::metadata(tree.path(""))?.modified()?;
+        fs::write(&path, "a/deep/\n")?;
+        assert_eq!(fs::metadata(tree.path(""))?.modified()?, mtime);
+        tree.observe(&["a/old.rs", "b/stay.rs"])?;
+        fs::remove_file(path)?;
+        tree.observe(&["a/deep/keep.rs", "a/old.rs", "b/stay.rs"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_marker_updates_and_symlink_replacements_prune_cached_descendants() -> TestResult {
+    let mut tree = Tree::warm()?;
+    fs::write(tree.path("a/.codevetraignore"), "")?;
+    tree.observe(&["b/stay.rs"])?;
+    fs::write(tree.path("a/.codevetraignore"), "old.rs\n")?;
+    tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
+    let outside = tempfile::tempdir()?;
+    fs::rename(tree.path("a"), outside.path().join("a"))?;
+    std::os::unix::fs::symlink(outside.path().join("a"), tree.path("a"))?;
+    tree.observe(&["b/stay.rs"])?;
+    Ok(())
+}
+
+#[test]
+fn recent_directory_stamps_never_reuse_a_listing_and_file_sizes_stay_live() -> TestResult {
+    let mut tree = Tree::warm()?;
+    fs::write(tree.path("a/old.rs"), b"fn resized() {}")?;
+    let (files, _, cold) = tree
+        .query
+        .discover_before(Some(SystemTime::UNIX_EPOCH), &mut || false)?;
+    assert!(cold.directories.is_empty());
+    assert!(cold.reads >= 4);
+    assert_eq!(
+        files
+            .iter()
+            .find(|f| f.path().as_str() == "a/old.rs")
+            .map(DiscoveredSource::byte_size),
+        Some(15)
+    );
+    tree.observe(&["a/deep/keep.rs", "a/old.rs", "b/stay.rs"])?;
+    assert_eq!(tree.query.reads, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "paired discovery measurements on 21,000 source files"]
+fn measure_directory_discovery_on_unchanged_and_edited_trees() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    for dir in 0..210 {
+        let path = fixture
+            .path()
+            .join(format!("src/group_{:02}/part_{dir:03}", dir / 10));
+        fs::create_dir_all(&path)?;
+        for file in 0..100 {
+            fs::write(
+                path.join(format!("file_{file:03}.rs")),
+                b"pub fn example() {}\n",
+            )?;
+        }
+    }
+    for args in [&["init", "--quiet"][..], &["add", "--force", "src"][..]] {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(fixture.path())
+                .args(args)
+                .status()?
+                .success()
+        );
+    }
+    let root = SourceRoot::open(fixture.path())?;
+    let limits = DiscoveryLimits::new(30_000, 16 * 1_048_576)?;
+    std::thread::sleep(RACY_WRITE_WINDOW + Duration::from_millis(100));
+    let (_, _, warm, _) = QueryDiscovery::new(root.clone(), limits).observe(|| false)?;
+    for edited in [false, true] {
+        if edited {
+            fs::remove_file(fixture.path().join("src/group_00/part_000/file_000.rs"))?;
+            fs::rename(
+                fixture.path().join("src/group_01/part_011/file_001.rs"),
+                fixture.path().join("src/group_02/part_021/added.rs"),
+            )?;
+        }
+        let mut full_times = Vec::new();
+        let mut cached_times = Vec::new();
+        let mut reads = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            let (full, exclusions) =
+                root.discover_with_evidence(SourceDiscoveryOptions::new(limits, || false))?;
+            full_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            let start = Instant::now();
+            let (cached, evidence, next, _witness) = warm.observe(|| false)?;
+            cached_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            reads.push(next.reads);
+            assert_eq!(cached, full);
+            assert_eq!(evidence, exclusions);
+        }
+        full_times.sort_by(f64::total_cmp);
+        cached_times.sort_by(f64::total_cmp);
+        println!(
+            "discovery edited={edited} full_median_ms={:.2} cached_median_ms={:.2} directory_reads={reads:?} retained_bytes={}",
+            full_times[2], cached_times[2], warm.retained
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tracked_membership_and_nested_repository_policy_are_checked_live() -> TestResult {
+    let mut tree = Tree::new()?;
+    let git = |root: &Path, args: &[&str]| -> TestResult {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .status()?
+                .success()
+        );
+        Ok(())
+    };
+    git(tree.fixture.path(), &["init", "--quiet"])?;
+    fs::write(tree.path(".gitignore"), "a/old.rs\n")?;
+    tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
+    git(tree.fixture.path(), &["add", "--force", "a/old.rs"])?;
+    tree.observe(&["a/deep/keep.rs", "a/old.rs", "b/stay.rs"])?;
+    git(
+        tree.fixture.path(),
+        &["rm", "--cached", "--quiet", "a/old.rs"],
+    )?;
+    tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
+    git(&tree.path("b"), &["init", "--quiet"])?;
+    let policy = DiscoveryPolicy::new(&[], crate::NestedRepositoryPolicy::new(true, false))?;
+    tree.query = QueryDiscovery::new(
+        SourceRoot::open_with_policy(tree.fixture.path(), policy)?,
+        tree.query.limits,
+    );
+    tree.observe(&["a/deep/keep.rs"])?;
+    fs::write(tree.path(".gitmodules"), "[submodule \"part\"]\npath = b\n")?;
+    tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
+    Ok(())
+}
+
+#[test]
+fn changing_parent_or_symlinked_ignore_files_updates_cached_candidates() -> TestResult {
+    let outer = tempfile::tempdir()?;
+    let project = tempfile::tempdir_in(outer.path())?;
+    fs::create_dir(project.path().join("src"))?;
+    fs::write(project.path().join("src/a.rs"), "pub fn a(){}")?;
+    let external = outer.path().join("patterns");
+    fs::write(&external, "other.rs\n")?;
+    std::os::unix::fs::symlink(&external, project.path().join(".codevetraignore"))?;
+    let query = QueryDiscovery::new(
+        SourceRoot::open(project.path())?,
+        DiscoveryLimits::new(10, 4096)?,
+    );
+    let mut tree = Tree {
+        fixture: project,
+        query,
+    };
+    tree.observe(&["src/a.rs"])?;
+    fs::write(&external, "a.rs\n")?;
+    tree.observe(&[])?;
+    fs::write(&external, "other.rs\n")?;
+    tree.observe(&["src/a.rs"])?;
+    fs::write(outer.path().join(".ignore"), "a.rs\n")?;
+    tree.observe(&[])?;
+    Ok(())
+}
+
+#[test]
+fn global_git_excludes_are_reloaded_for_an_unchanged_checkout() -> TestResult {
+    const CHILD: &str = "CODEVETRA_TEST_DISCOVERY_GLOBAL_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let settings = tempfile::tempdir()?;
+        std::env::set_current_dir(settings.path())?;
+        fs::write(
+            settings.path().join("gitconfig"),
+            "[core]\nexcludesFile = ignore\n",
+        )?;
+        let global = settings.path().join("ignore");
+        let mut tree = Tree::new()?;
+        fs::create_dir(tree.path(".git"))?;
+        fs::write(&global, "old.rs\n")?;
+        tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
+        fs::write(&global, "stay.rs\n")?;
+        tree.observe(&["a/deep/keep.rs", "a/old.rs"])?;
+        assert_eq!(tree.query.reads, 0);
+        return Ok(());
+    }
+    // Only this child runs the single test with an isolated Git configuration.
+    let child = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "discovery::query::tests::global_git_excludes_are_reloaded_for_an_unchanged_checkout",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("GIT_CONFIG_GLOBAL", "gitconfig")
+        .output()?;
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    Ok(())
+}
+
+#[test]
+fn exhausting_listing_storage_keeps_discovery_and_cancellation_complete() -> TestResult {
+    let tree = Tree::new()?;
+    let previous = &tree.query;
+    let mut scan = DirectoryScan {
+        previous,
+        next: QueryDiscovery::new(previous.root.clone(), previous.limits),
+        cutoff: Some(SystemTime::now()),
+        recording: None,
+    };
+    scan.next.retained = CACHE_BYTES - 1;
+    let path = tree.path("a");
+    let children = scan.child_directories(&path, &mut || false)?;
+    assert_eq!(children, vec![path.join("deep")]);
+    assert!(scan.next.directories.is_empty());
+    assert_eq!(scan.next.retained, CACHE_BYTES - 1);
+    let mut visits = 0;
+    let result = scan.visit(&path, false, &mut || true, |_| {
+        visits += 1;
+        Ok(())
+    });
+    assert_eq!(result, Err(SourceDiscoveryError::Cancelled));
+    assert_eq!(visits, 0);
+    let limits = DiscoveryLimits::new(1, 4096)?;
+    assert!(matches!(
+        QueryDiscovery::new(previous.root.clone(), limits).discover(|| false),
+        Err(SourceDiscoveryError::Limit)
+    ));
+    Ok(())
+}
+
+#[test]
+fn normalized_aliases_keep_the_full_walks_deterministic_size() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    fs::create_dir(fixture.path().join("src"))?;
+    fs::write(fixture.path().join("src/a.rs"), "first")?;
+    fs::write(fixture.path().join("src\\a.rs"), "different size")?;
+    let root = SourceRoot::open(fixture.path())?;
+    let single = DiscoveredSource::new(NormalizedPath::parse("src/a.rs")?, 5);
+    let limits = DiscoveryLimits::new(1, single.modeled_retained_bytes())?;
+    let full = root.discover(limits)?;
+    let empty = QueryDiscovery::new(root.clone(), limits);
+    let mut scan = DirectoryScan {
+        previous: &empty,
+        next: QueryDiscovery::new(root.clone(), limits),
+        cutoff: Some(SystemTime::now()),
+        recording: None,
+    };
+    let mut collector =
+        SourceCollector::new(root.canonical_path(), root.discovery_policy(), limits);
+    collector.alternate_limit = 0;
+    collector.collect_walk(
+        WalkRequest {
+            root: root.canonical_path(),
+            prefix: None,
+            nested_roots: &std::collections::BTreeSet::new(),
+        },
+        Some(&mut scan),
+        &mut || false,
+    )?;
+    assert_eq!(collector.finish()?.0, full);
+    let (query, _, _, _) = QueryDiscovery::new(root.clone(), limits).observe(|| false)?;
+    assert_eq!(query, full);
+    let replay = QueryDiscovery::new(root, DiscoveryLimits::new(1, 65_536)?);
+    let (_, _, cache, witness) = replay.observe(|| false)?;
+    assert_eq!(cache.verify(&witness, || false)?.0, full);
+    assert_eq!(query.len(), 1);
+    assert_eq!(query[0].byte_size(), 5);
+    Ok(())
+}
+
+#[test]
+fn a_closing_fence_rejects_new_subtrees_and_keeps_the_original_root_and_memory_bound() -> TestResult
+{
+    let tree = Tree::warm()?;
+    let (original, _, cached, witness) = tree.query.observe(|| false)?;
+    assert_eq!(cached.verify(&witness, || false)?.0, original);
+    fs::create_dir(tree.path("a/new"))?;
+    // A literal Unix name can contain a parent component after CodeVetra path
+    // normalization. A fresh discovery would reach and reject this directory.
+    fs::create_dir(tree.path("a/new").join(r"invalid\..\child"))?;
+    assert!(matches!(
+        cached.verify(&witness, || false),
+        Err(SourceDiscoveryError::Changed)
+    ));
+    assert!(matches!(
+        cached.root.discover(cached.limits),
+        Err(SourceDiscoveryError::InvalidPath)
+    ));
+    let other = Tree::new()?;
+    assert!(matches!(
+        other.query.verify(&witness, || false),
+        Err(SourceDiscoveryError::Changed)
+    ));
+    let empty = tempfile::tempdir()?;
+    let tiny = QueryDiscovery::new(
+        SourceRoot::open(empty.path())?,
+        DiscoveryLimits::new(10, 1)?,
+    );
+    let (sources, _, current, witness) = tiny.observe(|| false)?;
+    assert_eq!(sources, [] as [DiscoveredSource; 0]);
+    assert!(matches!(
+        current.verify(&witness, || false),
+        Err(SourceDiscoveryError::ResourceLimit)
+    ));
+    Ok(())
+}
+
+#[test]
+fn closing_validation_rechecks_linked_worktree_excludes_and_newly_tracked_paths() -> TestResult {
+    let project = tempfile::tempdir()?;
+    let checkout = project.path().join("linked");
+    let main = project.path().join("main");
+    fs::create_dir(&main)?;
+    let git = |directory: &Path, args: &[&std::ffi::OsStr]| -> TestResult {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(directory)
+                .args(args)
+                .status()?
+                .success()
+        );
+        Ok(())
+    };
+    git(&main, &["init".as_ref(), "--quiet".as_ref()])?;
+    fs::write(main.join("seed.rs"), "pub fn seed() {}\n")?;
+    git(&main, &["add".as_ref(), "seed.rs".as_ref()])?;
+    let commit = [
+        "-c",
+        "user.name=Example",
+        "-c",
+        "user.email=example@example.invalid",
+        "-c",
+        "commit.gpgSign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--quiet",
+        "-m",
+        "fixture",
+    ];
+    git(&main, &commit.iter().map(AsRef::as_ref).collect::<Vec<_>>())?;
+    git(
+        &main,
+        &[
+            "worktree".as_ref(),
+            "add".as_ref(),
+            "--quiet".as_ref(),
+            "--detach".as_ref(),
+            checkout.as_os_str(),
+            "HEAD".as_ref(),
+        ],
+    )?;
+    let exclude = main.join(".git/info/exclude");
+    fs::write(&exclude, "hidden.rs\n")?;
+    fs::write(checkout.join("hidden.rs"), "pub fn hidden() {}\n")?;
+    let limits = DiscoveryLimits::new(10, 65_536)?;
+    let root = SourceRoot::open(&checkout)?;
+    let (files, _, cached, witness) =
+        QueryDiscovery::new(root.clone(), limits).observe(|| false)?;
+    assert_eq!(
+        files.iter().map(|f| f.path().as_str()).collect::<Vec<_>>(),
+        ["seed.rs"]
+    );
+    assert_eq!(cached.verify(&witness, || false)?.0, files);
+    let directory_mtime = fs::metadata(&checkout)?.modified()?;
+    fs::write(&exclude, "other.rs\n")?;
+    assert_eq!(fs::metadata(&checkout)?.modified()?, directory_mtime);
+    assert!(matches!(
+        cached.verify(&witness, || false),
+        Err(SourceDiscoveryError::Changed)
+    ));
+    assert_eq!(cached.discover(|| false)?.0, root.discover(limits)?);
+    fs::write(&exclude, "hidden.rs\n")?;
+    git(
+        &checkout,
+        &["add".as_ref(), "--force".as_ref(), "hidden.rs".as_ref()],
+    )?;
+    assert!(matches!(
+        cached.verify(&witness, || false),
+        Err(SourceDiscoveryError::Changed)
+    ));
+    assert_eq!(cached.discover(|| false)?.0.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_witness_rejects_a_different_policy_at_the_same_root() -> TestResult {
+    let tree = Tree::warm()?;
+    let (_, _, _, witness) = tree.query.observe(|| false)?;
+    let policy = DiscoveryPolicy::new(
+        &["a/**".to_owned()],
+        crate::NestedRepositoryPolicy::new(false, false),
+    )?;
+    let changed = QueryDiscovery::new(
+        SourceRoot::open_with_policy(tree.fixture.path(), policy)?,
+        tree.query.limits,
+    );
+    assert!(matches!(
+        changed.verify(&witness, || false),
+        Err(SourceDiscoveryError::Changed)
+    ));
+    let equivalent = QueryDiscovery::new(SourceRoot::open(tree.fixture.path())?, tree.query.limits);
+    assert_eq!(equivalent.verify(&witness, || false)?.0.len(), 3);
+    Ok(())
+}

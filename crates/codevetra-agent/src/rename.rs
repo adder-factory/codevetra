@@ -4,16 +4,17 @@ use codevetra_db::{
     CurrentGenerationLookup, CurrentSourceRangeLookup, CurrentSymbolRecord, ProjectSnapshot,
     RenameReferenceSite, SourceLineRange, StorageError,
 };
-use codevetra_domain::{ContentDigest, NormalizedPath, ProjectId, SourceManifestDigestBuilder};
-use codevetra_extract::{
-    DiscoveredSource, SourceDiscoveryOptions, SourceReadOptions, SourceRoot, SourceSnapshot,
-};
+use codevetra_domain::{ContentDigest, NormalizedPath, ProjectId};
+use codevetra_extract::{DiscoveredSource, SourceSnapshot};
 use futures_util::{StreamExt, stream};
 use memchr::memchr_iter;
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::{ProjectCancellation, ProjectRuntime, discovery_limits};
+use crate::{
+    ProjectCancellation, ProjectRuntime,
+    source_scan::{AuditCorpus, ObservationCache, QuerySourceScope},
+};
 
 const MAXIMUM_RENAME_SITES: u16 = 500;
 const MAXIMUM_TEXTUAL_MENTIONS: u16 = 500;
@@ -103,6 +104,9 @@ pub struct RenameTextualMention {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenamePlan {
+    /// Extraction contract of the publication that supplied the exact references.
+    #[serde(skip)]
+    pub digest_version: codevetra_domain::GenerationDigestVersion,
     pub(crate) definition: CurrentSymbolRecord,
     source_revision: ContentDigest,
     exact_reference_count: u64,
@@ -138,6 +142,16 @@ pub enum RenamePlanError {
     Cancelled,
 }
 
+impl From<crate::ProjectError> for RenamePlanError {
+    fn from(error: crate::ProjectError) -> Self {
+        match error {
+            crate::ProjectError::QuerySourceChanged => Self::SourceChanged,
+            crate::ProjectError::RequestCancelled => Self::Cancelled,
+            _ => Self::SourceUnavailable,
+        }
+    }
+}
+
 impl ProjectRuntime {
     /// Build a fresh exact-reference plus textual-mention plan without editing files.
     /// # Errors
@@ -155,6 +169,7 @@ impl ProjectRuntime {
             options,
             cancellation,
         } = input;
+        let cancellation = cancellation.with_query_scope();
         let before = self
             .database()
             .project_snapshot_by_root(self.root_identity())
@@ -180,11 +195,16 @@ impl ProjectRuntime {
         let definition_line = definition.start_line();
         let symbol_name = simple_symbol_name(definition.qualified_name()).to_owned();
         let worker_cancellation = cancellation.clone();
-        let mut scan = tokio::task::spawn_blocking(move || {
+        let admission = generation_fence.admission.clone();
+        let cache = self.native.observations.clone();
+        let scan = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             scan_rename_source(
                 RenameSourceRequest {
+                    admission: &admission,
                     root: &root,
+                    cache: &cache,
+                    scope: worker_cancellation.query_scope.as_deref(),
                     symbol_name: &symbol_name,
                     definition_path: &definition_path,
                     definition_line,
@@ -199,14 +219,12 @@ impl ProjectRuntime {
         if cancellation.is_cancelled() {
             return Err(RenamePlanError::Cancelled);
         }
-        let observed = self
-            .scan_source(None, cancellation.clone())
-            .await
-            .map_err(|_| RenamePlanError::SourceUnavailable)?;
-        if observed.digest.as_str() != generation_fence.source_revision {
+        let closing = self.scan_source(None, cancellation.clone()).await?;
+        if closing.digest != scan.source_revision
+            || scan.source_revision.as_str() != generation_fence.source_revision
+        {
             return Err(RenamePlanError::SourceChanged);
         }
-        scan.source_revision = observed.digest;
         let mentions = attach_enclosing_symbols(EnclosingSymbolRequest {
             runtime: self,
             project_id: &generation_fence.project_id,
@@ -226,6 +244,7 @@ impl ProjectRuntime {
         let mut exact_references = scan.references;
         exact_references.truncate(usize::from(options.reference_limit));
         Ok(RenamePlan {
+            digest_version: generation_fence.digest_version,
             definition,
             source_revision: scan.source_revision,
             exact_reference_count,
@@ -242,6 +261,8 @@ impl ProjectRuntime {
 }
 
 struct RenameGenerationFence {
+    admission: codevetra_db::GenerationSourceAdmission,
+    digest_version: codevetra_domain::GenerationDigestVersion,
     project_id: ProjectId,
     generation_id: codevetra_domain::GenerationId,
     source_revision: String,
@@ -273,6 +294,8 @@ fn rename_generation(
         return Err(RenamePlanError::SourceChanged);
     }
     Ok(RenameGenerationFence {
+        admission: current.source_admission.clone(),
+        digest_version: current.digest_version,
         project_id: project_id.clone(),
         generation_id: current.generation_id.clone(),
         source_revision: current.source_revision.clone(),
@@ -288,6 +311,9 @@ struct RenameSourceScan {
 }
 
 struct RenameSourceRequest<'value> {
+    cache: &'value ObservationCache,
+    scope: Option<&'value QuerySourceScope>,
+    admission: &'value codevetra_db::GenerationSourceAdmission,
     root: &'value std::path::Path,
     symbol_name: &'value str,
     definition_path: &'value str,
@@ -311,6 +337,9 @@ where
     Cancel: FnMut() -> bool,
 {
     let RenameSourceRequest {
+        cache,
+        scope,
+        admission,
         root,
         symbol_name,
         definition_path,
@@ -318,54 +347,27 @@ where
         references,
         options,
     } = request;
-    let source_policy =
-        crate::project_source_policy(root).map_err(|_| RenamePlanError::SourceUnavailable)?;
-    let maximum_source_bytes = source_policy
-        .maximum_file_bytes
-        .unwrap_or(crate::DEFAULT_MAX_SOURCE_BYTES);
-    let source_root = SourceRoot::open_with_policy(root, source_policy.discovery)
-        .map_err(|_| RenamePlanError::SourceUnavailable)?;
-    let discovery = discovery_limits().map_err(|_| RenamePlanError::SourceUnavailable)?;
-    let read_limits = crate::source_limits_with_max(maximum_source_bytes)
-        .map_err(|_| RenamePlanError::SourceUnavailable)?;
-    let files = source_root
-        .discover_with_cancellation(SourceDiscoveryOptions::new(discovery, &mut cancelled))
-        .map_err(map_source_error)?;
-    let mut state = RenameScanAccumulator::new(references, files.len())?;
-    for file in &files {
-        if cancelled() {
-            return Err(RenamePlanError::Cancelled);
-        }
-        let snapshot = source_root
-            .read_with_cancellation(
-                file.path(),
-                SourceReadOptions::new(read_limits, &mut cancelled),
-            )
-            .map_err(map_source_error)?;
-        state
-            .digest
-            .push(file.path(), snapshot.content_hash())
-            .map_err(|_| RenamePlanError::SourceUnavailable)?;
+    let corpus = AuditCorpus::open(root, admission, cache, scope, &mut cancelled)?;
+    let mut state = RenameScanAccumulator::new(references);
+    let (source_revision, oversized) = corpus.read(cancelled, |file, snapshot| {
         scan_rename_file(
             &mut state,
             RenameFileScan {
                 file,
-                snapshot: &snapshot,
+                snapshot,
                 symbol_name,
                 definition_path,
                 definition_line,
                 options,
             },
-        )?;
-    }
+        )
+    })?;
+    state.skipped_large_files = state.skipped_large_files.saturating_add(oversized);
     if !state.references_by_path.is_empty() {
         return Err(RenamePlanError::SourceChanged);
     }
     Ok(RenameSourceScan {
-        source_revision: state
-            .digest
-            .finish()
-            .map_err(|_| RenamePlanError::SourceUnavailable)?,
+        source_revision,
         references: state.exact,
         mentions: state.mentions,
         mention_count: state.mention_count,
@@ -375,7 +377,6 @@ where
 
 struct RenameScanAccumulator {
     references_by_path: BTreeMap<String, Vec<RenameReferenceSite>>,
-    digest: SourceManifestDigestBuilder,
     exact: Vec<RenameReferenceEvidence>,
     mentions: Vec<RawMention>,
     mention_count: u64,
@@ -383,10 +384,7 @@ struct RenameScanAccumulator {
 }
 
 impl RenameScanAccumulator {
-    fn new(
-        references: Vec<RenameReferenceSite>,
-        file_count: usize,
-    ) -> Result<Self, RenamePlanError> {
+    fn new(references: Vec<RenameReferenceSite>) -> Self {
         let mut references_by_path = BTreeMap::<String, Vec<RenameReferenceSite>>::new();
         for reference in references {
             references_by_path
@@ -394,15 +392,13 @@ impl RenameScanAccumulator {
                 .or_default()
                 .push(reference);
         }
-        Ok(Self {
+        Self {
             references_by_path,
-            digest: SourceManifestDigestBuilder::new(file_count)
-                .map_err(|_| RenamePlanError::SourceUnavailable)?,
             exact: Vec::new(),
             mentions: Vec::new(),
             mention_count: 0,
             skipped_large_files: 0,
-        })
+        }
     }
 }
 
@@ -624,10 +620,6 @@ fn map_storage_error(error: &StorageError) -> RenamePlanError {
         StorageError::CurrentGenerationChanged => RenamePlanError::SourceChanged,
         _ => RenamePlanError::StorageUnavailable,
     }
-}
-
-fn map_source_error<Error>(_error: Error) -> RenamePlanError {
-    RenamePlanError::SourceUnavailable
 }
 
 #[cfg(test)]

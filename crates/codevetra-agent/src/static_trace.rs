@@ -101,6 +101,12 @@ pub struct StaticTraceReport {
 }
 
 impl StaticTraceReport {
+    fn stale_source(&mut self) {
+        self.fresh = false;
+        self.functions.clear();
+        self.unknown("stale_source_no_trace_returned");
+    }
+
     fn new(generation: GenerationId, request: &StaticTraceRequest) -> Self {
         Self {
             evidence_kind: "possible_static_execution_paths_not_runtime_observation_or_feasibility_proof",
@@ -163,6 +169,7 @@ impl ProjectRuntime {
         request: StaticTraceRequest,
         cancellation: ProjectCancellation,
     ) -> Result<StaticTraceReport, ProjectError> {
+        let cancellation = cancellation.with_query_scope();
         if request.maximum_steps == 0
             || request.maximum_steps > MAXIMUM_TRACE_STEPS
             || request.maximum_depth > MAXIMUM_CALL_DEPTH
@@ -225,7 +232,7 @@ impl ProjectRuntime {
             if !report.has_capacity(steps, request.maximum_steps) {
                 break;
             }
-            let Some(mut contexts) = self
+            let mut contexts = match self
                 .source_context_batch_if_current_with_cancellation(
                     &report.generation,
                     vec![SourceContextRequest::new(
@@ -234,18 +241,22 @@ impl ProjectRuntime {
                     )],
                     cancellation.clone(),
                 )
-                .await?
-            else {
-                return Err(ProjectError::SourceContextUnavailable);
+                .await
+            {
+                Ok(Some(contexts)) => contexts,
+                Ok(None) => return Err(ProjectError::SourceContextUnavailable),
+                Err(ProjectError::QuerySourceChanged) => {
+                    report.stale_source();
+                    break;
+                }
+                Err(error) => return Err(error),
             };
             let Some(context) = contexts.pop() else {
                 report.unknown("missing_target_definition");
                 continue;
             };
             if !context.fresh() {
-                report.fresh = false;
-                report.functions.clear();
-                report.unknown("stale_source_no_trace_returned");
+                report.stale_source();
                 break;
             }
             if context.representation() != SourceRepresentation::Full {

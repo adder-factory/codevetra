@@ -1,6 +1,6 @@
 //! Reuse of content observations for unchanged files in query freshness scans.
 //!
-//! A query scan still discovers every file and reads every file's metadata.
+//! A query checks directory membership and reads every candidate file's metadata.
 //! An earlier content hash is reused only when the file's device, inode, size,
 //! modification time and status-change time all equal the stamp taken before
 //! its bytes were last read, every directory between the project root and the
@@ -12,89 +12,72 @@
 
 use codevetra_config::ProjectSourceSettings;
 use codevetra_domain::{ContentDigest, NormalizedPath};
-use codevetra_extract::DiscoveredSource;
+pub(crate) use codevetra_extract::SourceStamp as FileStamp;
+use codevetra_extract::{
+    DiscoveredSource, DiscoveryLimits, DiscoveryWitness, QueryDiscovery, RACY_WRITE_WINDOW,
+    SourceDiscoveryError, SourceExclusionEvidence, SourceRoot,
+};
 use std::{
     collections::{HashMap, hash_map::Entry},
-    fs::Metadata,
     path::Path,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
-/// A write this close to a scan's start can share a coarse filesystem
-/// timestamp with a later write. Two seconds covers FAT's granularity.
-const RACY_WRITE_WINDOW: Duration = Duration::from_secs(2);
 /// Modeled retained bytes of one owner's observations.
 const MAXIMUM_RETAINED_BYTES: usize = 64 * 1_048_576;
 /// Modeled bytes of one retained observation beyond its path text.
 const OBSERVATION_BYTES: usize = 192;
 
-/// Seconds and nanoseconds since the Unix epoch.
-type Instant = (i64, i64);
-
-/// Metadata identity of a regular file, taken before its bytes are read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FileStamp {
-    device: u64,
-    inode: u64,
-    bytes: u64,
-    modified: Instant,
-    changed: Instant,
-}
-
-impl FileStamp {
-    /// Stamp a regular file without following a final symlink. Platforms
-    /// without a status-change time and inode never produce a stamp.
-    fn read(path: &Path) -> Option<Self> {
-        let metadata = std::fs::symlink_metadata(path).ok()?;
-        if !metadata.file_type().is_file() {
-            return None;
-        }
-        let (device, inode, modified, changed) = platform_identity(&metadata)?;
-        Some(Self {
-            device,
-            inode,
-            bytes: metadata.len(),
-            modified,
-            changed,
-        })
-    }
-
-    /// Both times precede `cutoff`, so any later write must change the stamp.
-    fn settled(&self, cutoff: Instant) -> bool {
-        self.modified < cutoff && self.changed < cutoff
-    }
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "platforms without an inode and status-change time return None"
-)]
-fn platform_identity(metadata: &Metadata) -> Option<(u64, u64, Instant, Instant)> {
-    use std::os::unix::fs::MetadataExt as _;
-    Some((
-        metadata.dev(),
-        metadata.ino(),
-        (metadata.mtime(), metadata.mtime_nsec()),
-        (metadata.ctime(), metadata.ctime_nsec()),
-    ))
-}
-
-#[cfg(not(unix))]
-fn platform_identity(_metadata: &Metadata) -> Option<(u64, u64, Instant, Instant)> {
-    None
-}
-
 /// Every input that can change an unchanged file's observation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ObservationPolicy {
     settings: ProjectSourceSettings,
     excludes: Vec<String>,
     maximum_bytes: usize,
 }
 
+impl std::fmt::Debug for ObservationPolicy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ObservationPolicy")
+            .field("exclusion_count", &self.excludes.len())
+            .field("maximum_bytes", &self.maximum_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ObservationPolicy {
+    pub(crate) fn admits_publication(
+        &self,
+        run_excludes: &[String],
+        ceiling: Option<usize>,
+    ) -> bool {
+        if !codevetra_db::rocks::GraphPublicationInput::valid_stored_admission(
+            run_excludes,
+            ceiling,
+        ) {
+            return false;
+        }
+        let configured = self
+            .settings
+            .maximum_file_bytes()
+            .unwrap_or(crate::DEFAULT_MAX_SOURCE_BYTES);
+        if self.maximum_bytes != ceiling.map_or(configured, |limit| limit.min(configured)) {
+            return false;
+        }
+        let effective = self.settings.excludes().iter().chain(run_excludes);
+        // Discovery compiles positive and negated globs into independent sets.
+        effective.clone().eq(&self.excludes)
+            || (codevetra_extract::DiscoveryPolicy::validate_exclusion_bounds(
+                self.settings.excludes(),
+                run_excludes,
+            )
+            .is_ok()
+                && effective.collect::<std::collections::BTreeSet<_>>()
+                    == self.excludes.iter().collect())
+    }
+
     pub(crate) fn new(
         settings: ProjectSourceSettings,
         excludes: Vec<String>,
@@ -105,6 +88,101 @@ impl ObservationPolicy {
             excludes,
             maximum_bytes,
         }
+    }
+}
+
+/// One request owns one source namespace. Concurrent consumers initialize it
+/// on the supervised blocking workers. Every later consumer verifies its fixed
+/// directory inventory with live rules before reading any source.
+#[derive(Default)]
+pub(crate) struct QuerySourceScope {
+    state: Mutex<Option<Result<Arc<ScopedSource>, crate::ProjectError>>>,
+    #[cfg(test)]
+    before_validation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    discoveries: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl QuerySourceScope {
+    pub(crate) fn before_next_validation(&self, action: impl FnOnce() + Send + 'static) {
+        *self
+            .before_validation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(action));
+    }
+
+    pub(crate) fn discovery_count(&self) -> usize {
+        self.discoveries.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+struct ScopedSource {
+    policy: ObservationPolicy,
+    witness: DiscoveryWitness,
+}
+
+impl QuerySourceScope {
+    fn files(
+        &self,
+        current: &QueryDiscovery,
+        policy: &ObservationPolicy,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<
+        (
+            Vec<DiscoveredSource>,
+            SourceExclusionEvidence,
+            QueryDiscovery,
+        ),
+        crate::ProjectError,
+    > {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::ProjectError::SourceScanFailed)?;
+        if let Some(recorded) = state.clone() {
+            drop(state);
+            let recorded = recorded?;
+            if &recorded.policy != policy {
+                return Err(crate::ProjectError::QuerySourceChanged);
+            }
+            #[cfg(test)]
+            if let Some(action) = self
+                .before_validation
+                .lock()
+                .map_err(|_| crate::ProjectError::SourceScanFailed)?
+                .take()
+            {
+                action();
+            }
+            return current
+                .verify(&recorded.witness, cancelled)
+                .map_err(query_scan_error);
+        }
+        #[cfg(test)]
+        self.discoveries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (files, exclusions, next, witness) =
+            match current.observe(cancelled).map_err(query_scan_error) {
+                Ok(observed) => observed,
+                Err(error) => {
+                    *state = Some(Err(error.clone()));
+                    return Err(error);
+                }
+            };
+        *state = Some(Ok(Arc::new(ScopedSource {
+            policy: policy.clone(),
+            witness,
+        })));
+        Ok((files, exclusions, next))
+    }
+}
+
+fn query_scan_error(error: SourceDiscoveryError) -> crate::ProjectError {
+    match error {
+        SourceDiscoveryError::Changed => crate::ProjectError::QuerySourceChanged,
+        SourceDiscoveryError::Cancelled => crate::ProjectError::RequestCancelled,
+        _ => crate::ProjectError::SourceScanFailed,
     }
 }
 
@@ -120,6 +198,7 @@ pub(crate) struct ObservedFile {
 /// Settled observations of one complete scan under one source policy.
 pub(crate) struct ObservedSources {
     policy: ObservationPolicy,
+    discovery: Option<QueryDiscovery>,
     files: HashMap<NormalizedPath, ObservedFile>,
     retained_bytes: usize,
     maximum_retained_bytes: usize,
@@ -132,6 +211,7 @@ impl ObservedSources {
         Self {
             policy,
             files: HashMap::new(),
+            discovery: None,
             retained_bytes: 0,
             maximum_retained_bytes: MAXIMUM_RETAINED_BYTES,
             racy_write_window: RACY_WRITE_WINDOW,
@@ -160,6 +240,37 @@ impl ObservedSources {
         policy: &ObservationPolicy,
     ) -> Option<Arc<Self>> {
         latest.filter(|latest| &latest.policy == policy)
+    }
+
+    pub(crate) fn discover(
+        &mut self,
+        previous: Option<&Self>,
+        root: &SourceRoot,
+        limits: DiscoveryLimits,
+        scope: Option<&QuerySourceScope>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<
+        (
+            Vec<DiscoveredSource>,
+            codevetra_extract::SourceExclusionEvidence,
+        ),
+        crate::ProjectError,
+    > {
+        let empty;
+        let discovery = match previous.and_then(|prior| prior.discovery.as_ref()) {
+            Some(cached) if cached.matches_root(root, limits) => cached,
+            _ => {
+                empty = QueryDiscovery::new(root.clone(), limits);
+                &empty
+            }
+        };
+        let (files, evidence, next) = match scope {
+            Some(scope) => scope.files(discovery, &self.policy, cancelled)?,
+            None => discovery.discover(cancelled).map_err(query_scan_error)?,
+        };
+        self.retained_bytes = next.retained_bytes();
+        self.discovery = Some(next);
+        Ok((files, evidence))
     }
 
     /// Retain one settled observation while the modeled bound allows it.
@@ -204,7 +315,7 @@ impl ObservationCache {
 pub(crate) struct ObservationReuse<'a> {
     root: &'a Path,
     previous: Option<&'a ObservedSources>,
-    cutoff: Instant,
+    cutoff: Option<SystemTime>,
     plain_directories: HashMap<String, bool>,
 }
 
@@ -217,15 +328,7 @@ impl<'a> ObservationReuse<'a> {
         next: &ObservedSources,
         files: &[DiscoveredSource],
     ) -> Self {
-        let cutoff = SystemTime::now()
-            .checked_sub(next.racy_write_window)
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or((i64::MIN, 0), |elapsed| {
-                (
-                    i64::try_from(elapsed.as_secs()).unwrap_or(i64::MIN),
-                    i64::from(elapsed.subsec_nanos()),
-                )
-            });
+        let cutoff = SystemTime::now().checked_sub(next.racy_write_window);
         let mut reuse = Self {
             root,
             previous,
@@ -264,7 +367,8 @@ impl<'a> ObservationReuse<'a> {
         if !plain {
             return None;
         }
-        FileStamp::read(&self.root.join(path.as_str())).filter(|stamp| stamp.settled(self.cutoff))
+        FileStamp::read(&self.root.join(path.as_str()))
+            .filter(|stamp| self.cutoff.is_some_and(|cutoff| stamp.settled(cutoff)))
     }
 
     /// The earlier observation of exactly this stamped file, if any.
@@ -283,6 +387,36 @@ mod tests {
 
     fn policy(maximum_bytes: usize) -> ObservationPolicy {
         ObservationPolicy::new(ProjectSourceSettings::default(), Vec::new(), maximum_bytes)
+    }
+
+    #[test]
+    fn equivalent_exclusions_cannot_hide_invalid_replacement_admission() {
+        let one = "a".repeat(4096);
+        let observed = ObservationPolicy::new(
+            ProjectSourceSettings::default(),
+            vec![one.clone()],
+            crate::DEFAULT_MAX_SOURCE_BYTES,
+        );
+        assert!(observed.admits_publication(std::slice::from_ref(&one), None));
+        assert!(!observed.admits_publication(
+            std::slice::from_ref(&one),
+            Some(crate::DEFAULT_MAX_SOURCE_BYTES + 1)
+        ));
+        assert!(!observed.admits_publication(std::slice::from_ref(&one), Some(0)));
+        assert!(!observed.admits_publication(&vec![one; 1025], None));
+        let pattern = "b".repeat(1010);
+        let slots = ObservationPolicy::new(
+            ProjectSourceSettings::default(),
+            vec![pattern.clone()],
+            crate::DEFAULT_MAX_SOURCE_BYTES,
+        );
+        assert!(!slots.admits_publication(&vec![pattern; 4096], None));
+        let repeated = ObservationPolicy::new(
+            ProjectSourceSettings::default(),
+            vec!["x".into()],
+            crate::DEFAULT_MAX_SOURCE_BYTES,
+        );
+        assert!(!repeated.admits_publication(&vec!["x".into(); 4097], None));
     }
 
     #[test]
@@ -326,7 +460,7 @@ mod tests {
         ];
         let next = ObservedSources::new(policy(10)).with_racy_write_window(Duration::ZERO);
         let reuse = ObservationReuse {
-            cutoff: (i64::MAX, 0),
+            cutoff: SystemTime::now().checked_add(Duration::from_secs(1)),
             ..ObservationReuse::new(root.path(), None, &next, &files)
         };
         assert!(reuse.stamp(files[0].path()).is_some());
@@ -352,10 +486,8 @@ mod tests {
         let files = vec![DiscoveredSource::new(path.clone(), 14)];
         let reuse = ObservationReuse::new(root.path(), Some(&sources), &sources, &files);
         assert!(reuse.previous(&path, &stamp).is_some());
-        let moved = FileStamp {
-            inode: stamp.inode.wrapping_add(1),
-            ..stamp
-        };
+        std::fs::write(root.path().join("b.rs"), "pub fn a() {}\n")?;
+        let moved = FileStamp::read(&root.path().join("b.rs")).ok_or("no stamp")?;
         assert!(reuse.previous(&path, &moved).is_none());
         let mut bounded = ObservedSources::new(policy(10));
         assert_eq!(bounded.maximum_retained_bytes, MAXIMUM_RETAINED_BYTES);

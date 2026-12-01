@@ -49,6 +49,284 @@ fn project() -> Result<tempfile::TempDir, Box<dyn Error>> {
     Ok(root)
 }
 
+fn traced_output(root: &Path, arguments: &[&str]) -> Result<(Output, usize), Box<dyn Error>> {
+    let traces = tempfile::tempdir()?;
+    let trace = traces.path().join("git-events.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_codevetra"))
+        .args(arguments)
+        .current_dir(root)
+        .env("GIT_TRACE2_EVENT", &trace)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Discovery enumerates tracked paths once per repository. This fixture has
+    // one root and no nested repositories, and only the query is traced.
+    let mut discoveries = 0;
+    for line in fs::read_to_string(trace)?.lines() {
+        let event: Value = serde_json::from_str(line)?;
+        if event["event"] == "start"
+            && event["argv"].as_array().is_some_and(|args| {
+                args.windows(3)
+                    .any(|args| args == ["ls-files", "-z", "--cached"])
+            })
+        {
+            discoveries += 1;
+        }
+    }
+    Ok((output, discoveries))
+}
+
+fn traced_query(root: &Path, arguments: &[&str]) -> Result<(Value, usize), Box<dyn Error>> {
+    let (output, count) = traced_output(root, arguments)?;
+    Ok((
+        serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("invalid JSON for {}: {error}", arguments[0]))?,
+        count,
+    ))
+}
+
+#[test]
+fn exact_name_find_reports_live_freshness_with_one_discovery() -> TestResult {
+    let root = project()?;
+    json(root.path(), &["index", "--format", "json"])?;
+    let (report, discoveries) = traced_query(
+        root.path(),
+        &["find", "target", "--by", "name", "--format", "json"],
+    )?;
+    assert_eq!(report["freshness"], "current");
+    assert_eq!(report["evidence"]["rows"][0]["name"], "target");
+    eprintln!("exact name find discoveries = {discoveries}");
+    assert_eq!(discoveries, 1);
+    Ok(())
+}
+
+#[test]
+fn file_read_derives_freshness_from_its_single_source_capture() -> TestResult {
+    let root = project()?;
+    json(root.path(), &["index", "--format", "json"])?;
+    let (report, discoveries) = traced_query(
+        root.path(),
+        &[
+            "files",
+            "--format",
+            "read",
+            "--file",
+            "src/lib.rs",
+            "--json",
+        ],
+    )?;
+    assert_eq!(report["freshness"], "current");
+    assert_eq!(report["evidence"]["source"]["fresh"], true);
+    assert_eq!(discoveries, 1);
+    Ok(())
+}
+
+#[test]
+fn node_batch_shares_one_source_discovery_for_all_requested_symbols() -> TestResult {
+    let root = project()?;
+    json(root.path(), &["index", "--format", "json"])?;
+    let (report, discoveries) = traced_query(root.path(), &["node", "caller", "target", "--code"])?;
+    assert_eq!(report["freshness"], "current");
+    let rows = report["evidence"]["results"]
+        .as_array()
+        .ok_or("missing node rows")?;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["source"]["fresh"] == true));
+    assert_eq!(discoveries, 1);
+    Ok(())
+}
+
+#[test]
+fn source_queries_report_freshness_from_the_evidence_they_read() -> TestResult {
+    let root = project()?;
+    json(root.path(), &["index", "--format", "json"])?;
+    let mut counts = Vec::new();
+    for args in [
+        &[
+            "context",
+            "caller",
+            "--exact-name",
+            "caller",
+            "--code",
+            "--format",
+            "json",
+            "--mode",
+            "deterministic",
+        ][..],
+        &[
+            "explore",
+            "caller",
+            "--decision",
+            "native",
+            "--mode",
+            "deterministic",
+        ][..],
+        &["imports", "--source", "all"][..],
+        &["propose-rename", "target", "replacement"][..],
+    ] {
+        let (report, discoveries) = traced_query(root.path(), args)?;
+        assert_eq!(report["freshness"], "current", "{report}");
+        counts.push((args[0], discoveries));
+    }
+    assert_eq!(
+        counts,
+        [
+            ("context", 1),
+            ("explore", 1),
+            ("imports", 1),
+            ("propose-rename", 1)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn git_review_shares_its_source_observation_with_selected_windows() -> TestResult {
+    let root = project()?;
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "src", "Cargo.toml"][..],
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=example@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(root.path())
+                .args(args)
+                .status()?
+                .success()
+        );
+    }
+    fs::write(
+        root.path().join("src/provider.rs"),
+        "pub fn target() -> u32 { 4 }\n",
+    )?;
+    json(root.path(), &["index", "--format", "json"])?;
+    let (report, discoveries) = traced_query(root.path(), &["review", "context", "--ref", "HEAD"])?;
+    assert_eq!(report["packet"]["freshness"], "current", "{report}");
+    assert!(
+        report["sourceAllocation"]["windows"]
+            .as_array()
+            .is_some_and(|windows| !windows.is_empty())
+    );
+    assert_eq!(discoveries, 1);
+    let (audit, discoveries) = traced_query(root.path(), &["imports", "--source", "all"])?;
+    assert_eq!(audit["freshness"], "current");
+    assert_eq!(discoveries, 1);
+    Ok(())
+}
+
+#[test]
+fn static_trace_and_configured_layer_queries_observe_one_namespace() -> TestResult {
+    let root = project()?;
+    fs::create_dir(root.path().join(".codevetra"))?;
+    fs::write(
+        root.path().join(".codevetra/config.json"),
+        r#"{"enableBiomarkers":true,"layers":[{"name":"application","paths":["src/**"]}]}"#,
+    )?;
+    fs::write(
+        root.path().join("src/helper.ts"),
+        "export function helper(): number { return 3; }\n",
+    )?;
+    fs::write(
+        root.path().join("src/entry.ts"),
+        "import { helper } from './helper';\nexport function entry(): number { return helper(); }\n",
+    )?;
+    json(root.path(), &["index", "--format", "json"])?;
+    let found = json(
+        root.path(),
+        &["find", "entry", "--by", "name", "--format", "json"],
+    )?;
+    let id = found["evidence"]["rows"][0]["id"]
+        .as_str()
+        .ok_or("missing entry id")?;
+    let (trace, count) = traced_output(
+        root.path(),
+        &["navigate", "trace", "--symbol-id", id, "--max-depth", "2"],
+    )?;
+    let summary = String::from_utf8(trace.stdout)?;
+    assert!(summary.contains("fresh=true"), "{summary}");
+    let definitions = summary
+        .split_once("paths: ")
+        .and_then(|(_, rest)| rest.split_once(" definitions"))
+        .ok_or("missing trace size")?
+        .0
+        .parse::<usize>()?;
+    assert!(definitions >= 2, "{summary}");
+    assert_eq!(count, 1);
+    json(
+        root.path(),
+        &[
+            "admin",
+            "biomarkers-refresh",
+            "--no-dry-run",
+            "--confirm",
+            "--format",
+            "json",
+        ],
+    )?;
+    let (markers, count) = traced_query(
+        root.path(),
+        &["biomarkers", "--mode", "coverage", "--format", "json"],
+    )?;
+    assert_eq!(
+        markers["evidence"]["projectLayerAnalysis"]["state"], "evaluated",
+        "{markers}"
+    );
+    assert!(
+        markers["evidence"]["projectLayerAnalysis"]["importsEvaluated"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    );
+    assert_eq!(count, 1);
+    let (risk, count) = traced_query(root.path(), &["review", "risk"])?;
+    assert_eq!(risk["freshness"], "current", "{risk}");
+    assert_eq!(count, 1);
+    let (status, count) = traced_query(root.path(), &["status", "--format", "json"])?;
+    assert_eq!(status["project"]["fresh"], true, "{status}");
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+#[test]
+fn unindexed_queries_preserve_the_missing_publication_diagnostic() -> TestResult {
+    let root = project()?;
+    for args in [
+        &["find", "target", "--by", "name"][..],
+        &["files", "--format", "read", "--file", "src/lib.rs"][..],
+        &["node", "target"][..],
+        &["context", "target"][..],
+        &["explore", "target"][..],
+        &["imports", "--source", "all"][..],
+        &["propose-rename", "target", "replacement"][..],
+    ] {
+        let result = cli(root.path(), args)?;
+        assert!(!result.status.success(), "{args:?}");
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            diagnostic.contains("published project index"),
+            "{args:?}: {diagnostic}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn host_discovery_prints_unmapped_path_warning_to_stderr() -> TestResult {
     let root = project()?;

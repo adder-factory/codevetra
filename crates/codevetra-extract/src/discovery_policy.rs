@@ -128,9 +128,27 @@ pub const V1_DEFAULT_EXCLUDES: &[&str] = &[
     "**/*.freezed.dart",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PatternIdentity {
+    excludes: blake3::Hash,
+    includes: Option<blake3::Hash>,
+    duplicate_allowlist: Option<blake3::Hash>,
+}
+
+// Validated patterns cannot contain NUL. Keep their private text out of diagnostics.
+fn pattern_identity(patterns: &[String]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    for pattern in patterns {
+        hash.update(pattern.as_bytes());
+        hash.update(&[0]);
+    }
+    hash.finalize()
+}
+
 /// Validated path and nested-repository policy applied uniformly to scan, status, and indexing.
 #[derive(Clone)]
 pub struct DiscoveryPolicy {
+    patterns: PatternIdentity,
     includes: Option<Arc<GlobSet>>,
     excludes: Arc<GlobSet>,
     /// `!`-prefixed patterns that rescue a path an exclusion glob matched.
@@ -186,6 +204,45 @@ impl std::fmt::Debug for DiscoveryPolicy {
 }
 
 impl DiscoveryPolicy {
+    pub(crate) fn same_policy(&self, other: &Self) -> bool {
+        self.patterns == other.patterns
+            && self.enabled_languages == other.enabled_languages
+            && self.index_submodules == other.index_submodules
+            && self.index_embedded_repositories == other.index_embedded_repositories
+    }
+
+    /// Check the count and byte bounds of configured and run-scoped exclusions before comparing policies.
+    /// # Errors
+    /// Rejects invalid pattern lengths, empty or NUL-containing globs, and exceeded aggregate bounds.
+    pub fn validate_exclusion_bounds(
+        configured: &[String],
+        run: &[String],
+    ) -> Result<(), DiscoveryPolicyError> {
+        if configured.len().saturating_add(run.len()) > MAXIMUM_CONFIGURED_EXCLUDES {
+            return Err(DiscoveryPolicyError::Limit);
+        }
+        let mut total = 0_usize;
+        for pattern in V1_DEFAULT_EXCLUDES
+            .iter()
+            .copied()
+            .chain(configured.iter().chain(run).map(String::as_str))
+        {
+            if pattern.is_empty()
+                || pattern.len() > MAXIMUM_EXCLUDE_PATTERN_BYTES
+                || pattern.contains('\0')
+            {
+                return Err(DiscoveryPolicyError::InvalidPattern);
+            }
+            total = total
+                .checked_add(pattern.len())
+                .ok_or(DiscoveryPolicyError::Limit)?;
+            if total > MAXIMUM_EXCLUDE_TOTAL_BYTES {
+                return Err(DiscoveryPolicyError::Limit);
+            }
+        }
+        Ok(())
+    }
+
     /// Merge project exclusions over the immutable v1 defaults.
     /// # Errors
     ///
@@ -209,10 +266,7 @@ impl DiscoveryPolicy {
         nested_repositories: NestedRepositoryPolicy,
         languages: &[SourceLanguage],
     ) -> Result<Self, DiscoveryPolicyError> {
-        if project_excludes.len() > MAXIMUM_CONFIGURED_EXCLUDES {
-            return Err(DiscoveryPolicyError::Limit);
-        }
-        let mut total = 0_usize;
+        Self::validate_exclusion_bounds(project_excludes, &[])?;
         let mut builder = GlobSetBuilder::new();
         let mut negations = GlobSetBuilder::new();
         for pattern in V1_DEFAULT_EXCLUDES
@@ -220,18 +274,6 @@ impl DiscoveryPolicy {
             .copied()
             .chain(project_excludes.iter().map(String::as_str))
         {
-            if pattern.is_empty()
-                || pattern.len() > MAXIMUM_EXCLUDE_PATTERN_BYTES
-                || pattern.contains('\0')
-            {
-                return Err(DiscoveryPolicyError::InvalidPattern);
-            }
-            total = total
-                .checked_add(pattern.len())
-                .ok_or(DiscoveryPolicyError::Limit)?;
-            if total > MAXIMUM_EXCLUDE_TOTAL_BYTES {
-                return Err(DiscoveryPolicyError::Limit);
-            }
             // A `!` prefix rescues paths an exclusion glob already matched, so
             // excluding a directory does not throw away everything inside it.
             let (target, pattern) = match pattern.strip_prefix(EXCLUDE_NEGATION_PREFIX) {
@@ -253,6 +295,11 @@ impl DiscoveryPolicy {
             .build()
             .map_err(|_| DiscoveryPolicyError::InvalidPattern)?;
         Ok(Self {
+            patterns: PatternIdentity {
+                excludes: pattern_identity(project_excludes),
+                includes: None,
+                duplicate_allowlist: None,
+            },
             includes: None,
             excludes: Arc::new(excludes),
             exclude_negations: Arc::new(exclude_negations),
@@ -285,6 +332,7 @@ impl DiscoveryPolicy {
         patterns: Option<&[String]>,
     ) -> Result<Self, DiscoveryPolicyError> {
         let Some(patterns) = patterns else {
+            self.patterns.includes = None;
             self.includes = None;
             return Ok(self);
         };
@@ -314,6 +362,7 @@ impl DiscoveryPolicy {
                     .map_err(|_| DiscoveryPolicyError::InvalidPattern)?,
             );
         }
+        self.patterns.includes = Some(pattern_identity(patterns));
         self.includes = Some(Arc::new(
             builder
                 .build()
@@ -367,6 +416,8 @@ impl DiscoveryPolicy {
                     .map_err(|_| DiscoveryPolicyError::InvalidPattern)
             })
             .transpose()?;
+        self.patterns.duplicate_allowlist =
+            (!patterns.is_empty()).then(|| pattern_identity(patterns));
         self.duplicate_code_allowlist_patterns = patterns.len();
         Ok(self)
     }

@@ -115,6 +115,7 @@ fn source_revision_changes_with_supported_content_and_ignores_local_state() {
     assert_eq!(changed.files, overlaid.files);
     let retained = source_revision_with_options(
         SourceRevisionRequest {
+            scope: None,
             root: directory.path(),
             capture_paths: &BTreeSet::new(),
             retain_scip_overlay: true,
@@ -503,6 +504,7 @@ async fn queued_source_scans_cancel_without_starving_runtime_timers() {
         let cancellation = ProjectCancellation::new();
         signals.push(cancellation.clone());
         scans.push(tokio::spawn(scan_source_path(SourceScanRequest {
+            observations: None,
             root: root.clone(),
             permits: permits.clone(),
             counters: Arc::default(),
@@ -551,6 +553,7 @@ async fn scan_checkpoints_advance_with_every_file_a_scan_hashes() {
         .unwrap_or_else(|error| panic!("fixture canonicalize failed: {error}"));
     let scan = |counters: Arc<SourceScanCounters>| {
         scan_source_path(SourceScanRequest {
+            observations: None,
             root: root.clone(),
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SOURCE_SCANS)),
             counters,

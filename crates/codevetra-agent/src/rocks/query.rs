@@ -91,7 +91,7 @@ pub struct RocksQueryResult {
     pub generation_id: codevetra_domain::GenerationId,
     /// Source and policy identity of that generation.
     pub source_revision: codevetra_domain::ContentDigest,
-    /// Source was checked before and after the query.
+    /// Live source matched the pinned revision at both source fences.
     pub fresh: bool,
     /// Bounded operation-specific evidence.
     #[serde(flatten)]
@@ -109,17 +109,30 @@ impl RocksProjectRuntime {
         allow_stale: bool,
         request: &StorageRequest,
     ) -> Result<RocksQueryResult, RocksProjectError> {
+        self.query_in_scope(query, allow_stale, request, std::sync::Arc::default())
+            .await
+    }
+
+    async fn query_in_scope(
+        &self,
+        query: RocksQuery,
+        allow_stale: bool,
+        request: &StorageRequest,
+        scope: std::sync::Arc<crate::source_scan::QuerySourceScope>,
+    ) -> Result<RocksQueryResult, RocksProjectError> {
         query.validate()?;
-        let status = self.status_inner(request).await?;
-        if !allow_stale && !status.fresh {
+        let opening = self
+            .status_observing(request, true, Some(scope.clone()))
+            .await?;
+        if !allow_stale && !opening.fresh {
             return Err(RocksProjectError::SourceChanged);
         }
-        let current = status.current.ok_or(RocksProjectError::NotIndexed)?;
-        let result = self
+        let current = opening.current.ok_or(RocksProjectError::NotIndexed)?;
+        let evidence = self
             .store
             .with_request(request)
             .read(
-                Some(current.generation_id),
+                Some(current.generation_id.clone()),
                 graph_read_budget()?,
                 move |snapshot, budget| {
                     let evidence = execute(snapshot, budget, query)?;
@@ -130,21 +143,34 @@ impl RocksProjectRuntime {
                             resource: "query_output_bytes",
                         });
                     }
-                    Ok(RocksQueryResult {
-                        storage: "rocksdb",
-                        generation_id: snapshot.revision().generation_id.clone(),
-                        source_revision: snapshot.revision().source_revision.clone(),
-                        fresh: status.fresh,
-                        evidence,
-                    })
+                    Ok(evidence)
                 },
             )
             .await?;
-        let (after, _) = self.scan(request, false).await?;
-        if after.digest != status.live_source_revision {
+        let closing = self
+            .status_observing(request, true, Some(scope))
+            .await
+            .map_err(|error| match error {
+                RocksProjectError::Source(crate::ProjectError::QuerySourceChanged) => {
+                    RocksProjectError::SourceChanged
+                }
+                other => other,
+            })?;
+        if closing
+            .current
+            .as_ref()
+            .is_none_or(|observed| observed.generation_id != current.generation_id)
+            || closing.live_source_revision != opening.live_source_revision
+        {
             return Err(RocksProjectError::SourceChanged);
         }
-        Ok(result)
+        Ok(RocksQueryResult {
+            storage: "rocksdb",
+            generation_id: current.generation_id,
+            source_revision: current.source_revision,
+            fresh: opening.fresh,
+            evidence,
+        })
     }
 }
 
@@ -484,5 +510,50 @@ impl NativeQueryReader<'_, '_, '_> {
         "implementation": if indexed { "native_field_postings_v1" } else { "native_bounded_document_scan_v1" },
         "semantic": "not_available"}),
         )
+    }
+}
+
+#[cfg(test)]
+mod source_fence_tests {
+    use super::*;
+    use crate::source_scan::QuerySourceScope;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_allow_stale_rejects_drift_between_its_two_source_fences()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempfile::tempdir()?;
+        let path = project.path().join("lib.rs");
+        std::fs::write(&path, "pub fn target() {}\n")?;
+        let control = StorageRequest::new(std::time::Duration::from_secs(30))?;
+        let owner = RocksProjectRuntime::open(project.path(), &control).await?;
+        owner
+            .index(crate::RocksIndexOptions::default(), &control)
+            .await?;
+        std::fs::write(&path, "pub fn edited() {}\n")?;
+        let query = RocksQuery::Name {
+            query: "target".into(),
+            limit: 1,
+        };
+        let stable = std::sync::Arc::<QuerySourceScope>::default();
+        assert!(
+            !owner
+                .query_in_scope(query.clone(), true, &control, stable.clone())
+                .await?
+                .fresh
+        );
+        assert_eq!(stable.discovery_count(), 1);
+        let moving = std::sync::Arc::<QuerySourceScope>::default();
+        moving.before_next_validation(move || {
+            assert!(std::fs::write(path, "pub fn latest() {}\n").is_ok());
+        });
+        assert!(matches!(
+            owner
+                .query_in_scope(query, true, &control, moving.clone())
+                .await,
+            Err(RocksProjectError::SourceChanged)
+        ));
+        assert_eq!(moving.discovery_count(), 1);
+        owner.shutdown().await?;
+        Ok(())
     }
 }
