@@ -79,7 +79,8 @@ impl EmbeddingClientRequest {
     }
 }
 
-/// Current model identity and exact PostgreSQL readiness evidence.
+/// Configured model identity, current-generation vector coverage, and exact-cosine
+/// probe status from the project's `RocksDB` snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EmbeddingStatusReport {
     model: EmbeddingModelIdentity,
@@ -113,7 +114,7 @@ pub struct EmbeddingSweepReport {
 }
 
 impl EmbeddingSweepReport {
-    /// Exact readiness after model registration, vector writes, and HNSW verification.
+    /// Model-specific coverage and exact-cosine probe status after the sweep.
     #[must_use]
     pub const fn readiness(&self) -> &SemanticReadinessReport {
         &self.readiness
@@ -277,8 +278,8 @@ impl ProjectRuntime {
     /// # Errors
     ///
     /// Returns an error when endpoint/model configuration is unavailable, the
-    /// dimension probe or current-project lookup fails, PostgreSQL readiness
-    /// cannot be read, or the operation is cancelled.
+    /// dimension probe or current-project lookup fails, the native readiness
+    /// read fails, or the operation is cancelled.
     pub async fn embedding_status(&self) -> Result<EmbeddingStatusReport, ProjectError> {
         self.embedding_status_with_cancellation(ProjectCancellation::new())
             .await
@@ -288,8 +289,8 @@ impl ProjectRuntime {
     /// # Errors
     ///
     /// Returns an error when endpoint/model configuration is unavailable, the
-    /// dimension probe or current-project lookup fails, PostgreSQL readiness
-    /// cannot be read, or `cancellation` wins.
+    /// dimension probe or current-project lookup fails, the native readiness
+    /// read fails, or `cancellation` wins.
     pub async fn embedding_status_with_cancellation(
         &self,
         cancellation: ProjectCancellation,
@@ -303,7 +304,7 @@ impl ProjectRuntime {
     /// # Errors
     ///
     /// Returns an error when the model probe is invalid or unavailable, no
-    /// current indexed project exists, PostgreSQL readiness fails, or
+    /// current indexed project exists, the native readiness read fails, or
     /// `cancellation` wins.
     pub async fn embedding_status_with_client(
         &self,
@@ -332,11 +333,12 @@ impl ProjectRuntime {
         })
     }
 
-    /// Embed every missing current search document, then prove model-specific HNSW readiness.
+    /// Embed missing current search documents, then check vector coverage and
+    /// exact-cosine readiness.
     /// # Errors
     ///
     /// Returns an error when configured endpoint/model validation fails, no
-    /// current indexed project exists, a bounded embedding or PostgreSQL
+    /// current indexed project exists, a bounded embedding or native storage
     /// operation fails, or the sweep is cancelled.
     pub async fn embed_current(
         &self,
@@ -350,7 +352,7 @@ impl ProjectRuntime {
     /// # Errors
     ///
     /// Returns an error when configured endpoint/model validation fails, no
-    /// current indexed project exists, a bounded embedding or PostgreSQL
+    /// current indexed project exists, a bounded embedding or native storage
     /// operation fails, or `cancellation` wins.
     pub async fn embed_current_with_cancellation(
         &self,
@@ -370,8 +372,8 @@ impl ProjectRuntime {
     /// # Errors
     ///
     /// Returns an error when the client returns an invalid model or vector,
-    /// no current indexed project exists, a bounded page/write/HNSW operation
-    /// fails, an option-derived size overflows, or cancellation wins.
+    /// no current indexed project exists, a bounded page read, vector write or
+    /// readiness check fails, an option-derived size overflows, or cancellation wins.
     pub async fn embed_current_with_client(
         &self,
         input: EmbeddingClientRequest,

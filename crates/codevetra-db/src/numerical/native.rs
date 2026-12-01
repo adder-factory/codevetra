@@ -111,16 +111,27 @@ impl NativeDatabase {
     ) -> Result<NumericalSiteStats, StorageError> {
         self.require_project(lookup.project_id())?;
         let generation = lookup.expected_generation_id().clone();
+        let totals = self.generation_file_totals.clone();
         self.graph(
             lookup.expected_generation_id(),
             DEFAULT_NUMERICAL_READ_TIMEOUT,
             move |graph, budget| {
                 let mut stats = empty_stats(generation);
                 let (mut files, mut symbols) = (BTreeSet::new(), BTreeSet::new());
-                visit_files(graph, budget, |file, _| {
-                    record_file_coverage(&mut stats, &file);
-                    Ok(())
-                })?;
+                let coverage =
+                    if let Some(coverage) = totals.numerical_coverage(graph.generation_id()) {
+                        coverage
+                    } else {
+                        let mut coverage = NumericalFileCoverage::default();
+                        visit_files(graph, budget, |file, _| {
+                            coverage.observe(&file);
+                            Ok(())
+                        })?;
+                        coverage
+                    };
+                stats.supported_files = coverage.analyzed + coverage.unanalyzed;
+                stats.analyzed_files = coverage.analyzed;
+                stats.unanalyzed_files = coverage.unanalyzed;
                 visit_sites(graph, budget, |site, budget| {
                     stats.total_sites += 1;
                     stats.hazard_sites += u64::from(site.hazard != "none_observed");
@@ -170,18 +181,26 @@ impl NativeDatabase {
     }
 }
 
-fn record_file_coverage(stats: &mut NumericalSiteStats, file: &FileInput) {
-    if file.language != "rust" {
-        return;
-    }
-    stats.supported_files += 1;
-    if matches!(
-        file.parse_status,
-        codevetra_domain::FileParseStatus::Parsed | codevetra_domain::FileParseStatus::Partial
-    ) {
-        stats.analyzed_files += 1;
-    } else {
-        stats.unanalyzed_files += 1;
+/// Numerical readiness of the immutable file rows, also collected by project status.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NumericalFileCoverage {
+    analyzed: u64,
+    unanalyzed: u64,
+}
+
+impl NumericalFileCoverage {
+    pub(crate) fn observe(&mut self, file: &FileInput) {
+        if file.language == "rust" {
+            if matches!(
+                file.parse_status,
+                codevetra_domain::FileParseStatus::Parsed
+                    | codevetra_domain::FileParseStatus::Partial
+            ) {
+                self.analyzed += 1;
+            } else {
+                self.unanalyzed += 1;
+            }
+        }
     }
 }
 

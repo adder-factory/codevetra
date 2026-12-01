@@ -3,9 +3,10 @@
 [Documentation home](README.md) · [Language matrix](SUPPORT-MATRIX.md) ·
 [Native extraction](v2/EXTRACTION.md) · [Grammar provenance](GRAMMAR-ASSETS.md)
 
-CodeVetra v2 extracts code in Rust and publishes typed, generation-scoped facts
-to PostgreSQL. This guide covers the registration points and failure modes for
-adding a language, resolver, framework fact, or cross-language bridge.
+CodeVetra extracts code in Rust and publishes typed, generation-scoped facts
+to each project's RocksDB store. This guide covers the registration points and
+failure modes for adding a language, resolver, framework fact, or cross-language
+bridge.
 
 > [!WARNING]
 > Do not call the v1 TypeScript runtime, load its WASM grammars, introduce
@@ -74,8 +75,8 @@ Work through these steps in order. Each links to the detailed rules below.
    `crates/codevetra-indexer/src/native_pipeline.rs`.
    See [§5](#5-resolution).
 8. **Search documents.** Prove a live BM25 hit. See [§6](#6-search-documents).
-9. **Import and freshness.** Update importer preflight in
-   `crates/codevetra-db/src/v1_import.rs` and the live cutover tests.
+9. **Import and freshness.** Verify that the native source rebuild includes
+   the newly admitted files in the generation's source revision.
    See [§7](#7-import-and-freshness-boundary).
 10. **v1 parity.** For a v1.1.33 mode, keep the v1 parity oracle green: fix
     dropped facts, pin verified shape differences, or ledger missing facts as
@@ -258,16 +259,14 @@ Every new resolution rule needs fixtures for:
 ### 6. Search documents
 
 Ensure canonical generation building emits safe search documents for new files
-and symbols. Code/name fields are tokenized by ParadeDB's `pdb.source_code`;
-natural documentation uses the text field. A new language is not end-to-end
-complete until a live PostgreSQL publication returns its expected BM25 hit.
+and symbols. Native BM25 gives qualified names, code, and natural text
+different weights. Publish the fixture to RocksDB and verify the expected hit.
 
 ### 7. Import and freshness boundary
 
-The v1 PostgreSQL importer may admit only languages the v2 runtime can index and
-include in its complete source revision. Update importer preflight and live
-cutover tests when expanding support. Otherwise an imported generation could
-appear fresh while unsupported files change or disappear on the next index.
+Native migration rebuilds the graph from the checkout's admitted source.
+Verify that editing a newly supported file makes the published generation
+stale and that reindexing publishes its new source revision.
 
 ### 8. v1 parity oracle
 
@@ -372,7 +371,7 @@ A cross-language bridge consumes existing facts from both languages. It must:
 | Non-game language registered in neither `grammar_strategy` nor `fallback_strategy` | Building its `LanguageSpec` panics with `game scripting registry drifted`. |
 | Declarations added without search documents | Exact graph exists but BM25 cannot find it. |
 | Resolver uses global name-only matching | Private same-name symbols acquire false edges. |
-| Unsupported language admitted by v1 import | Status can misreport freshness and reindex drops data. |
+| Language omitted from source admission | A source rebuild skips its files and freshness checks miss their edits. |
 | Per-worker map iteration reaches the digest | Output changes with scheduling. |
 | Literal-bearing signatures enter search | Secrets or source literals can leak into evidence. |
 | New edge kind omitted from bulk relation validation | Invalid staged rows may reach publication or valid rows may fail late. |
@@ -393,8 +392,9 @@ The `codevetra-extract` tests include the
 Then run the live native-corpus supervisor and 1/2/4/8/16-worker benchmark from
 `.github/workflows/v2-rust.yml`. The locked corpus must retain identical logical
 digest, row counts, edge kinds, diagnostics, ordered BM25 IDs, terminal task
-state, and cleanup. Finish with the full workspace, PostgreSQL/ParadeDB, Sonar,
-structural, archive, and independent-review gates.
+state, and cleanup. Finish with the full workspace, Sonar, structural, archive,
+and independent-review gates. The native RocksDB suites `rocks_state`,
+`rocks_project`, and `rocks_graph` cover transactions, snapshots, and retention.
 
 See [native extraction](v2/EXTRACTION.md) and
 [v2 architecture](v2/ARCHITECTURE.md) for the current implemented boundary.

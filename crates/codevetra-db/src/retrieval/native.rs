@@ -689,11 +689,25 @@ pub(crate) fn visit_declarations(
     budget: &mut ReadBudget,
     visit: impl FnMut(SymbolInput, &mut ReadBudget) -> NativeResult<()>,
 ) -> NativeResult<()> {
+    visit_declarations_metered(graph, budget, visit).map(|_| ())
+}
+
+pub(crate) fn visit_declarations_metered(
+    graph: &GraphSnapshot<'_, '_>,
+    budget: &mut ReadBudget,
+    visit: impl FnMut(SymbolInput, &mut ReadBudget) -> NativeResult<()>,
+) -> NativeResult<crate::rocks::ReadCost> {
+    let mut cost = crate::rocks::ReadCost::default();
     visit_pages(
         budget,
-        |after, budget| graph.declarations(after, SCAN_PAGE_ROWS, budget),
+        |after, budget| {
+            cost.measure(budget, |budget| {
+                graph.declarations(after, SCAN_PAGE_ROWS, budget)
+            })
+        },
         visit,
-    )
+    )?;
+    Ok(cost)
 }
 
 pub(crate) fn visit_symbols(

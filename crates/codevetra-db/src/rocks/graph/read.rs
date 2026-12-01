@@ -10,8 +10,10 @@ use crate::{
     ReferenceInput, SymbolInput,
 };
 
-use super::super::engine::PointReaders;
-use super::super::{Collection, ReadBudget, RecordKey, Result, RevisionSnapshot, RocksError};
+use super::super::engine::{PointReaders, ScanReader};
+use super::super::{
+    Collection, ReadBudget, RecordKey, RecordPage, Result, RevisionSnapshot, RocksError,
+};
 use super::{
     DOCUMENT, EDGE, FILE, GraphInfo, INCOMING, MANIFEST, NUMERICAL, OUTGOING, REFERENCE, SYMBOL,
     codec, ingest::EdgeProperties, names,
@@ -107,6 +109,7 @@ pub(crate) struct ReferenceSitePage {
 pub struct GraphSnapshot<'view, 'store> {
     pub(super) snapshot: &'view RevisionSnapshot<'store>,
     point_readers: PointReaders<'view, 'store>,
+    pub(super) scan_reader: ScanReader<'view, 'store>,
     pub(super) info: GraphInfo,
 }
 
@@ -140,12 +143,18 @@ impl<'store> RevisionSnapshot<'store> {
         Ok(GraphSnapshot {
             snapshot: self,
             point_readers: self.point_readers(),
+            scan_reader: self.scan_reader(),
             info,
         })
     }
 }
 
 impl<'view, 'store> GraphSnapshot<'view, 'store> {
+    #[cfg(test)]
+    pub(in crate::rocks) fn reopen_scans_per_page(&mut self) {
+        self.scan_reader.reopen_per_page = true;
+    }
+
     /// Exact generation pinned by this immutable view.
     #[must_use]
     pub fn generation_id(&self) -> &GenerationId {
@@ -376,6 +385,7 @@ impl<'view, 'store> GraphSnapshot<'view, 'store> {
     ) -> GraphAdjacency<'query, 'store> {
         GraphAdjacency {
             snapshot: self.snapshot,
+            blocks: self,
             node,
             incoming: matches!(direction, GraphDirection::Incoming),
         }
@@ -419,9 +429,8 @@ impl<'view, 'store> GraphSnapshot<'view, 'store> {
         budget: &mut ReadBudget,
     ) -> Result<(Vec<EdgeSite>, Option<RecordKey>)> {
         let page = self
-            .snapshot
-            .scan_prefix(Collection::Graph, EDGE)
-            .page(after, limit, budget)?;
+            .scan_reader
+            .page(Collection::Graph, EDGE, after, limit, budget)?;
         let mut sites = Vec::with_capacity(page.rows.len());
         for (key, bytes) in page.rows {
             let suffix = key
@@ -455,17 +464,45 @@ impl<'view, 'store> GraphSnapshot<'view, 'store> {
         prefix: &'query [u8],
     ) -> GraphTable<'query, 'view, 'store> {
         GraphTable {
-            snapshot: self.snapshot,
-            readers: &self.point_readers,
+            graph: self,
             collection,
             prefix,
         }
     }
 }
 
+/// Borrow the graph's readers for the query lifetime. Keeping the native
+/// iterators on the graph also supports callers that rebind a node per page.
+trait AdjacencyBlocks: Sync {
+    fn block(&self, key: &RecordKey, budget: &mut ReadBudget) -> Result<Option<Vec<u8>>>;
+    fn page(
+        &self,
+        prefix: &RecordKey,
+        after: Option<&RecordKey>,
+        budget: &mut ReadBudget,
+    ) -> Result<RecordPage>;
+}
+
+impl AdjacencyBlocks for GraphSnapshot<'_, '_> {
+    fn block(&self, key: &RecordKey, budget: &mut ReadBudget) -> Result<Option<Vec<u8>>> {
+        self.point_readers.get(Collection::Graph, key, budget)
+    }
+
+    fn page(
+        &self,
+        prefix: &RecordKey,
+        after: Option<&RecordKey>,
+        budget: &mut ReadBudget,
+    ) -> Result<RecordPage> {
+        self.scan_reader
+            .page(Collection::Graph, prefix.as_bytes(), after, 1, budget)
+    }
+}
+
 /// Borrowed adjacency view with fixed project, generation, vertex and direction.
 pub struct GraphAdjacency<'view, 'store> {
     snapshot: &'view RevisionSnapshot<'store>,
+    blocks: &'view dyn AdjacencyBlocks,
     node: &'view SymbolId,
     incoming: bool,
 }
@@ -505,9 +542,7 @@ impl GraphAdjacency<'_, '_> {
             &codec::uuid(node.as_str())?,
         )?;
         Neighborhood {
-            snapshot: self.snapshot,
-            node,
-            incoming,
+            adjacency: self,
             prefix,
             cursor: after.cloned(),
             resume_block: after.is_some(),
@@ -537,10 +572,8 @@ impl GraphAdjacency<'_, '_> {
     }
 }
 
-struct Neighborhood<'view, 'store> {
-    snapshot: &'view RevisionSnapshot<'store>,
-    node: &'view SymbolId,
-    incoming: bool,
+struct Neighborhood<'query, 'view, 'store> {
+    adjacency: &'query GraphAdjacency<'view, 'store>,
     prefix: RecordKey,
     cursor: Option<GraphCursor>,
     resume_block: bool,
@@ -548,7 +581,7 @@ struct Neighborhood<'view, 'store> {
     limit: usize,
 }
 
-impl Neighborhood<'_, '_> {
+impl Neighborhood<'_, '_, '_> {
     fn read(mut self, budget: &mut ReadBudget) -> Result<GraphNeighborPage> {
         while let Some((key, bytes)) = self.next_block(budget)? {
             let block = validate_block(&key, self.prefix.as_bytes(), &bytes)?;
@@ -581,17 +614,18 @@ impl Neighborhood<'_, '_> {
             self.resume_block = false;
             let key = &self.cursor.as_ref().ok_or_else(codec::corrupt)?.block;
             let bytes = self
-                .snapshot
-                .get(Collection::Graph, key, budget)?
+                .adjacency
+                .blocks
+                .block(key, budget)?
                 .ok_or_else(codec::corrupt)?;
             return Ok(Some((key.clone(), bytes)));
         }
         let mut after = self.cursor.as_ref().map(|cursor| cursor.block.clone());
         loop {
             let page = self
-                .snapshot
-                .scan_prefix(Collection::Graph, self.prefix.as_bytes())
-                .page(after.as_ref(), 1, budget)?;
+                .adjacency
+                .blocks
+                .page(&self.prefix, after.as_ref(), budget)?;
             if let Some(row) = page.rows.into_iter().next() {
                 return Ok(Some(row));
             }
@@ -630,14 +664,14 @@ impl Neighborhood<'_, '_> {
     fn link(&self, entry: [u8; codec::ENTRY_BYTES]) -> Result<GraphLink> {
         let neighbor = codec::symbol(&entry[..codec::ID_BYTES])?;
         let kind = codec::kind(entry[codec::ID_BYTES])?;
-        let (source, target) = if self.incoming {
-            (neighbor, self.node.clone())
+        let (source, target) = if self.adjacency.incoming {
+            (neighbor, self.adjacency.node.clone())
         } else {
-            (self.node.clone(), neighbor)
+            (self.adjacency.node.clone(), neighbor)
         };
         Ok(GraphLink {
-            project: self.snapshot.project_identity().clone(),
-            generation: self.snapshot.revision().generation_id.clone(),
+            project: self.adjacency.snapshot.project_identity().clone(),
+            generation: self.adjacency.snapshot.revision().generation_id.clone(),
             source,
             target,
             kind,
@@ -647,10 +681,10 @@ impl Neighborhood<'_, '_> {
 
     fn cursor_at(&self, block: RecordKey, offset: usize) -> GraphCursor {
         GraphCursor {
-            project: self.snapshot.project_identity().clone(),
-            generation: self.snapshot.revision().generation_id.clone(),
-            node: self.node.clone(),
-            incoming: self.incoming,
+            project: self.adjacency.snapshot.project_identity().clone(),
+            generation: self.adjacency.snapshot.revision().generation_id.clone(),
+            node: self.adjacency.node.clone(),
+            incoming: self.adjacency.incoming,
             block,
             offset,
         }
@@ -711,8 +745,7 @@ fn block_payload(bytes: &[u8]) -> Result<(usize, &[[u8; codec::ENTRY_BYTES]])> {
 }
 
 struct GraphTable<'query, 'view, 'store> {
-    snapshot: &'view RevisionSnapshot<'store>,
-    readers: &'query PointReaders<'view, 'store>,
+    graph: &'query GraphSnapshot<'view, 'store>,
     collection: Collection,
     prefix: &'query [u8],
 }
@@ -724,10 +757,10 @@ impl GraphTable<'_, '_, '_> {
         limit: u16,
         budget: &mut ReadBudget,
     ) -> Result<(Vec<T>, Option<RecordKey>)> {
-        let page = self
-            .snapshot
-            .scan_prefix(self.collection, self.prefix)
-            .page(after, limit, budget)?;
+        let page =
+            self.graph
+                .scan_reader
+                .page(self.collection, self.prefix, after, limit, budget)?;
         let rows = page
             .rows
             .into_iter()
@@ -741,7 +774,8 @@ impl GraphTable<'_, '_, '_> {
         suffix: &[u8],
         budget: &mut ReadBudget,
     ) -> Result<Option<T>> {
-        self.readers
+        self.graph
+            .point_readers
             .get(self.collection, &codec::key(self.prefix, suffix)?, budget)?
             .map(|bytes| codec::decode(&bytes))
             .transpose()
@@ -779,9 +813,8 @@ impl NamedSymbols<'_, '_, '_> {
         prefix.extend_from_slice(&names::hash(name));
         let page = self
             .graph
-            .snapshot
-            .scan_prefix(Collection::Graph, &prefix)
-            .page(after, limit, budget)?;
+            .scan_reader
+            .page(Collection::Graph, &prefix, after, limit, budget)?;
         let expected = name.to_lowercase();
         let mut rows = Vec::new();
         for (key, marker) in page.rows {
@@ -829,9 +862,8 @@ impl ReferenceSites<'_, '_, '_> {
         }
         let page = self
             .graph
-            .snapshot
-            .scan_prefix(Collection::Graph, &prefix)
-            .page(after, limit, budget)?;
+            .scan_reader
+            .page(Collection::Graph, &prefix, after, limit, budget)?;
         let rows = page
             .rows
             .into_iter()
@@ -864,11 +896,13 @@ impl FileReferences<'_, '_, '_> {
         let id = self.id;
 
         let prefix = codec::key(REFERENCE, &codec::uuid(id.as_str())?)?;
-        let page = self
-            .graph
-            .snapshot
-            .scan_prefix(Collection::Graph, prefix.as_bytes())
-            .page(after, limit, budget)?;
+        let page = self.graph.scan_reader.page(
+            Collection::Graph,
+            prefix.as_bytes(),
+            after,
+            limit,
+            budget,
+        )?;
         let mut rows = Vec::with_capacity(page.rows.len());
         for (_, bytes) in page.rows {
             rows.push(codec::decode(&bytes)?);

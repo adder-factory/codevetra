@@ -50,7 +50,11 @@ impl<'database> GraphRead<'database> {
             self.store
                 .with_request(&self.request)
                 .read(Some(self.expected), self.budget, move |snapshot, budget| {
-                    read(&snapshot.graph(budget)?, budget)
+                    let evidence = read(&snapshot.graph(budget)?, budget)?;
+                    // The expected generation was checked when this snapshot was acquired.
+                    // Joins across admissions and dataset commits own their live fences.
+                    budget.checkpoint()?;
+                    Ok(evidence)
                 })
                 .await
                 .map_err(storage_error)

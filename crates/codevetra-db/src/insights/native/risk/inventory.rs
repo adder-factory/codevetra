@@ -28,9 +28,8 @@ const FILE_ROW_BYTES: usize = 2 * std::mem::size_of::<FileRisk>() + 48;
 const SYMBOL_ENTRY_BYTES: usize = 48;
 /// One distinct dependent-file pair.
 const DEPENDENT_PAIR_BYTES: usize = 24;
-/// Each page opens a fresh native iterator that reloads the index blocks of
-/// the files it touches, so whole-table inventory scans use large pages. A
-/// page still stops at the engine's four MiB byte target.
+/// Inventory batches still stop at the engine's four MiB byte target. The
+/// range iterator belongs to this stage's immutable graph view.
 const INVENTORY_PAGE_ROWS: u16 = 4096;
 /// Logical rows one admitted stage may aggregate. Physical reads, including
 /// superseded versions a scan steps over, stay well inside one allowance.

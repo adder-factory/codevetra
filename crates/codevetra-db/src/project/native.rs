@@ -24,6 +24,7 @@ use std::{
 struct FileTotals {
     source_bytes: u64,
     parse_counts: super::FileParseCounts,
+    numerical: crate::numerical::NumericalFileCoverage,
 }
 
 /// File totals of the retained published generations.
@@ -36,6 +37,13 @@ struct FileTotals {
 pub(crate) struct GenerationFileTotals(Mutex<HashMap<GenerationId, FileTotals>>);
 
 impl GenerationFileTotals {
+    pub(crate) fn numerical_coverage(
+        &self,
+        generation: &GenerationId,
+    ) -> Option<crate::numerical::NumericalFileCoverage> {
+        self.get(generation).map(|totals| totals.numerical)
+    }
+
     fn get(&self, generation: &GenerationId) -> Option<FileTotals> {
         self.0.lock().ok()?.get(generation).copied()
     }
@@ -327,6 +335,7 @@ fn file_totals(
     let mut totals = FileTotals::default();
     visit_files(graph, budget, |file, _| {
         totals.parse_counts.observe(file.parse_status);
+        totals.numerical.observe(&file);
         totals.source_bytes = totals
             .source_bytes
             .checked_add(file.byte_size)

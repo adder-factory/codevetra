@@ -55,6 +55,9 @@ pub use opening::ProjectOpening;
 mod usage;
 pub use usage::NativeStorageUsage;
 mod retention;
+mod scan;
+pub use scan::PrefixScan;
+pub(in crate::rocks) use scan::ScanReader;
 mod staging;
 mod state;
 
@@ -179,6 +182,8 @@ struct Inner {
     /// Synced WAL writes, so tests can prove how many durable syncs work takes.
     #[cfg(test)]
     durable_writes: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    continued_page_gate: Mutex<Option<tests::ContinuedPageGate>>,
 }
 
 /// The sole writable owner of one project's `RocksDB` directory.
@@ -268,6 +273,15 @@ pub struct RevisionSnapshot<'store> {
 impl RevisionSnapshot<'_> {
     pub(in crate::rocks) fn project_identity(&self) -> &ContentDigest {
         &self.store.inner.identity
+    }
+
+    /// Recheck the live pointer before returning a current-generation query.
+    pub(crate) fn verify_current(&self, budget: &mut ReadBudget) -> Result<()> {
+        budget.charge(CURRENT_KEY.len() + size_of::<u64>())?;
+        if self.store.optional_sequence(CURRENT_KEY)? != Some(self.revision.sequence) {
+            return Err(RocksError::GenerationChanged);
+        }
+        budget.checkpoint()
     }
 }
 
@@ -637,52 +651,11 @@ impl<'store> RevisionSnapshot<'store> {
         prefix: &'query [u8],
     ) -> PrefixScan<'query, 'store> {
         PrefixScan {
-            snapshot: self,
+            reader: self.scan_reader(),
             collection,
             prefix,
         }
     }
-}
-
-fn scan_read_options(encoded_prefix: &[u8]) -> ReadOptions {
-    let mut options = ReadOptions::default();
-    if let Some(upper) = key::successor(encoded_prefix.to_vec()) {
-        options.set_iterate_upper_bound(upper);
-    }
-    options.fill_cache(false);
-    options
-}
-
-struct ScanKeys {
-    limit: u16,
-    examined: u16,
-    previous: Option<RecordKey>,
-}
-
-impl ScanKeys {
-    fn at_boundary(&mut self, key: &RecordKey) -> bool {
-        if self.previous.as_ref() == Some(key) {
-            return false;
-        }
-        if self.examined == self.limit {
-            return true;
-        }
-        self.examined += 1;
-        self.previous = Some(key.clone());
-        false
-    }
-}
-
-fn validate_scan_request(prefix: &[u8], after: Option<&RecordKey>, limit: u16) -> Result<()> {
-    if limit == 0
-        || prefix.len() > 4_096
-        || after.is_some_and(|key| !key.as_bytes().starts_with(prefix))
-    {
-        return Err(RocksError::Limit {
-            resource: "scan_request",
-        });
-    }
-    Ok(())
 }
 
 fn is_published(
@@ -852,6 +825,22 @@ fn private_directory(path: &Path) -> Result<()> {
 
 fn database_options(policy: StorePolicy) -> (Options, Vec<ColumnFamilyDescriptor>) {
     let cache = block_cache(policy.cache_bytes);
+    database_options_with_table(policy, &cache, &block_table(&cache))
+}
+
+fn block_table(cache: &Cache) -> BlockBasedOptions {
+    let mut table = BlockBasedOptions::default();
+    table.set_block_cache(cache);
+    table.set_cache_index_and_filter_blocks(true);
+    table.set_bloom_filter(BLOOM_BITS_PER_KEY, false);
+    table
+}
+
+fn database_options_with_table(
+    policy: StorePolicy,
+    cache: &Cache,
+    table: &BlockBasedOptions,
+) -> (Options, Vec<ColumnFamilyDescriptor>) {
     let buffers = WriteBufferManager::new_write_buffer_manager_with_cache(
         policy.memtable_bytes,
         true,
@@ -890,11 +879,7 @@ fn database_options(policy: StorePolicy) -> (Options, Vec<ColumnFamilyDescriptor
             family.set_write_buffer_size(FAMILY_WRITE_BUFFER_BYTES);
             family.set_max_write_buffer_number(FAMILY_WRITE_BUFFERS);
             family.set_write_buffer_manager(&buffers);
-            let mut table = BlockBasedOptions::default();
-            table.set_block_cache(&cache);
-            table.set_cache_index_and_filter_blocks(true);
-            table.set_bloom_filter(BLOOM_BITS_PER_KEY, false);
-            family.set_block_based_table_factory(&table);
+            family.set_block_based_table_factory(table);
             ColumnFamilyDescriptor::new(name, family)
         })
         .collect();
@@ -972,112 +957,5 @@ impl Serialize for StoredRevision {
         output.serialize_field("run_exclude_patterns", &self.run_excludes.len())?;
         output.serialize_field("maximum_file_bytes", &self.maximum_file_bytes)?;
         output.end()
-    }
-}
-
-/// Borrowed immutable record range with fixed revision, collection and prefix.
-pub struct PrefixScan<'query, 'store> {
-    snapshot: &'query RevisionSnapshot<'store>,
-    collection: Collection,
-    prefix: &'query [u8],
-}
-
-impl PrefixScan<'_, '_> {
-    /// Read a bounded logical-key page in ascending byte order.
-    ///
-    /// `after` is exclusive and must belong to the supplied prefix. Tombstones
-    /// and unpublished revisions never appear. Pages stop at four MiB or the
-    /// logical-key limit, including invisible keys; one indivisible record may
-    /// exceed the page byte target. Continue with `next_after` even when a page
-    /// is empty. A key's version chain is never split across pages.
-    ///
-    /// # Errors
-    /// Returns an input-bound, read-budget, corrupt-value, or storage error.
-    pub fn page(
-        &self,
-        after: Option<&RecordKey>,
-        limit: u16,
-        budget: &mut ReadBudget,
-    ) -> Result<RecordPage> {
-        let Self {
-            snapshot,
-            collection,
-            prefix,
-        } = *self;
-
-        validate_scan_request(prefix, after, limit)?;
-        let encoded_prefix = key::escape(prefix);
-        let start = after.map_or_else(
-            || Some(encoded_prefix.clone()),
-            |after| key::successor(after.prefix()),
-        );
-        let Some(start) = start else {
-            return Ok(RecordPage {
-                rows: Vec::new(),
-                next_after: None,
-            });
-        };
-        let family = snapshot.store.family(collection)?;
-        let meta = snapshot.store.meta()?;
-        let mut rows = Vec::new();
-        let mut bytes = 0_usize;
-        let mut keys = ScanKeys {
-            limit,
-            examined: 0,
-            previous: None,
-        };
-        let mut iterator = snapshot
-            .snapshot
-            .raw_iterator_cf_opt(&family, scan_read_options(&encoded_prefix));
-        budget.checkpoint()?;
-        iterator.seek(start);
-        while let Some((encoded_key, value)) = iterator.item() {
-            budget.charge(encoded_key.len().saturating_add(value.len()))?;
-            if !encoded_key.starts_with(&encoded_prefix) {
-                break;
-            }
-            let (logical_key, sequence) = key::decode(encoded_key)?;
-            if keys.at_boundary(&logical_key) {
-                return Ok(RecordPage {
-                    rows,
-                    next_after: keys.previous,
-                });
-            }
-            if sequence > snapshot.revision.sequence {
-                budget.checkpoint()?;
-                iterator.seek(logical_key.at_sequence(snapshot.revision.sequence));
-                continue;
-            }
-            if !is_published(&snapshot.snapshot, &meta, sequence)? {
-                budget.checkpoint()?;
-                iterator.next();
-                continue;
-            }
-            if let Some(value) = decode_value(value)? {
-                bytes = bytes
-                    .saturating_add(logical_key.as_bytes().len())
-                    .saturating_add(value.len());
-                rows.push((logical_key.clone(), value.to_vec()));
-                if rows.len() == usize::from(limit) || bytes >= 4 * 1_048_576 {
-                    return Ok(RecordPage {
-                        rows,
-                        next_after: Some(logical_key),
-                    });
-                }
-            }
-            // A published value or tombstone shadows every older version.
-            // Advance past this exact terminated key, retaining binary child
-            // keys that share its raw logical-byte prefix.
-            let Some(next) = key::successor(logical_key.prefix()) else {
-                break;
-            };
-            budget.checkpoint()?;
-            iterator.seek(next);
-        }
-        iterator.status().map_err(|_| operation("scan_records"))?;
-        Ok(RecordPage {
-            rows,
-            next_after: None,
-        })
     }
 }

@@ -310,6 +310,12 @@ async fn complete_findings_exclude_test_documents_and_invalidate_on_publication(
     );
     let query =
         StructuralFindingQuery::new(2)?.with_minimum_severity(StructuralFindingSeverity::Info);
+    let (complete, page) = database
+        .cached_structural_finding_page(project, &query)
+        .await?
+        .ok_or("missing complete relation")?;
+    assert_eq!(complete.total_findings(), 7);
+    assert_eq!(page.len(), 2);
     assert_eq!(
         database
             .query_current_structural_findings(project, &query)
