@@ -145,6 +145,7 @@ enum Command {
         /// leading `!` re-includes a path an earlier exclusion matched. The
         /// generation records this admission policy for freshness; persist a
         /// shared project default in .codevetra/config.json or .codevetraignore.
+        /// Each .codevetraignore or legacy .cartographignore file is limited to 1 MiB.
         #[arg(long = "exclude", value_name = "GLOB")]
         exclude: Vec<String>,
         /// Inherit the current generation's run-scoped exclusions when this

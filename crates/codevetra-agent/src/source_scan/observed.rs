@@ -233,7 +233,7 @@ fn query_scan_error(error: SourceDiscoveryError) -> crate::ProjectError {
     match error {
         SourceDiscoveryError::Changed => crate::ProjectError::QuerySourceChanged,
         SourceDiscoveryError::Cancelled => crate::ProjectError::RequestCancelled,
-        _ => crate::ProjectError::SourceScanFailed,
+        other => super::discovery_error(other),
     }
 }
 

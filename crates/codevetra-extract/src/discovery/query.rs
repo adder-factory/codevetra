@@ -32,7 +32,7 @@ pub struct QueryDiscovery {
     retained: usize,
     reuse_listings: bool,
     #[cfg(test)]
-    reads: usize,
+    pub(super) reads: usize,
 }
 
 #[derive(Clone)]
@@ -335,7 +335,7 @@ impl DirectoryScan<'_> {
         request: WalkRequest<'_>,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<(), SourceDiscoveryError> {
-        let mut matcher = WalkIgnores::new(request.root)?;
+        let mut matcher = WalkIgnores::new(collector.project_root, request.root)?;
         let filter = collector.walk_filter(request);
         let mut stack = vec![request.root.to_path_buf()];
         while let Some(directory) = stack.pop() {
@@ -371,7 +371,7 @@ impl DirectoryScan<'_> {
         let parent = directory
             .strip_prefix(collector.project_root)
             .map_err(|_| SourceDiscoveryError::Walk)?;
-        let patterns = collector.marker_patterns(parent).to_vec();
+        let patterns = collector.marker_patterns(parent)?.to_vec();
         let mut entering = Some(directory);
         let mut physical = directory.to_path_buf();
         self.visit(directory, false, cancelled, |entry| {
@@ -383,7 +383,7 @@ impl DirectoryScan<'_> {
                 Entry::Directory(name) => {
                     let child = directory.join(name);
                     if !matcher.ignores_entry(&child, true)?
-                        && filter.includes_path(&child, name, true)
+                        && filter.includes_path(&child, name, true)?
                     {
                         child_directory(child)?;
                     }
@@ -395,11 +395,11 @@ impl DirectoryScan<'_> {
                 } => {
                     physical.push(name);
                     if !matcher.ignores_entry(&physical, false)? {
-                        let path = path.as_ref().map_err(|error| *error)?;
+                        let path = path.as_ref().map_err(Clone::clone)?;
                         let alias =
                             cfg!(unix) && physical.as_os_str().as_encoded_bytes().contains(&b'\\');
                         let ignored = if alias {
-                            collector.ignored_by_marker_patterns(Path::new(path.as_str()))
+                            collector.ignored_by_marker_patterns(Path::new(path.as_str()))?
                         } else {
                             patterns.iter().any(|matcher| {
                                 matcher

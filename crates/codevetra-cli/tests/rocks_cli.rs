@@ -424,6 +424,93 @@ fn rejected_storage_paths_keep_valid_files_and_fence_skipped_source_changes() ->
 }
 
 #[test]
+fn oversized_ignore_marker_reports_its_relative_path_and_preserves_publication() -> TestResult {
+    let root = project()?;
+    let initial = json(root.path(), &["index", "--format", "json"])?;
+    let parent = root.path().join("sources");
+    fs::create_dir(&parent)?;
+    for marker in [".codevetraignore", ".cartographignore"] {
+        let file = parent.join(marker);
+        fs::File::create(&file)?.set_len(1_048_577)?;
+        let result = cli(root.path(), &["index", "--format", "json"])?;
+        assert!(!result.status.success(), "oversized {marker} accepted");
+        let diagnostic: Value = serde_json::from_slice(&result.stderr)?;
+        let error = &diagnostic["error"];
+        let local = format!("sources/{marker}");
+        assert_eq!(error["stage"], "discover");
+        assert_eq!(error["code"], "ignore_marker_too_large");
+        assert_eq!(error["file_failure"]["path"], local);
+        assert_eq!(error["previous_generation_visible"], true);
+        let message = error["message"]
+            .as_str()
+            .ok_or("missing marker diagnostic")?;
+        assert!(
+            message.contains(&local) && message.contains("1 MiB") && message.contains("shorten"),
+            "{message}"
+        );
+        assert!(!message.contains(&*root.path().to_string_lossy()));
+        let find = cli(root.path(), &["find", "target", "--by", "name"])?;
+        assert!(!find.status.success());
+        let result = String::from_utf8_lossy(&find.stderr);
+        assert!(
+            result.contains(&local) && result.contains("1 MiB"),
+            "{result}"
+        );
+        fs::remove_file(&file)?;
+        let status = json(root.path(), &["status", "--format", "json"])?;
+        assert_eq!(
+            status["project"]["snapshot"]["current"]["generation_id"],
+            initial["generation_id"]
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn oversized_marker_names_the_physical_unix_spelling_when_paths_alias() -> TestResult {
+    let root = project()?;
+    fs::create_dir_all(root.path().join("a/b"))?;
+    fs::write(root.path().join("a/b/.codevetraignore"), "unused.rs\n")?;
+    let alias = root.path().join(r"a\b");
+    fs::create_dir(&alias)?;
+    fs::File::create(alias.join(".codevetraignore"))?.set_len(1_048_577)?;
+    let output = cli(root.path(), &["index", "--format", "json"])?;
+    assert!(!output.status.success());
+    let json: Value = serde_json::from_slice(&output.stderr)?;
+    let error = &json["error"];
+    assert_eq!(error["file_failure"]["path"], r"a\b/.codevetraignore");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.contains(r"a\\b/.codevetraignore"))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn long_marker_paths_keep_an_actionable_query_error_within_the_wire_limit() -> TestResult {
+    let root = project()?;
+    json(root.path(), &["index", "--format", "json"])?;
+    // The physical component fits NAME_MAX. Its escaped spelling exceeds the
+    // MCP message limit, so the CLI can provide the full path in index JSON.
+    let dir = root.path().join("\u{1}".repeat(220));
+    fs::create_dir(&dir)?;
+    fs::File::create(dir.join(".cartographignore"))?.set_len(1_048_577)?;
+    let output = cli(root.path(), &["find", "target", "--by", "name"])?;
+    assert!(!output.status.success());
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        text.contains(".cartographignore")
+            && text.contains("1 MiB")
+            && text.contains("--format json"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn persistent_source_policy_failure_keeps_the_last_receipt_visible() -> TestResult {
     let root = project()?;
     let initial = json(root.path(), &["index", "--format", "json"])?;

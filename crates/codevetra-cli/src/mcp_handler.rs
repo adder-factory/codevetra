@@ -2982,6 +2982,7 @@ enum AdminJobStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum AdminJobFailure {
+    IgnoreMarkerTooLarge,
     ProjectUnavailable,
     DatabaseUnavailable,
     SourceUnavailable,
@@ -3102,7 +3103,7 @@ impl AdminJobView {
                             reason: "job_report_limit",
                             limit: "1 MiB",
                             scope: "terminal_report",
-                            next_action: "Request a smaller bounded operation",
+                            next_action: "Request a smaller bounded operation".to_owned(),
                         }),
                         ..running
                     };
@@ -3143,7 +3144,7 @@ impl AdminJobView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AdminJobFileFailure {
-    path: NormalizedPath,
+    path: String,
     reason: &'static str,
     description: &'static str,
 }
@@ -3154,7 +3155,7 @@ struct AdminJobFailureDetail {
     reason: &'static str,
     limit: &'static str,
     scope: &'static str,
-    next_action: &'static str,
+    next_action: String,
 }
 
 struct ActiveAdminJob {
@@ -3479,7 +3480,8 @@ const fn project_error_class(error: &ProjectError) -> ProjectErrorClass {
         ProjectError::EnrichmentReadFailed
         | ProjectError::EnrichmentWriteFailed
         | ProjectError::EnrichmentDataInvalid => ProjectErrorClass::Enrichment,
-        ProjectError::IndexFailed
+        ProjectError::IgnoreMarkerTooLarge(_)
+        | ProjectError::IndexFailed
         | ProjectError::IndexStageFailed { .. }
         | ProjectError::IndexStageFailedWithReason { .. }
         | ProjectError::IndexStageFileFailed { .. }
@@ -3523,6 +3525,7 @@ const fn admin_job_failure(error: &ProjectError) -> AdminJobFailure {
 
 const fn admin_job_index_failure(error: &ProjectError) -> AdminJobFailure {
     match error {
+        ProjectError::IgnoreMarkerTooLarge(_) => AdminJobFailure::IgnoreMarkerTooLarge,
         ProjectError::IndexStageFailed { stage } => admin_job_stage_failure(*stage),
         ProjectError::IndexStageFailedWithReason { stage, reason } => {
             admin_job_reason_failure(*stage, *reason)
@@ -3569,22 +3572,37 @@ const fn admin_job_general_failure(error: &ProjectError) -> AdminJobFailure {
 }
 
 fn admin_job_file_failure(error: &ProjectError) -> Option<AdminJobFileFailure> {
+    if let ProjectError::IgnoreMarkerTooLarge(marker) = error {
+        return marker.project_filename().map(|path| AdminJobFileFailure {
+            path: path.to_owned(),
+            reason: codevetra_agent::IgnoreMarkerLimit::CODE,
+            description: codevetra_agent::IgnoreMarkerLimit::ACTION,
+        });
+    }
     let ProjectError::IndexStageFileFailed { failure, .. } = error else {
         return None;
     };
     Some(AdminJobFileFailure {
-        path: failure.path().clone(),
+        path: failure.path().as_str().to_owned(),
         reason: failure.reason().as_str(),
         description: failure.reason().description(),
     })
 }
 
 fn admin_job_failure_detail(error: &ProjectError) -> Option<AdminJobFailureDetail> {
+    if let ProjectError::IgnoreMarkerTooLarge(marker) = error {
+        return Some(AdminJobFailureDetail {
+            reason: codevetra_agent::IgnoreMarkerLimit::CODE,
+            limit: "1 MiB",
+            scope: "source discovery",
+            next_action: marker.to_string(),
+        });
+    }
     crate::error_codes::is_generation_capacity_failure(error).then_some(AdminJobFailureDetail {
         reason: PipelineFailureReason::GenerationCapacityExceeded.as_str(),
         limit: crate::error_codes::GENERATION_CAPACITY_LIMIT,
         scope: crate::error_codes::GENERATION_CAPACITY_SCOPE,
-        next_action: crate::error_codes::GENERATION_CAPACITY_NEXT_ACTION,
+        next_action: crate::error_codes::GENERATION_CAPACITY_NEXT_ACTION.to_owned(),
     })
 }
 
@@ -21159,7 +21177,7 @@ fn playbook_tool(arguments: &Map<String, Value>) -> Result<ToolResult, ToolError
 
 fn admin_definition() -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "action": {"type": "string", "description": "Index and sync report skipped source items. Doctor reports project.fresh, project.complete, counts of skipped items, failed and skipped parses and unindexable files, bounded skipped-item samples and the last failed generation. Embed requires a published generation.", "enum": [
+        "action": {"type": "string", "description": "Index and sync report skipped source items. An ignore marker above 1 MiB stops discovery with ignore_marker_too_large and identifies the file to shorten. Doctor reports project.fresh, project.complete, counts of skipped items, failed and skipped parses and unindexable files, bounded skipped-item samples and the last failed generation. Embed requires a published generation.", "enum": [
             "init", "sync", "biomarkers-refresh", "index",
             "embed-only", "build-similarity-edges",
             "embedding-audit", "embedding-cleanup", "scip-export",
@@ -25852,6 +25870,7 @@ fn dependency_audit_error(error: DependencyAuditError) -> ToolError {
 }
 
 enum EvidenceFailure {
+    IgnoreMarkerTooLarge(codevetra_agent::IgnoreMarkerLimit),
     InvalidArguments,
     NotReady(&'static str),
     Unavailable(&'static str),
@@ -25861,6 +25880,7 @@ enum EvidenceFailure {
 impl From<FileDriftError> for EvidenceFailure {
     fn from(error: FileDriftError) -> Self {
         match error {
+            FileDriftError::IgnoreMarkerTooLarge(marker) => Self::IgnoreMarkerTooLarge(marker),
             FileDriftError::InvalidOptions => Self::InvalidArguments,
             FileDriftError::NotIndexed => {
                 Self::NotReady("File drift requires a published project generation")
@@ -25878,6 +25898,7 @@ impl From<FileDriftError> for EvidenceFailure {
 
 fn evidence_operation_error(error: impl Into<EvidenceFailure>) -> ToolError {
     match error.into() {
+        EvidenceFailure::IgnoreMarkerTooLarge(marker) => ignore_marker_limit_error(&marker),
         EvidenceFailure::InvalidArguments => invalid_arguments(),
         EvidenceFailure::NotReady(message) => safe_error(ToolErrorCode::NotReady, message),
         EvidenceFailure::Unavailable(message) => safe_error(ToolErrorCode::Unavailable, message),
@@ -26128,6 +26149,9 @@ fn diff_review_error(error: DiffReviewError) -> ToolError {
 }
 
 fn project_error(error: &ProjectError) -> ToolError {
+    if let ProjectError::IgnoreMarkerTooLarge(marker) = error {
+        return ignore_marker_limit_error(marker);
+    }
     match project_error_class(error) {
         ProjectErrorClass::Lookup | ProjectErrorClass::Embedding => project_lookup_error(error),
         ProjectErrorClass::Enrichment | ProjectErrorClass::Operation => {
@@ -26389,6 +26413,24 @@ fn biomarker_refresh_storage_error(error: StorageError) -> ToolError {
         ),
         error => internal_error(error),
     }
+}
+
+fn ignore_marker_limit_error(marker: &codevetra_agent::IgnoreMarkerLimit) -> ToolError {
+    let message = marker.to_string();
+    if message.len() <= ToolError::MAXIMUM_SAFE_MESSAGE_BYTES {
+        return safe_error(ToolErrorCode::NotReady, message);
+    }
+    let name = marker
+        .project_path()
+        .and_then(|path| path.as_str().rsplit('/').next())
+        .unwrap_or("ignore marker");
+    safe_error(
+        ToolErrorCode::NotReady,
+        format!(
+            "Oversized {name}. Please {}. Run codevetra index --format json for the full project-relative path.",
+            codevetra_agent::IgnoreMarkerLimit::ACTION
+        ),
+    )
 }
 
 fn safe_error(code: ToolErrorCode, message: impl Into<String>) -> ToolError {

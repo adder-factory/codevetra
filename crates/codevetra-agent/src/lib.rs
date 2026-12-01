@@ -26,6 +26,7 @@ use codevetra_db::{
 use codevetra_domain::{
     ContentDigest, NormalizedPath, ProjectId, SourceManifestDigestBuilder, project_root_identity,
 };
+pub use codevetra_extract::IgnoreMarkerLimit;
 use codevetra_extract::{
     DiscoveryLimits, DiscoveryPolicy, NestedRepositoryPolicy, SourceDiscoveryOptions, SourceLimits,
     SourceRoot,
@@ -1356,7 +1357,7 @@ where
     } else {
         source_root
             .discover_with_evidence(SourceDiscoveryOptions::new(discovery, &mut cancelled))
-            .map_err(|_| ProjectError::SourceScanFailed)?
+            .map_err(source_scan::discovery_error)?
     };
     let mut manifest_entries = reserved_manifest(files.len())?;
     let mut v1_manifest_entries = reserved_manifest(files.len())?;
@@ -1749,6 +1750,9 @@ fn monotonic_millis(duration: Duration) -> u64 {
 /// Credential-safe project service failures.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ProjectError {
+    /// The named ignore marker exceeded discovery's bounded input policy.
+    #[error(transparent)]
+    IgnoreMarkerTooLarge(IgnoreMarkerLimit),
     /// Project root is missing, inaccessible, or not a directory.
     #[error("CodeVetra project root is unavailable")]
     ProjectRootUnavailable,

@@ -91,8 +91,11 @@ pub struct FileDriftReport {
 }
 
 /// Credential- and path-safe file-drift failure.
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum FileDriftError {
+    /// Live discovery found an oversized marker.
+    #[error(transparent)]
+    IgnoreMarkerTooLarge(crate::IgnoreMarkerLimit),
     #[error("file drift options are invalid")]
     /// Supplied options violate a documented bound or invariant.
     InvalidOptions,
@@ -284,7 +287,12 @@ where
         .map_err(|_| FileDriftError::SourceUnavailable)?;
     let files = source_root
         .discover_with_cancellation(SourceDiscoveryOptions::new(discovery, &mut cancelled))
-        .map_err(|_| FileDriftError::SourceUnavailable)?;
+        .map_err(|error| match error {
+            codevetra_extract::SourceDiscoveryError::IgnoreMarkerTooLarge(marker) => {
+                FileDriftError::IgnoreMarkerTooLarge(marker)
+            }
+            _ => FileDriftError::SourceUnavailable,
+        })?;
     let indexed_files = u64::try_from(fingerprints.len()).unwrap_or(u64::MAX);
     let live_files = u64::try_from(files.len()).unwrap_or(u64::MAX);
     let mut indexed = fingerprints

@@ -18,10 +18,16 @@ use thiserror::Error;
 use crate::{DiscoveryPolicy, SourceRoot};
 mod git;
 use git::git_output;
+mod marker_limit;
+pub use marker_limit::IgnoreMarkerLimit;
 mod markers;
 use markers::{WalkIgnores, compile_ignore_marker, ignore_marker_carries_patterns};
+#[cfg(test)]
+mod parity;
 mod query;
 mod stamp;
+#[cfg(all(test, unix))]
+mod test_settle;
 pub use query::{DiscoveryWitness, QueryDiscovery};
 pub use stamp::{RACY_WRITE_WINDOW, SourceStamp};
 
@@ -229,7 +235,7 @@ impl SourceRoot {
             return Err(SourceDiscoveryError::Cancelled);
         }
         let root = self.canonical_path();
-        if has_ignore_marker(root) {
+        if has_ignore_marker(root, root)? {
             return Ok((Vec::new(), SourceExclusionEvidence::default()));
         }
         let policy = self.discovery_policy();
@@ -283,8 +289,11 @@ impl SourceRoot {
 }
 
 /// Credential-safe project discovery failure.
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum SourceDiscoveryError {
+    /// A marker read exceeded the byte ceiling before its rules could be applied.
+    #[error(transparent)]
+    IgnoreMarkerTooLarge(IgnoreMarkerLimit),
     /// Parent, sibling, or deadline cancellation interrupted the walk.
     #[error("native source discovery was cancelled")]
     Cancelled,
@@ -363,22 +372,28 @@ impl<'a> SourceCollector<'a> {
     /// The walker applies these rules itself, but git-tracked collection does
     /// not go through the walker, so both paths must agree or an exclusion
     /// silently stops holding for tracked files.
-    fn ignored_by_marker_patterns(&mut self, relative: &Path) -> bool {
+    fn ignored_by_marker_patterns(
+        &mut self,
+        relative: &Path,
+    ) -> Result<bool, SourceDiscoveryError> {
         let project_root = self.project_root;
         let parent = relative.parent().unwrap_or(Path::new(""));
-        let rules = self.marker_patterns(parent);
+        let rules = self.marker_patterns(parent)?;
         if rules.is_empty() {
-            return false;
+            return Ok(false);
         }
         let absolute = project_root.join(relative);
-        rules.iter().any(|matcher| {
+        Ok(rules.iter().any(|matcher| {
             matcher
                 .matched_path_or_any_parents(&absolute, false)
                 .is_ignore()
-        })
+        }))
     }
 
-    fn marker_patterns(&mut self, parent: &Path) -> &[Arc<Gitignore>] {
+    fn marker_patterns(
+        &mut self,
+        parent: &Path,
+    ) -> Result<&[Arc<Gitignore>], SourceDiscoveryError> {
         if self.marker_parent.as_deref() != Some(parent) {
             let absolute = self.project_root.join(parent);
             self.marker_matchers
@@ -388,17 +403,20 @@ impl<'a> SourceCollector<'a> {
                     .as_ref()
                     .is_none_or(|previous| !previous.starts_with(ancestor))
             }) {
-                if let Some(matcher) = compile_ignore_marker(&self.project_root.join(ancestor)) {
+                if let Some(matcher) =
+                    compile_ignore_marker(self.project_root, &self.project_root.join(ancestor))?
+                {
                     self.marker_matchers.push(Arc::new(matcher));
                 }
             }
             parent.clone_into(self.marker_parent.get_or_insert_with(PathBuf::new));
         }
-        &self.marker_matchers
+        Ok(&self.marker_matchers)
     }
 
     fn walk_filter(&self, input: WalkRequest<'_>) -> WalkFilter {
         WalkFilter {
+            project_root: self.project_root.to_owned(),
             root: input.root.to_path_buf(),
             prefix: input.prefix.cloned(),
             policy: self.policy.clone(),
@@ -466,7 +484,7 @@ impl<'a> SourceCollector<'a> {
         let walk_root = input.root;
         let prefix = input.prefix;
         let filter = self.walk_filter(input);
-        let mut matcher = WalkIgnores::new(walk_root)?;
+        let mut matcher = WalkIgnores::new(self.project_root, walk_root)?;
         let mut walk = walkdir::WalkDir::new(walk_root)
             .follow_links(false)
             .sort_by_file_name()
@@ -480,7 +498,7 @@ impl<'a> SourceCollector<'a> {
             let kind = entry.file_type();
             if entry.depth() != 0
                 && (matcher.ignores(entry.path(), kind.is_dir())?
-                    || !filter.includes_path(entry.path(), entry.file_name(), kind.is_dir()))
+                    || !filter.includes_path(entry.path(), entry.file_name(), kind.is_dir())?)
             {
                 if kind.is_dir() {
                     walk.skip_current_dir();
@@ -562,7 +580,7 @@ impl<'a> SourceCollector<'a> {
                 Ok(metadata) if metadata.file_type().is_file() => metadata,
                 Ok(_) | Err(_) => continue,
             };
-            if under_ignore_marker(self.project_root, Path::new(raw.as_str())) {
+            if under_ignore_marker(self.project_root, Path::new(raw.as_str()))? {
                 continue;
             }
             self.add(raw, metadata.len())?;
@@ -575,7 +593,7 @@ impl<'a> SourceCollector<'a> {
             return Ok(());
         }
         if policy_excludes(self.policy, &path, false)
-            || self.ignored_by_marker_patterns(Path::new(path.as_str()))
+            || self.ignored_by_marker_patterns(Path::new(path.as_str()))?
         {
             self.excluded_paths = self.excluded_paths.saturating_add(1);
             return Ok(());
@@ -808,7 +826,7 @@ impl NestedDirectoryDiscovery<'_> {
             NormalizedPath::parse(raw).map_err(|_| SourceDiscoveryError::InvalidPath)?;
         if is_internal_path(&normalized)
             || policy_excludes(self.policy, &normalized, true)
-            || has_ignore_marker(path)
+            || has_ignore_marker(self.root, path)?
         {
             return Ok(None);
         }
@@ -903,6 +921,7 @@ where
 }
 
 struct WalkFilter {
+    project_root: PathBuf,
     root: PathBuf,
     prefix: Option<NormalizedPath>,
     policy: DiscoveryPolicy,
@@ -918,33 +937,39 @@ fn internal_name(name: &OsStr) -> bool {
 }
 
 impl WalkFilter {
-    fn includes_path(&self, absolute: &Path, name: &OsStr, is_directory: bool) -> bool {
-        if internal_name(name) || (is_directory && has_ignore_marker(absolute)) {
-            return false;
+    fn includes_path(
+        &self,
+        absolute: &Path,
+        name: &OsStr,
+        is_directory: bool,
+    ) -> Result<bool, SourceDiscoveryError> {
+        if internal_name(name) || (is_directory && has_ignore_marker(&self.project_root, absolute)?)
+        {
+            return Ok(false);
         }
         let Ok(local) = absolute.strip_prefix(&self.root) else {
-            return true;
+            return Ok(true);
         };
         let Ok(path) = prefixed_path(self.prefix.as_ref(), local) else {
-            return true;
+            return Ok(true);
         };
         if is_directory && self.nested_roots.contains(&path) {
-            return false;
+            return Ok(false);
         }
         // A `!` re-include can name a path inside an excluded directory, and a
         // pruned directory is never descended into. When any negation is
         // configured the walk keeps descending and every file is still filtered
         // on admission, so `benches/**` plus `!benches/src/lib.rs` works.
         if is_directory && self.policy.has_exclude_negations() {
-            return true;
+            return Ok(true);
         }
         if policy_excludes(&self.policy, &path, is_directory) {
             if is_directory {
                 self.excluded_trees.fetch_add(1, Ordering::Relaxed);
             }
-            return false;
+            return Ok(false);
         }
-        true
+        Ok(true)
     }
 }
 
@@ -976,18 +1001,18 @@ fn is_internal_path(path: &NormalizedPath) -> bool {
     })
 }
 
-fn under_ignore_marker(root: &Path, relative: &Path) -> bool {
+fn under_ignore_marker(root: &Path, relative: &Path) -> Result<bool, SourceDiscoveryError> {
     let Some(parent) = relative.parent() else {
-        return false;
+        return Ok(false);
     };
     let mut current = root.to_path_buf();
     for component in parent.components() {
         current.push(component);
-        if has_ignore_marker(&current) {
-            return true;
+        if has_ignore_marker(root, &current)? {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 fn ignore_marker_path(directory: &Path) -> std::path::PathBuf {
@@ -1004,11 +1029,14 @@ fn ignore_marker_path(directory: &Path) -> std::path::PathBuf {
 /// An empty marker keeps its v1 meaning: exclude this directory tree outright.
 /// A marker with patterns is instead honored as a gitignore-semantics ignore
 /// file, so a project can skip `benches/**` without losing the whole directory.
-fn has_ignore_marker(directory: &Path) -> bool {
+fn has_ignore_marker(root: &Path, directory: &Path) -> Result<bool, SourceDiscoveryError> {
     let marker = ignore_marker_path(directory);
-    fs::metadata(&marker).is_ok_and(|metadata| {
-        metadata.is_file() && !ignore_marker_carries_patterns(&marker, metadata.len())
-    })
+    match fs::metadata(&marker) {
+        Ok(meta) if meta.is_file() => {
+            Ok(!ignore_marker_carries_patterns(root, &marker, meta.len())?)
+        }
+        _ => Ok(false),
+    }
 }
 
 #[cfg(test)]
@@ -1036,14 +1064,14 @@ mod tests {
         let source = SourceRoot::open(fixture.path())?;
         let mut collector =
             SourceCollector::new(source.canonical_path(), source.discovery_policy(), limits());
-        assert!(collector.ignored_by_marker_patterns(Path::new("a/hidden.rs")));
-        assert!(collector.ignored_by_marker_patterns(Path::new("b/hidden.rs")));
+        assert!(collector.ignored_by_marker_patterns(Path::new("a/hidden.rs"))?);
+        assert!(collector.ignored_by_marker_patterns(Path::new("b/hidden.rs"))?);
         fs::write(
             fixture.path().join("a").join(CODEVETRA_IGNORE_MARKER),
             "other.rs\n",
         )?;
-        assert!(!collector.ignored_by_marker_patterns(Path::new("a/hidden.rs")));
-        assert!(collector.ignored_by_marker_patterns(Path::new("a/other.rs")));
+        assert!(!collector.ignored_by_marker_patterns(Path::new("a/hidden.rs"))?);
+        assert!(collector.ignored_by_marker_patterns(Path::new("a/other.rs"))?);
         Ok(())
     }
 
@@ -1058,7 +1086,10 @@ mod tests {
         let mut writer = fs::OpenOptions::new().append(true).open(&path)?;
         writer.write_all(&vec![b'x'; usize::try_from(MAX_IGNORE_MARKER_BYTES)?])?;
         drop(writer);
-        assert!(!ignore_marker_carries_patterns(&path, observed));
+        assert!(matches!(
+            ignore_marker_carries_patterns(fixture.path(), &path, observed),
+            Err(SourceDiscoveryError::IgnoreMarkerTooLarge(_))
+        ));
         Ok(())
     }
 

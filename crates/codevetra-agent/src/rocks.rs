@@ -637,6 +637,9 @@ impl RocksProjectRuntime {
                     | ProjectError::IndexStageFailedWithReason { stage, .. } => {
                         (stage.as_str(), None)
                     }
+                    ProjectError::IgnoreMarkerTooLarge(marker) => {
+                        ("discover", marker.project_path().cloned())
+                    }
                     ProjectError::SourceScanFailed => ("discover", None),
                     ProjectError::SourceChangedDuringIndex => ("verify_source", None),
                     ProjectError::IndexPublicationFailed => ("publish", None),

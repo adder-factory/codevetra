@@ -188,7 +188,7 @@ impl DirectoryInventory {
     ) -> Result<(Vec<DiscoveredSource>, SourceExclusionEvidence)> {
         let original = scan.previous;
         let root = original.root.canonical_path();
-        if has_ignore_marker(root) != self.nested.is_empty() {
+        if has_ignore_marker(root, root)? != self.nested.is_empty() {
             return Err(SourceDiscoveryError::Changed);
         }
         let mut collector =
@@ -219,7 +219,7 @@ impl DirectoryInventory {
             };
             let before = collector.start_walk();
             let filter = collector.walk_filter(request);
-            let mut matcher = WalkIgnores::new(repository)?;
+            let mut matcher = WalkIgnores::new(root, repository)?;
             let mut edges = 0_usize;
             for directory in directories {
                 verify_directory(directory, cancelled)?;

@@ -967,9 +967,12 @@ impl NativeGeneration {
     }
 }
 
-/// Native project ingestion failed without embedding paths, source, or credentials.
+/// Native ingestion failed with an allowlisted cause and optional project-relative input.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum NativePipelineError {
+    /// A marker must be shortened before a complete manifest can be discovered.
+    #[error(transparent)]
+    IgnoreMarkerTooLarge(codevetra_extract::IgnoreMarkerLimit),
     /// Blocking filesystem and parser work requires Tokio's multi-thread runtime.
     #[error("native pipeline requires a multi-thread Tokio runtime")]
     Runtime,
@@ -1011,7 +1014,7 @@ impl NativePipelineError {
     #[must_use]
     pub const fn stage(&self) -> PipelineStage {
         match self {
-            Self::Runtime => PipelineStage::Discover,
+            Self::Runtime | Self::IgnoreMarkerTooLarge(_) => PipelineStage::Discover,
             Self::Stage(error) => error.stage(),
             Self::StageWithReason { stage, .. }
             | Self::StageWithFileFailure { stage, .. }
@@ -1034,7 +1037,10 @@ impl NativePipelineError {
                     ..
                 },
             ) => Some(PipelineFailureReason::DeadlineExceeded),
-            Self::Runtime | Self::Stage(_) | Self::Incomplete { .. } => None,
+            Self::Runtime
+            | Self::IgnoreMarkerTooLarge(_)
+            | Self::Stage(_)
+            | Self::Incomplete { .. } => None,
         }
     }
 
@@ -1044,6 +1050,7 @@ impl NativePipelineError {
         match self {
             Self::StageWithFileFailure { failure, .. } => Some(failure),
             Self::Runtime
+            | Self::IgnoreMarkerTooLarge(_)
             | Self::Stage(_)
             | Self::StageWithReason { .. }
             | Self::Validation { .. }
@@ -1258,20 +1265,30 @@ async fn run_discovery_stage(
         stages.source_root.clone(),
     )];
     let limits = config.limits.discovery_limits;
+    let marker_error = Arc::new(std::sync::OnceLock::new());
+    let worker_error = marker_error.clone();
     let execution = StageExecution::new(
         StageRunConfig::new(PipelineStage::Discover, StageCapacity::new(1, 0), deadline),
         StageWorkload::new(
             inputs,
-            move |item: StageWorkItem<u8, SourceRoot>| async move {
-                let cancellation = item.cancellation();
-                let (_, _, source_root) = item.into_parts();
-                block_in_place(move || {
-                    source_root
-                        .discover_with_evidence(SourceDiscoveryOptions::new(limits, || {
-                            cancellation.is_cancelled()
-                        }))
-                        .map_err(|_| StageItemFailure)
-                })
+            move |item: StageWorkItem<u8, SourceRoot>| {
+                let worker_error = worker_error.clone();
+                async move {
+                    let cancellation = item.cancellation();
+                    let (_, _, source_root) = item.into_parts();
+                    block_in_place(move || {
+                        source_root
+                            .discover_with_evidence(SourceDiscoveryOptions::new(limits, || {
+                                cancellation.is_cancelled()
+                            }))
+                            .map_err(|error| {
+                                if let codevetra_extract::SourceDiscoveryError::IgnoreMarkerTooLarge(marker) = error {
+                                    let _ = worker_error.set(marker);
+                                }
+                                StageItemFailure
+                            })
+                    })
+                }
             },
         ),
         StageFold::new(
@@ -1284,7 +1301,19 @@ async fn run_discovery_stage(
             },
         ),
     );
-    stages.runner.execute(execution).await.map_err(Into::into)
+    stages.runner.execute(execution).await.map_err(|error| {
+        if matches!(
+            error,
+            StageRunError::Item {
+                kind: StageFailureKind::Worker,
+                ..
+            }
+        ) && let Some(marker) = marker_error.get()
+        {
+            return NativePipelineError::IgnoreMarkerTooLarge(marker.clone());
+        }
+        NativePipelineError::Stage(error)
+    })
 }
 
 async fn run_read_stage(
@@ -22000,6 +22029,36 @@ export function secondClone(value: number) {
             .await;
         assert!(report.all_joined);
         assert!(!report.worker_failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discovery_worker_retains_oversized_marker_failure_and_reaps_tasks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let sub = directory.path().join("src");
+        fs::create_dir(&sub)?;
+        fs::File::create(sub.join(".codevetraignore"))?.set_len(1_048_577)?;
+        let (runner, tasks, cancellation) =
+            test_stage_runner(DRIFT_SCOPE_TASKS, TEST_SCOPE_BYTES).await;
+        let stages = NativeStageContext {
+            runner: &runner,
+            source_root: SourceRoot::open(directory.path())?,
+            config: config(SERIAL_WORKERS),
+        };
+        let result = run_discovery_stage(&stages).await;
+        drop(cancellation);
+        let report = tasks
+            .close_abort_and_reap_retained(Instant::now() + TEST_TIMEOUT)
+            .await;
+        assert!(report.all_joined && report.worker_failed);
+        let Err(NativePipelineError::IgnoreMarkerTooLarge(marker)) = result else {
+            return Err("discovery worker lost marker detail".into());
+        };
+        assert_eq!(
+            marker.project_path().map(NormalizedPath::as_str),
+            Some("src/.codevetraignore")
+        );
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

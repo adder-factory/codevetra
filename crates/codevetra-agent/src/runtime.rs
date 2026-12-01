@@ -514,6 +514,9 @@ pub(super) fn classify_native_error(error: &RocksProjectError) -> ProjectError {
         RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Storage(error)) => {
             native_storage_error(*error)
         }
+        RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Native(
+            codevetra_indexer::NativePipelineError::IgnoreMarkerTooLarge(marker),
+        )) => ProjectError::IgnoreMarkerTooLarge(marker.clone()),
         RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Native(error)) => {
             if matches!(
                 error,

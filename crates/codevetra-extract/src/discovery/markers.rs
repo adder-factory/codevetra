@@ -14,9 +14,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn read_marker(path: &Path, reported: u64) -> Result<Vec<u8>, SourceDiscoveryError> {
+fn read_marker(root: &Path, path: &Path, reported: u64) -> Result<Vec<u8>, SourceDiscoveryError> {
     if reported > MAX_IGNORE_MARKER_BYTES {
-        return Err(SourceDiscoveryError::Limit);
+        return Err(super::IgnoreMarkerLimit::at(root, path));
     }
     // A replacement FIFO must not block the worker between stat and open.
     #[cfg(unix)]
@@ -36,7 +36,10 @@ fn read_marker(path: &Path, reported: u64) -> Result<Vec<u8>, SourceDiscoveryErr
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return Err(SourceDiscoveryError::Walk);
     }
-    bounded_contents(file, reported)
+    bounded_contents(file, reported).map_err(|error| match error {
+        SourceDiscoveryError::Limit => super::IgnoreMarkerLimit::at(root, path),
+        other => other,
+    })
 }
 
 fn bounded_contents(reader: impl Read, reported: u64) -> Result<Vec<u8>, SourceDiscoveryError> {
@@ -65,20 +68,62 @@ fn carries_patterns(bytes: &[u8]) -> bool {
     })
 }
 
-pub(super) fn ignore_marker_carries_patterns(path: &Path, reported: u64) -> bool {
-    read_marker(path, reported).is_ok_and(|bytes| carries_patterns(&bytes))
+fn optional_marker(
+    root: &Path,
+    path: &Path,
+    reported: u64,
+) -> Result<Option<Vec<u8>>, SourceDiscoveryError> {
+    match read_marker(root, path, reported) {
+        Ok(bytes) => Ok(Some(bytes)),
+        // As in v4.0.12, an unreadable controlling file opts its directory out.
+        Err(SourceDiscoveryError::Walk) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn controlling_patterns(
+    root: &Path,
+    path: &Path,
+    reported: u64,
+) -> Result<Option<Vec<u8>>, SourceDiscoveryError> {
+    // Enforce the ceiling even if this file grew since stat. v4.0.12 treats
+    // zero reported bytes as a tree marker, including for regular virtual files.
+    Ok(optional_marker(root, path, reported)?
+        .filter(|bytes| reported != 0 && carries_patterns(bytes)))
+}
+
+pub(super) fn ignore_marker_carries_patterns(
+    root: &Path,
+    path: &Path,
+    reported: u64,
+) -> Result<bool, SourceDiscoveryError> {
+    Ok(controlling_patterns(root, path, reported)?.is_some())
+}
+
+// create_gitignore suppresses a single I/O error per file. A partial error
+// containing two bad lines, or a glob error, is reported to the parent walk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuleErrors {
+    None,
+    SingleIo,
+    Reported,
 }
 
 // Match GitignoreBuilder::add's BOM, line endings and partial parsing, using
 // the bytes already admitted. Opening the path again would race the size check.
-fn add_lines(builder: &mut GitignoreBuilder, path: &Path, bytes: &[u8]) -> bool {
-    let mut valid = true;
+fn add_lines(builder: &mut GitignoreBuilder, path: &Path, bytes: &[u8]) -> RuleErrors {
+    let mut errors = RuleErrors::None;
     for (index, raw) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
         let raw = raw
             .strip_suffix(b"\n")
             .map_or(raw, |line| line.strip_suffix(b"\r").unwrap_or(line));
+        // Pinned GitignoreBuilder::add skips InvalidData and parses later lines.
         let Ok(line) = std::str::from_utf8(raw) else {
-            valid = false;
+            errors = if errors == RuleErrors::None {
+                RuleErrors::SingleIo
+            } else {
+                RuleErrors::Reported
+            };
             continue;
         };
         let line = if index == 0 {
@@ -87,26 +132,34 @@ fn add_lines(builder: &mut GitignoreBuilder, path: &Path, bytes: &[u8]) -> bool 
             line
         };
         if builder.add_line(Some(path.to_owned()), line).is_err() {
-            valid = false;
+            errors = RuleErrors::Reported;
         }
     }
-    valid
+    errors
 }
 
-pub(super) fn compile_ignore_marker(directory: &Path) -> Option<Gitignore> {
+pub(super) fn compile_ignore_marker(
+    root: &Path,
+    directory: &Path,
+) -> Result<Option<Gitignore>, SourceDiscoveryError> {
     let path = ignore_marker_path(directory);
-    let meta = fs::metadata(&path).ok().filter(fs::Metadata::is_file)?;
-    let bytes = read_marker(&path, meta.len()).ok()?;
-    if !carries_patterns(&bytes) {
-        return None;
-    }
+    let Some(meta) = fs::metadata(&path).ok().filter(fs::Metadata::is_file) else {
+        return Ok(None);
+    };
+    let Some(bytes) = controlling_patterns(root, &path, meta.len())? else {
+        return Ok(None);
+    };
     let mut builder = GitignoreBuilder::new(directory);
-    add_lines(&mut builder, &path, &bytes)
+    Ok((add_lines(&mut builder, &path, &bytes) == RuleErrors::None)
         .then(|| builder.build().ok())
-        .flatten()
+        .flatten())
 }
 
-fn walk_markers(directory: &Path, strict: bool) -> Result<Option<Gitignore>, SourceDiscoveryError> {
+fn walk_markers(
+    root: &Path,
+    directory: &Path,
+    strict: bool,
+) -> Result<Option<Gitignore>, SourceDiscoveryError> {
     let mut builder = None;
     for name in [".cartographignore", CODEVETRA_IGNORE_MARKER] {
         let path = directory.join(name);
@@ -116,16 +169,22 @@ fn walk_markers(directory: &Path, strict: bool) -> Result<Option<Gitignore>, Sou
         if !meta.is_file() {
             continue;
         }
-        let bytes = read_marker(&path, meta.len())?;
+        let Some(bytes) = optional_marker(root, &path, meta.len())? else {
+            continue;
+        };
         let builder = builder.get_or_insert_with(|| GitignoreBuilder::new(directory));
-        if !add_lines(builder, &path, &bytes) && strict {
+        if add_lines(builder, &path, &bytes) == RuleErrors::Reported && strict {
             return Err(SourceDiscoveryError::Walk);
         }
     }
     let Some(builder) = builder else {
         return Ok(None);
     };
-    let rules = builder.build().map_err(|_| SourceDiscoveryError::Walk)?;
+    let rules = match builder.build() {
+        Ok(rules) => rules,
+        Err(_) if strict => return Err(SourceDiscoveryError::Walk),
+        Err(_) => return Ok(None),
+    };
     Ok((!rules.is_empty()).then_some(rules))
 }
 
@@ -204,6 +263,7 @@ fn standard_base<'a>(
 /// The active matcher extends along one directory chain and releases departed
 /// siblings when it returns to the base.
 pub(super) struct WalkIgnores {
+    project_root: PathBuf,
     root: PathBuf,
     directory: PathBuf,
     // Only the current ancestry owns compiled rules.
@@ -217,7 +277,7 @@ pub(super) struct WalkIgnores {
 }
 
 impl WalkIgnores {
-    pub(super) fn new(root: &Path) -> Result<Self, SourceDiscoveryError> {
+    pub(super) fn new(project_root: &Path, root: &Path) -> Result<Self, SourceDiscoveryError> {
         // Validate inherited standard rules as Walk does before its first
         // entry. At depth zero the iterator neither visits nor sorts children.
         standard(root)
@@ -227,6 +287,7 @@ impl WalkIgnores {
             .transpose()
             .map_err(|_| SourceDiscoveryError::Walk)?;
         let mut rules = Self {
+            project_root: project_root.to_owned(),
             root: root.to_owned(),
             directory: PathBuf::new(),
             standard: None,
@@ -276,7 +337,11 @@ impl WalkIgnores {
                     standard_excludes: None,
                 });
             }
-            if let Some(rules) = walk_markers(ancestor, !ancestor.starts_with(&self.root))? {
+            if let Some(rules) = walk_markers(
+                &self.project_root,
+                ancestor,
+                !ancestor.starts_with(&self.root),
+            )? {
                 self.markers.push(rules);
             }
         }
@@ -436,7 +501,7 @@ mod tests {
     fn a_full_walk_drops_standard_rules_when_it_leaves_a_sibling()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let mut walk = WalkIgnores::new(root.path())?;
+        let mut walk = WalkIgnores::new(root.path(), root.path())?;
         let mut probes = Vec::new();
         for sibling in 0..32 {
             let directory = root.path().join(format!("part_{sibling}"));
@@ -567,10 +632,88 @@ mod tests {
             .set_len(MAX_IGNORE_MARKER_BYTES + 1)?;
         let source = SourceRoot::open(root.path())?;
         let limits = DiscoveryLimits::new(10, 65_536)?;
-        assert_eq!(source.discover(limits), Err(SourceDiscoveryError::Limit));
+        assert!(matches!(
+            source.discover(limits),
+            Err(SourceDiscoveryError::IgnoreMarkerTooLarge(_))
+        ));
         assert!(matches!(
             QueryDiscovery::new(source, limits).observe(|| false),
-            Err(SourceDiscoveryError::Limit)
+            Err(SourceDiscoveryError::IgnoreMarkerTooLarge(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn marker_size_errors_name_nested_and_inherited_inputs_at_both_fences()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let outer = tempfile::tempdir()?;
+        let root = outer.path().join("project");
+        let nested = root.join("engine");
+        fs::create_dir_all(&nested)?;
+        fs::create_dir(nested.join(".git"))?;
+        fs::write(nested.join("lib.rs"), "fn example() {}")?;
+        let limits = DiscoveryLimits::new(32, 65_536)?;
+        for (path, project_relative) in [
+            (
+                nested.join(".cartographignore"),
+                Some("engine/.cartographignore"),
+            ),
+            (outer.path().join(".codevetraignore"), None),
+        ] {
+            fs::write(&path, "unused.rs\n")?;
+            let source = SourceRoot::open(&root)?;
+            let (files, _, cache, witness) =
+                QueryDiscovery::new(source.clone(), limits).observe(|| false)?;
+            assert_eq!(files.len(), 1);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(MAX_IGNORE_MARKER_BYTES + 1)?;
+            for failure in [
+                source.discover(limits).err(),
+                cache.observe(|| false).err(),
+                cache.verify(&witness, || false).err(),
+            ] {
+                let Some(SourceDiscoveryError::IgnoreMarkerTooLarge(marker)) = failure else {
+                    return Err("missing bounded marker diagnostic".into());
+                };
+                assert_eq!(
+                    marker
+                        .project_path()
+                        .map(codevetra_domain::NormalizedPath::as_str),
+                    project_relative
+                );
+                let text = marker.to_string();
+                assert!(text.contains(project_relative.unwrap_or("ancestor level 1")));
+                assert!(
+                    text.contains(
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .ok_or("missing fixture name")?
+                    )
+                );
+                assert!(!text.contains(&*outer.path().to_string_lossy()));
+            }
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_reported_length_keeps_a_controlling_marker_empty_after_a_bounded_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let marker = root.path().join(CODEVETRA_IGNORE_MARKER);
+        fs::write(&marker, "keep.rs\n")?;
+        // Some regular virtual files expose bytes even when stat reports zero.
+        assert!(!ignore_marker_carries_patterns(root.path(), &marker, 0)?);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&marker)?
+            .set_len(MAX_IGNORE_MARKER_BYTES + 1)?;
+        assert!(matches!(
+            ignore_marker_carries_patterns(root.path(), &marker, 0),
+            Err(SourceDiscoveryError::IgnoreMarkerTooLarge(_))
         ));
         Ok(())
     }

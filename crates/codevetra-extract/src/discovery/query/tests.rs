@@ -1,35 +1,11 @@
 use super::*;
-#[path = "../../../test_support/settled_stamps.rs"]
-mod settled_stamps;
+use crate::discovery::test_settle::settled_directories;
 
 use crate::{DiscoveryPolicy, RACY_WRITE_WINDOW};
 use std::process::Command;
 use std::{error::Error, time::Instant};
 
 type TestResult = Result<(), Box<dyn Error>>;
-
-// A scan using this cutoff can only record listings whose actual mtime and
-// ctime are already older than the production window before the next edit.
-fn settled_directories(root: &Path) -> Result<SystemTime, Box<dyn Error>> {
-    let mut pending = vec![root.to_owned()];
-    let mut stamps = Vec::new();
-    while let Some(dir) = pending.pop() {
-        stamps.push(
-            SourceStamp::directory(&fs::symlink_metadata(&dir)?)
-                .ok_or("missing directory stamp")?,
-        );
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() && !internal_name(&entry.file_name()) {
-                pending.push(entry.path());
-            }
-        }
-    }
-    Ok(settled_stamps::settled_cutoff(
-        RACY_WRITE_WINDOW,
-        |cutoff| stamps.iter().all(|s| s.settled(cutoff)),
-    )?)
-}
 
 struct Tree {
     fixture: tempfile::TempDir,
@@ -186,6 +162,7 @@ fn rename_across_directories_refreshes_both_parents() -> TestResult {
 
 #[test]
 fn edited_ignore_inputs_apply_through_cached_directories_with_unchanged_mtime() -> TestResult {
+    let mut cases = Vec::new();
     for ignore in [
         ".gitignore",
         ".ignore",
@@ -193,19 +170,28 @@ fn edited_ignore_inputs_apply_through_cached_directories_with_unchanged_mtime() 
         ".codevetraignore",
         ".git/info/exclude",
     ] {
-        let mut tree = Tree::new()?;
+        let tree = Tree::new()?;
         fs::create_dir_all(tree.path(".git/info"))?;
         let path = tree.path(ignore);
         fs::write(&path, "a/old.rs\n")?;
+        cases.push((tree, path, ignore != ".git/info/exclude"));
+    }
+    // Set up the five independent trees before their first observation and
+    // remove all five inputs before the final one, sharing both settle windows.
+    for (tree, path, _) in &mut cases {
         tree.observe(&["a/deep/keep.rs", "b/stay.rs"])?;
         let mtime = fs::metadata(tree.path(""))?.modified()?;
-        fs::write(&path, "a/deep/\n")?;
+        fs::write(path, "a/deep/\n")?;
         assert_eq!(fs::metadata(tree.path(""))?.modified()?, mtime);
         tree.observe(&["a/old.rs", "b/stay.rs"])?;
+    }
+    for (tree, path, changed_root) in &cases {
         fs::remove_file(path)?;
-        if ignore != ".git/info/exclude" {
+        if *changed_root {
             tree.assert_listing_changed(&[""])?;
         }
+    }
+    for (mut tree, _, _) in cases {
         tree.observe(&["a/deep/keep.rs", "a/old.rs", "b/stay.rs"])?;
     }
     Ok(())

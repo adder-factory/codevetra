@@ -197,6 +197,13 @@ holding the moment the index refreshes is not an exclusion.
   { "exclude": ["benches/**", "!benches/src/lib.rs"] }
   ```
 
+- Each `.codevetraignore` or legacy `.cartographignore` that discovery reads
+  is limited to **1 MiB (1,048,576 bytes)**. An oversized marker stops indexing,
+  sync and query freshness checks. Index diagnostics use `ignore_marker_too_large`.
+  Shorten the named file to the limit and retry. The previous published generation stays available.
+  v4.0.12 could silently prune a tree under an oversized controlling marker or
+  apply patterns from an oversized secondary marker. v4.0.13 reports the error
+  in both cases.
 - An *empty* `.codevetraignore` keeps its original meaning: it excludes its
   whole directory tree, and at the project root it opts the entire checkout out
   of indexing.

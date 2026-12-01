@@ -24,6 +24,17 @@ use std::{
     sync::{Mutex, mpsc},
 };
 
+pub(crate) fn discovery_error(
+    error: codevetra_extract::SourceDiscoveryError,
+) -> crate::ProjectError {
+    match error {
+        codevetra_extract::SourceDiscoveryError::IgnoreMarkerTooLarge(marker) => {
+            crate::ProjectError::IgnoreMarkerTooLarge(marker)
+        }
+        _ => crate::ProjectError::SourceScanFailed,
+    }
+}
+
 pub(super) struct HashScan<'a> {
     pub(super) root: &'a SourceRoot,
     pub(super) files: &'a [DiscoveredSource],
