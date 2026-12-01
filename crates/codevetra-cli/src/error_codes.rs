@@ -147,6 +147,14 @@ pub(crate) fn direct_index_failure_json(
 ) -> Result<String, serde_json::Error> {
     let error = input.failure.error();
     let (stage, file_failure) = match error {
+        ProjectError::IgnoreMarkerTooLarge(marker) => (
+            Some(PipelineStage::Discover),
+            marker.project_filename().map(|path| DirectFileFailure {
+                path,
+                reason: codevetra_agent::IgnoreMarkerLimit::CODE,
+                description: codevetra_agent::IgnoreMarkerLimit::ACTION,
+            }),
+        ),
         ProjectError::IndexStageFailed { stage }
         | ProjectError::IndexStageFailedWithReason { stage, .. } => (Some(*stage), None),
         ProjectError::IndexStageFileFailed { stage, failure } => (

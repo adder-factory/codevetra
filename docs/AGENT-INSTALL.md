@@ -1,12 +1,13 @@
-# Install and use CodeVetra v3
+# Install and use CodeVetra v4
 
-CodeVetra `v3.0.3` stores each project in embedded RocksDB. Install the native
-release with the [quick start](../README.md#quick-start), or build from source
-with the pinned toolchain. No database server or Docker bootstrap is needed.
+CodeVetra v4 is a native Rust CLI and MCP server with a per-project RocksDB
+code graph. Install the native release with the [quick start](../README.md#quick-start),
+or build from source with the pinned toolchain. No database server or Docker
+bootstrap is needed.
 
 ## Copy-paste task
 
-> Install CodeVetra v3, initialize the project's
+> Install CodeVetra v4, initialize the project's
 > native graph, run doctor and status, prove one real current context query,
 > and register the built executable with my coding host. Preserve old database
 > files, containers, and user configuration.
@@ -33,6 +34,10 @@ registration, and transport. A skipped/no-op second publication is expected.
 
 ## Migrate an existing project
 
+Cartograph v3 projects already use RocksDB. Stop the owner and follow the
+[name migration guide](CODEVETRA-MIGRATION.md) before reconnecting clients.
+For a PostgreSQL-era v2 project, also rebuild the graph from source:
+
 ```sh
 codevetra db migrate --to rocksdb --project-path /absolute/path/to/project
 ```
@@ -41,6 +46,18 @@ The source rebuild verifies destination freshness and retrieval before writing
 its migration marker. It preserves legacy PostgreSQL resources and does not
 copy legacy-only notes, sessions, embeddings, or artifacts. See
 [migration](v2/ROCKSDB-MIGRATION.md) and [storage](STORAGE-BACKENDS.md).
+
+## Upgrade an existing installation
+
+Run `codevetra upgrade --apply --project-path . --json` from the project.
+Upgrade restarts an outdated registered watcher when the service manager and
+the project socket identify the same process. If reconciliation reports
+`watcher_pending`, rerun the command after the watcher starts or parks.
+If `projectReconciliation.index.state` is `owner_outdated`, use the PID and
+version in the verification message to identify the serving process. Stop it
+or restart its agent host with the installed binary. Rerun the same upgrade
+command and check `completed` and `projectReconciliation.fresh`.
+See the [CLI upgrade reference](CLI-REFERENCE.md#upgrade) for the other states.
 
 ## Register an agent host
 

@@ -201,6 +201,34 @@ impl GraphPublicationInput {
         (&self.run_excludes, self.maximum_file_bytes)
     }
 
+    /// Check serialized run admission before a live reader compares publication policies.
+    /// Serialized values retain lengths. The write path also accounts for any spare allocation capacity.
+    #[must_use]
+    pub fn valid_stored_admission(excludes: &[String], ceiling: Option<usize>) -> bool {
+        let bytes = excludes
+            .len()
+            .checked_mul(size_of::<String>())
+            .and_then(|slots| {
+                excludes
+                    .iter()
+                    .try_fold(slots, |sum, pattern| sum.checked_add(pattern.len()))
+            });
+        Self::admission_within_bounds(excludes, ceiling, bytes)
+    }
+
+    fn admission_within_bounds(
+        excludes: &[String],
+        ceiling: Option<usize>,
+        bytes: Option<usize>,
+    ) -> bool {
+        excludes.len() <= 4096
+            && bytes.is_some_and(|bytes| bytes <= 4 * MIB)
+            && excludes
+                .iter()
+                .all(|pattern| (1..=4096).contains(&pattern.len()) && !pattern.contains('\0'))
+            && ceiling.is_none_or(|bytes| (1..=32 * MIB).contains(&bytes))
+    }
+
     /// Retain the exact run admission so later freshness checks use the same source set.
     /// # Errors
     /// Rejects excessive patterns, invalid text, or unsupported source-file bounds.
@@ -216,13 +244,7 @@ impl GraphPublicationInput {
             )
         };
         let bytes = retained(&run_excludes);
-        if run_excludes.len() > 4096
-            || bytes.is_none_or(|bytes| bytes > 4 * MIB)
-            || run_excludes
-                .iter()
-                .any(|pattern| !(1..=4096).contains(&pattern.len()) || pattern.contains('\0'))
-            || maximum_file_bytes.is_some_and(|bytes| !(1..=32 * MIB).contains(&bytes))
-        {
+        if !Self::admission_within_bounds(&run_excludes, maximum_file_bytes, bytes) {
             return Err(RocksError::InvalidInput {
                 field: "source_admission",
             });

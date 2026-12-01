@@ -30,6 +30,7 @@ pub use graph::{
     LexicalPosting, LexicalStatistics, NamedSymbols, TokenPostings,
 };
 pub use key::{Collection, RecordKey};
+pub(crate) use policy::ReadCost;
 pub use policy::{ReadBudget, StateAccess, StorePolicy};
 pub use runtime::{
     AsyncProjectStore, AsyncRevisionWriter, MAXIMUM_STORAGE_CALL_TIMEOUT,

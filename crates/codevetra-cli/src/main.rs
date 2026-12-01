@@ -145,6 +145,7 @@ enum Command {
         /// leading `!` re-includes a path an earlier exclusion matched. The
         /// generation records this admission policy for freshness; persist a
         /// shared project default in .codevetra/config.json or .codevetraignore.
+        /// Each .codevetraignore or legacy .cartographignore file is limited to 1 MiB.
         #[arg(long = "exclude", value_name = "GLOB")]
         exclude: Vec<String>,
         /// Inherit the current generation's run-scoped exclusions when this
@@ -549,7 +550,7 @@ enum Command {
     /// Check for a release or complete the safe project upgrade sequence.
     #[command(alias = "update")]
     Upgrade {
-        /// Install, reconcile the project, repair owned MCP pins, and verify freshness.
+        /// Install, reconcile the project, repair owned MCP pins, and verify freshness. Restart an outdated owner and rerun to resume.
         #[arg(long)]
         apply: bool,
         /// Output structured JSON.
@@ -611,7 +612,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
-    /// Keep this project's graph current independently of an MCP connection.
+    /// Keep this project's graph current. If an owner is already serving, report the hand-off on stderr and exit successfully.
     Watch {
         /// Existing project root owned by this foreground process.
         #[arg(short = 'p', long, default_value = ".")]
@@ -3232,19 +3233,30 @@ async fn run_status(input: StatusRunInput) -> Result<ExitCode, String> {
     if let Some(value) = normalize_status_rollup(input.top_biomarkers.as_deref()) {
         arguments.insert("topBiomarkers".to_owned(), Value::from(value));
     }
-    let result =
-        generated_cli::run_direct_result("codevetra_status", input.project_path, arguments).await?;
+    let (result, owner) = generated_cli::run_direct_result_with_owner(
+        "codevetra_status",
+        input.project_path,
+        arguments,
+    )
+    .await?;
     if result.is_error() {
         return Ok(ExitCode::FAILURE);
     }
-    let text = result
-        .primary_text()
-        .ok_or_else(|| "status returned no structured payload".to_owned())?;
+    let mut value = rocks_cli::owner::status_fields(result)?;
     if input.json {
-        println!("{text}");
+        // This evidence comes from the invoked CLI. The top-level version and
+        // the current generation come from the process that served the status.
+        value.insert(
+            "client".to_owned(),
+            serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "generationDigestVersion": codevetra_domain::GenerationDigestVersion::CURRENT,
+                "owner": owner,
+            }),
+        );
+        print_serialized(&value, OutputFormat::Json)?;
     } else {
-        let value: Value = serde_json::from_str(text)
-            .map_err(|_| "status returned malformed structured payload".to_owned())?;
+        let value = Value::Object(value);
         render_status_text(&value);
     }
     Ok(ExitCode::SUCCESS)

@@ -85,29 +85,83 @@ storage admission and do not warm the sparse local-edit cache; subsequent
 changes use complete reconciliation. Preparation is included in the supervised
 `copy` stage, with the original cancellation signals and deadline policy.
 
-Every publication still fences the exact base generation and digest and checks
-the complete live source before/after publication. Query freshness uses live
-source checks; it has no freshness TTL. Each query scan rediscovers every file
-and reads its metadata. It reuses an earlier content hash only for a file whose
-device, inode, size, modification time and status-change time equal the stamp
-taken before its bytes were last read, whose directories below the project root
-are not symlinks, and whose times preceded that read by more than a two-second
-racy-write window; any other file is read in full. Status-change times cannot
-be set by userspace, so an in-place rewrite, copy, rename or `touch` changes the
-stamp. A filesystem whose clock runs more than the window behind the host and
-that stores timestamps no finer than that window can hide a second write in the
-same timestamp tick, as with Git's index; so can a writer that modifies a file
-through a long-lived memory mapping, whose timestamps update late. Publication,
-its verification and auto-sync status always read every byte. Optional post-index model and structural
+Each publication checks the complete live source before and after the write.
+Query freshness reuses settled observations within the project owner. An
+exact-name lookup checks the live source against the generation that supplied
+the returned page. A generation change discards that attempt's freshness
+observation. The retry observes source again after reading its own page.
+Fuzzy, intent and semantic find report the freshness observed before retrieval.
+A source edit or publication during retrieval can supersede that label.
+A batch of symbol excerpts shares one source observation.
+
+On Unix a directory listing can be reused when its device, inode, size,
+modification time and status-change time match and both times preceded the
+original scan by more than two seconds. Each directory has its own stamp.
+Moving a file across directories refreshes both parents. Every observation
+reloads Git, repository, parent and project ignore rules and the Git tracked
+set. The cache holds names and source-policy decisions made independently of
+those rules. Replacing the project policy or its limits starts a new observation.
+
+Each full or query walk validates inherited ignore rules. When an entry needs
+standard matching, directories share the repository's loaded rules for that
+observation. Local rules are released when the walk leaves a sibling. A
+CodeVetra rule that re-includes a directory can start a matcher there.
+Closing freshness checks reload the rules from disk.
+
+Directory reuse relies on POSIX directory timestamp behavior. Creating, deleting
+or renaming an entry must update its parent's modification or status-change time.
+Some overlayfs, FUSE and network mounts can expose unchanged or cached directory
+times after an entry changes. A lagging file-server clock can also make a recent
+change appear older than the two-second window. On such a checkout, set
+`"reuseQueryDirectoryListings": false` in `.codevetra/config.json`. Each query
+then reads directory entries from the filesystem, including during closing
+checks. The default is `true`. File-content hash reuse has its own stamp checks.
+Indexing, sync and publication verification always perform full discovery.
+
+The owner charges up to 16 MiB for listings within its 64 MiB modeled source
+observation budget. A directory costs 256 bytes plus its native path. Each
+child entry costs 128 bytes plus its name and, for a file, its normalized path.
+A retained file hash costs another 192 bytes plus its normalized path. Entries
+outside the budget remain eligible for discovery. Platforms without reliable
+inode and change times use full reads.
+
+Multi-step queries keep a request-local inventory of the directories used by
+the original search. Source capture, layer analysis, navigation and a closing
+drift check revisit those directories with fresh ignore matchers. A newly
+eligible subtree or a different admitted path set invalidates the observation.
+Git verifies its tracked input separately. If a committed tree proves the same
+index paths they can be replayed. Staged or otherwise unproven indexes are
+read again. The directory inventory charges 160 bytes plus the native path per
+stored directory occurrence, within the existing discovery path-memory limit.
+Optional tracked names use up to 16 MiB per query. Git tree proofs use local
+objects and disable replacement lookups. Unsupported Git versions, replacement
+refs and unproven indexes use the original tracked-file query. Ambiguous Unix
+path spellings use up to 16 MiB of temporary ordering data per walk. Exhausting
+that allowance selects the original sorted walk and preserves the result
+manifest's file and byte limits. A query that needs a second
+fence reports unavailable evidence if it could not retain a complete inventory.
+
+Every observation checks live file sizes. An unchanged file below plain
+directories can reuse its hash when its device, inode, size and both timestamps
+match a settled pre-read stamp. A requested excerpt always reads the file.
+Coarse timestamps on a filesystem whose clock lags the host by more than the
+window, or delayed timestamp updates on a long-lived writable memory mapping,
+can hide an edit. Indexing, publication verification and auto-sync status use
+full discovery and read the source again. Optional post-index model and structural
 enrichment has a separate completion time from the base graph. Measure the
 watcher's structural edit-to-current-query latency separately from an explicit
 admin job's enrichment completion.
 
-A file disappearing during discovery or reading can restart the complete source
-observation at most twice, under the original deadline and cancellation. Each
-attempt discards incomplete manifests and captured source. If a later code
-window observation finds an edit, context downgrades both packet and response
-freshness and confidence; it omits code whose indexed content hash differs.
+Full scans can restart an incomplete source observation at most twice under the
+original deadline and cancellation. A query retry uses its recorded directory
+inventory. If a membership or policy change invalidates that inventory, indexed
+reads with `allowStale: true` return their admitted generation with stale
+freshness. A strict indexed read that requires current evidence returns
+`not_ready`. The generation fence still applies. An invalidated inventory has
+no verified live digest or excerpts. Context downgrades its packet and response
+when a requested code window observes a change. Import classification and
+rename planning report `source_changed` when the caller admits stale evidence
+and the live corpus can no longer verify their results.
 
 ## Space and reclamation
 

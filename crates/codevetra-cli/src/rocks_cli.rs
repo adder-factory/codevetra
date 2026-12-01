@@ -211,11 +211,16 @@ async fn run_watch(
     policy: &crate::watch_policy::WatchPolicy,
 ) -> Result<ExitCode, (&'static str, String)> {
     let shutdown = owner::Shutdown::new().map_err(|error| ("signal_setup_failed", error))?;
-    if owner::OwnerClient::connect(root)
+    if let Some(client) = owner::OwnerClient::connect(root)
         .await
         .map_err(|error| ("owner_probe_failed", error))?
-        .is_some()
     {
+        let peer = client.peer();
+        let binary = client.binary().await;
+        eprintln!(
+            "The {} is already serving this project and handles its sync requests.",
+            peer.description(binary.as_ref().map(|b| b.version.as_str()))
+        );
         policy.record("owner_already_serving", None).await;
         return Ok(ExitCode::SUCCESS);
     }

@@ -35,11 +35,11 @@ abstention instead of presenting stale or incomplete data as certainty.
 > before indexing or reconnecting hosts. Existing RocksDB state is preserved;
 > PostgreSQL-era v2 projects also need a source rebuild. See [Upgrade](#upgrade).
 
-Version [4.0.12](docs/releases/v4.0.12.md) resolves Rust calls through facade modules' `use` re-exports, stops
-dense source files from failing a whole index, makes evidence queries about 2.5 times faster, fixes the hotspots
-lens, and keeps semantic search available in watched projects by embedding changed documents after each sync.
-After upgrading, re-index source once for generation contract V38 and restart existing MCP hosts to load the new
-binary. The storage engine remains RocksDB 11.12.0.
+Version [4.0.13](docs/releases/v4.0.13.md) upgrades projects that an older long-running process still owns
+instead of reporting a false proof failure, resolves Rust imports declared inside inline test modules and through
+restricted re-exports, keeps the name-only method fallback within the calling crate's Cargo reach, and makes status
+about three times faster on large repositories. After upgrading, re-index source once for generation contract V39
+and restart existing MCP hosts to load the new binary. The storage engine remains RocksDB 11.12.0.
 
 ## Start here
 
@@ -229,9 +229,12 @@ codevetra status . --format json
 
 For a manually managed owner, stop that project's `watch` or serving process
 cooperatively, upgrade, then start it again through its service manager. Start
-the new owner before reconnecting MCP hosts. Verify the status report's version
-as well as the client's `--version`; a new client can still proxy to an older
-owner. See the [CLI upgrade reference](docs/CLI-REFERENCE.md).
+the new owner before reconnecting MCP hosts. If the upgrade reports
+`projectReconciliation.index.state=owner_outdated`, the serving process could
+not confirm the installed version and generation contract. The report identifies
+the owner by PID and version when available. Stop it or restart its agent host
+with the installed binary, then rerun the same upgrade command to resume.
+See the [CLI upgrade reference](docs/CLI-REFERENCE.md).
 
 ## Platform and database support
 

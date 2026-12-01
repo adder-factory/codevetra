@@ -12,6 +12,7 @@ const MAXIMUM_CATEGORY_BYTES: usize = 64;
 const DEFAULT_NUMERICAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 mod native;
+pub(crate) use native::NumericalFileCoverage;
 
 /// Validated filters for one bounded current-generation numerical-site page.
 #[derive(Clone, Debug, PartialEq, Eq)]

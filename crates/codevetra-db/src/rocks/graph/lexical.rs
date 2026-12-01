@@ -335,11 +335,10 @@ impl TokenPostings<'_, '_, '_> {
         let token = self.token;
 
         let prefix = posting_prefix(token)?;
-        let page = self
-            .graph
-            .snapshot
-            .scan_prefix(Collection::Search, &prefix)
-            .page(after, limit, budget)?;
+        let page =
+            self.graph
+                .scan_reader
+                .page(Collection::Search, &prefix, after, limit, budget)?;
         let rows = page
             .rows
             .into_iter()

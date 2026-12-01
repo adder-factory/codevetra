@@ -49,7 +49,7 @@ use super::{
 
 mod local_macros;
 
-pub(super) use local_macros::{LocalExpressionMacros, has_macro_use, record_definition};
+pub(super) use local_macros::{LocalExpressionMacros, may_have_macro_use, record_definition};
 
 /// Most references one invocation's token tree may add; more fails the file's output bound.
 /// A sweep of 55,866 crates.io sources peaked at 2,204 (generated FFI declarations), and
@@ -214,6 +214,40 @@ fn pattern_scope(macro_name: &str) -> PatternScope {
     }
 }
 
+/// A raw identifier and its ordinary spelling name the same macro.
+pub(in crate::walk) fn macro_identifier(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
+pub(in crate::walk) fn bare_assertion(name: &str) -> Option<&'static str> {
+    [
+        "assert",
+        "assert_eq",
+        "assert_ne",
+        "debug_assert",
+        "debug_assert_eq",
+        "debug_assert_ne",
+    ]
+    .into_iter()
+    .find(|&assertion| assertion == macro_identifier(name))
+}
+
+/// Preserve the token extent for textual shadowing when no ordinary argument
+/// marker carries this bare spelling (opaque or nested invocations).
+pub(in crate::walk) fn textual_assertion(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    tokens: Node<'_>,
+    name: &str,
+) -> Result<(), ExtractError> {
+    builder.emit_import_binding(crate::ExtractedImportBinding {
+        kind: crate::ImportBindingKind::Namespace,
+        module_specifier: "<rust-textual-assertion>".to_owned(),
+        imported_name: "*".to_owned(),
+        local_name: name.to_owned(),
+        span: span_for(tokens)?,
+    })
+}
+
 fn last_path_segment(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path).trim()
 }
@@ -311,6 +345,7 @@ struct FrameCursor<'tree> {
     format_candidate: Option<Node<'tree>>,
     /// Start byte of the token tree that a preceding `name!` invokes, and its reading.
     next_tree: Option<(usize, TreeReading)>,
+    textual_assertion: Option<&'static str>,
     /// A top-level `if` began the pattern argument's guard expression.
     guarded: bool,
     /// The `::<..>` type arguments the next token sits in, if any.
@@ -318,8 +353,17 @@ struct FrameCursor<'tree> {
 }
 
 impl<'tree> FrameCursor<'tree> {
-    fn advance(&mut self, token: Node<'tree>) {
+    fn advance(&mut self, token: Node<'tree>, source: &str) {
         let kind = token.kind();
+        // Comments are extras. These are the significant tokens before the
+        // delimiter, even when whitespace-only macro lookahead stops early.
+        self.textual_assertion =
+            if kind == "!" && self.before_previous.is_none_or(|part| part.kind() != "::") {
+                self.previous
+                    .and_then(|part| bare_assertion(token_text(source, part)))
+            } else {
+                None
+            };
         let in_type_arguments = self.turbofish.is_open();
         self.turbofish = self
             .turbofish
@@ -534,7 +578,12 @@ impl<'source> MacroTokenScan<'_, 'source, '_> {
         }
         let mut nested = None;
         match kind {
-            "token_tree" => nested = nested_tree(frame, token),
+            "token_tree" => {
+                if let Some(name) = frame.cursor.textual_assertion {
+                    textual_assertion(self.builder, token, name)?;
+                }
+                nested = nested_tree(frame, token);
+            }
             "string_literal" | "raw_string_literal"
                 if frame.role == TreeRole::Expressions(Some(frame.cursor.argument))
                     && frame.cursor.argument_start =>
@@ -544,7 +593,7 @@ impl<'source> MacroTokenScan<'_, 'source, '_> {
             "identifier" | "self" | "crate" | "super" => self.capture_token(frame, token)?,
             _ => {}
         }
-        frame.cursor.advance(token);
+        frame.cursor.advance(token, self.source);
         Ok(nested)
     }
 

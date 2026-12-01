@@ -126,6 +126,16 @@ importer applies the same language boundary.
 Discovery follows Git-compatible ignore rules and has file/path/manifest byte
 ceilings. Local CodeVetra state, Git internals, build outputs, and ignored
 paths do not enter the supported-source revision.
+CodeVetra reads each canonical or legacy ignore marker under a 1 MiB ceiling,
+including when the file grows during the read. An oversized marker stops
+discovery with `ignore_marker_too_large`. The diagnostic identifies its
+project-relative path or its location in an ancestor directory.
+
+Query freshness can reuse an individual directory's entries under its recorded
+source policy. It reapplies ignore rules and tracked-file admission on every
+observation, including rules outside the checkout. File size and content
+freshness remain separate from directory membership. The [performance
+guide](../PERF-TUNING.md) gives the stamp and memory bounds.
 
 ## Complete source revision
 
@@ -135,7 +145,10 @@ path/content-digest pairs in deterministic order. The encoding lives in
 source context, indexing, and v1 import. An exact set mismatch fails closed.
 
 Generation freshness additionally requires the current native generation-digest
-contract. V38 resolves Rust paths through a facade module's file-level named
+contract. V39 scopes Rust imports to their declaring module, follows restricted
+re-exports from their permitted ancestor subtree, and limits name-only receiver
+calls to reachable crates. An ordinary index republishes older generations.
+V38 resolves Rust paths through a facade module's file-level named
 and glob `use` re-exports, in the root package and member crates. V37 refines
 JavaScript-family health findings, scopes TypeScript type
 parameters, and resolves script-relative shell library bindings. It also reads
@@ -178,10 +191,11 @@ separate from the source-manifest digest so v1 import still compares exact
 checkout bytes rather than a binary-specific identity.
 
 <details>
-<summary>Details: generation-digest contract history (V5–V38)</summary>
+<summary>Details: generation-digest contract history (V5–V39)</summary>
 
 | Contract | What it fences |
 | --- | --- |
+| V39 | Rust inline-module imports, ancestor visibility for re-exports, and crate-scoped dynamic-dispatch fallback |
 | V38 | Rust paths through facade modules' named and glob `use` re-exports, bounded and abstaining on ambiguity |
 | V37 | Constant SQL fragments, documented catches, structured logging adapters, contextual HTTP statuses, scoped TypeScript type parameters, script-relative shell libraries, SQL relation names across adjacent static literals, and quarantine of invalid source items |
 | V36 | Same-impl Rust method calls and inline test ownership on graph symbols |
@@ -400,9 +414,92 @@ Implemented language-level behavior includes:
 - lexical/containment-aware local references;
 - Rust/Python/Go and the remaining production families' declaration and
   call/member reference shapes;
-- Cargo-workspace Rust crate roots, public inline-module paths, and named
-  `pub use` facades, with package-scoped cross-crate resolution that preserves
-  private-module and ambiguous-package boundaries;
+- Rust named and whole-module glob imports resolve from their declaring file
+  or inline module, including nested and `#[cfg(test)]` modules. Calls in a
+  plain impl use the module containing the impl declaration. An explicit
+  local binding shadows globs. For a qualified call through globs, each provider
+  must agree on the imported module or type before the resolver follows its
+  member. Inside callable blocks, the innermost applicable binding takes
+  precedence. A named import shadows globs in its own block and expires at the
+  end of that block. If proven glob providers lack the name, lookup continues
+  to exact path and import evidence and Rust prelude classification. A unique
+  spelling elsewhere in the project cannot establish lexical visibility.
+  In inline test modules, `use super::*` can bind parent functions,
+  constructors, enum variants and constants, including bare names in flat
+  expressions passed to the standard `assert!`, `assert_eq!`, `assert_ne!`
+  and their debug variants. The resolver checks the macro's lexical imports,
+  glob providers, crate-root macro exports and textual ancestors for a competing
+  definition. A textual override in a declaring file keeps references inside
+  the bare assertion’s arguments unresolved, including in out-of-line modules.
+  If the declaring parent is unknown, any indexed file that could supply that
+  macro keeps the arguments unresolved.
+  Ordinary functions and modules can share a macro’s name. An
+  opaque expansion can export a replacement at the crate root, and a conditional
+  `macro_use` can import one. A `std` or `core` qualifier on a re-export is
+  checked against the declaring package’s dependencies and lexical
+  `extern crate` aliases. Closures,
+  pattern macros, nested invocations and unproven overrides keep their
+  argument fences.
+  Conflicting bindings (including `#[cfg]` alternatives), opaque globs, or a
+  chain beyond eight facade hops or 32 expansions leave the call unresolved.
+- A facade's private and `pub(self)` imports are visible in its own subtree.
+  `pub(super)` admits the parent and its descendants, `pub(in path)` admits
+  the named ancestor and its descendants, and `pub(crate)` admits the crate.
+  Access follows declared module identities, including `#[path]` declarations.
+  When the declaring Cargo package is proven to use Rust 2015, a restriction
+  such as `pub(in outer)` or `pub(in ::outer)` starts at the crate root. The
+  path must resolve to a declared ancestor.
+  [Rust Reference on edition-specific visibility](https://doc.rust-lang.org/reference/visibility-and-privacy.html#pubin-path-pubcrate-pubsuper-and-pubself)
+- Static Cargo imports use the package's physical manifest directory, including
+  at the repository root. A relocated target and files loaded through its
+  module tree use the declaring package's dependency map, including macro
+  namespace overrides and the package library exposed to sibling targets.
+  Conflicting owners withhold package-based proof.
+- An unknown Rust receiver can acquire a `native-dynamic-dispatch` call at
+  confidence 0.65 when one eligible instance method remains. A cross-crate
+  target must be public and take a Rust receiver. A trait receiver with
+  unproven external visibility can also block a namesake. Receiverless
+  associated functions carry the static flag. Binaries, integration
+  tests, examples and benches can call their package's library. Ordinary
+  targets can reach local library path dependencies in `[dependencies]`.
+  Tests, benches, examples and items gated on test compilation can also use
+  `[dev-dependencies]`. A build script and its modules use
+  `[build-dependencies]`. Target-specific tables contribute possible
+  candidates in the same dependency class. Competing platform alternatives
+  abstain. Inherited entries use the declared `[workspace.dependencies]`
+  package name and path.
+- A proven workspace also supplies its member libraries to ordinary and
+  development targets. Eligible local path dependencies underneath the
+  workspace directory become implicit members, including dependencies of
+  newly admitted members. An outside path dependency can opt into the same
+  workspace with an explicit `package.workspace` pointer. Cargo matches each
+  `exclude` entry as a plain component prefix of a package manifest path.
+  A directory exclusion covers its descendants. Characters such as `*`, `?`
+  and `[` are literal in exclusions. Only a literal `members` entry naming the
+  exact package directory overrides an exclusion in CodeVetra.
+  [Pinned Cargo exclusion routine](https://github.com/rust-lang/cargo/blob/3acc79c0c841844675bc53a605922dbfc441e750/src/workspace/workspace.rs#L1973-L1986)
+- Member globs match whole directory paths. When `..` follows a wildcard,
+  membership can require filesystem expansion. A candidate package that could
+  match, or an eligible path dependency it could bring into the workspace, can
+  block a competing name-only dispatch edge. A possibly reachable method
+  cannot become the target. The same rule applies when the declared workspace
+  is unknown or the Cargo binding scanner withholds an oversized manifest.
+  An opaque member can bring further eligible packages into its workspace.
+  An unlocated package’s inherited dependency is compared with workspace
+  definitions of the alias in the applicable dependency class. If the project
+  is an indexed subtree and the workspace manifest is unavailable, inherited
+  definitions stay uncertain in that class. An over-bound workspace pointer
+  made solely of `.` and `..` components can constrain the possible ancestor
+  by its hop count. It cannot prove membership. Other unrepresented pointer
+  spellings may lead beyond an intervening workspace. Packages with no indexed ancestor
+  workspace can also be possible peers of one another at the index boundary.
+  This evidence can withhold a namesake and cannot establish a target.
+  Proven direct dependencies and exact literal members remain eligible when
+  another workspace entry exceeds the evidence bound. Independent workspace
+  boundaries still apply, and `default-members` only selects packages for Cargo
+  commands. A dependency outside the member set must be declared directly.
+  Without Cargo metadata, files connected to one proven module root can still
+  share method evidence.
 - Rust macro arguments, which the grammar keeps as an unexpanded token tree:
   calls, receiver calls, and paths inside them publish the same references as
   direct code, and nested invocations are macro calls. Inside std formatting

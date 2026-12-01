@@ -30,6 +30,33 @@ pub(super) fn well_formed_cfg(node: Node<'_>, source: &str) -> bool {
             })
 }
 
+/// Test dependency scope requires a compiler cfg or a test harness attribute.
+/// Naming conventions and proof-only attributes have separate symbol semantics.
+pub(super) fn requires_test_compilation(
+    node: Node<'_>,
+    source: &str,
+) -> Result<bool, ExtractError> {
+    if node.has_error() || node.descendant_count() > MAX_CFG_NODES {
+        return Ok(false);
+    }
+    let Some(attribute) = node.named_child(0) else {
+        return Ok(false);
+    };
+    let path = attribute
+        .named_child(0)
+        .and_then(|path| source.get(path.byte_range()));
+    match path {
+        Some("cfg") => Ok(attribute
+            .child_by_field_name("arguments")
+            .and_then(|group| CfgParser { source }.requires_test(group, CfgMode::Single, 0))
+            .unwrap_or(false)),
+        Some(
+            "test" | "tokio::test" | "async_std::test" | "actix_rt::test" | "rstest" | "test_case",
+        ) if node.kind() == "attribute_item" => marks_test(node, source),
+        _ => Ok(false),
+    }
+}
+
 pub(super) fn marks_test(node: Node<'_>, source: &str) -> Result<bool, ExtractError> {
     if node.has_error() {
         return Ok(false);

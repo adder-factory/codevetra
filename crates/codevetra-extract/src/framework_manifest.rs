@@ -9,7 +9,7 @@ use crate::{
 };
 
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
-const MAX_MANIFEST_ENTRIES: usize = 4_096;
+pub(crate) const MAX_MANIFEST_ENTRIES: usize = 4_096;
 const MAX_JSON_NESTING: usize = 64;
 const JSON_CANCEL_BYTES: usize = 4_096;
 
@@ -451,8 +451,8 @@ fn add_workspace_exclusion(
     add_workspace_entry(builder, input, WorkspaceEntryKind::Exclusion)
 }
 
-#[derive(Clone, Copy)]
-enum WorkspaceEntryKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceEntryKind {
     Member,
     Exclusion,
 }
@@ -467,7 +467,11 @@ fn add_workspace_entry(
         value,
         span,
     } = input;
-    let Some(pattern) = normalized_workspace_pattern(builder.path(), value) else {
+    let Some(pattern) = normalized_workspace_pattern(
+        builder.path(),
+        value,
+        (ecosystem == "cargo").then_some(kind),
+    ) else {
         return Ok(());
     };
     let workspace_directory = manifest_directory(builder.path());
@@ -488,26 +492,49 @@ fn add_workspace_entry(
     })
 }
 
-fn normalized_workspace_pattern(manifest_path: &str, pattern: &str) -> Option<String> {
-    if pattern.is_empty()
+pub(crate) fn normalized_workspace_pattern(
+    manifest_path: &str,
+    pattern: &str,
+    cargo_entry: Option<WorkspaceEntryKind>,
+) -> Option<String> {
+    let exclusion = cargo_entry == Some(WorkspaceEntryKind::Exclusion);
+    if (pattern.is_empty() && !exclusion)
         || pattern.len() > 4_096
         || pattern.starts_with('/')
         || pattern.contains(['\\', '\0'])
     {
         return None;
     }
-    let mut components = manifest_directory(manifest_path)
+    let directory = manifest_directory(manifest_path);
+    let mut components = directory
         .split('/')
         .filter(|component| !component.is_empty() && *component != ".")
         .collect::<Vec<_>>();
+    let mut saw_cargo_glob = false;
     for component in pattern.split('/') {
         match component {
             "" | "." => {}
-            ".." => {
+            // Cargo expands the glob before walking to its parent. Preserve the
+            // declaration when a lexical collapse cannot prove the directory.
+            ".." if saw_cargo_glob => {
+                return Some(if directory == "." {
+                    pattern.to_owned()
+                } else {
+                    format!("{directory}/{pattern}")
+                });
+            }
+            ".." if !exclusion => {
                 components.pop()?;
             }
-            value => components.push(value),
+            value => {
+                saw_cargo_glob |= cargo_entry == Some(WorkspaceEntryKind::Member)
+                    && value.contains(['*', '?', '[', '{']);
+                components.push(value);
+            }
         }
+    }
+    if exclusion && components.is_empty() {
+        return Some(".".to_owned());
     }
     (!components.is_empty()).then(|| components.join("/"))
 }

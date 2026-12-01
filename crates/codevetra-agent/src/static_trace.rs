@@ -101,6 +101,12 @@ pub struct StaticTraceReport {
 }
 
 impl StaticTraceReport {
+    fn stale_source(&mut self) {
+        self.fresh = false;
+        self.functions.clear();
+        self.unknown("stale_source_no_trace_returned");
+    }
+
     fn new(generation: GenerationId, request: &StaticTraceRequest) -> Self {
         Self {
             evidence_kind: "possible_static_execution_paths_not_runtime_observation_or_feasibility_proof",
@@ -163,6 +169,7 @@ impl ProjectRuntime {
         request: StaticTraceRequest,
         cancellation: ProjectCancellation,
     ) -> Result<StaticTraceReport, ProjectError> {
+        let cancellation = cancellation.with_query_scope();
         if request.maximum_steps == 0
             || request.maximum_steps > MAXIMUM_TRACE_STEPS
             || request.maximum_depth > MAXIMUM_CALL_DEPTH
@@ -225,33 +232,29 @@ impl ProjectRuntime {
             if !report.has_capacity(steps, request.maximum_steps) {
                 break;
             }
-            let Some(mut contexts) = self
-                .source_context_batch_if_current_with_cancellation(
-                    &report.generation,
-                    vec![SourceContextRequest::new(
-                        id,
-                        SourceContextOptions::new(0, MAXIMUM_SOURCE_WINDOW_BYTES)?,
-                    )],
-                    cancellation.clone(),
-                )
-                .await?
-            else {
-                return Err(ProjectError::SourceContextUnavailable);
+            let context = match self
+                .trace_target_context(id, &report.generation, &cancellation)
+                .await
+            {
+                Err(ProjectError::QuerySourceChanged) => {
+                    report.stale_source();
+                    break;
+                }
+                Err(error) => return Err(error),
+                Ok(None) => {
+                    report.unknown("missing_target_definition");
+                    continue;
+                }
+                Ok(Some(context)) if !context.fresh() => {
+                    report.stale_source();
+                    break;
+                }
+                Ok(Some(context)) if context.representation() != SourceRepresentation::Full => {
+                    report.unknown("body_exceeds_source_window_or_unavailable");
+                    continue;
+                }
+                Ok(Some(context)) => context,
             };
-            let Some(context) = contexts.pop() else {
-                report.unknown("missing_target_definition");
-                continue;
-            };
-            if !context.fresh() {
-                report.fresh = false;
-                report.functions.clear();
-                report.unknown("stale_source_no_trace_returned");
-                break;
-            }
-            if context.representation() != SourceRepresentation::Full {
-                report.unknown("body_exceeds_source_window_or_unavailable");
-                continue;
-            }
             let symbol = context.symbol().clone();
             let boundaries = self.trace_boundaries(&project_id, &symbol, report).await?;
             let remaining = request.maximum_steps - steps;
@@ -294,6 +297,26 @@ impl ProjectRuntime {
             }
         }
         Ok(project_id)
+    }
+
+    async fn trace_target_context(
+        &self,
+        id: SymbolId,
+        generation: &GenerationId,
+        cancellation: &ProjectCancellation,
+    ) -> Result<Option<crate::SymbolSourceContext>, ProjectError> {
+        let mut contexts = self
+            .source_context_batch_if_current_with_cancellation(
+                generation,
+                vec![SourceContextRequest::new(
+                    id,
+                    SourceContextOptions::new(0, MAXIMUM_SOURCE_WINDOW_BYTES)?,
+                )],
+                cancellation.clone(),
+            )
+            .await?
+            .ok_or(ProjectError::SourceContextUnavailable)?;
+        Ok(contexts.pop())
     }
 
     async fn trace_identity(

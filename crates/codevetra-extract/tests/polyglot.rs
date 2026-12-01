@@ -2660,8 +2660,10 @@ fn standard_expression_argument_proofs_are_bounded_and_cancellable() {
         facts
             .import_bindings
             .iter()
-            .any(|binding| binding.module_specifier == "<rust-opaque-macro>"
-                && binding.local_name == "assert_eq")
+            .any(
+                |binding| binding.module_specifier == "<rust-assert-expression-arguments>"
+                    && binding.local_name == "assert_eq"
+            )
     );
     for cancel_at in 1..=polls {
         let mut observed = 0;

@@ -1,8 +1,8 @@
 //! Shared source access remains rooted in the native project owner.
 use super::{
     BTreeSet, CodeVetraDatabase, DEFAULT_MAX_SOURCE_BYTES, NormalizedPath, Ordering, Path,
-    ProjectCancellation, ProjectError, ProjectRuntime, SourceRevision, SourceScanRequest,
-    project_source_policy_with_excludes, scan_source_path, source_context,
+    ProjectCancellation, ProjectError, ProjectRuntime, ProjectSourcePolicy, SourceRevision,
+    SourceScanRequest, scan_source_path, source_context,
 };
 impl ProjectRuntime {
     /// Public database service for graph/search adapters; SQL internals stay private.
@@ -71,15 +71,15 @@ impl ProjectRuntime {
         if capture_paths.len() > source_context::MAXIMUM_CONTEXT_BATCH {
             return Err(ProjectError::InvalidOptions);
         }
-        let additional_excludes = admission.map_or(&[][..], |value| value.run_excludes());
-        let maximum_file_bytes =
-            admission.and_then(codevetra_db::GenerationSourceAdmission::maximum_file_bytes);
-        let source_policy = project_source_policy_with_excludes(&self.root, additional_excludes)?;
+        let source_policy = ProjectSourcePolicy::published(&self.root, admission)?;
         let max_source_bytes = source_policy
             .maximum_file_bytes
-            .unwrap_or(DEFAULT_MAX_SOURCE_BYTES)
-            .min(maximum_file_bytes.unwrap_or(DEFAULT_MAX_SOURCE_BYTES));
+            .unwrap_or(DEFAULT_MAX_SOURCE_BYTES);
         scan_source_path(SourceScanRequest {
+            observations: Some((
+                self.native.observations.clone(),
+                source_policy.observation_policy(),
+            )),
             root: self.root.clone(),
             permits: self.source_scan_permits.clone(),
             counters: self.source_scans.clone(),
@@ -88,7 +88,7 @@ impl ProjectRuntime {
             max_source_bytes,
             discovery_policy: source_policy.discovery,
             index_policy: source_policy.index,
-            cancellation,
+            cancellation: cancellation.with_query_scope(),
         })
         .await
     }

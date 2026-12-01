@@ -1,10 +1,17 @@
-//! Joined, bounded source hashing. Every scan still discovers every file; only a
-//! query freshness scan may reuse the hash of a file whose stamp is unchanged.
+//! Joined, bounded source hashing. Query scans recheck the namespace and may
+//! reuse hashes for settled files. Publication observes every byte afresh.
 
+#[cfg(all(test, unix))]
+#[path = "../../codevetra-extract/test_support/settled_stamps.rs"]
+mod settled_stamps;
+
+mod audit;
 mod observed;
+pub(crate) use audit::{AuditCorpus, AuditManifest};
 
 pub(crate) use observed::{
     ObservationCache, ObservationPolicy, ObservationReuse, ObservedFile, ObservedSources,
+    QuerySourceScope,
 };
 
 use super::{ProjectError, oversized_source_digest};
@@ -17,13 +24,54 @@ use std::{
     sync::{Mutex, mpsc},
 };
 
+/// A changed checkout proves the query is stale but supplies no verified live bytes.
+pub(super) fn stable_query_source<T>(
+    source: Result<T, ProjectError>,
+) -> Result<Option<T>, ProjectError> {
+    match source {
+        Ok(observation) => Ok(Some(observation)),
+        Err(ProjectError::QuerySourceChanged) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+// A listed regular file was within the byte ceiling. An absence or replacement
+// at its actual read is source drift, even if the pathname is restored.
+fn listed_source<T>(
+    source: Result<Option<T>, SourceReadError>,
+    query: bool,
+) -> Result<Option<T>, ProjectError> {
+    match source {
+        Ok(Some(snapshot)) => Ok(Some(snapshot)),
+        Err(SourceReadError::UnsupportedLanguage) => Ok(None),
+        Ok(None) | Err(SourceReadError::NotRegularFile | SourceReadError::SourceTooLarge)
+            if query =>
+        {
+            Err(ProjectError::QuerySourceChanged)
+        }
+        Err(SourceReadError::Cancelled) if query => Err(ProjectError::RequestCancelled),
+        Ok(None) | Err(_) => Err(ProjectError::SourceScanFailed),
+    }
+}
+
+pub(crate) fn discovery_error(
+    error: codevetra_extract::SourceDiscoveryError,
+) -> crate::ProjectError {
+    match error {
+        codevetra_extract::SourceDiscoveryError::IgnoreMarkerTooLarge(marker) => {
+            crate::ProjectError::IgnoreMarkerTooLarge(marker)
+        }
+        _ => crate::ProjectError::SourceScanFailed,
+    }
+}
+
 pub(super) struct HashScan<'a> {
     pub(super) root: &'a SourceRoot,
     pub(super) files: &'a [DiscoveredSource],
     pub(super) limits: SourceLimits,
     pub(super) maximum_bytes: usize,
     pub(super) retain_native: bool,
-    /// Stamp files and reuse unchanged observations; never with captures or native retention.
+    /// Stamp query files. A requested capture always reads its exact bytes.
     pub(super) reuse: Option<&'a ObservationReuse<'a>>,
 }
 
@@ -114,9 +162,12 @@ impl HashScan<'_> {
             return self.read_hashes(cancelled, observe);
         }
         for file in self.files {
-            if let Some(observation) = self.read_one(file, &mut *cancelled, |snapshot| {
-                capture.capture(file, snapshot)
-            })? {
+            if let Some(observation) = self.read_one(
+                file,
+                capture.paths.contains(file.path()),
+                &mut *cancelled,
+                |snapshot| capture.capture(file, snapshot),
+            )? {
                 observe(observation)?;
             }
         }
@@ -171,7 +222,7 @@ impl HashScan<'_> {
     {
         for file in self.files.iter().skip(worker).step_by(HASH_WORKERS) {
             let stopped = || cancellation.lock().map_or(true, |mut check| check());
-            let value = self.read_one(file, stopped, |_| Ok(()));
+            let value = self.read_one(file, false, stopped, |_| Ok(()));
             let failed = value.is_err();
             if sender.send(value).is_err() || failed {
                 break;
@@ -182,6 +233,7 @@ impl HashScan<'_> {
     fn read_one(
         &self,
         file: &DiscoveredSource,
+        capture_bytes: bool,
         mut cancelled: impl FnMut() -> bool,
         mut capture: impl FnMut(&codevetra_extract::SourceSnapshot) -> Result<(), ProjectError>,
     ) -> Result<Option<Observation>, ProjectError> {
@@ -201,7 +253,8 @@ impl HashScan<'_> {
         }
         // The stamp precedes the read: a write during the read changes the next stamp.
         let stamp = self.reuse.and_then(|reuse| reuse.stamp(file.path()));
-        if let (Some(reuse), Some(stamp)) = (self.reuse, stamp)
+        if !capture_bytes
+            && let (Some(reuse), Some(stamp)) = (self.reuse, stamp)
             && let Some(previous) = reuse.previous(file.path(), &stamp)
         {
             return Ok(Some(Observation {
@@ -214,13 +267,15 @@ impl HashScan<'_> {
                 stamp: Some(stamp),
             }));
         }
-        let snapshot = match self.root.read_with_cancellation(
-            file.path(),
-            SourceReadOptions::new(self.limits, &mut cancelled),
-        ) {
-            Ok(snapshot) => snapshot,
-            Err(SourceReadError::UnsupportedLanguage) => return Ok(None),
-            Err(_) => return Err(ProjectError::SourceScanFailed),
+        let Some(snapshot) = listed_source(
+            self.root.read_listed_with_cancellation(
+                file.path(),
+                SourceReadOptions::new(self.limits, &mut cancelled),
+            ),
+            self.reuse.is_some(),
+        )?
+        else {
+            return Ok(None);
         };
         capture(&snapshot)?;
         Ok(Some(Observation {
@@ -290,6 +345,7 @@ mod tests {
         let scan = CodeVetraDatabase::with_request(
             request,
             scan_source_path(SourceScanRequest {
+                observations: None,
                 root: root.path().to_owned(),
                 permits,
                 counters: counters.clone(),
@@ -441,6 +497,7 @@ mod tests {
         let policy = project_source_policy(root.path())?;
         let no_captures = BTreeSet::new();
         let request = |policy: &ProjectSourcePolicy| SourceRevisionRequest {
+            scope: None,
             root: root.path(),
             capture_paths: &no_captures,
             retain_scip_overlay: false,
@@ -448,10 +505,18 @@ mod tests {
             discovery_policy: policy.discovery.clone(),
             index_policy: policy.index,
         };
-        let empty = || {
-            super::ObservedSources::new(policy.observation_policy())
-                .with_racy_write_window(Duration::ZERO)
-        };
+        let stamps = (0..64)
+            .map(|i| {
+                super::observed::FileStamp::read(
+                    &root.path().join(format!("nested/file_{i:03}.rs")),
+                )
+                .ok_or("no file stamp")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        super::settled_stamps::settled_cutoff(codevetra_extract::RACY_WRITE_WINDOW, |cutoff| {
+            stamps.iter().all(|s| s.settled(cutoff))
+        })?;
+        let empty = || super::ObservedSources::new(policy.observation_policy());
         let full = source_revision_with_options(request(&policy), || false)?;
         let (first, observed) =
             source_revision_observing(request(&policy), Some((None, empty())), || false)?;
@@ -474,13 +539,24 @@ mod tests {
                 false
             })?;
         assert_ne!(reused.digest, full.digest);
+        // An explicitly requested capture reads its bytes even if a settled
+        // observation of that exact file has a different cached hash.
+        let paths = BTreeSet::from([forged.clone()]);
+        let mut capture = request(&policy);
+        capture.capture_paths = &paths;
+        let (captured, _) =
+            source_revision_observing(capture, Some((Some(&observed), empty())), || false)?;
+        assert_eq!(captured.digest, full.digest);
+        assert!(captured.captures.contains_key(&forged));
         // An in-place rewrite of equal length changes the stamp and is read in full.
-        // Exceed coarse kernel timestamp granularity before rewriting.
-        std::thread::sleep(Duration::from_millis(100));
         std::fs::write(
             root.path().join("nested/file_007.rs"),
             "pub fn value_8() -> u32 { 7 }\n",
         )?;
+        assert_ne!(
+            Some(stamps[7]),
+            super::observed::FileStamp::read(&root.path().join(forged.as_str()))
+        );
         let changed = source_revision_with_options(request(&policy), || false)?;
         assert_ne!(changed.digest, full.digest);
         let (observed_change, _) =
@@ -488,7 +564,7 @@ mod tests {
                 false
             })?;
         assert_eq!(observed_change.digest, changed.digest);
-        // Captured or native-retaining scans never stamp or reuse.
+        // Native retention never stamps or reuses.
         let mut retained = request(&policy);
         retained.retain_scip_overlay = true;
         let (_, none) =
@@ -513,6 +589,7 @@ mod tests {
             let policy = project_source_policy(root.path())?;
             source_revision_with_options(
                 SourceRevisionRequest {
+                    scope: None,
                     root: root.path(),
                     capture_paths: captures,
                     retain_scip_overlay: false,
@@ -533,6 +610,7 @@ mod tests {
         let mut checkpoints = 0_u64;
         let cancelled = source_revision_with_options(
             SourceRevisionRequest {
+                scope: None,
                 root: root.path(),
                 capture_paths: &empty,
                 retain_scip_overlay: false,

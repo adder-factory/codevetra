@@ -5,7 +5,7 @@ use super::{
     ResolvedTarget, StageItemFailure, SymbolKind, rust_inline_modules,
     rust_path_resolution::ModuleEdge, size_of, usize_to_u64,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct ScopedImports {
@@ -16,7 +16,8 @@ pub(super) struct ScopedImports {
 struct Imports {
     super_glob: bool,
     opaque_glob: bool,
-    names: HashSet<String>,
+    /// File module declarations shadow items; only a use can also bind a macro.
+    names: HashMap<String, bool>,
 }
 
 pub(super) fn index_file<Cancel>(
@@ -98,6 +99,8 @@ fn file_edge(
                     + child.as_ref().map_or(0, |id| id.as_str().len()),
             ),
     )?;
+    let test_only =
+        super::rust_use_bindings::test_site(target.index, &file.file.file_id, binding.span);
     let edges = edge_map(target, &file.file.file_id)?;
     if let Some(existing) = edges.get_mut(&name) {
         *existing = None;
@@ -107,6 +110,7 @@ fn file_edge(
     edges.insert(
         name,
         Some(ModuleEdge {
+            test_only,
             file: child,
             visibility: super::rust_path_resolution::ModuleVisibility::Private,
             parent_module: Some(parent_id),
@@ -191,16 +195,20 @@ fn index_import(
         .rsplit("::")
         .next()
         .unwrap_or(&binding.local_name);
-    if imports.names.contains(name) {
+    let may_bind_macro = !binding.module_specifier.starts_with("./");
+    if let Some(prior) = imports.names.get_mut(name) {
+        *prior |= may_bind_macro;
         return Ok(());
     }
     // Charge the retained name before reserving its hash-table slot.
-    target
-        .budget
-        .charge(RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<String>() + name.len()))?;
+    target.budget.charge(
+        RESOLUTION_MAP_NODE_ALLOWANCE + usize_to_u64(size_of::<(String, bool)>() + name.len()),
+    )?;
     let imports = import_map(target, (&file.file.file_id, &owner))?;
     imports.names.try_reserve(1).map_err(|_| StageItemFailure)?;
-    imports.names.insert(super::try_clone_text(name)?);
+    imports
+        .names
+        .insert(super::try_clone_text(name)?, may_bind_macro);
     Ok(())
 }
 
@@ -256,7 +264,7 @@ where
             .get(scope.file)
             .and_then(|scopes| scopes.get(scope.module.map_or("", |id| id.as_str())));
         if imports.is_none_or(|imports| {
-            !imports.super_glob || imports.opaque_glob || imports.names.contains(head)
+            !imports.super_glob || imports.opaque_glob || imports.names.contains_key(head)
         }) || super::rust_use_bindings::root_macro(index, scope.file)
             || super::rust_uniform_paths::declared_head(index, (scope, request.name), cancelled)?
         {
@@ -277,51 +285,20 @@ where
     Ok(None)
 }
 
-/// Macro textual scope follows declared ancestors even without glob imports.
-/// An incomplete chain, definition, competing import or unknown macro abstains.
-pub(super) fn standard_macro<Cancel>(
+pub(super) fn macro_import_conflict(
     index: &ResolutionIndex,
-    query: (&FileId, &str),
-    cancelled: &mut Cancel,
-) -> Result<bool, StageItemFailure>
-where
-    Cancel: FnMut() -> bool,
-{
-    let (file, name) = query;
-    let Some(root) = super::rust_root_ownership::root(index, file) else {
-        return Ok(false);
-    };
-    let mut scope = rust_inline_modules::ModuleScope {
-        file,
-        inline: "",
-        module: None,
-    };
-    for _ in 0..32 {
-        if cancelled() {
-            return Err(StageItemFailure);
-        }
-        if super::rust_use_bindings::macro_scope_uncertain(index, (scope.file, name))
-            || super::rust_uniform_paths::declared_head(index, (scope, name), cancelled)?
-        {
-            return Ok(false);
-        }
-        let imports = index
-            .languages
-            .rust_paths
-            .scoped_imports
-            .files
-            .get(scope.file)
-            .and_then(|scopes| scopes.get(scope.module.map_or("", |id| id.as_str())));
-        if imports.is_some_and(|imports| imports.opaque_glob || imports.names.contains(name)) {
-            return Ok(false);
-        }
-        if scope.file == root && scope.module.is_none() {
-            return Ok(true);
-        }
-        let Some(parent) = super::rust_root_ownership::parent_module(index, scope) else {
-            return Ok(false);
-        };
-        scope = parent;
-    }
-    Ok(false)
+    (scope, name): (rust_inline_modules::ModuleScope<'_>, &str),
+    (has_named, has_providers): (bool, bool),
+) -> bool {
+    index
+        .languages
+        .rust_paths
+        .scoped_imports
+        .files
+        .get(scope.file)
+        .and_then(|scopes| scopes.get(scope.module.map_or("", |id| id.as_str())))
+        .is_some_and(|imports| {
+            imports.names.get(name) == Some(&true) && !has_named
+                || imports.opaque_glob && !has_providers
+        })
 }

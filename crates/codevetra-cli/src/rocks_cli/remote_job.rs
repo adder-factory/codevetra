@@ -21,10 +21,25 @@ impl<'a> RemoteJobs<'a> {
         self,
         initial: ToolCall,
         context: ToolCallContext,
+        progress: impl FnMut(&Value),
+    ) -> Result<ToolResult, String> {
+        let client = self.connect().await?;
+        self.run_connected(client, initial, context, progress).await
+    }
+
+    /// Send the initial call on the socket that supplied the caller's peer credentials.
+    pub(crate) async fn run_connected(
+        self,
+        client: OwnerClient,
+        initial: ToolCall,
+        context: ToolCallContext,
         mut progress: impl FnMut(&Value),
     ) -> Result<ToolResult, String> {
         let observe_only = is_status_request(&initial);
-        let (owner, result) = self.call(initial, context.clone(), None).await?;
+        let (owner, result) = client
+            .call_owned(initial, context.clone(), None)
+            .await
+            .map_err(|error| error.wire_message().to_owned())?;
         if observe_only {
             return Ok(result);
         }
@@ -71,8 +86,9 @@ impl<'a> RemoteJobs<'a> {
 }
 
 pub(crate) fn is_status_request(call: &ToolCall) -> bool {
-    call.name == "codevetra_admin"
-        && call.arguments.get("action").and_then(Value::as_str) == Some("status")
+    call.name == "codevetra_status"
+        || (call.name == "codevetra_admin"
+            && call.arguments.get("action").and_then(Value::as_str) == Some("status"))
 }
 
 impl RemoteJobs<'_> {
@@ -120,12 +136,17 @@ impl RemoteJobs<'_> {
         context: ToolCallContext,
         expected_owner: Option<String>,
     ) -> Result<(String, ToolResult), String> {
-        OwnerClient::connect(self.root)
+        self.connect()
             .await?
-            .ok_or_else(|| "native project owner became unavailable".to_owned())?
             .call_owned(call, context, expected_owner)
             .await
             .map_err(|error| error.wire_message().to_owned())
+    }
+
+    async fn connect(&self) -> Result<OwnerClient, String> {
+        OwnerClient::connect(self.root)
+            .await?
+            .ok_or_else(|| "native project owner became unavailable".to_owned())
     }
 }
 

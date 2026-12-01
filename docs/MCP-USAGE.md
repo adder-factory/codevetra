@@ -3,7 +3,7 @@
 [Documentation home](README.md) · [Project overview](../README.md) ·
 [CLI reference](CLI-REFERENCE.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Last release audit: 2026-11-30 (`v4.0.12`).
+Last release audit: 2026-12-01 (`v4.0.13`).
 
 CodeVetra v2 exposes a compact native stdio MCP server. Its core returns
 bounded, generation-scoped evidence and never makes the database a source of
@@ -221,10 +221,10 @@ A failed admin job's terminal status keeps the failure that ended it in
 
 | Object | When it appears | Contents |
 | --- | --- | --- |
-| `fileFailure` | A non-recoverable file-local admin index failure; the terminal job still exposes its stable failure category and the previous published generation remains untouched | The normalized project-relative `path`, fixed `reason`, and credential-safe `description` |
+| `fileFailure` | A non-recoverable file-local admin index failure; the terminal job still exposes its stable failure category and the previous published generation remains untouched | The project-relative `path`, fixed `reason`, and credential-safe `description`. Ignore-marker diagnostics preserve the physical spelling. |
 | `cleanupFailure` | An `index`, `sync`, `embed-only`, `scip-import`, or indexing `init` job failed and the bounded cleanup of its own staging generation also failed, or a cancelled job's cleanup was not confirmed by the native owner (see details) | `code: index_cleanup_failed` and `message` |
 | `overlayRollbackFailure` | A `scip-import` job's forced index failed or was cancelled and restoring the previous SCIP overlay failed too | `code: scip_overlay_rollback_failed` and `message` |
-| `failureDetail` | A terminal generation-capacity failure | Guidance naming `maxGenerationBytes`, its `codevetra_process` scope, and the next action |
+| `failureDetail` | A terminal generation-capacity or ignore-marker size failure | Generation capacity names `maxGenerationBytes` and its `codevetra_process` scope. For `ignore_marker_too_large`, the action identifies the marker to shorten to 1 MiB. |
 
 Absolute checkout paths, source/parser text, literals, database URLs, and driver
 messages are not part of the MCP result. An invalid parser-recovery span or

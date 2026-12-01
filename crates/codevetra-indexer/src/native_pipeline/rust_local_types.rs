@@ -173,7 +173,7 @@ pub(super) fn import_scope_proven<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    scope_proven(index, (request, false), cancelled)
+    scope_proven(index, (request, false, None, None), cancelled)
 }
 
 /// Use lookups can also consume the exact AST proof of a plain root impl.
@@ -185,21 +185,53 @@ pub(super) fn use_scope_proven<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    scope_proven(index, (request, true), cancelled)
+    scoped_use_proven(index, (request, None), cancelled)
 }
 
-fn scope_proven<Cancel>(
+/// Check lexical shadowing up to the module that owns an import.
+pub(super) fn scoped_use_proven<Cancel>(
     index: &ResolutionIndex,
-    query: (&ResolutionRequest<'_>, bool),
+    (request, module): (&ResolutionRequest<'_>, Option<&super::SymbolId>),
     cancelled: &mut Cancel,
 ) -> Result<bool, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
-    let (request, _) = query;
+    scope_proven(index, (request, true, module, None), cancelled)
+}
+
+pub(super) fn block_use_proven<Cancel>(
+    index: &ResolutionIndex,
+    (request, module, block): (
+        &ResolutionRequest<'_>,
+        &super::SymbolId,
+        super::rust_use_bindings::ImportBlock,
+    ),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    scope_proven(index, (request, true, Some(module), Some(block)), cancelled)
+}
+
+fn scope_proven<Cancel>(
+    index: &ResolutionIndex,
+    query: (
+        &ResolutionRequest<'_>,
+        bool,
+        Option<&super::SymbolId>,
+        Option<super::rust_use_bindings::ImportBlock>,
+    ),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let (request, _, _, _) = query;
     Ok(index.qualtype.rust.files.contains_key(request.file_id)
         && !super::rust_use_bindings::root_macro(index, request.file_id)
-        && !super::rust_use_bindings::opaque_macro(index, request)
+        && !super::rust_use_bindings::opaque_macro(index, request, cancelled)?
         && file_module_scope(index, query, cancelled)?
         && !super::qualtype_generics::blocks_name(
             index,
@@ -213,20 +245,25 @@ where
 
 fn file_module_scope<Cancel>(
     index: &ResolutionIndex,
-    query: (&ResolutionRequest<'_>, bool),
+    query: (
+        &ResolutionRequest<'_>,
+        bool,
+        Option<&super::SymbolId>,
+        Option<super::rust_use_bindings::ImportBlock>,
+    ),
     cancelled: &mut Cancel,
 ) -> Result<bool, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
-    let (request, allow_impl) = query;
+    let (request, allow_impl, module, block) = query;
     let mut owner = request.owner;
     for _ in 0..=index.parents.len().saturating_add(1) {
         if cancelled() {
             return Err(StageItemFailure);
         }
         let Some(id) = owner else {
-            return Ok(true);
+            return Ok(module.is_none());
         };
         let Some(evidence) = index.qualtype.owners.get(id) else {
             return Ok(false);
@@ -234,29 +271,46 @@ where
         if invalid_source_scope(evidence, request) {
             return Ok(false);
         }
+        if module == Some(id) {
+            return Ok(evidence.kind == SymbolKind::Module);
+        }
         if let Some((_, start, end)) = evidence.source_scope.as_ref()
             && super::rust_use_bindings::uncertain_scope(
                 index,
-                (request, (*start, *end)),
+                (request, (*start, *end), block),
                 cancelled,
             )?
         {
             return Ok(false);
         }
-        if evidence.kind == SymbolKind::Method {
-            return Ok(allow_impl && super::rust_use_bindings::plain_impl(index, request));
-        }
-        if evidence.kind == SymbolKind::Module
-            || (matches!(evidence.kind, SymbolKind::TypeAlias | SymbolKind::Constant)
-                && evidence.name.contains("::"))
-        {
-            return Ok(false);
-        }
         // The declaration owner may be a type in another file. Only a syntax
         // proof of the actual impl can stop before that unrelated source scope.
+        match evidence.kind {
+            SymbolKind::Method => {
+                return Ok(allow_impl && impl_matches_module(index, request, module));
+            }
+            SymbolKind::Module => return Ok(false),
+            SymbolKind::TypeAlias | SymbolKind::Constant if evidence.name.contains("::") => {
+                return Ok(false);
+            }
+            _ => {}
+        }
         owner = index.parents.get(id);
     }
     Ok(false)
+}
+
+fn impl_matches_module(
+    index: &ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    module: Option<&super::SymbolId>,
+) -> bool {
+    match module {
+        Some(module) => {
+            super::rust_use_bindings::inline_impl_module(index, request) == Some(module)
+        }
+        None => super::rust_use_bindings::plain_impl(index, request),
+    }
 }
 
 fn invalid_source_scope(

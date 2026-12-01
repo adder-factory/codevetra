@@ -41,8 +41,9 @@ mod walk;
 pub use budget::{native_extraction_reservation, native_output_limit, native_read_reservation};
 pub use codevetra_domain::{SymbolExecutionFlags, SymbolExportFlags, SymbolImplementationFlags};
 pub use discovery::{
-    DiscoveredSource, DiscoveryLimits, DiscoveryLimitsError, SourceDiscoveryError,
-    SourceDiscoveryOptions, SourceExclusionEvidence,
+    DiscoveredSource, DiscoveryLimits, DiscoveryLimitsError, DiscoveryWitness, IgnoreMarkerLimit,
+    QueryDiscovery, RACY_WRITE_WINDOW, SourceDiscoveryError, SourceDiscoveryOptions,
+    SourceExclusionEvidence, SourceStamp,
 };
 pub use discovery_policy::{
     DiscoveryPolicy, DiscoveryPolicyError, NestedRepositoryPolicy, V1_DEFAULT_EXCLUDES,
@@ -54,8 +55,8 @@ mod operation_sites;
 pub use operation_sites::HealthOperationSites;
 
 pub use model::{
-    CallScopeKind, CloneTokenCount, CloneTokenProfile, Containment, DRUPAL_CLASS_MODULE,
-    DYNAMIC_DISPATCH_RESOLUTION_PREFIX, DeclarationSyntax, DiagnosticCode,
+    CallScopeKind, CargoDependencyKind, CloneTokenCount, CloneTokenProfile, Containment,
+    DRUPAL_CLASS_MODULE, DYNAMIC_DISPATCH_RESOLUTION_PREFIX, DeclarationSyntax, DiagnosticCode,
     EMBEDDED_SQL_RESOLUTION_PREFIX, EXPLICIT_RECEIVER_IMPORT_PREFIX,
     EXPLICIT_RECEIVER_RESOLUTION_PREFIX, ExtractedCallScopeSite, ExtractedFile,
     ExtractedImportBinding, ExtractedNumericalSite, ExtractedReceiverBinding,

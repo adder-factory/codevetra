@@ -6,8 +6,47 @@ use crate::rocks::StorageRequest;
 mod batching;
 mod cache;
 mod idle_retention;
+mod scans;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub(super) struct ContinuedPageGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl RevisionSnapshot<'_> {
+    pub(crate) fn pause_after_next_continued_page(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: mpsc::Receiver<()>,
+    ) -> Result<()> {
+        *self
+            .store
+            .inner
+            .continued_page_gate
+            .lock()
+            .map_err(|_| operation("test_gate"))? = Some(ContinuedPageGate { entered, release });
+        Ok(())
+    }
+
+    pub(super) fn wait_after_continued_page(&self) -> Result<()> {
+        let gate = self
+            .store
+            .inner
+            .continued_page_gate
+            .lock()
+            .map_err(|_| operation("test_gate"))?
+            .take();
+        if let Some(gate) = gate {
+            gate.entered.send(()).map_err(|()| operation("test_gate"))?;
+            gate.release
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|_| operation("test_gate"))?;
+        }
+        Ok(())
+    }
+}
 
 fn identity(byte: u8) -> ContentDigest {
     ContentDigest::from_bytes([byte; 32])

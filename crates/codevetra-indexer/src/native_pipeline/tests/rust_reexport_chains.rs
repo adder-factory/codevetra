@@ -1,5 +1,5 @@
-//! Paths through facade modules' file-level `use` bindings: named and glob
-//! re-exports, chains, and the abstentions that keep the result exact.
+//! Rust calls through module-scoped imports, restricted re-exports and
+//! Cargo-reachable receiver methods, including cases that must abstain.
 use std::fmt::Write as _;
 
 use super::unqual_resolution::generation;
@@ -381,6 +381,7 @@ fn rust_reexport_chains_and_glob_cycles_stay_bounded() {
             format!("pub(crate) use crate::{next}::item;\n"),
         ));
     }
+    root.push_str("mod inline { use crate::f1::item as within; use crate::f0::item as beyond; fn run() { within(); beyond(); } }");
     files.push(("src/lib.rs".to_owned(), root));
     let fixture = files
         .iter()
@@ -395,6 +396,23 @@ fn rust_reexport_chains_and_glob_cycles_stay_bounded() {
             ReferenceKind::Calls,
         ),
         (("src/target.rs", "item"), QUALIFIED),
+    );
+    resolved(
+        &facts,
+        (
+            ("src/lib.rs", "inline::run"),
+            "within",
+            ReferenceKind::Calls,
+        ),
+        (("src/target.rs", "item"), IMPORTED),
+    );
+    unresolved(
+        &facts,
+        (
+            ("src/lib.rs", "inline::run"),
+            "beyond",
+            ReferenceKind::Calls,
+        ),
     );
     for (owner, name) in [
         ("beyond", "crate::f0::item"),
@@ -445,16 +463,14 @@ fn rust_reexport_item_macros_fence_facade_globs() {
 }
 
 #[test]
-fn rust_reexport_super_and_path_scoped_uses_reach_only_the_facade_subtree() {
+fn rust_reexport_super_and_path_scoped_uses_reach_their_ancestor_subtrees() {
     let mut fixture = FIXTURE.to_vec();
     fixture.extend([
         ("src/lib.rs", "pub mod caller;\npub mod outer;\n"),
         (
             "src/outer.rs",
-            "pub mod facade;\npub fn parent() -> u32 { crate::outer::facade::classify(5).0 + crate::outer::facade::parse(6) }\n",
+            "pub mod facade;\npub fn parent() -> u32 { crate::outer::facade::classify(5).0 + crate::outer::facade::parse(6) }\npub fn local() { facade::classify(7); }\n",
         ),
-        // `pub(super)` and `pub(in path)` bindings keep the module reach of a
-        // private `use`, not the crate reach of `pub(crate)`.
         (
             "src/outer/facade.rs",
             "pub mod child;\npub(super) use base_kit::numbers::classify;\npub(in crate::outer) use base_kit::model::parse;\n",
@@ -469,6 +485,15 @@ fn rust_reexport_super_and_path_scoped_uses_reach_only_the_facade_subtree() {
         ),
     ]);
     let facts = generation(&without_replaced(&fixture));
+    resolved(
+        &facts,
+        (
+            ("src/outer.rs", "local"),
+            "facade::classify",
+            ReferenceKind::Calls,
+        ),
+        (CLASSIFY, IMPORTED),
+    );
     for (name, target) in [
         ("crate::outer::facade::classify", CLASSIFY),
         ("crate::outer::facade::parse", PARSE),
@@ -482,11 +507,15 @@ fn rust_reexport_super_and_path_scoped_uses_reach_only_the_facade_subtree() {
             ),
             (target, QUALIFIED),
         );
-        // Rust also admits the parent module, but module reach stays
-        // conservative: the facade's own subtree at most.
-        for owner in [("src/outer.rs", "parent"), ("src/caller.rs", "run")] {
-            unresolved(&facts, (owner, name, ReferenceKind::Calls));
-        }
+        resolved(
+            &facts,
+            (("src/outer.rs", "parent"), name, ReferenceKind::Calls),
+            (target, QUALIFIED),
+        );
+        unresolved(
+            &facts,
+            (("src/caller.rs", "run"), name, ReferenceKind::Calls),
+        );
     }
 }
 
@@ -563,6 +592,635 @@ fn rust_reexport_enum_variant_globs_are_unproven_and_abstain() {
             (("src/caller.rs", "run"), name, ReferenceKind::Calls),
         );
     }
+}
+
+#[test]
+fn rust_inline_imports_follow_facades_in_tests_nested_modules_and_globs() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.push((
+        "src/lib.rs",
+        r"
+pub mod facade { pub use base_kit::numbers::classify; }
+pub mod relay { pub use crate::facade::*; }
+mod decoy { pub fn classify(_: u32) {} }
+#[cfg(test)]
+mod tests {
+    use crate::facade::classify;
+    #[test] fn exercises() { classify(1); }
+    mod nested {
+        use super::super::facade::classify as pick;
+        fn run() { pick(2); }
+    }
+}
+mod glob {
+    use crate::relay::*;
+    fn run() { classify(3); }
+}
+",
+    ));
+    let facts = generation(&without_replaced(&fixture));
+    for (owner, name) in [
+        ("tests::exercises", "classify"),
+        ("tests::nested::run", "pick"),
+        ("glob::run", "classify"),
+    ] {
+        resolved(
+            &facts,
+            (("src/lib.rs", owner), name, ReferenceKind::Calls),
+            (CLASSIFY, IMPORTED),
+        );
+    }
+}
+
+#[test]
+fn rust_inline_imports_bind_only_in_the_declaring_module() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.push((
+        "src/lib.rs",
+        r#"
+mod facade { pub use base_kit::numbers::classify; }
+use base_kit::model::parse as pick;
+fn outer() { pick(1); }
+mod inner {
+    use crate::facade::classify as pick;
+    fn run() { pick(2); }
+}
+mod sibling { fn run() { pick(3); } }
+mod conflicting {
+    #[cfg(feature = "a")] use base_kit::model::parse as pick;
+    #[cfg(not(feature = "a"))] use crate::facade::classify as pick;
+    fn run() { pick(4); }
+}
+"#,
+    ));
+    let facts = generation(&without_replaced(&fixture));
+    for (owner, target) in [("inner::run", CLASSIFY), ("outer", PARSE)] {
+        let owner = capability_symbol(&facts, "src/lib.rs", owner);
+        let reference =
+            CapabilityReferenceQuery::new(&facts, owner).named("pick", ReferenceKind::Calls);
+        assert_eq!(
+            reference.target_symbol_id.as_ref(),
+            Some(&capability_symbol(&facts, target.0, target.1).symbol_id)
+        );
+        assert_eq!(reference.confidence, 1.0);
+    }
+    for owner in ["sibling::run", "conflicting::run"] {
+        unresolved(
+            &facts,
+            (("src/lib.rs", owner), "pick", ReferenceKind::Calls),
+        );
+    }
+}
+
+#[test]
+fn rust_reexport_restrictions_use_logical_ancestors_across_inline_and_path_modules() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.extend([
+        ("src/lib.rs", r#"
+#[path = "other.rs"] pub mod outer;
+mod sibling { fn unrelated() { crate::outer::inner::facade::wide(1); } }
+"#),
+        ("src/other.rs", r"
+pub mod inner {
+    pub mod facade {
+        pub(in crate::outer) use base_kit::numbers::classify as wide;
+        pub(super) use base_kit::model::parse as near;
+        pub(self) use base_kit::model::parse as local;
+        pub(in crate::sibling) use base_kit::model::parse as invalid;
+        fn own() { self::local(1); self::invalid(2); }
+    }
+    mod sibling { fn near() { super::facade::near(1); super::facade::wide(2); super::facade::local(3); } }
+}
+pub fn outer() { self::inner::facade::wide(1); self::inner::facade::near(2); }
+"),
+    ]);
+    let facts = generation(&without_replaced(&fixture));
+    for (owner, name, target) in [
+        ("outer", "self::inner::facade::wide", CLASSIFY),
+        ("inner::sibling::near", "super::facade::near", PARSE),
+        ("inner::sibling::near", "super::facade::wide", CLASSIFY),
+        ("inner::facade::own", "self::local", PARSE),
+    ] {
+        resolved(
+            &facts,
+            (("src/other.rs", owner), name, ReferenceKind::Calls),
+            (target, QUALIFIED),
+        );
+    }
+    for (owner, name) in [
+        ("outer", "self::inner::facade::near"),
+        ("inner::sibling::near", "super::facade::local"),
+        ("inner::facade::own", "self::invalid"),
+    ] {
+        unresolved(
+            &facts,
+            (("src/other.rs", owner), name, ReferenceKind::Calls),
+        );
+    }
+    unresolved(
+        &facts,
+        (
+            ("src/lib.rs", "sibling::unrelated"),
+            "crate::outer::inner::facade::wide",
+            ReferenceKind::Calls,
+        ),
+    );
+}
+
+#[test]
+fn rust_inline_globs_abstain_for_competing_facades_and_local_shadows() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.push((
+        "src/lib.rs",
+        r"
+pub mod first { pub use base_kit::numbers::classify as pick; }
+pub mod second { pub use base_kit::model::parse as pick; }
+pub mod alternatives {
+    #[cfg(a)] pub use base_kit::numbers::classify as pick;
+    #[cfg(b)] pub use base_kit::model::parse as pick;
+}
+mod nested_conflict {
+    use crate::first::*;
+    use crate::alternatives::*;
+    fn run() { pick(1); }
+}
+mod competing {
+    use crate::first::*;
+    use crate::second::*;
+    fn run() { pick(1); }
+}
+mod shadowed {
+    use crate::first::pick;
+    fn run(pick: fn(u32)) { pick(1); }
+}
+mod partial {
+    use crate::first::*;
+    use missing::*;
+    fn run() { pick(1); }
+}
+",
+    ));
+    let facts = generation(&without_replaced(&fixture));
+    resolved(
+        &facts,
+        (
+            ("src/lib.rs", "shadowed::run"),
+            "pick",
+            ReferenceKind::Calls,
+        ),
+        (
+            ("src/lib.rs", "shadowed::run::pick"),
+            "native-exact-lexical",
+        ),
+    );
+    for owner in ["competing::run", "partial::run", "nested_conflict::run"] {
+        unresolved(
+            &facts,
+            (("src/lib.rs", owner), "pick", ReferenceKind::Calls),
+        );
+    }
+}
+
+#[test]
+fn rust_dynamic_dispatch_selects_only_reachable_crate_methods() {
+    const CALLER: &str = "first/caller/src/lib.rs";
+    const MEMBER: &str = "first/member/src/lib.rs";
+    const DEPENDENCY: &str = "shared/src/lib.rs";
+    let facts = generation(&[
+        (
+            "first/Cargo.toml",
+            "[workspace]\nmembers = [\"caller\", \"member\"]\n",
+        ),
+        (
+            "first/caller/Cargo.toml",
+            "[package]\nname = \"caller\"\nversion = \"0.1.0\"\n[dependencies]\nrenamed = { package = \"engine\", path = \"../../shared\" }\n",
+        ),
+        (
+            CALLER,
+            "fn run() { let value = obtain(); value.foreign(); value.shared_name(); value.dependency(); value.ambiguous(); }",
+        ),
+        (
+            "first/member/Cargo.toml",
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            MEMBER,
+            "pub struct Member; impl Member { pub fn shared_name(&self) {} pub fn ambiguous(&self) {} }",
+        ),
+        ("second/Cargo.toml", "[workspace]\nmembers = [\"other\"]\n"),
+        (
+            "second/other/Cargo.toml",
+            "[package]\nname = \"other\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "second/other/src/lib.rs",
+            "pub struct Other; impl Other { pub fn foreign(&self) {} pub fn shared_name(&self) {} }",
+        ),
+        (
+            "shared/Cargo.toml",
+            "[package]\nname = \"engine\"\nversion = \"0.1.0\"\n",
+        ),
+        (
+            DEPENDENCY,
+            "pub struct Engine; impl Engine { pub fn dependency(&self) {} pub fn ambiguous(&self) {} }",
+        ),
+    ]);
+    for name in ["value.foreign", "value.ambiguous"] {
+        unresolved(&facts, ((CALLER, "run"), name, ReferenceKind::Calls));
+    }
+    let caller = capability_symbol(&facts, CALLER, "run");
+    for (name, path, method) in [
+        ("value.shared_name", MEMBER, "Member::shared_name"),
+        ("value.dependency", DEPENDENCY, "Engine::dependency"),
+    ] {
+        let reference =
+            CapabilityReferenceQuery::new(&facts, caller).named(name, ReferenceKind::Calls);
+        assert_eq!(
+            reference.target_symbol_id.as_ref(),
+            Some(&capability_symbol(&facts, path, method).symbol_id),
+            "{reference:?}"
+        );
+        assert_eq!(reference.resolution_provenance, "native-dynamic-dispatch");
+        assert_eq!(reference.confidence, 0.65);
+    }
+}
+
+#[test]
+fn rust_dynamic_dispatch_requires_a_proven_crate_or_workspace_relationship() {
+    const APP: &str = "src/lib.rs";
+    let facts = generation(&[
+        (
+            "Cargo.toml",
+            "[package]\nname=\"app\"\nversion=\"0.1.0\"\n[workspace]\nmembers=[\"crates/*\"]\nexclude=[\"crates/excluded\"]\n[dependencies]\nregistry=\"1\"\n",
+        ),
+        (
+            APP,
+            "pub mod engine; fn run() { let item = obtain(); item.own(); item.member(); item.excluded(); item.orphan(); item.registry(); }",
+        ),
+        (
+            "src/engine.rs",
+            "pub struct Engine; impl Engine { pub fn own(&self) {} }",
+        ),
+        (
+            "crates/member/Cargo.toml",
+            "[package]\nname=\"member\"\nversion=\"0.1.0\"\n",
+        ),
+        (
+            "crates/member/src/lib.rs",
+            "pub struct Member; impl Member { pub fn member(&self) {} }",
+        ),
+        (
+            "crates/excluded/Cargo.toml",
+            "[package]\nname=\"excluded\"\nversion=\"0.1.0\"\n",
+        ),
+        (
+            "crates/excluded/src/lib.rs",
+            "pub struct Excluded; impl Excluded { pub fn excluded(&self) {} }",
+        ),
+        (
+            "src/unclaimed.rs",
+            "pub struct Unclaimed; impl Unclaimed { pub fn orphan(&self) {} }",
+        ),
+        (
+            "registry/Cargo.toml",
+            "[package]\nname=\"registry\"\nversion=\"1.0.0\"\n",
+        ),
+        (
+            "registry/src/lib.rs",
+            "pub struct Registry; impl Registry { pub fn registry(&self) {} }",
+        ),
+    ]);
+    let caller = capability_symbol(&facts, APP, "run");
+    for (name, path, method) in [
+        ("item.own", "src/engine.rs", "Engine::own"),
+        ("item.member", "crates/member/src/lib.rs", "Member::member"),
+    ] {
+        let reference =
+            CapabilityReferenceQuery::new(&facts, caller).named(name, ReferenceKind::Calls);
+        assert_eq!(
+            reference.target_symbol_id.as_ref(),
+            Some(&capability_symbol(&facts, path, method).symbol_id)
+        );
+    }
+    for name in ["item.excluded", "item.orphan", "item.registry"] {
+        unresolved(&facts, ((APP, "run"), name, ReferenceKind::Calls));
+    }
+    let loose = generation(&[
+        ("main.rs", "fn run() { let item = obtain(); item.loose(); }"),
+        (
+            "helper.rs",
+            "pub struct Helper; impl Helper { pub fn loose(&self) {} }",
+        ),
+    ]);
+    unresolved(
+        &loose,
+        (("main.rs", "run"), "item.loose", ReferenceKind::Calls),
+    );
+}
+
+#[test]
+fn rust_inline_glob_misses_preserve_declared_dependency_calls() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.push((
+        "src/lib.rs",
+        r"
+pub mod empty {}
+mod client {
+    use crate::empty::*;
+    pub fn run() { base_kit::model::parse(1); }
+}",
+    ));
+    let facts = generation(&without_replaced(&fixture));
+    resolved(
+        &facts,
+        (
+            ("src/lib.rs", "client::run"),
+            "base_kit::model::parse",
+            ReferenceKind::Calls,
+        ),
+        (PARSE, WORKSPACE),
+    );
+}
+
+#[test]
+fn rust_inline_glob_module_heads_shadow_dependency_paths_with_missing_members() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.push((
+        "src/lib.rs",
+        r"
+pub mod empty {}
+pub mod names { pub mod base_kit {} }
+pub mod aliases { pub use crate::empty as base_kit; }
+pub mod relay { pub use crate::aliases::*; }
+mod direct { use crate::names::*; fn run() { base_kit::model::parse(1); } }
+mod aliased { use crate::relay::*; fn run() { base_kit::model::parse(2); } }
+",
+    ));
+    let facts = generation(&without_replaced(&fixture));
+    for owner in ["direct::run", "aliased::run"] {
+        unresolved(
+            &facts,
+            (
+                ("src/lib.rs", owner),
+                "base_kit::model::parse",
+                ReferenceKind::Calls,
+            ),
+        );
+    }
+}
+
+#[test]
+fn rust_inline_globs_require_one_module_head_before_resolving_its_member() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.push((
+        "src/lib.rs",
+        r"
+pub mod engine { pub fn shared() {} }
+pub mod first { pub mod api { pub fn item() {} pub use crate::engine::shared; } }
+pub mod second { pub mod api { pub use crate::engine::shared; } }
+pub mod relay { pub use crate::first::*; }
+mod client { use crate::first::*; use crate::second::*; fn run() { api::item(); api::shared(); } }
+mod agreed { use crate::first::*; use crate::relay::*; fn run() { api::item(); } }
+",
+    ));
+    let facts = generation(&without_replaced(&fixture));
+    for name in ["api::item", "api::shared"] {
+        unresolved(
+            &facts,
+            (("src/lib.rs", "client::run"), name, ReferenceKind::Calls),
+        );
+    }
+    resolved(
+        &facts,
+        (
+            ("src/lib.rs", "agreed::run"),
+            "api::item",
+            ReferenceKind::Calls,
+        ),
+        (("src/lib.rs", "first::api::item"), IMPORTED),
+    );
+}
+
+#[test]
+fn rust_unsupported_reexports_still_shadow_external_crate_names() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.push((
+        "src/lib.rs",
+        r"
+pub mod empty {}
+pub mod aliases { pub use crate::r#empty as base_kit; }
+mod client { use crate::aliases::*; fn run() { base_kit::model::parse(1); } }
+",
+    ));
+    let facts = generation(&without_replaced(&fixture));
+    unresolved(
+        &facts,
+        (
+            ("src/lib.rs", "client::run"),
+            "base_kit::model::parse",
+            ReferenceKind::Calls,
+        ),
+    );
+}
+
+#[test]
+fn rust_dynamic_dispatch_uses_the_manifest_that_declares_an_external_target_path() {
+    const CALLER: &str = "second/shared/caller.rs";
+    let facts = generation(&[
+        (
+            "first/Cargo.toml",
+            "[workspace]\nmembers=[\"member\"]\n[package]\nname=\"app\"\nversion=\"0.1.0\"\n[[bin]]\nname=\"app\"\npath=\"../second/shared/caller.rs\"\n",
+        ),
+        (
+            "first/member/Cargo.toml",
+            "[package]\nname=\"first-member\"\nversion=\"0.1.0\"\n",
+        ),
+        (
+            "first/member/src/lib.rs",
+            "pub struct First; impl First { pub fn sibling(&self) {} }",
+        ),
+        (
+            "second/Cargo.toml",
+            "[workspace]\nmembers=[\"member\"]\n[package]\nname=\"other\"\nversion=\"0.1.0\"\n",
+        ),
+        (
+            "second/member/Cargo.toml",
+            "[package]\nname=\"second-member\"\nversion=\"0.1.0\"\n",
+        ),
+        (
+            "second/member/src/lib.rs",
+            "pub struct Second; impl Second { pub fn foreign(&self) {} }",
+        ),
+        (
+            CALLER,
+            "fn main() { let item = obtain(); item.foreign(); item.sibling(); }",
+        ),
+    ]);
+    unresolved(
+        &facts,
+        ((CALLER, "main"), "item.foreign", ReferenceKind::Calls),
+    );
+    let owner = capability_symbol(&facts, CALLER, "main");
+    let reference =
+        CapabilityReferenceQuery::new(&facts, owner).named("item.sibling", ReferenceKind::Calls);
+    assert_eq!(
+        reference.target_symbol_id.as_ref(),
+        Some(&capability_symbol(&facts, "first/member/src/lib.rs", "First::sibling").symbol_id)
+    );
+}
+
+#[test]
+fn rust_dynamic_dispatch_abstains_when_two_manifests_claim_the_same_target() {
+    const CALLER: &str = "one/src/main.rs";
+    let facts = generation(&[
+        (
+            "one/Cargo.toml",
+            "[package]\nname='one'\nversion='0.1.0'\n[dependencies]\nengine={path='../engine'}\n",
+        ),
+        (
+            "two/Cargo.toml",
+            "[package]\nname='two'\nversion='0.1.0'\n[[bin]]\nname='two'\npath='../one/src/main.rs'\n",
+        ),
+        (
+            "engine/Cargo.toml",
+            "[package]\nname='engine'\nversion='0.1.0'\n",
+        ),
+        (
+            "engine/src/lib.rs",
+            "pub struct Engine; impl Engine { pub fn finish(&self) {} }",
+        ),
+        (CALLER, "fn main() { let item = obtain(); item.finish(); }"),
+    ]);
+    unresolved(
+        &facts,
+        ((CALLER, "main"), "item.finish", ReferenceKind::Calls),
+    );
+}
+
+#[test]
+fn rust_dynamic_dispatch_inherits_only_declared_workspace_dependencies_by_exact_path() {
+    const CALLER: &str = "group/caller/src/lib.rs";
+    const LIB: &str = "shared/src/lib.rs";
+    let facts = generation(&[
+        (
+            "group/Cargo.toml",
+            "[workspace]\nmembers=[\"caller\",\"peer\"]\n[workspace.dependencies]\nalias={ package=\"engine\", path=\"../shared\" }\nunused={ path=\"../unused\" }\n",
+        ),
+        (
+            "group/caller/Cargo.toml",
+            "[package]\nname=\"caller\"\nversion=\"0.1.0\"\n[dependencies]\nalias.workspace=true\n",
+        ),
+        (
+            CALLER,
+            "fn run() { let item = obtain(); item.ambiguous(); item.external(); item.unused(); }",
+        ),
+        (
+            "group/peer/Cargo.toml",
+            "[package]\nname=\"peer\"\nversion=\"0.1.0\"\n",
+        ),
+        (
+            "group/peer/src/lib.rs",
+            "pub struct Peer; impl Peer { pub fn ambiguous(&self) {} }",
+        ),
+        (
+            "shared/Cargo.toml",
+            "[package]\nname=\"engine\"\nversion=\"0.1.0\"\n",
+        ),
+        (
+            LIB,
+            "pub struct Engine; impl Engine { pub fn ambiguous(&self) {} pub fn external(&self) {} }",
+        ),
+        (
+            "other/Cargo.toml",
+            "[package]\nname=\"engine\"\nversion=\"0.1.0\"\n",
+        ),
+        (
+            "other/src/lib.rs",
+            "pub struct Other; impl Other { pub fn external(&self) {} }",
+        ),
+        (
+            "unused/Cargo.toml",
+            "[package]\nname=\"unused\"\nversion=\"0.1.0\"\n",
+        ),
+        (
+            "unused/src/lib.rs",
+            "pub struct Extra; impl Extra { pub fn unused(&self) {} }",
+        ),
+    ]);
+    for name in ["item.ambiguous", "item.unused"] {
+        unresolved(&facts, ((CALLER, "run"), name, ReferenceKind::Calls));
+    }
+    let caller = capability_symbol(&facts, CALLER, "run");
+    let reference =
+        CapabilityReferenceQuery::new(&facts, caller).named("item.external", ReferenceKind::Calls);
+    assert_eq!(
+        reference.target_symbol_id.as_ref(),
+        Some(&capability_symbol(&facts, LIB, "Engine::external").symbol_id)
+    );
+    assert_eq!(reference.resolution_provenance, "native-dynamic-dispatch");
+}
+
+#[test]
+fn rust_inline_imports_precede_a_file_namesake_but_yield_to_callable_parameters() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.push((
+        "src/lib.rs",
+        r"
+fn pick(_: u32) {}
+pub mod facade { pub use base_kit::numbers::classify as pick; }
+mod client {
+    use crate::facade::pick;
+    fn imported() { pick(1); }
+    fn shadowed(pick: fn(u32)) { pick(2); }
+}
+fn outer() { pick(3); }
+",
+    ));
+    let facts = generation(&without_replaced(&fixture));
+    for (owner, target, provenance) in [
+        ("client::imported", CLASSIFY, IMPORTED),
+        (
+            "client::shadowed",
+            ("src/lib.rs", "client::shadowed::pick"),
+            "native-exact-lexical",
+        ),
+        ("outer", ("src/lib.rs", "pick"), "native-exact-same-file"),
+    ] {
+        resolved(
+            &facts,
+            (("src/lib.rs", owner), "pick", ReferenceKind::Calls),
+            (target, provenance),
+        );
+    }
+}
+
+#[test]
+fn rust_inline_impl_methods_resolve_imports_from_the_impl_declaration_module() {
+    let mut fixture = FIXTURE.to_vec();
+    fixture.push((
+        "src/lib.rs",
+        r"
+pub mod facade { pub use base_kit::numbers::classify; }
+struct Runner;
+mod client {
+    use crate::facade::classify as pick;
+    impl super::Runner { fn run(&self) { pick(1); } }
+}
+",
+    ));
+    let facts = generation(&without_replaced(&fixture));
+    let caller = facts
+        .symbols()
+        .iter()
+        .find(|symbol| symbol.symbol_kind == "method" && symbol.qualified_name.ends_with("::run"))
+        .unwrap_or_else(|| panic!("missing inline method"));
+    let reference =
+        CapabilityReferenceQuery::new(&facts, caller).named("pick", ReferenceKind::Calls);
+    assert_eq!(
+        reference.target_symbol_id.as_ref(),
+        Some(&capability_symbol(&facts, CLASSIFY.0, CLASSIFY.1).symbol_id)
+    );
+    assert_eq!(reference.resolution_provenance, IMPORTED);
 }
 
 /// Later entries replace earlier fixtures at the same path.

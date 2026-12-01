@@ -1,7 +1,7 @@
 # Native RocksDB storage
 
-CodeVetra `v3.0.3` uses RocksDB exclusively. Earlier v2 releases used
-PostgreSQL; install v3 and follow the source-rebuild migration below.
+CodeVetra v4 uses RocksDB exclusively. Earlier v2 releases used
+PostgreSQL; install v4 and follow the source-rebuild migration below.
 
 CodeVetra stores each project's graph and agent state in its own
 `.codevetra/data` RocksDB database. RocksDB **11.12.0** is compiled into the
@@ -35,6 +35,42 @@ Each graph view reuses at most four point-read iterators tied to its exact
 immutable snapshot. Every lookup re-seeks and checks the logical key and
 published revision. Read budgets include adjacent records inspected while
 seeking a missing key.
+
+Paged table and posting scans share one range-iterator slot on the graph view.
+The iterator is released when its range is exhausted or replaced, or when the
+view drops. Interleaved multi-page scans on different prefixes can displace
+each other's iterator. Resuming then reopens the range and seeks the same
+exclusive cursor on the same snapshot. Row and byte allowances, deadlines,
+cancellation, and the order of results apply to every continuation. Scans leave
+data blocks out of the shared block cache.
+
+Graph queries check the requested generation when they acquire the snapshot.
+A publication during a single query leaves its pages and results tied to the
+admitted generation. A later request using that old generation receives a
+generation conflict. Status rechecks the live publication when joining its
+separately admitted reads and before returning the assembled response.
+
+Status counts each declaration once for file inventory, summary coverage and
+roles. An empty artifact scope index proves that every candidate role and
+summary lookup would miss in that snapshot. Numerical readiness uses the Rust
+parse counts collected during the project file summary. Requested biomarker
+rows and their full totals come from the same stored relation.
+
+The concurrent inventory and readiness workers can retain both per-file maps
+until their results are joined. Per status request, the file inventory charges
+up to 32 MiB for file entries and their path and language bytes. Declaration
+counts can add 131,072 distinct file IDs, another 32 MiB at the inventory's
+256-byte accounting rate. The two maps together therefore represent up to
+64 MiB of modeled workspace. Language aggregates, readiness accumulators, and
+the shared RocksDB block cache have separate budgets. Actual process memory
+also depends on allocator and hash-table overhead.
+
+The ignored `measure_compacted_status_and_review_scans` database test times
+both read shapes against the same flushed, compacted graph. Each sample
+reopens the database with a cold block cache. The test reports time, native
+iterator opens, SST index bytes read, and cache bytes still pinned after the
+view is dropped. Run it with
+`python3 scripts/rust-dev.py test --locked -p codevetra-db --lib measure_compacted_status_and_review_scans -- --ignored --nocapture`.
 
 Async calls carry deadlines and cooperative cancellation through queue wait
 and execution. A WAL sync already in progress cannot be interrupted safely;

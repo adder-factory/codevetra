@@ -219,8 +219,8 @@ const CORPUS_FINGERPRINT_DOMAIN: &[u8] = b"cartograph-v2-native-real-corpus-v1";
 const EXPECTED_CORPUS_FINGERPRINT: &str =
     "ab91088c482ed36d31759382283342654ce6958be4e601429b8181da531c5fc1";
 
-// V38 changes only the hash domain for this non-Rust corpus; its rows and facts
-// are unchanged.
+// V38 and V39 change only the domain for this non-Rust corpus. Independent
+// encoding of all six tables reproduces the V38 and V39 identities.
 // V37 removes references to scoped TypeScript type parameters (twelve rows: nine
 // type_of references and three returns references to a function's own generic
 // parameter, at candidate-search.ts:273, subgraph.ts:174 and name-matcher.ts:952)
@@ -236,7 +236,7 @@ const EXPECTED_CORPUS_FINGERPRINT: &str =
 // targets, declarations, documents, source bytes and BM25 identities stay fixed.
 // Independent wire encoding reproduces the old V25 digest before deriving V26.
 const EXPECTED_LOGICAL_DIGEST: &str =
-    "c875ce5b395bd0b730e035753bb4aa041e66860d3137798a59b67f0f9dc43e97";
+    "42d575fc4aa7e144e7b473cc23cd923a09eec639259bfd142ee0cd04da4624be";
 
 // Native scoring uses k1=1.2, b=.75 and name/code/natural weights 4/1/2.
 // Independently checked corpus statistics: N=6362, weighted tokens=348835,

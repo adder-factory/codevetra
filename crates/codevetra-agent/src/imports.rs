@@ -6,18 +6,18 @@ use std::{
 };
 
 use codevetra_db::ImportInsight;
-use codevetra_domain::{ContentDigest, ProjectId, SourceLanguage, SourceManifestDigestBuilder};
-use codevetra_extract::{
-    DiscoveredSource, SourceDiscoveryOptions, SourceLimits, SourceReadOptions, SourceRoot,
-    substitute_module_alias,
-};
+use codevetra_domain::{ContentDigest, ProjectId, SourceLanguage};
+use codevetra_extract::substitute_module_alias;
 use memchr::memchr_iter;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::{ProjectCancellation, ProjectRuntime, discovery_limits};
+use crate::{
+    ProjectCancellation, ProjectRuntime,
+    source_scan::{AuditCorpus, AuditManifest, ObservationCache, QuerySourceScope},
+};
 
 const MAXIMUM_IMPORT_RESULTS: usize = 1_000;
 const MAXIMUM_IMPORT_HITS: usize = 250_000;
@@ -257,6 +257,9 @@ impl ImportHit {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportAuditReport {
+    /// Extraction contract of the publication whose source this audit verified.
+    #[serde(skip)]
+    pub digest_version: codevetra_domain::GenerationDigestVersion,
     source: ImportAuditSource,
     source_revision: ContentDigest,
     total: usize,
@@ -293,6 +296,9 @@ impl ImportAuditRequest {
 /// Credential-safe import audit failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum ImportAuditError {
+    /// The project has no publication to audit.
+    #[error("import evidence requires a published project index")]
+    NotIndexed,
     #[error("import audit options are invalid")]
     /// Supplied options violate a documented bound or invariant.
     InvalidOptions,
@@ -302,15 +308,31 @@ pub enum ImportAuditError {
     #[error("the complete current source corpus could not be audited")]
     /// Required source evidence could not be read safely.
     SourceUnavailable,
-    #[error("the source or published generation changed during the import audit")]
-    /// Live source no longer matches the generation or digest fence.
+    #[error("the source changed during the import audit")]
+    /// The observed source inventory or digest changed.
     SourceChanged,
+    /// The publication that admitted this audit was replaced.
+    #[error("the published generation changed during the import audit")]
+    GenerationChanged,
+    /// Indexed evidence could not be reconciled with its source coordinates.
+    #[error("indexed import evidence does not match the admitted generation")]
+    EvidenceMismatch,
     #[error("the import audit exceeded its explicit evidence bound")]
     /// Admitted evidence exceeded its declared item ceiling.
     EvidenceLimit,
     #[error("the import audit was cancelled")]
     /// The caller requested cancellation before the bounded operation completed.
     Cancelled,
+}
+
+impl From<crate::ProjectError> for ImportAuditError {
+    fn from(error: crate::ProjectError) -> Self {
+        match error {
+            crate::ProjectError::QuerySourceChanged => Self::SourceChanged,
+            crate::ProjectError::RequestCancelled => Self::Cancelled,
+            _ => Self::SourceUnavailable,
+        }
+    }
 }
 
 impl ProjectRuntime {
@@ -324,14 +346,14 @@ impl ProjectRuntime {
         &self,
         request: ImportAuditRequest,
     ) -> Result<ImportAuditReport, ImportAuditError> {
-        let scanned = self
+        let (scanned, digest_version) = self
             .scan_imports_checked(ImportScanInput {
                 project_id: &request.project_id,
                 source: request.options.source,
                 cancellation: request.cancellation,
             })
             .await?;
-        Ok(build_report(scanned, &request.options))
+        Ok(build_report(scanned, &request.options, digest_version))
     }
 
     pub(crate) async fn complete_static_import_hits(
@@ -345,31 +367,37 @@ impl ProjectRuntime {
             cancellation,
         })
         .await
-        .map(|scanned| scanned.hits)
+        .map(|(scanned, _)| scanned.hits)
     }
 
     async fn scan_imports_checked(
         &self,
-        input: ImportScanInput<'_>,
-    ) -> Result<ScannedImports, ImportAuditError> {
+        mut input: ImportScanInput<'_>,
+    ) -> Result<(ScannedImports, codevetra_domain::GenerationDigestVersion), ImportAuditError> {
+        input.cancellation = input.cancellation.with_query_scope();
         let before = self
             .database()
             .project_snapshot_by_root(self.root_identity())
             .await
             .map_err(|_| ImportAuditError::StorageUnavailable)?;
-        let before = before.ok_or(ImportAuditError::SourceChanged)?;
+        let before = before.ok_or(ImportAuditError::NotIndexed)?;
         let current = before
             .current
             .as_ref()
-            .ok_or(ImportAuditError::SourceChanged)?;
+            .ok_or(ImportAuditError::NotIndexed)?;
         if before.project_id != *input.project_id {
-            return Err(ImportAuditError::SourceChanged);
+            return Err(ImportAuditError::EvidenceMismatch);
         }
         let imports = if input.source.includes_static() {
             self.database()
                 .current_import_evidence(input.project_id)
                 .await
-                .map_err(|_| ImportAuditError::StorageUnavailable)?
+                .map_err(|error| match error {
+                    codevetra_db::StorageError::CurrentGenerationChanged => {
+                        ImportAuditError::GenerationChanged
+                    }
+                    _ => ImportAuditError::StorageUnavailable,
+                })?
         } else {
             Vec::new()
         };
@@ -385,11 +413,16 @@ impl ProjectRuntime {
         };
         let root = self.root.clone();
         let worker_cancellation = input.cancellation.clone();
-        let mut scanned = tokio::task::spawn_blocking(move || {
+        let admission = current.source_admission.clone();
+        let cache = self.native.observations.clone();
+        let scanned = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             scan_import_corpus(
                 ImportCorpusInput {
                     root: &root,
+                    cache: &cache,
+                    scope: worker_cancellation.query_scope.as_deref(),
+                    admission: &admission,
                     imports,
                     source_filter: input.source,
                 },
@@ -398,17 +431,17 @@ impl ProjectRuntime {
         })
         .await
         .map_err(|_| ImportAuditError::SourceUnavailable)??;
-        if input.cancellation.is_cancelled() {
-            return Err(ImportAuditError::Cancelled);
-        }
-        let observed = self
-            .scan_source(None, input.cancellation.clone())
-            .await
-            .map_err(|_| ImportAuditError::SourceUnavailable)?;
-        if observed.digest.as_str() != current.source_revision {
-            return Err(ImportAuditError::SourceChanged);
-        }
-        scanned.source_revision = observed.digest;
+        scanned
+            .manifest
+            .verify(
+                self,
+                &current.generation_id,
+                &current.source_revision,
+                &input.cancellation,
+                ImportAuditError::EvidenceMismatch,
+                ImportAuditError::GenerationChanged,
+            )
+            .await?;
         let after = self
             .database()
             .project_snapshot_by_root(self.root_identity())
@@ -422,21 +455,18 @@ impl ProjectRuntime {
                 })
         });
         if !unchanged {
-            return Err(ImportAuditError::SourceChanged);
+            return Err(ImportAuditError::GenerationChanged);
         }
-        Ok(scanned)
+        Ok((scanned, current.digest_version))
     }
 }
 
 struct ScannedImports {
-    source_revision: ContentDigest,
+    manifest: AuditManifest,
     hits: Vec<ImportHit>,
 }
 
-fn finish_import_scan(
-    digest: SourceManifestDigestBuilder,
-    mut hits: Vec<ImportHit>,
-) -> Result<ScannedImports, ImportAuditError> {
+fn finish_import_scan(manifest: AuditManifest, mut hits: Vec<ImportHit>) -> ScannedImports {
     hits.sort_by(|left, right| {
         left.file
             .cmp(&right.file)
@@ -444,12 +474,7 @@ fn finish_import_scan(
             .then_with(|| left.origin.cmp(&right.origin))
             .then_with(|| left.specifier.cmp(&right.specifier))
     });
-    Ok(ScannedImports {
-        source_revision: digest
-            .finish()
-            .map_err(|_| ImportAuditError::SourceUnavailable)?,
-        hits,
-    })
+    ScannedImports { manifest, hits }
 }
 
 struct ImportScanInput<'scan> {
@@ -459,20 +484,11 @@ struct ImportScanInput<'scan> {
 }
 
 struct ImportCorpusInput<'corpus> {
+    cache: &'corpus ObservationCache,
+    scope: Option<&'corpus QuerySourceScope>,
+    admission: &'corpus codevetra_db::GenerationSourceAdmission,
     root: &'corpus Path,
     imports: Vec<ImportInsight>,
-    source_filter: ImportAuditSource,
-}
-
-struct PreparedImportCorpus<'corpus> {
-    root: &'corpus Path,
-    source_root: SourceRoot,
-    files: Vec<DiscoveredSource>,
-    read_limits: SourceLimits,
-    known_paths: BTreeSet<String>,
-    go_module: Option<String>,
-    imports_by_path: BTreeMap<String, Vec<ImportInsight>>,
-    digest: SourceManifestDigestBuilder,
     source_filter: ImportAuditSource,
 }
 
@@ -493,97 +509,48 @@ struct LiteralSegment {
     quote: u8,
 }
 
-fn prepare_import_corpus<'corpus, Cancel>(
-    input: ImportCorpusInput<'corpus>,
-    cancelled: &mut Cancel,
-) -> Result<PreparedImportCorpus<'corpus>, ImportAuditError>
-where
-    Cancel: FnMut() -> bool,
-{
-    let source_policy = crate::project_source_policy(input.root)
-        .map_err(|_| ImportAuditError::SourceUnavailable)?;
-    let maximum_source_bytes = source_policy
-        .maximum_file_bytes
-        .unwrap_or(crate::DEFAULT_MAX_SOURCE_BYTES);
-    let source_root = SourceRoot::open_with_policy(input.root, source_policy.discovery)
-        .map_err(|_| ImportAuditError::SourceUnavailable)?;
-    let discovery = discovery_limits().map_err(|_| ImportAuditError::SourceUnavailable)?;
-    let read_limits = crate::source_limits_with_max(maximum_source_bytes)
-        .map_err(|_| ImportAuditError::SourceUnavailable)?;
-    let files = source_root
-        .discover_with_cancellation(SourceDiscoveryOptions::new(discovery, cancelled))
-        .map_err(map_source_error)?;
-    let known_paths = files
+fn scan_import_corpus(
+    input: ImportCorpusInput<'_>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<ScannedImports, ImportAuditError> {
+    let corpus = AuditCorpus::open(
+        input.root,
+        input.admission,
+        input.cache,
+        input.scope,
+        &mut cancelled,
+    )?;
+    let known_paths = corpus
+        .files
         .iter()
         .map(|file| file.path().as_str().to_owned())
         .collect::<BTreeSet<_>>();
-    let mut imports_by_path = BTreeMap::new();
+    let go_module = read_go_module(input.root);
+    let mut imports_by_path = BTreeMap::<String, Vec<ImportInsight>>::new();
     for import in input.imports {
         imports_by_path
             .entry(import.path().to_owned())
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(import);
     }
-    Ok(PreparedImportCorpus {
-        root: input.root,
-        digest: SourceManifestDigestBuilder::new(files.len())
-            .map_err(|_| ImportAuditError::SourceUnavailable)?,
-        source_root,
-        files,
-        read_limits,
-        known_paths,
-        go_module: read_go_module(input.root),
-        imports_by_path,
-        source_filter: input.source_filter,
-    })
-}
-
-fn scan_import_corpus<Cancel>(
-    input: ImportCorpusInput<'_>,
-    mut cancelled: Cancel,
-) -> Result<ScannedImports, ImportAuditError>
-where
-    Cancel: FnMut() -> bool,
-{
-    let PreparedImportCorpus {
-        root,
-        source_root,
-        files,
-        read_limits,
-        known_paths,
-        go_module,
-        mut imports_by_path,
-        mut digest,
-        source_filter,
-    } = prepare_import_corpus(input, &mut cancelled)?;
     let mut hits = Vec::new();
-    for file in &files {
-        if cancelled() {
-            return Err(ImportAuditError::Cancelled);
-        }
-        let snapshot = source_root
-            .read_with_cancellation(
-                file.path(),
-                SourceReadOptions::new(read_limits, &mut cancelled),
-            )
-            .map_err(map_source_error)?;
-        digest
-            .push(file.path(), snapshot.content_hash())
-            .map_err(|_| ImportAuditError::SourceUnavailable)?;
-        scan_snapshot_imports(SnapshotImportScan {
-            root,
-            snapshot: &snapshot,
-            known_paths: &known_paths,
-            go_module: go_module.as_deref(),
-            imports_by_path: &mut imports_by_path,
-            source_filter,
-            hits: &mut hits,
-        })?;
-    }
-    if !imports_by_path.is_empty() {
-        return Err(ImportAuditError::SourceChanged);
-    }
-    finish_import_scan(digest, hits)
+    let mut manifest = corpus.read(
+        cancelled,
+        &ImportAuditError::EvidenceMismatch,
+        |_, snapshot| {
+            scan_snapshot_imports(SnapshotImportScan {
+                root: input.root,
+                snapshot,
+                known_paths: &known_paths,
+                go_module: go_module.as_deref(),
+                imports_by_path: &mut imports_by_path,
+                source_filter: input.source_filter,
+                hits: &mut hits,
+            })
+        },
+    )?;
+    manifest.coordinates_match &= imports_by_path.is_empty();
+    Ok(finish_import_scan(manifest, hits))
 }
 
 struct SnapshotImportScan<'scan> {
@@ -636,15 +603,15 @@ fn scan_snapshot_imports(input: SnapshotImportScan<'_>) -> Result<(), ImportAudi
 }
 
 fn static_hit(input: StaticHitInput<'_>) -> Result<ImportHit, ImportAuditError> {
-    let start =
-        usize::try_from(input.import.start_byte()).map_err(|_| ImportAuditError::SourceChanged)?;
+    let start = usize::try_from(input.import.start_byte())
+        .map_err(|_| ImportAuditError::EvidenceMismatch)?;
     let end =
-        usize::try_from(input.import.end_byte()).map_err(|_| ImportAuditError::SourceChanged)?;
+        usize::try_from(input.import.end_byte()).map_err(|_| ImportAuditError::EvidenceMismatch)?;
     let signature = input
         .snapshot
         .source()
         .get(start..end)
-        .ok_or(ImportAuditError::SourceChanged)?
+        .ok_or(ImportAuditError::EvidenceMismatch)?
         .trim();
     let (signature, signature_truncated) = bounded_signature(signature);
     let dynamic = is_dynamic_import_signature(&signature);
@@ -690,7 +657,11 @@ fn static_hit(input: StaticHitInput<'_>) -> Result<ImportHit, ImportAuditError> 
     })
 }
 
-fn build_report(scanned: ScannedImports, options: &ImportAuditOptions) -> ImportAuditReport {
+fn build_report(
+    scanned: ScannedImports,
+    options: &ImportAuditOptions,
+    digest_version: codevetra_domain::GenerationDigestVersion,
+) -> ImportAuditReport {
     let total = scanned.hits.len();
     let fixture_hits_excluded = if options.exclude_fixtures {
         scanned
@@ -717,8 +688,9 @@ fn build_report(scanned: ScannedImports, options: &ImportAuditOptions) -> Import
     let truncated = matched > options.limit;
     matched_hits.truncate(options.limit);
     ImportAuditReport {
+        digest_version,
         source: options.source,
-        source_revision: scanned.source_revision,
+        source_revision: scanned.manifest.revision,
         total,
         matched,
         fixture_hits_excluded,
@@ -1498,7 +1470,7 @@ fn one_based_line(source: &str, start: usize) -> Result<u32, ImportAuditError> {
     let prefix = source
         .as_bytes()
         .get(..start)
-        .ok_or(ImportAuditError::SourceChanged)?;
+        .ok_or(ImportAuditError::EvidenceMismatch)?;
     let newlines = memchr_iter(b'\n', prefix).count();
     u32::try_from(newlines)
         .ok()
@@ -1551,10 +1523,6 @@ fn validate_language_filter(value: &str) -> Result<String, ImportAuditError> {
         return Err(ImportAuditError::InvalidOptions);
     }
     Ok(value)
-}
-
-fn map_source_error<Error>(_error: Error) -> ImportAuditError {
-    ImportAuditError::SourceUnavailable
 }
 
 #[cfg(test)]

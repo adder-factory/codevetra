@@ -87,8 +87,18 @@ impl RocksProjectRuntime {
         request: &StorageRequest,
         reuse: bool,
     ) -> Result<RocksStatus, RocksProjectError> {
+        self.status_in_scope(request, reuse, None).await
+    }
+
+    pub(crate) async fn status_in_scope(
+        self: &Arc<Self>,
+        request: &StorageRequest,
+        reuse: bool,
+        scope: Option<Arc<crate::source_scan::QuerySourceScope>>,
+    ) -> Result<RocksStatus, RocksProjectError> {
+        let scope = reuse.then(|| scope.unwrap_or_default());
         self.owned_operation(request, move |runtime, control| async move {
-            runtime.status_observing(&control, reuse).await
+            runtime.status_observing(&control, reuse, scope).await
         })
         .await
     }

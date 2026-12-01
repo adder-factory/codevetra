@@ -56,6 +56,7 @@ mod rescript_resolution;
 mod resource_resolution;
 mod route_bridges;
 mod rust_dependency_paths;
+mod rust_dispatch_scope;
 mod rust_facade_resolution;
 mod rust_file_modules;
 mod rust_inline_modules;
@@ -967,9 +968,12 @@ impl NativeGeneration {
     }
 }
 
-/// Native project ingestion failed without embedding paths, source, or credentials.
+/// Native ingestion failed with an allowlisted cause and optional project-relative input.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum NativePipelineError {
+    /// A marker must be shortened before a complete manifest can be discovered.
+    #[error(transparent)]
+    IgnoreMarkerTooLarge(codevetra_extract::IgnoreMarkerLimit),
     /// Blocking filesystem and parser work requires Tokio's multi-thread runtime.
     #[error("native pipeline requires a multi-thread Tokio runtime")]
     Runtime,
@@ -1011,7 +1015,7 @@ impl NativePipelineError {
     #[must_use]
     pub const fn stage(&self) -> PipelineStage {
         match self {
-            Self::Runtime => PipelineStage::Discover,
+            Self::Runtime | Self::IgnoreMarkerTooLarge(_) => PipelineStage::Discover,
             Self::Stage(error) => error.stage(),
             Self::StageWithReason { stage, .. }
             | Self::StageWithFileFailure { stage, .. }
@@ -1034,7 +1038,10 @@ impl NativePipelineError {
                     ..
                 },
             ) => Some(PipelineFailureReason::DeadlineExceeded),
-            Self::Runtime | Self::Stage(_) | Self::Incomplete { .. } => None,
+            Self::Runtime
+            | Self::IgnoreMarkerTooLarge(_)
+            | Self::Stage(_)
+            | Self::Incomplete { .. } => None,
         }
     }
 
@@ -1044,6 +1051,7 @@ impl NativePipelineError {
         match self {
             Self::StageWithFileFailure { failure, .. } => Some(failure),
             Self::Runtime
+            | Self::IgnoreMarkerTooLarge(_)
             | Self::Stage(_)
             | Self::StageWithReason { .. }
             | Self::Validation { .. }
@@ -1258,20 +1266,30 @@ async fn run_discovery_stage(
         stages.source_root.clone(),
     )];
     let limits = config.limits.discovery_limits;
+    let marker_error = Arc::new(std::sync::OnceLock::new());
+    let worker_error = marker_error.clone();
     let execution = StageExecution::new(
         StageRunConfig::new(PipelineStage::Discover, StageCapacity::new(1, 0), deadline),
         StageWorkload::new(
             inputs,
-            move |item: StageWorkItem<u8, SourceRoot>| async move {
-                let cancellation = item.cancellation();
-                let (_, _, source_root) = item.into_parts();
-                block_in_place(move || {
-                    source_root
-                        .discover_with_evidence(SourceDiscoveryOptions::new(limits, || {
-                            cancellation.is_cancelled()
-                        }))
-                        .map_err(|_| StageItemFailure)
-                })
+            move |item: StageWorkItem<u8, SourceRoot>| {
+                let worker_error = worker_error.clone();
+                async move {
+                    let cancellation = item.cancellation();
+                    let (_, _, source_root) = item.into_parts();
+                    block_in_place(move || {
+                        source_root
+                            .discover_with_evidence(SourceDiscoveryOptions::new(limits, || {
+                                cancellation.is_cancelled()
+                            }))
+                            .map_err(|error| {
+                                if let codevetra_extract::SourceDiscoveryError::IgnoreMarkerTooLarge(marker) = error {
+                                    let _ = worker_error.set(marker);
+                                }
+                                StageItemFailure
+                            })
+                    })
+                }
             },
         ),
         StageFold::new(
@@ -1284,7 +1302,19 @@ async fn run_discovery_stage(
             },
         ),
     );
-    stages.runner.execute(execution).await.map_err(Into::into)
+    stages.runner.execute(execution).await.map_err(|error| {
+        if matches!(
+            error,
+            StageRunError::Item {
+                kind: StageFailureKind::Worker,
+                ..
+            }
+        ) && let Some(marker) = marker_error.get()
+        {
+            return NativePipelineError::IgnoreMarkerTooLarge(marker.clone());
+        }
+        NativePipelineError::Stage(error)
+    })
 }
 
 async fn run_read_stage(
@@ -6249,9 +6279,10 @@ struct FrameworkEdgeInput<'context> {
 }
 
 struct ManifestWorkspaceExclusion<'context, Cancel> {
+    source: &'context ResolutionCandidate,
     index: &'context ResolutionIndex,
     workspace: ManifestWorkspaceTag<'context>,
-    package_directory: &'context str,
+    package: ManifestPackageTag<'context>,
     cancelled: &'context mut Cancel,
 }
 
@@ -6777,6 +6808,9 @@ where
     let Some(workspace) = manifest_workspace_tag(qualified_name, false) else {
         return Ok(());
     };
+    if workspace.ecosystem == "cargo" && cargo_workspace_needs_expansion(workspace.pattern) {
+        return Ok(());
+    }
     let Ok(glob) = GlobBuilder::new(workspace.pattern)
         .literal_separator(true)
         .build()
@@ -6836,13 +6870,17 @@ where
         let Some(package) = manifest_package_tag(qualified_name) else {
             continue;
         };
-        if workspace.ecosystem != package.ecosystem || !matcher.is_match(package.directory) {
+        if workspace.ecosystem != package.ecosystem
+            || package.directory.is_empty()
+            || !matcher.is_match(package.directory)
+        {
             continue;
         }
         if manifest_workspace_excludes(ManifestWorkspaceExclusion {
+            source,
             index,
             workspace,
-            package_directory: package.directory,
+            package,
             cancelled,
         })? {
             continue;
@@ -6901,6 +6939,7 @@ struct ManifestWorkspaceTag<'name> {
 
 #[derive(Clone, Copy)]
 struct ManifestPackageTag<'name> {
+    manifest: &'name str,
     ecosystem: &'static str,
     name: &'name str,
     directory: &'name str,
@@ -6931,19 +6970,75 @@ fn manifest_workspace_tag(
 fn manifest_package_tag(qualified_name: &str) -> Option<ManifestPackageTag<'_>> {
     for ecosystem in ["npm", "cargo"] {
         let marker = format!("::manifest-package-{ecosystem}::");
-        let Some((_, suffix)) = qualified_name.split_once(&marker) else {
+        let Some((manifest, suffix)) = qualified_name.split_once(&marker) else {
             continue;
         };
         let (name, directory) = suffix.split_once("::manifest-dir::")?;
         if !name.is_empty() && !directory.is_empty() {
             return Some(ManifestPackageTag {
+                manifest,
                 ecosystem,
                 name,
-                directory,
+                directory: if ecosystem == "cargo" {
+                    rust_dependency_paths::cargo_manifest_directory(manifest)?
+                } else {
+                    directory
+                },
             });
         }
     }
     None
+}
+
+/// Directory membership uses a whole-path glob. Only an exact non-glob
+/// entry may independently admit a package inside an excluded subtree.
+fn literal_workspace_path(pattern: &str) -> bool {
+    !pattern.contains(['*', '?', '[', '{'])
+}
+
+fn cargo_workspace_literal_member(pattern: &str, directory: &str) -> bool {
+    pattern == directory && literal_workspace_path(pattern)
+}
+
+// Extraction preserves a parent component only when it follows a glob.
+fn cargo_workspace_needs_expansion(pattern: &str) -> bool {
+    pattern.split('/').any(|part| part == "..")
+}
+
+fn cargo_workspace_exclusion_matches(exclusion: &str, manifest: &str) -> bool {
+    exclusion == "." || std::path::Path::new(manifest).starts_with(exclusion)
+}
+
+/// A separate literal members entry can admit a package also matched by a glob.
+/// Probe the manifest's exact resource identity using the existing candidate index.
+fn cargo_manifest_lists_directory<Cancel>(
+    index: &ResolutionIndex,
+    (source, pattern, directory): (&ResolutionCandidate, &str, &str),
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if !literal_workspace_path(directory) {
+        return Ok(false);
+    }
+    if pattern == directory {
+        return Ok(true);
+    }
+    let prefix = source
+        .qualified_name
+        .strip_suffix(pattern)
+        .ok_or(StageItemFailure)?;
+    let exact = suffixed_name(prefix, "", directory)?;
+    for candidate in resolution_candidates_for_file(index, &exact, &source.file_id) {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if candidate.kind == SymbolKind::Resource && candidate.qualified_name == exact {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn manifest_workspace_excludes<Cancel>(
@@ -6953,9 +7048,10 @@ where
     Cancel: FnMut() -> bool,
 {
     let ManifestWorkspaceExclusion {
+        source,
         index,
         workspace,
-        package_directory,
+        package,
         cancelled,
     } = input;
     for (qualified_name, _) in ordered_resolution_candidates(index) {
@@ -6968,13 +7064,19 @@ where
         if exclusion.ecosystem != workspace.ecosystem || exclusion.root != workspace.root {
             continue;
         }
-        let Ok(glob) = GlobBuilder::new(exclusion.pattern)
+        if workspace.ecosystem == "cargo" {
+            if cargo_workspace_exclusion_matches(exclusion.pattern, package.manifest) {
+                return Ok(!cargo_manifest_lists_directory(
+                    index,
+                    (source, workspace.pattern, package.directory),
+                    cancelled,
+                )?);
+            }
+        } else if let Ok(glob) = GlobBuilder::new(exclusion.pattern)
             .literal_separator(true)
             .build()
-        else {
-            continue;
-        };
-        if glob.compile_matcher().is_match(package_directory) {
+            && glob.compile_matcher().is_match(package.directory)
+        {
             return Ok(true);
         }
     }
@@ -7463,7 +7565,7 @@ where
         context.work.completed(1);
     }
     finalize_resolution_candidate_order(
-        &mut index,
+        (&mut index, &extracted.files),
         context.budget,
         context.cancelled,
         context.work,
@@ -7473,7 +7575,7 @@ where
 }
 
 fn finalize_resolution_candidate_order<Cancel>(
-    index: &mut ResolutionIndex,
+    (index, files): (&mut ResolutionIndex, &[NativeFileFacts]),
     budget: &mut ResolveBudget,
     cancelled: &mut Cancel,
     work: &crate::WorkProgress,
@@ -7488,10 +7590,28 @@ where
     shell_resolution::finalize(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
     work.completed(1);
     rust_root_ownership::index(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
+    for file in files {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if file.file.language == "rust" {
+            rust_use_bindings::index_file(
+                &mut ResolutionIndexTarget { index, budget },
+                file,
+                cancelled,
+            )?;
+        }
+    }
     work.completed(1);
     rust_path_guards::finalize(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
     work.completed(1);
     rust_facade_resolution::index(&mut ResolutionIndexTarget { index, budget }, cancelled)?;
+    work.completed(1);
+    rust_use_bindings::macro_exports::finalize(
+        &mut ResolutionIndexTarget { index, budget },
+        (files, work),
+        cancelled,
+    )?;
     work.completed(1);
     let mut order = Vec::new();
     order
@@ -7907,7 +8027,11 @@ where
             cancelled,
         )?;
     }
-    Ok(())
+    rust_dispatch_scope::index(
+        &mut ResolutionIndexTarget { index, budget },
+        &extracted.files,
+        cancelled,
+    )
 }
 
 fn index_rust_workspace_package_file<Cancel>(
@@ -7918,13 +8042,16 @@ fn index_rust_workspace_package_file<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
+    let Some(directory) = rust_dependency_paths::manifest_directory(file) else {
+        return Ok(());
+    };
     let ResolutionIndexTarget { index, budget } = target;
     for symbol in &file.symbols {
         if cancelled() {
             return Err(StageItemFailure);
         }
         let Some((crate_name, root)) =
-            rust_workspace_package_root(&index.modules, &symbol.input.qualified_name)?
+            rust_workspace_package_root(&index.modules, (directory, &symbol.input.qualified_name))?
         else {
             continue;
         };
@@ -7940,7 +8067,7 @@ where
 
 fn rust_workspace_package_root(
     modules: &ModulePathIndex,
-    qualified_name: &str,
+    (directory, qualified_name): (&str, &str),
 ) -> Result<Option<(String, RustPackageRoot)>, StageItemFailure> {
     let Some(package) =
         manifest_package_tag(qualified_name).filter(|package| package.ecosystem == "cargo")
@@ -7949,11 +8076,6 @@ fn rust_workspace_package_root(
     };
     let Some(crate_name) = rust_crate_identifier(package.name) else {
         return Ok(None);
-    };
-    let directory = if package.directory == "." {
-        ""
-    } else {
-        package.directory
     };
     let entry_path = joined_path(directory, "src/lib.rs")?;
     let ModuleFileMatch::Unique(entry_file_id) = module_file_match(
@@ -8711,20 +8833,23 @@ struct ReferenceLookup<'reference> {
 }
 
 impl<'reference> ReferenceLookup<'reference> {
-    fn apply_dispatch(
+    fn apply_dispatch<Cancel>(
         &self,
-        language: &str,
+        index: &ResolutionIndex,
+        (source, site): (&FileDocumentIdentity, SourceSpan),
         mut resolution: ReferenceResolution,
-    ) -> ReferenceResolution {
-        // A Rust receiver invocation cannot call a free function. The general
-        // project-name fallback is useful across languages, but its function
-        // candidates are not valid method evidence even when uniquely named.
-        if language == "rust"
-            && self.dynamic_dispatch_name.is_some()
-            && resolution
-                .target
-                .as_ref()
-                .is_some_and(|target| target.kind != SymbolKind::Method)
+        cancelled: &mut Cancel,
+    ) -> Result<ReferenceResolution, StageItemFailure>
+    where
+        Cancel: FnMut() -> bool,
+    {
+        // Earlier import and lexical tiers can also supply a candidate. Apply
+        // the same reachability fence before labelling any Rust receiver guess.
+        if source.language == "rust"
+            && let Some(name) = self.dynamic_dispatch_name
+            && let Some(target) = &resolution.target
+            && !rust_dispatch_scope::Caller::at(index, (&source.file_id, site))
+                .permits_target((name, target), cancelled)?
         {
             resolution = ReferenceResolution::unresolved(DYNAMIC_DISPATCH_UNRESOLVED_PROVENANCE);
         }
@@ -8736,7 +8861,7 @@ impl<'reference> ReferenceLookup<'reference> {
             target.confidence = DYNAMIC_DISPATCH_CONFIDENCE;
             target.provenance = DYNAMIC_DISPATCH_PROVENANCE;
         }
-        resolution
+        Ok(resolution)
     }
 
     fn classify(reference: &'reference ExtractedReference) -> Self {
@@ -8811,6 +8936,7 @@ impl<'reference> ReferenceLookup<'reference> {
 struct ReferenceAppendRequest<'a, 'b> {
     context: &'a FileResolutionContext<'b>,
     reference: ExtractedReference,
+    shadowed_assertion: bool,
 }
 
 struct ExtractedReferenceQuery<'a, 'b> {
@@ -8864,7 +8990,12 @@ where
         ),
         cancelled,
     )?;
-    let resolution = lookup.apply_dispatch(&context.identity.language, resolution);
+    let resolution = lookup.apply_dispatch(
+        index,
+        (context.identity, reference.span),
+        resolution,
+        cancelled,
+    )?;
     let resolution = go_module_paths::prefer(
         index,
         (
@@ -9108,6 +9239,11 @@ impl ResolutionOutput<'_> {
     where
         Cancel: FnMut() -> bool,
     {
+        let shadowed = rust_use_bindings::ShadowedAssertions::for_file(
+            (self.index, self.budget),
+            &input,
+            cancelled,
+        )?;
         let FileReferencesInput {
             identity,
             file_symbol_id,
@@ -9145,6 +9281,7 @@ impl ResolutionOutput<'_> {
             self.append_reference(
                 ReferenceAppendRequest {
                     context: &context,
+                    shadowed_assertion: shadowed.contains(reference.span),
                     reference,
                 },
                 &mut import_binding_scratch,
@@ -9224,16 +9361,24 @@ impl ResolutionOutput<'_> {
     where
         Cancel: FnMut() -> bool,
     {
-        let ReferenceAppendRequest { context, reference } = request;
-        let resolution = resolve_extracted_reference(
-            self.index,
-            ExtractedReferenceQuery {
-                context,
-                reference: &reference,
-                import_binding_scratch,
-            },
-            cancelled,
-        )?;
+        let ReferenceAppendRequest {
+            context,
+            reference,
+            shadowed_assertion,
+        } = request;
+        let resolution = if shadowed_assertion {
+            ReferenceResolution::unresolved(RUST_MACRO_UNRESOLVED_PROVENANCE)
+        } else {
+            resolve_extracted_reference(
+                self.index,
+                ExtractedReferenceQuery {
+                    context,
+                    reference: &reference,
+                    import_binding_scratch,
+                },
+                cancelled,
+            )?
+        };
         self.event_handlers
             .record(native_event_calls::HandlerObservation {
                 consumers: &self.index.frameworks.native_event_consumers,
@@ -10577,12 +10722,12 @@ where
     )?) {
         return Ok(resolution);
     }
-    if project_fallback_allowed(index, request)
-        && let Some(target) = resolve_project(index, request, cancelled)?
-    {
+    let permit_names = project_fallback_allowed(index, request)
+        && rust_reexport_chains::permits_name_guess(index, request, cancelled)?;
+    if permit_names && let Some(target) = resolve_project(index, request, cancelled)? {
         return Ok(ReferenceResolution::resolved(target));
     }
-    if project_fallback_allowed(index, request)
+    if permit_names
         && let Some(target) = generic_resolution::resolve_name_fallback(index, request, cancelled)?
     {
         return Ok(ReferenceResolution::resolved(target));
@@ -10915,6 +11060,28 @@ where
         request.name
     };
     let candidates = resolution_candidates_for_file(index, exact_name, request.file_id);
+    // Bare and relative names in inline modules stop at the declaring
+    // module. A file-root namesake cannot preempt its explicit imports.
+    if request.language == "rust"
+        && request.dispatch == ReferenceDispatch::Static
+        && !candidates.is_empty()
+        && !rust_path_resolution::local_path(exact_name)
+        && !exact_name.starts_with("::")
+        && let Some(module) = rust_inline_modules::enclosing(index, request, cancelled)?
+            .and_then(|scope| scope.module)
+    {
+        return resolve_lexical_scope_until(
+            index,
+            (
+                LexicalScopeQuery {
+                    request,
+                    candidates,
+                },
+                Some(LexicalEnd::Through(module)),
+            ),
+            cancelled,
+        );
+    }
     if let Some(candidate) = select_candidate(
         candidates,
         |candidate| {
@@ -11012,10 +11179,57 @@ fn resolve_lexical_scope<Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
+    resolve_lexical_scope_until(index, (query, None), cancelled)
+}
+
+#[derive(Clone, Copy)]
+enum LexicalEnd<'a> {
+    Before(&'a SymbolId, rust_use_bindings::ImportBlock),
+    Through(&'a SymbolId),
+}
+
+fn lexical_before_module<Cancel>(
+    index: &ResolutionIndex,
+    (request, module, block): (
+        &ResolutionRequest<'_>,
+        &SymbolId,
+        rust_use_bindings::ImportBlock,
+    ),
+    cancelled: &mut Cancel,
+) -> Result<Option<ResolvedTarget>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let candidates = resolution_candidates_for_file(index, request.name, request.file_id);
+    resolve_lexical_scope_until(
+        index,
+        (
+            LexicalScopeQuery {
+                request,
+                candidates,
+            },
+            Some(LexicalEnd::Before(module, block)),
+        ),
+        cancelled,
+    )
+}
+
+fn resolve_lexical_scope_until<Cancel>(
+    index: &ResolutionIndex,
+    (query, end): (LexicalScopeQuery<'_, '_>, Option<LexicalEnd<'_>>),
+    cancelled: &mut Cancel,
+) -> Result<Option<ResolvedTarget>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
     let LexicalScopeQuery {
         request,
         candidates,
     } = query;
+    let module = match end {
+        Some(LexicalEnd::Before(id, _) | LexicalEnd::Through(id)) => Some(id),
+        None => None,
+    };
     let mut scope = request.owner;
     // There can be one more lexical scope than parent-map entries: an
     // uncontained owner must still advance once to the file's top-level scope.
@@ -11023,32 +11237,64 @@ where
         if cancelled() {
             return Err(StageItemFailure);
         }
+        if scope.is_none() && module.is_some()
+            || matches!(end, Some(LexicalEnd::Before(id, _)) if scope == Some(id))
+        {
+            return Ok(None);
+        }
         if let Some(candidate) = select_candidate(
             candidates,
             |candidate| {
                 lexical_candidate_matches(index, request, candidate)
                     && candidate.parent_symbol_id.as_ref() == scope
+                    && !matches!(end,Some(LexicalEnd::Before(_,block)) if !block.prefers_local(index,(request,candidate)))
             },
             cancelled,
         )? {
-            let (confidence, provenance) = if candidate.parent_symbol_id.is_some() {
-                (EXACT_LEXICAL_CONFIDENCE, EXACT_LEXICAL_PROVENANCE)
-            } else {
-                (EXACT_SAME_FILE_CONFIDENCE, EXACT_SAME_FILE_PROVENANCE)
-            };
-            return Ok(Some(ResolvedTarget {
-                symbol_id: candidate.symbol_id.clone(),
-                kind: candidate.kind,
-                confidence,
-                provenance,
-            }));
+            return Ok(Some(lexical_scope_target(candidate)));
         }
         let Some(symbol_id) = scope else {
             return Ok(None);
         };
-        scope = index.parents.get(symbol_id);
+        if Some(symbol_id) == module {
+            return Ok(None);
+        }
+        scope = lexical_parent_scope(index, request, symbol_id, module);
     }
     Ok(None)
+}
+
+fn lexical_scope_target(candidate: &ResolutionCandidate) -> ResolvedTarget {
+    let (confidence, provenance) = if candidate.parent_symbol_id.is_some() {
+        (EXACT_LEXICAL_CONFIDENCE, EXACT_LEXICAL_PROVENANCE)
+    } else {
+        (EXACT_SAME_FILE_CONFIDENCE, EXACT_SAME_FILE_PROVENANCE)
+    };
+    ResolvedTarget {
+        symbol_id: candidate.symbol_id.clone(),
+        kind: candidate.kind,
+        confidence,
+        provenance,
+    }
+}
+
+fn lexical_parent_scope<'a>(
+    index: &'a ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    symbol_id: &SymbolId,
+    module: Option<&'a SymbolId>,
+) -> Option<&'a SymbolId> {
+    if let Some(module) = module
+        && index
+            .qualtype
+            .owners
+            .get(symbol_id)
+            .is_some_and(|owner| owner.kind == SymbolKind::Method)
+        && rust_use_bindings::inline_impl_module(index, request) == Some(module)
+    {
+        return Some(module);
+    }
+    index.parents.get(symbol_id)
 }
 
 /// Check same-file lexical eligibility, including the proof needed for recursion.
@@ -12110,6 +12356,14 @@ where
     let Some(Some(package)) = index.modules.rust_packages.get(crate_name) else {
         return Ok(None);
     };
+    // This compatibility tier must respect the same declaring target and
+    // dependency identity as the qualified path tier.
+    if rust_dependency_paths::package_claim(index, reference.file_id)
+        && rust_dependency_paths::entry(index, (reference.file_path, crate_name))
+            != Some(&package.entry_file_id)
+    {
+        return Ok(None);
+    }
     let mut re_export_target: Option<&str> = None;
     for re_export in &index.rust_named_re_exports {
         if cancelled() {
@@ -13229,10 +13483,15 @@ where
         rust_local_import,
         cancelled,
     } = query;
+    let rust_receiver = (request.language == "rust"
+        && request.dispatch == ReferenceDispatch::Dynamic)
+        .then(|| rust_dispatch_scope::Caller::at(index, (request.file_id, request.span)));
     let candidate = select_candidate(
         ProjectResolutionCandidates::new(candidate_bucket, source, request.name)?,
         |candidate| {
-            is_project_candidate(ProjectCandidateInput {
+            rust_receiver.as_ref().is_none_or(|caller| {
+                caller.candidate_reach(candidate) == rust_dispatch_scope::Reach::Proven
+            }) && is_project_candidate(ProjectCandidateInput {
                 modules: &index.modules,
                 source,
                 source_file_id: request.file_id,
@@ -13246,6 +13505,9 @@ where
     )?;
     if let Some(candidate) = candidate {
         return Ok(Some(project_resolved_target(candidate)));
+    }
+    if rust_receiver.is_some() {
+        return Ok(None);
     }
     let candidate = select_framework_candidate(FrameworkSelection {
         index,
@@ -14920,8 +15182,10 @@ mod tests {
     mod receiver_types;
     mod repr;
     mod resolve_progress;
+    mod rust_cargo_reach;
     mod rust_file_attributes;
     mod rust_module_paths;
+    mod rust_parent_imports;
     mod rust_receivers;
     mod rust_reexport_chains;
     mod rust_review_regressions;
@@ -15010,15 +15274,15 @@ mod tests {
 
     const FULL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::FULL;
     const STRUCTURAL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::STRUCTURAL;
-    // V38 changes only the domain for these frozen fixtures: each V37 pin still
-    // held with the V38 resolver before its V38 pin was derived.
+    // Independently encoded frozen rows reproduce the V38 pins and yield
+    // these V39 pins under the new domain.
     const PARSER_ONLY_FILE_COUNT: usize = 6;
     const EXPECTED_PARSER_ONLY_DIGEST: &str =
-        "34ba01d01ff5035a5cf4a76de83ced95776b1604a7f7260e3ce87c55b992021b";
+        "a95efa96765d5aedd79a8082ff2aaba7aecbdd2c16aae4f5661e8a953017f460";
     const EXPECTED_PARSER_ONLY_PROJECTION: (usize, usize, usize, usize, usize) = (6, 6, 0, 0, 6);
     const ADMITTED_FAMILY_FILE_COUNT: usize = 14;
     const EXPECTED_ADMITTED_FAMILY_DIGEST: &str =
-        "b281d3bb11cb091d4ba62e054712351a6b5e687e73d92e3c9a8e9731ff6747d4";
+        "557258b81e9bbb46e4159cbbfdddac69d3d5dd2dfe24848a38aec32d14b3617e";
     const EXPECTED_ADMITTED_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =
         (14, 33, 19, 6, 33);
     const GENERIC_FAMILY_FILE_COUNT: usize = 28;
@@ -15045,7 +15309,7 @@ mod tests {
     // references and centrality; bridge_digest_proof then removes six alias
     // links to recover 04a9f9b9... exactly under the V23 domain.
     const EXPECTED_GENERIC_FAMILY_DIGEST: &str =
-        "28a5ca75bfa5623ee1594aa41c984d29544fc0819ee1ea269630bc44ecffb08d";
+        "3d17bcc75487502ea7bcc87314ba46b1acd26e64b9477a1c365a785db95d67bf";
     const EXPECTED_GENERIC_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =
         (28, 260, 292, 135, 260);
     const CUSTOM_FAMILY_FILE_COUNT: usize = 13;
@@ -15056,7 +15320,7 @@ mod tests {
     // frameworks::routes::mybatis_local_sql_roles_preserve_the_frozen_custom_digest
     // regression removes the hint and compares every fact table and digest.
     const EXPECTED_CUSTOM_FAMILY_DIGEST: &str =
-        "5af333bd916582b7ec91652fad3ac6fa10a1493bc031635f223fa8a9aa181fb4";
+        "b5d12900e205084683a275257748e40fe81bbe461a1074caa4714906b60d0ebe";
     // A Liquid `{% render %}` partner is a Component as well as an Import
     // (+1 symbol and its containment).
     const EXPECTED_CUSTOM_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =
@@ -22000,6 +22264,36 @@ export function secondClone(value: number) {
             .await;
         assert!(report.all_joined);
         assert!(!report.worker_failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discovery_worker_retains_oversized_marker_failure_and_reaps_tasks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let sub = directory.path().join("src");
+        fs::create_dir(&sub)?;
+        fs::File::create(sub.join(".codevetraignore"))?.set_len(1_048_577)?;
+        let (runner, tasks, cancellation) =
+            test_stage_runner(DRIFT_SCOPE_TASKS, TEST_SCOPE_BYTES).await;
+        let stages = NativeStageContext {
+            runner: &runner,
+            source_root: SourceRoot::open(directory.path())?,
+            config: config(SERIAL_WORKERS),
+        };
+        let result = run_discovery_stage(&stages).await;
+        drop(cancellation);
+        let report = tasks
+            .close_abort_and_reap_retained(Instant::now() + TEST_TIMEOUT)
+            .await;
+        assert!(report.all_joined && report.worker_failed);
+        let Err(NativePipelineError::IgnoreMarkerTooLarge(marker)) = result else {
+            return Err("discovery worker lost marker detail".into());
+        };
+        assert_eq!(
+            marker.project_path().map(NormalizedPath::as_str),
+            Some("src/.codevetraignore")
+        );
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

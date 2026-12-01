@@ -1198,6 +1198,320 @@ async fn name_lookup_retry_checks_the_actual_returned_generations_live_freshness
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_name_retry_observes_edits_after_the_first_source_observation() -> TestResult {
+    exact_name_retry_after_edit(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_find_returns_pinned_rows_or_the_release_stale_error_after_membership_drift()
+-> TestResult {
+    exact_name_retry_after_edit(true).await
+}
+
+async fn exact_name_retry_after_edit(membership: bool) -> TestResult {
+    for allow_stale in [true, false] {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("lib.rs");
+        std::fs::write(&file, "pub fn original() {}\n")?;
+        let request = StorageRequest::new(Duration::from_secs(30))?;
+        let native = RocksProjectRuntime::open(root.path(), &request).await?;
+        native
+            .index(codevetra_agent::RocksIndexOptions::default(), &request)
+            .await?;
+        let handler = RocksHandler::new(native.clone(), false)?;
+        let pause = |stage| {
+            Arc::new(super::super::TracePause {
+                stage,
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            })
+        };
+        let before_source = pause("find-name-before-source");
+        let retry_lookup = pause("find-name-lookup");
+        *handler.handler.session_trace.pause.lock().await = Some(before_source.clone());
+        let read = handler.call(
+            ToolCall {
+                name: "codevetra_find".into(),
+                arguments: serde_json::from_value(
+                    json!({"by":"name","query":"replacement","allowStale":allow_stale}),
+                )?,
+            },
+            ToolCallContext::local(Duration::from_secs(30)),
+        );
+        let edit = async {
+            tokio::time::timeout(Duration::from_secs(5), before_source.entered.notified()).await?;
+            std::fs::write(&file, "pub fn replacement() {}\n")?;
+            native
+                .index(codevetra_agent::RocksIndexOptions::default(), &request)
+                .await?;
+            *handler.handler.session_trace.pause.lock().await = Some(retry_lookup.clone());
+            before_source.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), retry_lookup.entered.notified()).await?;
+            if membership {
+                std::fs::write(root.path().join("added.rs"), "pub fn added() {}\n")?;
+            } else {
+                std::fs::write(&file, "pub fn newer_unpublished_replacement() {}\n")?;
+            }
+            *handler.handler.session_trace.pause.lock().await = None;
+            retry_lookup.release.notify_one();
+            TestResult::Ok(())
+        };
+        let (result, edited) =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(read, edit) })
+                .await?;
+        edited?;
+        if allow_stale {
+            let result = result?;
+            let evidence = result.structured_content().ok_or("missing evidence")?;
+            assert_eq!(evidence["evidence"]["rows"][0]["name"], "replacement");
+            assert_eq!(evidence["freshness"], "stale");
+        } else {
+            let error = result.err().ok_or("stale source accepted")?;
+            assert_eq!(error.code().as_str(), "not_ready");
+            assert!(
+                error.diagnostic().is_none(),
+                "the release stale error carries no retry hint"
+            );
+            assert_eq!(
+                error.to_string(),
+                super::super::stale_index_error().to_string()
+            );
+        }
+        handler.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_read_preserves_indexed_metadata_when_membership_changes_after_admission()
+-> TestResult {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("lib.rs");
+    let renamed = root.path().join("moved.rs");
+    std::fs::write(&path, "pub fn target() {}\n")?;
+    let request = StorageRequest::new(Duration::from_secs(30))?;
+    let native = RocksProjectRuntime::open(root.path(), &request).await?;
+    let published = native
+        .index(codevetra_agent::RocksIndexOptions::default(), &request)
+        .await?;
+    let handler = RocksHandler::new(native, false)?;
+    for allow_stale in [true, false] {
+        let cancellation = codevetra_agent::ProjectCancellation::new().with_query_scope();
+        let opening = handler
+            .handler
+            .runtime
+            .freshness_status(cancellation.clone())
+            .await?;
+        assert!(opening.fresh);
+        std::fs::rename(&path, &renamed)?;
+        let result = super::super::CoreTools(&handler.handler)
+            .dispatch(super::super::DispatchRequest {
+                call: ToolCall {
+                    name: "codevetra_files".into(),
+                    arguments: serde_json::from_value(json!({
+                        "format":"read","file":"lib.rs","allowStale":allow_stale
+                    }))?,
+                },
+                context: ToolCallContext::local(Duration::from_secs(30)),
+                cancellation,
+                macro_stack: Vec::new(),
+            })
+            .await;
+        if allow_stale {
+            let result = result?;
+            let packet = result
+                .structured_content()
+                .ok_or("missing indexed evidence")?;
+            assert_eq!(packet["freshness"], "stale");
+            let source = &packet["evidence"]["source"];
+            assert_eq!(source["file"]["path"], "lib.rs");
+            assert_eq!(
+                source["file"]["generation_id"],
+                json!(published.revision.generation_id)
+            );
+            assert_eq!(source["fresh"], false);
+            assert_eq!(source["fileFresh"], false);
+            assert_eq!(source.get("liveSourceRevision"), Some(&Value::Null));
+            assert!(source["excerpt"].is_null());
+        } else {
+            let error = result
+                .err()
+                .ok_or("strict files read admitted stale source")?;
+            assert_eq!(error, super::super::stale_index_error());
+            assert_eq!(error.code().as_str(), "not_ready");
+            assert!(error.diagnostic().is_none());
+        }
+        std::fs::rename(&renamed, &path)?;
+    }
+    handler.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_source_audits_retain_generation_identity_without_unverified_classifications_or_spans()
+-> TestResult {
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("lib.rs"), "pub fn target() {}\n")?;
+    let control = StorageRequest::new(Duration::from_secs(30))?;
+    let native = RocksProjectRuntime::open(root.path(), &control).await?;
+    let indexed = native
+        .index(codevetra_agent::RocksIndexOptions::default(), &control)
+        .await?;
+    let handler = RocksHandler::new(native, false)?;
+    let cancellation = codevetra_agent::ProjectCancellation::new().with_query_scope();
+    assert!(
+        handler
+            .handler
+            .runtime
+            .freshness_status(cancellation.clone())
+            .await?
+            .fresh
+    );
+    std::fs::write(root.path().join("added.rs"), "pub fn added() {}\n")?;
+    for (tool, args) in [
+        ("codevetra_imports", json!({"allowStale":true})),
+        (
+            "codevetra_propose_rename",
+            json!({"symbol":"target","newName":"renamed","allowStale":true}),
+        ),
+    ] {
+        let core = super::super::CoreTools(&handler.handler);
+        let dispatch = |arguments| {
+            core.dispatch(super::super::DispatchRequest {
+                call: ToolCall {
+                    name: tool.into(),
+                    arguments,
+                },
+                context: ToolCallContext::local(Duration::from_secs(30)),
+                cancellation: cancellation.clone(),
+                macro_stack: Vec::new(),
+            })
+        };
+        let mut arguments = serde_json::from_value::<Map<String, Value>>(args)?;
+        arguments.insert("allowStale".into(), Value::Bool(false));
+        let strict = dispatch(arguments.clone())
+            .await
+            .err()
+            .ok_or("strict audit accepted stale source")?;
+        assert_eq!(strict.code().as_str(), "not_ready", "{tool}");
+        assert_eq!(
+            strict.wire_message(),
+            "CodeVetra index is stale; synchronize it or explicitly set allowStale to true",
+            "{tool}"
+        );
+        assert!(strict.diagnostic().is_none(), "{tool}");
+        arguments.insert("allowStale".into(), Value::Bool(true));
+        let result = dispatch(arguments).await?;
+        let reply = result
+            .structured_content()
+            .ok_or("missing audit evidence")?;
+        assert_eq!(reply["freshness"], "stale", "{tool}");
+        let evidence = &reply["evidence"];
+        assert_eq!(
+            evidence["generationId"],
+            json!(indexed.revision.generation_id),
+            "{tool}"
+        );
+        assert_eq!(
+            evidence["sourceRevision"],
+            json!(indexed.revision.source_revision),
+            "{tool}"
+        );
+        assert_eq!(evidence["state"], "source_changed", "{tool}");
+        assert!(
+            evidence["hits"].is_null() && evidence["plan"].is_null(),
+            "{tool}"
+        );
+        if tool == "codevetra_propose_rename" {
+            assert_eq!(evidence["definition"]["qualified_name"], "target");
+        }
+    }
+    handler.close().await?;
+    Ok(())
+}
+
+#[test]
+fn strict_import_and_rename_generation_changes_use_the_release_stale_message() {
+    use super::super::{import_audit_error, rename_plan_error};
+    use codevetra_agent::{ImportAuditError, RenamePlanError};
+
+    for error in [
+        import_audit_error(ImportAuditError::GenerationChanged, false),
+        rename_plan_error(RenamePlanError::GenerationChanged, false),
+    ] {
+        assert_eq!(error.code().as_str(), "not_ready");
+        assert_eq!(
+            error.wire_message(),
+            "CodeVetra index is stale; synchronize it or explicitly set allowStale to true"
+        );
+        assert!(error.diagnostic().is_none());
+    }
+    assert_eq!(
+        import_audit_error(ImportAuditError::EvidenceMismatch, false).wire_message(),
+        "Import classification requires a fresh unchanged source generation; synchronize and retry"
+    );
+    assert_eq!(
+        rename_plan_error(RenamePlanError::EvidenceMismatch, false).wire_message(),
+        "Rename planning requires a fresh unchanged source generation; synchronize and retry"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restoring_indexed_bytes_cannot_erase_a_source_change_observed_by_an_audit() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("lib.rs");
+    let original = "pub fn target() {}\n";
+    std::fs::write(&path, original)?;
+    let control = StorageRequest::new(Duration::from_secs(30))?;
+    let native = RocksProjectRuntime::open(root.path(), &control).await?;
+    let published = native
+        .index(codevetra_agent::RocksIndexOptions::default(), &control)
+        .await?;
+    let handler = RocksHandler::new(native, false)?;
+    for (name, arguments) in [
+        ("codevetra_imports", json!({"allowStale":true})),
+        (
+            "codevetra_propose_rename",
+            json!({"symbol":"target","newName":"new_target","allowStale":true}),
+        ),
+    ] {
+        std::fs::write(&path, "pub fn target() { let _ = 1; }\n")?;
+        let pause = Arc::new(super::super::TracePause {
+            stage: "stale-audit-generation",
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *handler.handler.session_trace.pause.lock().await = Some(pause.clone());
+        let read = handler.call(
+            ToolCall {
+                name: name.into(),
+                arguments: serde_json::from_value(arguments)?,
+            },
+            ToolCallContext::local(Duration::from_secs(30)),
+        );
+        let restore = async {
+            tokio::time::timeout(Duration::from_secs(5), pause.entered.notified()).await?;
+            std::fs::write(&path, original)?;
+            pause.release.notify_one();
+            TestResult::Ok(())
+        };
+        let (result, restored) = tokio::join!(read, restore);
+        restored?;
+        let result = result?;
+        let reply = result
+            .structured_content()
+            .ok_or("missing pinned audit evidence")?;
+        assert_eq!(reply["freshness"], "stale");
+        assert_eq!(
+            reply["evidence"]["generationId"],
+            json!(published.revision.generation_id)
+        );
+    }
+    handler.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_wrapper_drains_cancelled_trace_initialization_without_a_late_session()
 -> TestResult {
     cancel_trace_stage("initialize").await

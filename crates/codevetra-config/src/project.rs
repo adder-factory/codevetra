@@ -125,13 +125,14 @@ enum SourceFeature {
     BuildContextReferences = 1 << 12,
     StringImports = 1 << 13,
     DuplicateCodePartialClones = 1 << 14,
+    ReuseQueryDirectoryListings = 1 << 15,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SourceFeatureFlags(u16);
 
 impl SourceFeatureFlags {
-    const DEFAULT_BITS: u16 = (1 << 14) - 1;
+    const DEFAULT_BITS: u16 = ((1 << 14) - 1) | SourceFeature::ReuseQueryDirectoryListings as u16;
 
     const fn enabled(self, feature: SourceFeature) -> bool {
         self.0 & feature as u16 != 0
@@ -184,6 +185,10 @@ impl ProjectSourceSettings {
         debug
             .field("extract_docstrings", &self.extract_docstrings())
             .field("track_call_sites", &self.track_call_sites())
+            .field(
+                "reuse_query_directory_listings",
+                &self.reuse_query_directory_listings(),
+            )
             .field("index_submodules", &self.index_submodules())
             .field(
                 "index_embedded_repositories",
@@ -283,6 +288,13 @@ impl ProjectSourceSettings {
     /// Returns whether call-site facts are indexed.
     pub const fn track_call_sites(&self) -> bool {
         self.features.enabled(SourceFeature::TrackCallSites)
+    }
+
+    /// Whether query discovery may reuse settled directory listings.
+    #[must_use]
+    pub const fn reuse_query_directory_listings(&self) -> bool {
+        self.features
+            .enabled(SourceFeature::ReuseQueryDirectoryListings)
     }
 
     #[must_use]
@@ -470,10 +482,15 @@ fn parse_project_source_settings(
 /// v2 enables its bounded native implementations by default. A legacy `false`
 /// override remains authoritative for projects that prefer v1's indexing-cost
 /// tradeoff.
-const SOURCE_FEATURE_DEFAULTS: [(SourceFeature, &str, bool); 15] = [
+const SOURCE_FEATURE_DEFAULTS: [(SourceFeature, &str, bool); 16] = [
     (SourceFeature::ExtractDocstrings, "extractDocstrings", true),
     (SourceFeature::TrackCallSites, "trackCallSites", true),
     (SourceFeature::IndexSubmodules, "indexSubmodules", true),
+    (
+        SourceFeature::ReuseQueryDirectoryListings,
+        "reuseQueryDirectoryListings",
+        true,
+    ),
     (
         SourceFeature::IndexEmbeddedRepositories,
         "indexEmbeddedRepos",
@@ -941,6 +958,32 @@ fn canonical_project_root(project_root: &Path) -> Result<PathBuf, ProjectConfigE
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier, mpsc};
+    #[test]
+    fn query_directory_reuse_defaults_on_and_requires_a_boolean_override()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join(".codevetra");
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join("config.json");
+        let defaults = load_project_source_settings(root.path())?;
+        assert!(defaults.reuse_query_directory_listings());
+        std::fs::write(&path, r#"{"reuseQueryDirectoryListings":true}"#)?;
+        assert_eq!(load_project_source_settings(root.path())?, defaults);
+        std::fs::write(&path, r#"{"reuseQueryDirectoryListings":false}"#)?;
+        assert!(!load_project_source_settings(root.path())?.reuse_query_directory_listings());
+        for invalid in [r#""false""#, "0", "null", "[]", "{}"] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"reuseQueryDirectoryListings":{invalid}}}"#),
+            )?;
+            assert_eq!(
+                load_project_source_settings(root.path()),
+                Err(ProjectConfigError::InvalidConfig)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn config_updates_wait_for_short_contention_and_read_after_lock() {
         let root = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir failed: {error}"));

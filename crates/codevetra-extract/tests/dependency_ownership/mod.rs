@@ -49,6 +49,8 @@ use blake3 as _;
 use codevetra_domain as _;
 use globset as _;
 use ignore as _;
+#[cfg(unix)]
+use rustix as _;
 use serde as _;
 use serde_json as _;
 use tempfile as _;
@@ -74,3 +76,4 @@ use tree_sitter_slang as _;
 use tree_sitter_typescript as _;
 use tree_sitter_wgsl_bevy as _;
 use unicode_ident as _;
+use walkdir as _;
