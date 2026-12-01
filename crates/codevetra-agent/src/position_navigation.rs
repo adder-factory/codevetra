@@ -210,16 +210,23 @@ impl PositionNavigation<'_> {
             PositionAnchor::Cursor { path, .. } => Some(path.clone()),
             PositionAnchor::Symbol(_) => None,
         };
-        let source = runtime.scan_source(path, cancellation.clone()).await?;
-        let fresh = current.source_revision == source.digest.as_str()
-            && current.digest_version == GenerationDigestVersion::CURRENT;
-        let mut result =
-            PositionResult::new(request.operation, current.generation_id.clone(), fresh);
-        if !fresh {
+        let source = crate::source_scan::stable_query_source(
+            runtime.scan_source(path, cancellation.clone()).await,
+        )?;
+        let verified = source.filter(|source| {
+            current.source_revision == source.digest.as_str()
+                && current.digest_version == GenerationDigestVersion::CURRENT
+        });
+        let mut result = PositionResult::new(
+            request.operation,
+            current.generation_id.clone(),
+            verified.is_some(),
+        );
+        let Some(source) = verified else {
             result.state = PositionState::Stale;
             result.reason = "source_or_extraction_contract_changed";
             return Ok(result);
-        }
+        };
         let targets = self
             .resolve_position_anchor(&snapshot, source, &mut result)
             .await?;

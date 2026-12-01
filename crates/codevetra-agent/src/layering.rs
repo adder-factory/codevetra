@@ -150,6 +150,9 @@ pub enum LayerAnalysisError {
     #[error("current import evidence is unavailable")]
     /// The required durable storage operation could not complete.
     StorageUnavailable,
+    /// The live import corpus changed during the analysis.
+    #[error("layer analysis requires an unchanged source generation")]
+    SourceChanged,
     #[error("layer violation source coordinates are unavailable")]
     /// Required source evidence could not be read safely.
     SourceUnavailable,
@@ -201,7 +204,11 @@ impl ProjectRuntime {
         let imports = self
             .complete_static_import_hits(project_id, cancellation.clone())
             .await
-            .map_err(|_| LayerAnalysisError::StorageUnavailable)?;
+            .map_err(|error| match error {
+                crate::ImportAuditError::SourceChanged => LayerAnalysisError::SourceChanged,
+                crate::ImportAuditError::Cancelled => LayerAnalysisError::Cancelled,
+                _ => LayerAnalysisError::StorageUnavailable,
+            })?;
         tokio::task::spawn_blocking(move || {
             evaluate_imports(LayerEvaluation {
                 layers: &layers,

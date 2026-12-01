@@ -154,10 +154,14 @@ admin job's enrichment completion.
 
 Full scans can restart an incomplete source observation at most twice under the
 original deadline and cancellation. A query retry uses its recorded directory
-inventory. A membership change during a required closing check invalidates that
-view. Each failed attempt discards incomplete hashes and captured source. If a later code
-window observation finds an edit, context downgrades both packet and response
-freshness and confidence; it omits code whose indexed content hash differs.
+inventory. If a membership or policy change invalidates that inventory, indexed
+reads with `allowStale: true` return their admitted generation with stale
+freshness. A strict indexed read that requires current evidence returns
+`not_ready`. The generation fence still applies. An invalidated inventory has
+no verified live digest or excerpts. Context downgrades its packet and response
+when a requested code window observes a change. Import classification and
+rename planning report `source_changed` when the caller admits stale evidence
+and the live corpus can no longer verify their results.
 
 ## Space and reclamation
 

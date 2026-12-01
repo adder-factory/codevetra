@@ -322,6 +322,22 @@ struct CollectedFile {
     walk: usize,
 }
 
+// A visited directory entry disappeared or one of its parents became a file.
+fn listed_entry_error(error: &std::io::Error) -> SourceDiscoveryError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            SourceDiscoveryError::Changed
+        }
+        _ => SourceDiscoveryError::Walk,
+    }
+}
+
+fn listed_walk_error(error: &walkdir::Error) -> SourceDiscoveryError {
+    error
+        .io_error()
+        .map_or(SourceDiscoveryError::Walk, listed_entry_error)
+}
+
 struct SourceCollector<'a> {
     project_root: &'a Path,
     policy: &'a DiscoveryPolicy,
@@ -447,6 +463,10 @@ impl<'a> SourceCollector<'a> {
             });
         }
         self.sorted_walk(input, None, cancelled, |_| {})
+            .map_err(|error| match error {
+                SourceDiscoveryError::Changed => SourceDiscoveryError::Walk,
+                other => other,
+            })
     }
 
     // Only one repository walk is rewound if its bounded alternate-spelling
@@ -495,7 +515,7 @@ impl<'a> SourceCollector<'a> {
             if cancelled() {
                 return Err(SourceDiscoveryError::Cancelled);
             }
-            let entry = entry.map_err(|_| SourceDiscoveryError::Walk)?;
+            let entry = entry.map_err(|error| listed_walk_error(&error))?;
             let kind = entry.file_type();
             if entry.depth() != 0
                 && (matcher.ignores(entry.path(), kind.is_dir())?
@@ -522,7 +542,12 @@ impl<'a> SourceCollector<'a> {
                 .strip_prefix(walk_root)
                 .map_err(|_| SourceDiscoveryError::Walk)?;
             let raw = prefixed_path(prefix, local)?;
-            let metadata = entry.metadata().map_err(|_| SourceDiscoveryError::Walk)?;
+            let metadata = entry
+                .metadata()
+                .map_err(|error| listed_walk_error(&error))?;
+            if !metadata.is_file() {
+                return Err(SourceDiscoveryError::Changed);
+            }
             self.add(raw, metadata.len())?;
         }
         if known.is_some_and(|dirs| visited != dirs.len()) {
@@ -665,9 +690,10 @@ impl<'a> SourceCollector<'a> {
         {
             return Ok(());
         }
-        let metadata = fs::symlink_metadata(physical).map_err(|_| SourceDiscoveryError::Walk)?;
+        let metadata =
+            fs::symlink_metadata(physical).map_err(|error| listed_entry_error(&error))?;
         if !metadata.is_file() {
-            return Err(SourceDiscoveryError::Walk);
+            return Err(SourceDiscoveryError::Changed);
         }
         if previous.is_none() {
             self.insert(path.clone(), metadata.len())?;

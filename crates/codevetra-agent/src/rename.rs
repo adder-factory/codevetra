@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use crate::{
     ProjectCancellation, ProjectRuntime,
-    source_scan::{AuditCorpus, ObservationCache, QuerySourceScope},
+    source_scan::{AuditCorpus, AuditManifest, ObservationCache, QuerySourceScope},
 };
 
 const MAXIMUM_RENAME_SITES: u16 = 500;
@@ -134,9 +134,15 @@ pub enum RenamePlanError {
     #[error("rename source evidence is unavailable")]
     /// Required source evidence could not be read safely.
     SourceUnavailable,
-    #[error("source or generation changed during rename planning")]
-    /// Live source no longer matches the generation or digest fence.
+    #[error("source changed during rename planning")]
+    /// The observed source inventory or digest changed.
     SourceChanged,
+    /// The publication that supplied the definition or references was replaced.
+    #[error("the published generation changed during rename planning")]
+    GenerationChanged,
+    /// Indexed evidence could not be reconciled with its source coordinates.
+    #[error("indexed rename evidence does not match the admitted generation")]
+    EvidenceMismatch,
     #[error("rename planning was cancelled")]
     /// The caller requested cancellation before the bounded operation completed.
     Cancelled,
@@ -175,13 +181,13 @@ impl ProjectRuntime {
             .project_snapshot_by_root(self.root_identity())
             .await
             .map_err(|_| RenamePlanError::StorageUnavailable)?
-            .ok_or(RenamePlanError::SourceChanged)?;
+            .ok_or(RenamePlanError::GenerationChanged)?;
         let generation_fence = rename_generation(&before, &project_id, &definition)?;
         let references = self
             .database()
             .current_rename_reference_evidence(&project_id, definition.symbol_id())
             .await
-            .map_err(|_| RenamePlanError::StorageUnavailable)?;
+            .map_err(|error| map_storage_error(&error))?;
         let exact_reference_count = u64::try_from(references.len()).unwrap_or(u64::MAX);
         let permit = tokio::select! {
             biased;
@@ -216,15 +222,16 @@ impl ProjectRuntime {
         })
         .await
         .map_err(|_| RenamePlanError::SourceUnavailable)??;
-        if cancellation.is_cancelled() {
-            return Err(RenamePlanError::Cancelled);
-        }
-        let closing = self.scan_source(None, cancellation.clone()).await?;
-        if closing.digest != scan.source_revision
-            || scan.source_revision.as_str() != generation_fence.source_revision
-        {
-            return Err(RenamePlanError::SourceChanged);
-        }
+        scan.manifest
+            .verify(
+                self,
+                &generation_fence.generation_id,
+                &generation_fence.source_revision,
+                &cancellation,
+                RenamePlanError::EvidenceMismatch,
+                RenamePlanError::GenerationChanged,
+            )
+            .await?;
         let mentions = attach_enclosing_symbols(EnclosingSymbolRequest {
             runtime: self,
             project_id: &generation_fence.project_id,
@@ -239,14 +246,14 @@ impl ProjectRuntime {
             .await
             .map_err(|_| RenamePlanError::StorageUnavailable)?;
         if !rename_snapshot_matches(after.as_ref(), &generation_fence) {
-            return Err(RenamePlanError::SourceChanged);
+            return Err(RenamePlanError::GenerationChanged);
         }
         let mut exact_references = scan.references;
         exact_references.truncate(usize::from(options.reference_limit));
         Ok(RenamePlan {
             digest_version: generation_fence.digest_version,
             definition,
-            source_revision: scan.source_revision,
+            source_revision: scan.manifest.revision,
             exact_reference_count,
             exact_references_truncated: exact_reference_count > u64::from(options.reference_limit),
             exact_references,
@@ -289,9 +296,12 @@ fn rename_generation(
     let current = snapshot
         .current
         .as_ref()
-        .ok_or(RenamePlanError::SourceChanged)?;
-    if snapshot.project_id != *project_id || definition.generation_id() != &current.generation_id {
-        return Err(RenamePlanError::SourceChanged);
+        .ok_or(RenamePlanError::GenerationChanged)?;
+    if snapshot.project_id != *project_id {
+        return Err(RenamePlanError::EvidenceMismatch);
+    }
+    if definition.generation_id() != &current.generation_id {
+        return Err(RenamePlanError::GenerationChanged);
     }
     Ok(RenameGenerationFence {
         admission: current.source_admission.clone(),
@@ -303,7 +313,7 @@ fn rename_generation(
 }
 
 struct RenameSourceScan {
-    source_revision: ContentDigest,
+    manifest: AuditManifest,
     references: Vec<RenameReferenceEvidence>,
     mentions: Vec<RawMention>,
     mention_count: u64,
@@ -349,25 +359,27 @@ where
     } = request;
     let corpus = AuditCorpus::open(root, admission, cache, scope, &mut cancelled)?;
     let mut state = RenameScanAccumulator::new(references);
-    let (source_revision, oversized) = corpus.read(cancelled, |file, snapshot| {
-        scan_rename_file(
-            &mut state,
-            RenameFileScan {
-                file,
-                snapshot,
-                symbol_name,
-                definition_path,
-                definition_line,
-                options,
-            },
-        )
-    })?;
-    state.skipped_large_files = state.skipped_large_files.saturating_add(oversized);
-    if !state.references_by_path.is_empty() {
-        return Err(RenamePlanError::SourceChanged);
-    }
+    let mut manifest = corpus.read(
+        cancelled,
+        &RenamePlanError::EvidenceMismatch,
+        |file, snapshot| {
+            scan_rename_file(
+                &mut state,
+                RenameFileScan {
+                    file,
+                    snapshot,
+                    symbol_name,
+                    definition_path,
+                    definition_line,
+                    options,
+                },
+            )
+        },
+    )?;
+    state.skipped_large_files = state.skipped_large_files.saturating_add(manifest.oversized);
+    manifest.coordinates_match &= state.references_by_path.is_empty();
     Ok(RenameSourceScan {
-        source_revision,
+        manifest,
         references: state.exact,
         mentions: state.mentions,
         mention_count: state.mention_count,
@@ -437,15 +449,15 @@ fn collect_exact_rename_references(
         return Ok(exact_lines);
     };
     for reference in file_references {
-        let start =
-            usize::try_from(reference.start_byte()).map_err(|_| RenamePlanError::SourceChanged)?;
+        let start = usize::try_from(reference.start_byte())
+            .map_err(|_| RenamePlanError::EvidenceMismatch)?;
         let end =
-            usize::try_from(reference.end_byte()).map_err(|_| RenamePlanError::SourceChanged)?;
+            usize::try_from(reference.end_byte()).map_err(|_| RenamePlanError::EvidenceMismatch)?;
         let represented_site = input
             .snapshot
             .source()
             .get(start..end)
-            .ok_or(RenamePlanError::SourceChanged)?;
+            .ok_or(RenamePlanError::EvidenceMismatch)?;
         let line = one_based_line(input.snapshot.source(), start)?;
         exact_lines.insert(line);
         state.exact.push(RenameReferenceEvidence {
@@ -525,7 +537,7 @@ async fn attach_enclosing_symbols(
                     return Err(RenamePlanError::Cancelled);
                 }
                 let path = NormalizedPath::parse(&mention.path)
-                    .map_err(|_| RenamePlanError::SourceChanged)?;
+                    .map_err(|_| RenamePlanError::EvidenceMismatch)?;
                 let symbols = database
                     .current_symbols_at_range(CurrentSourceRangeLookup::new(
                         CurrentGenerationLookup::new(&project_id, &generation_id),
@@ -599,7 +611,7 @@ fn one_based_line(source: &str, start: usize) -> Result<u32, RenamePlanError> {
     let prefix = source
         .as_bytes()
         .get(..start)
-        .ok_or(RenamePlanError::SourceChanged)?;
+        .ok_or(RenamePlanError::EvidenceMismatch)?;
     u32::try_from(memchr_iter(b'\n', prefix).count())
         .ok()
         .and_then(|line| line.checked_add(1))
@@ -617,7 +629,7 @@ fn bounded_text(value: &str, maximum: usize) -> String {
 
 fn map_storage_error(error: &StorageError) -> RenamePlanError {
     match error {
-        StorageError::CurrentGenerationChanged => RenamePlanError::SourceChanged,
+        StorageError::CurrentGenerationChanged => RenamePlanError::GenerationChanged,
         _ => RenamePlanError::StorageUnavailable,
     }
 }

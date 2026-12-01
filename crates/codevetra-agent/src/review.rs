@@ -312,14 +312,14 @@ impl super::ProjectRuntime {
         cancellation: super::ProjectCancellation,
     ) -> Result<ReviewReport, ReviewError> {
         let comparison = discover_git_comparison(&self.root, options).await?;
-        let status = self
-            .freshness_status(cancellation)
+        let (snapshot, fresh) = self
+            .query_snapshot(cancellation)
             .await
             .map_err(|_| ReviewError::ProjectStateUnavailable)?;
-        let (project_id, freshness) = match status.snapshot {
+        let (project_id, freshness) = match snapshot {
             Some(snapshot) if snapshot.current.is_some() => (
                 Some(snapshot.project_id),
-                if status.fresh {
+                if fresh {
                     IndexFreshness::Current
                 } else {
                     IndexFreshness::Stale

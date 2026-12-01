@@ -78,6 +78,130 @@ impl Tree {
 }
 
 #[test]
+fn permission_denied_on_listed_sources_remains_a_walk_or_read_failure() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let tree = Tree::new()?;
+    let (files, _, _, _) = tree.query.observe(|| false)?;
+    let path = NormalizedPath::parse("a/deep/keep.rs")?;
+    assert!(files.iter().any(|file| file.path() == &path));
+    let parent = tree.path("a");
+    let child = parent.join("deep");
+    let options = crate::SourceReadOptions::new(crate::SourceLimits::new(1024)?, || false);
+    let previous = fs::metadata(&parent)?.permissions();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000))?;
+    let metadata = listed_directory_metadata(&child);
+    let walk = tree.query.observe(|| false);
+    let unreadable = tree
+        .query
+        .root
+        .read_listed_with_cancellation(&path, options);
+    let walk_error = walkdir::WalkDir::new(&child)
+        .into_iter()
+        .find_map(Result::err);
+    fs::set_permissions(&parent, previous)?;
+    assert_eq!(metadata.err(), Some(SourceDiscoveryError::Walk));
+    assert_eq!(walk.err(), Some(SourceDiscoveryError::Walk));
+    assert_eq!(
+        unreadable.err(),
+        Some(crate::SourceReadError::FileUnavailable)
+    );
+    let denied = walk_error.ok_or("expected denied walk")?;
+    assert_eq!(
+        denied.io_error().map(std::io::Error::kind),
+        Some(std::io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(
+        super::super::listed_walk_error(&denied),
+        SourceDiscoveryError::Walk
+    );
+    Ok(())
+}
+
+#[test]
+fn full_discovery_keeps_a_disappearing_listed_entry_as_a_walk_failure() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let root = SourceRoot::open(fixture.path())?;
+    let path = root.canonical_path().join("vanishes.rs");
+    fs::write(&path, "fn target() {}")?;
+    let mut collector = SourceCollector::new(
+        root.canonical_path(),
+        root.discovery_policy(),
+        DiscoveryLimits::new(10, 65_536)?,
+    );
+    let mut removal = Some(path);
+    let result = collector.collect_walk(
+        WalkRequest {
+            root: root.canonical_path(),
+            prefix: None,
+            nested_roots: &std::collections::BTreeSet::new(),
+        },
+        None,
+        &mut || {
+            // The sorted walker has enumerated the directory before yielding its root.
+            if let Some(path) = removal.take() {
+                fs::remove_file(path).unwrap_or_else(|e| panic!("remove listed file: {e}"));
+            }
+            false
+        },
+    );
+    assert!(removal.is_none());
+    assert_eq!(result, Err(SourceDiscoveryError::Walk));
+
+    // The full walk maps a disappearing entry back to Walk. Its underlying
+    // walker must still distinguish an I/O failure on an existing path.
+    let cycle = fixture.path().join("cycle");
+    std::os::unix::fs::symlink("cycle", &cycle)?;
+    let failure = walkdir::WalkDir::new(cycle)
+        .follow_links(true)
+        .into_iter()
+        .find_map(Result::err)
+        .ok_or("expected symlink loop")?;
+    assert!(failure.io_error().is_some());
+    assert_eq!(
+        super::super::listed_walk_error(&failure),
+        SourceDiscoveryError::Walk
+    );
+    Ok(())
+}
+
+#[test]
+fn a_listed_entry_disappearing_before_metadata_is_source_drift() -> TestResult {
+    let tree = Tree::new()?;
+    let root = tree.query.root.canonical_path();
+    let directory = root.join("b");
+    let mut listing = fs::read_dir(&directory)?;
+    let entry = listing.next().ok_or("empty fixture directory")??;
+    let Some(Entry::File { path: Ok(path), .. }) = Entry::from_entry(&tree.query.root, &entry)?
+    else {
+        return Err("source file was not enumerated".into());
+    };
+    fs::remove_file(entry.path())?;
+    let mut collector =
+        SourceCollector::new(root, tree.query.root.discovery_policy(), tree.query.limits);
+    assert!(matches!(
+        collector.insert_walk_file(&path, &entry.path()),
+        Err(SourceDiscoveryError::Changed)
+    ));
+    let mut scan = DirectoryScan {
+        previous: &tree.query,
+        next: tree.query.empty(),
+        cutoff: None,
+        recording: None,
+    };
+    let directories = scan.child_directories(root, &mut || false)?;
+    assert!(directories.contains(&directory));
+    fs::remove_dir(&directory)?;
+    assert!(matches!(
+        scan.child_directories(&directory, &mut || false),
+        Err(SourceDiscoveryError::Changed)
+    ));
+    Ok(())
+}
+
+#[test]
 fn disabling_listing_reuse_rereads_every_directory_at_both_request_fences() -> TestResult {
     let tree = Tree::warm()?;
     let mut query =
