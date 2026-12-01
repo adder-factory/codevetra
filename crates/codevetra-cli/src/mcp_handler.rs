@@ -1832,6 +1832,7 @@ struct StatusFeatureEvidence {
     languages: Value,
     readiness: Value,
     layer_findings: Vec<Value>,
+    biomarker_page: Option<Vec<StructuralFinding>>,
 }
 
 struct StatusReadinessParts {
@@ -1844,12 +1845,9 @@ struct StatusReadinessParts {
     numerical_state: &'static str,
 }
 
-struct StatusInventoryEvidence {
+struct StatusAgentReadinessEvidence {
     inventory: Value,
     languages: Value,
-}
-
-struct StatusAgentReadinessEvidence {
     summary_coverage: Value,
     summary_priority: Value,
     coverage: Value,
@@ -1861,6 +1859,7 @@ struct StatusStructuralReadinessEvidence {
     numerical: Value,
     numerical_state: &'static str,
     layer_findings: Vec<Value>,
+    biomarker_page: Option<Vec<StructuralFinding>>,
 }
 
 struct StatusRollupRequest<'context> {
@@ -1869,6 +1868,7 @@ struct StatusRollupRequest<'context> {
     source_settings: &'context ProjectSourceSettings,
     project_id: &'context ProjectId,
     layer_findings: Vec<Value>,
+    biomarker_page: Option<Vec<StructuralFinding>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16323,6 +16323,7 @@ async fn indexed_status_result(
         source_settings: &request.source_settings,
         project_id: &request.project_id,
         layer_findings: features.layer_findings,
+        biomarker_page: features.biomarker_page,
     })
     .await?;
     if request.cancellation.is_cancelled() {
@@ -16437,12 +16438,10 @@ async fn load_status_features(
     handler: &CodeVetraMcpHandler,
     request: &IndexedStatusRequest,
 ) -> Result<StatusFeatureEvidence, ToolError> {
-    let (inventory, agent, structural) = tokio::join!(
-        load_status_inventory(handler, request),
+    let (agent, structural) = tokio::join!(
         load_status_agent_readiness(handler, request),
         load_status_structural_readiness(handler, request),
     );
-    let inventory = inventory?;
     let agent = agent?;
     let structural = structural?;
     let readiness = status_feature_readiness(
@@ -16458,28 +16457,11 @@ async fn load_status_features(
         },
     );
     Ok(StatusFeatureEvidence {
-        inventory: inventory.inventory,
-        languages: inventory.languages,
+        inventory: agent.inventory,
+        languages: agent.languages,
         readiness,
         layer_findings: structural.layer_findings,
-    })
-}
-
-async fn load_status_inventory(
-    handler: &CodeVetraMcpHandler,
-    request: &IndexedStatusRequest,
-) -> Result<StatusInventoryEvidence, ToolError> {
-    let database = handler.runtime.database();
-    let started = std::time::Instant::now();
-    let (inventory, languages) = database
-        .current_status_inventory(&request.project_id, &status_generation_id(request)?)
-        .await
-        .map_err(|error| status_phase_error("inventory", started, &error))?;
-    let inventory = serde_json::to_value(inventory).map_err(internal_error)?;
-    let languages = serde_json::to_value(languages).map_err(internal_error)?;
-    Ok(StatusInventoryEvidence {
-        inventory,
-        languages,
+        biomarker_page: structural.biomarker_page,
     })
 }
 
@@ -16491,13 +16473,23 @@ async fn load_status_agent_readiness(
     let started = std::time::Instant::now();
     let generation = status_generation_id(request)?;
     let (readiness, coverage, summary_priority) = tokio::join!(
-        database.current_agent_readiness(&request.project_id, &generation, &request.summary_policy),
+        database.current_status_inventory_and_readiness(
+            &request.project_id,
+            &generation,
+            &request.summary_policy
+        ),
         database.current_coverage_stats(&request.project_id, None),
         database.summary_priority_queue_stats(&request.project_id),
     );
-    let (summaries, roles) =
-        readiness.map_err(|error| status_phase_error("summary_and_roles", started, &error))?;
-    let mut summary_coverage = serde_json::to_value(summaries).map_err(internal_error)?;
+    let combined = readiness.map_err(|error| match error {
+        codevetra_db::StatusInventoryReadinessError::Inventory(error) => {
+            status_phase_error("inventory", started, &error)
+        }
+        codevetra_db::StatusInventoryReadinessError::Readiness(error) => {
+            status_phase_error("summary_and_roles", started, &error)
+        }
+    })?;
+    let mut summary_coverage = serde_json::to_value(combined.summaries).map_err(internal_error)?;
     if !request.options.summary_breakdown {
         summary_coverage
             .as_object_mut()
@@ -16505,6 +16497,8 @@ async fn load_status_agent_readiness(
             .remove("byModel");
     }
     Ok(StatusAgentReadinessEvidence {
+        inventory: serde_json::to_value(combined.inventory).map_err(internal_error)?,
+        languages: serde_json::to_value(combined.languages).map_err(internal_error)?,
         summary_coverage,
         summary_priority: serde_json::to_value(
             summary_priority
@@ -16515,7 +16509,7 @@ async fn load_status_agent_readiness(
             coverage.map_err(|error| status_phase_error("coverage", started, &error))?,
         )
         .map_err(internal_error)?,
-        roles: serde_json::to_value(roles).map_err(internal_error)?,
+        roles: serde_json::to_value(combined.roles).map_err(internal_error)?,
     })
 }
 
@@ -16534,10 +16528,17 @@ async fn load_status_structural_readiness(
         if !biomarkers_enabled {
             return Ok(None);
         }
+        if request.options.top_biomarkers == 0 {
+            return database
+                .cached_current_structural_finding_stats(&request.project_id)
+                .await
+                .map(|stats| stats.map(|stats| (stats, Vec::new())));
+        }
+        let query = StructuralFindingQuery::new(request.options.top_biomarkers)?
+            .with_minimum_severity(StructuralFindingSeverity::Warning);
         database
-            .cached_current_structural_finding_stats(&request.project_id)
+            .cached_structural_finding_page(&request.project_id, &query)
             .await
-            .map(Some)
     };
     let (findings, layers, numerical) = tokio::join!(
         finding_stats_future,
@@ -16550,14 +16551,16 @@ async fn load_status_structural_readiness(
         )),
     );
     let layer_findings = status_layer_findings(biomarkers_enabled, layers)?;
-    let biomarker_stats = match findings {
-        Ok(Some(Some(findings))) => {
-            serde_json::to_value(merge_layer_finding_stats(findings, layer_findings.len())?)
-                .map_err(internal_error)?
-        }
-        Ok(Some(None)) => status_biomarker_stats_pending(),
-        Ok(None) => json!({"state": "disabled_by_project_config"}),
-        Err(error) => status_biomarker_stats_unavailable(&error),
+    let (biomarker_stats, biomarker_page) = match findings {
+        Ok(Some((stats, rows))) => (
+            serde_json::to_value(merge_layer_finding_stats(stats, layer_findings.len())?)
+                .map_err(internal_error)?,
+            Some(rows),
+        ),
+        Ok(None) if biomarkers_enabled => (status_biomarker_stats_pending(), None),
+        Ok(None) => (json!({"state": "disabled_by_project_config"}), None),
+        Err(error) if request.options.top_biomarkers > 0 => return Err(internal_error(error)),
+        Err(error) => (status_biomarker_stats_unavailable(&error), None),
     };
     let numerical = numerical.map_err(|error| status_phase_error("numerical", started, &error))?;
     let numerical_freshness = if request.status.fresh {
@@ -16572,6 +16575,7 @@ async fn load_status_structural_readiness(
     );
     Ok(StatusStructuralReadinessEvidence {
         biomarker_stats,
+        biomarker_page,
         numerical: serde_json::to_value(numerical).map_err(internal_error)?,
         numerical_state,
         layer_findings,
@@ -16637,29 +16641,15 @@ async fn load_status_rollups(request: StatusRollupRequest<'_>) -> Result<Value, 
             .query_structural_hotspots(request.project_id, query)
             .await
     };
-    let biomarker_future = async {
-        if request.options.top_biomarkers == 0 {
-            return Ok((Vec::new(), "not_requested"));
+    let hotspots = hotspot_future.await.map_err(internal_error)?;
+    let (biomarkers, biomarker_rollup_state) = match request.biomarker_page {
+        _ if request.options.top_biomarkers == 0 => (Vec::new(), "not_requested"),
+        _ if !request.source_settings.enable_biomarkers() => {
+            (Vec::new(), "disabled_by_project_config")
         }
-        if !request.source_settings.enable_biomarkers() {
-            return Ok((Vec::new(), "disabled_by_project_config"));
-        }
-        if database
-            .cached_current_structural_finding_stats(request.project_id)
-            .await?
-            .is_none()
-        {
-            return Ok((Vec::new(), "not_computed"));
-        }
-        let query = StructuralFindingQuery::new(request.options.top_biomarkers)?
-            .with_minimum_severity(StructuralFindingSeverity::Warning);
-        database
-            .query_current_structural_findings(request.project_id, &query)
-            .await
-            .map(|findings| (findings, "ready"))
+        Some(rows) => (rows, "ready"),
+        None => (Vec::new(), "not_computed"),
     };
-    let (hotspots, biomarkers) = tokio::join!(hotspot_future, biomarker_future);
-    let (biomarkers, biomarker_rollup_state) = biomarkers.map_err(internal_error)?;
     let mut biomarkers = biomarkers
         .into_iter()
         .map(|finding| serde_json::to_value(finding).map_err(internal_error))
@@ -16683,7 +16673,7 @@ async fn load_status_rollups(request: StatusRollupRequest<'_>) -> Result<Value, 
         "topBiomarkers": request.options.top_biomarkers,
         "biomarkerRollupState": biomarker_rollup_state,
         "summaryBreakdown": request.options.summary_breakdown,
-        "hotspots": hotspots.map_err(internal_error)?,
+        "hotspots": hotspots,
         "biomarkers": biomarkers,
         "hotspotScoreModel": "pagerank_plus_normalized_structural_pressure_and_git_churn",
         "filtersAppliedBeforeLimit": true

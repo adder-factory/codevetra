@@ -3,12 +3,36 @@ use std::{collections::BTreeMap, time::Duration};
 use codevetra_domain::{NormalizedPath, ProjectId, SourceLanguage};
 use serde::Serialize;
 
-const FILE_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const FILE_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FILE_ROWS: u16 = 2_000;
 const MAX_FILE_DEPENDENCY_ROWS: u16 = 500;
 const MAX_PATH_REGEX_BYTES: usize = 8_192;
 
 mod native;
+pub(crate) use native::status::{FileSymbolCounts, StatusFiles};
+
+/// The status phase whose original read failed.
+#[derive(Debug, thiserror::Error)]
+pub enum StatusInventoryReadinessError {
+    /// Reading the file inventory or its publication fence failed.
+    #[error(transparent)]
+    Inventory(StorageError),
+    /// Reading the summary and role evidence or its publication fence failed.
+    #[error(transparent)]
+    Readiness(StorageError),
+}
+
+/// Inventory, summary coverage and role counts from one current generation.
+pub struct StatusInventoryReadiness {
+    /// Path-ordered file sample and complete project totals.
+    pub inventory: FileSurfaceResult,
+    /// Counts and source bytes for every indexed language.
+    pub languages: Vec<FileLanguageAggregate>,
+    /// Summary counts under the requested eligibility policy.
+    pub summaries: crate::SummaryCoverageStats,
+    /// Exact digest-compatible role distribution.
+    pub roles: Vec<crate::AgentRoleCount>,
+}
 
 /// Database-side file inventory filters applied before the response cap.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -189,6 +189,21 @@ impl NativeDatabase {
         project: &ProjectId,
         request: &StructuralFindingQuery,
     ) -> Result<Vec<StructuralFinding>, StorageError> {
+        Ok(self
+            .cached_structural_finding_page(project, request)
+            .await?
+            .map_or_default(|(_, rows)| rows))
+    }
+
+    /// Read complete totals and the requested ranked page from the same cached relation.
+    /// An absent or superseded relation has no page, including for an empty result.
+    /// # Errors
+    /// Rejects invalid limits, corrupt rows or exhausted native read bounds.
+    pub async fn cached_structural_finding_page(
+        &self,
+        project: &ProjectId,
+        request: &StructuralFindingQuery,
+    ) -> Result<Option<(StructuralFindingStats, Vec<StructuralFinding>)>, StorageError> {
         self.require_project(project)?;
         validate_limit(request.limit)?;
         let request = request.clone();
@@ -197,7 +212,7 @@ impl NativeDatabase {
             move |transaction, budget| {
                 let mut output =
                     crate::retrieval::native::RankedRows::new(usize::from(request.limit), order);
-                visit_current(transaction, budget, |row, _| {
+                let computed = visit_current(transaction, budget, |row, _| {
                     if matches(&row, &request)? {
                         output.insert(row);
                     }
@@ -206,7 +221,7 @@ impl NativeDatabase {
                     }
                     Ok(())
                 })?;
-                Ok(output.into_vec())
+                Ok(computed.map(|run| (run.stats, output.into_vec())))
             },
         )
         .await

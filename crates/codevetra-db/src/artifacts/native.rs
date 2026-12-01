@@ -23,6 +23,7 @@ use num_traits::ToPrimitive as _;
 use std::collections::BTreeMap;
 
 const NAMESPACE: StateNamespace = StateNamespace::Artifacts;
+const SCOPE_INDEX_PREFIX: &str = "s/";
 const WRITE_BYTES: u32 = 1_048_576;
 const WRITE_ROWS: u32 = 8;
 
@@ -349,7 +350,7 @@ fn primary(id: u64) -> String {
 }
 fn scope_key(kind: Kind, scope: Scope, key: &str) -> String {
     format!(
-        "s/{}/{}/{}",
+        "{SCOPE_INDEX_PREFIX}{}/{}/{}",
         kind.as_str(),
         scope.as_str(),
         blake3::hash(key.as_bytes()).to_hex()

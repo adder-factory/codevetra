@@ -6,11 +6,15 @@ use super::{
 };
 use crate::{
     NativeDatabase, StorageError, SummaryCandidatePolicy, SummaryCoverageStats,
+    file_intelligence::{
+        FILE_QUERY_TIMEOUT, FileSymbolCounts, StatusFiles, StatusInventoryReadiness,
+        StatusInventoryReadinessError,
+    },
     native_database::decode,
-    retrieval::native::visit_declarations,
-    rocks::{GraphSnapshot, ReadBudget, RocksError, StateTransaction},
+    retrieval::native::visit_declarations_metered,
+    rocks::{GraphSnapshot, ReadBudget, ReadCost, RocksError, StateAccess, StateTransaction},
 };
-use codevetra_domain::{ContentDigest, GenerationId, ProjectId, SymbolId};
+use codevetra_domain::{ContentDigest, FileId, GenerationId, ProjectId, SymbolId};
 use std::collections::BTreeMap;
 
 const PAGE: usize = 16;
@@ -51,13 +55,105 @@ impl NativeDatabase {
         self.state(
             crate::rocks::StateAccess::read_only(Some(generation.clone())),
             move |tx, budget| {
-                let snapshot = tx.graph_snapshot()?;
-                let graph = snapshot.graph(budget)?;
-                ReadinessReader { tx, graph: &graph }.counts(&policy, budget)
+                counts_with_declarations(tx, &policy, budget, |_, _| Ok(()))
+                    .map(|(counts, _)| counts)
             },
         )
         .await
     }
+}
+
+type AgentCounts = (SummaryCoverageStats, Vec<AgentRoleCount>);
+
+/// The inventory's part of the shared declaration pass retains its physical
+/// cost, including invisible versions, until the file stage consumes it.
+struct CountedDeclarations {
+    files: FileSymbolCounts,
+    cost: ReadCost,
+}
+
+impl CountedDeclarations {
+    fn read(
+        tx: &StateTransaction<'_>,
+        policy: &SummaryCandidatePolicy,
+        budget: &mut ReadBudget,
+    ) -> Result<(AgentCounts, Self), RocksError> {
+        let mut files = FileSymbolCounts::default();
+        let (counts, cost) =
+            counts_with_declarations(tx, policy, budget, |file, kind| files.observe(file, kind))?;
+        Ok((counts, Self { files, cost }))
+    }
+
+    fn inventory(
+        self,
+        files: StatusFiles,
+        budget: &mut ReadBudget,
+    ) -> Result<(crate::FileSurfaceResult, Vec<crate::FileLanguageAggregate>), RocksError> {
+        self.cost.charge_to(budget)?;
+        files.finish(self.files, budget)
+    }
+}
+
+impl NativeDatabase {
+    /// Collect file inventory and agent readiness with a single declaration scan.
+    /// Each admitted stage checks the same publication and original deadline.
+    /// # Errors
+    /// Rejects invalid project or publication, corrupt facts, and exhausted read bounds.
+    pub async fn current_status_inventory_and_readiness(
+        &self,
+        project: &ProjectId,
+        generation: &GenerationId,
+        policy: &SummaryCandidatePolicy,
+    ) -> Result<StatusInventoryReadiness, StatusInventoryReadinessError> {
+        use StatusInventoryReadinessError::{Inventory, Readiness};
+        self.require_project(project).map_err(Inventory)?;
+        let control = Self::request_control(FILE_QUERY_TIMEOUT).map_err(Readiness)?;
+        let policy = policy.clone();
+        Self::with_request(control, async {
+            let access = StateAccess::read_only(Some(generation.clone()));
+            let (files, declarations) = tokio::join!(
+                self.state(access.clone(), |tx, budget| {
+                    let snapshot = tx.graph_snapshot()?;
+                    let files = StatusFiles::read(&snapshot.graph(budget)?, budget)?;
+                    Ok((files, budget.take_remaining()))
+                }),
+                self.state(access.clone(), move |tx, budget| CountedDeclarations::read(
+                    tx, &policy, budget
+                )),
+            );
+            let (files, remaining) = files.map_err(Inventory)?;
+            let ((summaries, roles), counts) = declarations.map_err(Readiness)?;
+            let (inventory, languages) = self
+                .state(access, move |tx, worker| {
+                    remaining.apply_to(worker)?;
+                    let inventory = counts.inventory(files, worker)?;
+                    tx.graph_snapshot()?.verify_current(worker)?;
+                    Ok(inventory)
+                })
+                .await
+                .map_err(Inventory)?;
+            Ok(StatusInventoryReadiness {
+                inventory,
+                languages,
+                summaries,
+                roles,
+            })
+        })
+        .await
+    }
+}
+
+fn counts_with_declarations(
+    tx: &StateTransaction<'_>,
+    policy: &SummaryCandidatePolicy,
+    budget: &mut ReadBudget,
+    observe: impl FnMut(FileId, &str) -> Result<(), RocksError>,
+) -> Result<(AgentCounts, ReadCost), RocksError> {
+    let snapshot = tx.graph_snapshot()?;
+    let graph = snapshot.graph(budget)?;
+    let counts = ReadinessReader { tx, graph: &graph }.counts(policy, budget, observe)?;
+    snapshot.verify_current(budget)?;
+    Ok(counts)
 }
 
 struct ReadinessReader<'a, 'view, 'store> {
@@ -69,7 +165,8 @@ impl ReadinessReader<'_, '_, '_> {
         &self,
         policy: &SummaryCandidatePolicy,
         budget: &mut ReadBudget,
-    ) -> Result<(SummaryCoverageStats, Vec<AgentRoleCount>), RocksError> {
+        mut observe: impl FnMut(FileId, &str) -> Result<(), RocksError>,
+    ) -> Result<(AgentCounts, ReadCost), RocksError> {
         let Self { tx, graph } = *self;
 
         let lengths = summaries::documentation_lengths(graph, budget)?;
@@ -83,10 +180,21 @@ impl ReadinessReader<'_, '_, '_> {
             roles: BTreeMap::new(),
             retained: 0,
         };
+        // Every indexed role and summary has a scope pointer. An empty range
+        // proves all candidate lookups would miss in this transaction.
+        let has_scopes = !tx
+            .scan(NAMESPACE, super::SCOPE_INDEX_PREFIX.as_bytes())
+            .page(None, 1, budget)?
+            .rows
+            .is_empty();
         let mut page = Vec::with_capacity(PAGE);
-        visit_declarations(graph, budget, |symbol, budget| {
+        let cost = visit_declarations_metered(graph, budget, |symbol, budget| {
             let summary = summaries::eligible(&symbol, policy, &lengths);
             output.summaries.eligible_symbols += u64::from(summary);
+            observe(symbol.file_id, &symbol.symbol_kind)?;
+            if !has_scopes {
+                return Ok(());
+            }
             page.push(Candidate {
                 id: symbol.symbol_id,
                 digest: symbol.structural_digest,
@@ -109,7 +217,7 @@ impl ReadinessReader<'_, '_, '_> {
             .map(|(role, symbols)| AgentRoleCount { role, symbols })
             .collect::<Vec<_>>();
         roles.sort_by(|a, b| b.symbols.cmp(&a.symbols).then(a.role.cmp(&b.role)));
-        Ok((output.summaries, roles))
+        Ok(((output.summaries, roles), cost))
     }
 }
 

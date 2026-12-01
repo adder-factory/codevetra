@@ -76,6 +76,14 @@ impl RecordKey {
         encoded
     }
 
+    /// Exclusive end of this terminated key's version chain. A binary child
+    /// that continues with an escaped zero sorts after this boundary.
+    pub(super) fn after_versions(&self) -> Vec<u8> {
+        let mut encoded = escape(&self.0);
+        encoded.extend_from_slice(&[0, 1]);
+        encoded
+    }
+
     pub(super) fn at_sequence(&self, sequence: u64) -> Vec<u8> {
         let mut encoded = self.prefix();
         encoded.extend_from_slice(&(!sequence).to_be_bytes());

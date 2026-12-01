@@ -149,21 +149,84 @@ async fn populate(db: &NativeDatabase) -> TestResult {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn populated_status_readiness_is_exact_bounded_and_generation_fenced() -> TestResult {
-    let root = tempfile::tempdir()?;
+async fn database(
+    root: &std::path::Path,
+) -> TestResult<(StorageRuntime, AsyncProjectStore, NativeDatabase)> {
     let runtime = StorageRuntime::new(WorkerPolicy::default())?;
     let store = AsyncProjectStore::open(
         &runtime,
-        crate::rocks::ProjectOpening::new(
-            root.path().to_owned(),
-            digest(1),
-            StorePolicy::default(),
-        ),
+        crate::rocks::ProjectOpening::new(root.to_owned(), digest(1), StorePolicy::default()),
         &request()?,
     )
     .await?;
     let db = NativeDatabase::new(store.clone(), &digest(1));
+    Ok((runtime, store, db))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn current_graph_read_rejects_publication_between_declaration_pages() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (runtime, store, db) = database(root.path()).await?;
+    let control = request()?;
+    publish(&store, 1, facts()).await?;
+    let expected = GenerationId::from_uuid_v8([1; 16]);
+    let (content, version) = store
+        .with_request(&control)
+        .read(
+            Some(expected.clone()),
+            ReadBudget::new(8, 4096, Duration::from_secs(10))?,
+            |snapshot, _| {
+                let revision = snapshot.revision();
+                Ok((
+                    revision.content_digest.clone().ok_or(RocksError::Format)?,
+                    revision.digest_version.ok_or(RocksError::Format)?,
+                ))
+            },
+        )
+        .await?;
+    let writer = store
+        .with_request(&control)
+        .begin_revision(
+            GenerationId::from_uuid_v8([2; 16]),
+            digest(9),
+            Duration::from_secs(30),
+        )
+        .await?;
+    store
+        .with_request(&control)
+        .seal(&writer, content, version)
+        .await?;
+    let (entered, first_page) = tokio::sync::oneshot::channel();
+    let (release, published) = std::sync::mpsc::sync_channel(1);
+    let read = db.graph(&expected, Duration::from_secs(20), move |graph, budget| {
+        let (_, next) = graph.declarations(None, 4, budget)?;
+        let after = next.ok_or(RocksError::Format)?;
+        entered.send(()).map_err(|()| RocksError::Cancelled)?;
+        published
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| RocksError::Cancelled)?;
+        Ok(graph.declarations(Some(&after), 4, budget)?.0.len())
+    });
+    let replace = async {
+        first_page.await?;
+        store.with_request(&control).publish(&writer).await?;
+        release.send(())?;
+        TestResult::Ok(())
+    };
+    let (result, replaced) = tokio::join!(read, replace);
+    replaced?;
+    runtime.shutdown(&control).await?;
+    assert!(
+        matches!(result, Err(StorageError::CurrentGenerationChanged)),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn populated_status_readiness_is_exact_bounded_and_generation_fenced() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (runtime, store, db) = database(root.path()).await?;
     publish(&store, 1, facts()).await?;
     populate(&db).await?;
     let policy = SummaryCandidatePolicy::default();
@@ -173,7 +236,9 @@ async fn populated_status_readiness_is_exact_bounded_and_generation_fenced() -> 
             let mut budget = ReadBudget::new(1800, 4 * 1_048_576, Duration::from_secs(5))?;
             let snapshot = tx.graph_snapshot()?;
             let graph = snapshot.graph(&mut budget)?;
-            ReadinessReader { tx, graph: &graph }.counts(&policy, &mut budget)
+            ReadinessReader { tx, graph: &graph }
+                .counts(&policy, &mut budget, |_, _| Ok(()))
+                .map(|(counts, _)| counts)
         })
         .await?;
     assert_base_counts(&coverage, &roles);
@@ -188,6 +253,17 @@ async fn populated_status_readiness_is_exact_bounded_and_generation_fenced() -> 
     assert_eq!(inventory.0.total_files(), 1);
     assert_eq!(inventory.0.total_symbols(), 257);
     assert_eq!(serde_json::to_value(&inventory.1)?[0]["symbols"], 257);
+    let combined = db
+        .current_status_inventory_and_readiness(
+            db.project_id(),
+            &GenerationId::from_uuid_v8([1; 16]),
+            &SummaryCandidatePolicy::default(),
+        )
+        .await?;
+    assert_eq!(combined.inventory, inventory.0);
+    assert_eq!(combined.languages, inventory.1);
+    assert_eq!(combined.summaries, coverage);
+    assert_eq!(combined.roles, roles);
     publish(&store, 2, facts()).await?;
     assert!(matches!(
         db.current_agent_readiness(
@@ -215,6 +291,186 @@ async fn populated_status_readiness_is_exact_bounded_and_generation_fenced() -> 
         Err(StorageError::CurrentGenerationChanged)
     ));
     reject_broken_scope(&db).await?;
+    runtime.shutdown(&request()?).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_artifact_scope_index_needs_no_per_symbol_lookups() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (runtime, store, db) = database(root.path()).await?;
+    publish(&store, 1, facts()).await?;
+    let (coverage, roles) = db
+        .state(
+            StateAccess::read_only(Some(GenerationId::from_uuid_v8([1; 16]))),
+            |tx, _| {
+                // 257 documents, 257 declarations, manifest and publication fence.
+                // The empty scope index fits without hitting every missing symbol key.
+                let mut budget = ReadBudget::new(516, 4 * 1_048_576, Duration::from_secs(10))?;
+                counts_with_declarations(
+                    tx,
+                    &SummaryCandidatePolicy::default(),
+                    &mut budget,
+                    |_, _| Ok(()),
+                )
+                .map(|(counts, _)| counts)
+            },
+        )
+        .await?;
+    assert_eq!(coverage.eligible_symbols, 256);
+    assert_eq!(coverage.pending_symbols, 256);
+    assert_eq!(roles, Vec::<AgentRoleCount>::new());
+    runtime.shutdown(&request()?).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_status_inventory_preserves_file_and_language_symbol_counts() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (runtime, store, db) = database(root.path()).await?;
+    let mut data = facts();
+    data.documents.clear();
+    data.symbols.truncate(4);
+    data.symbols[0].symbol_kind = "file".into();
+    for (id, path, language) in [(2, "a.py", "python"), (3, "empty.rs", "rust")] {
+        data.files.push(FileInput {
+            file_id: FileId::from_uuid_v8([id; 16]),
+            normalized_path: path.into(),
+            language: language.into(),
+            ..data.files[0].clone()
+        });
+    }
+    for symbol in &mut data.symbols[2..] {
+        symbol.file_id = data.files[1].file_id.clone();
+    }
+    publish(&store, 1, data).await?;
+    let report = db
+        .current_status_inventory_and_readiness(
+            db.project_id(),
+            &GenerationId::from_uuid_v8([1; 16]),
+            &SummaryCandidatePolicy::default(),
+        )
+        .await?;
+    assert_eq!(report.inventory.total_files(), 3);
+    assert_eq!(report.inventory.total_symbols(), 3);
+    assert_eq!(report.inventory.files()[0].path(), "a.py");
+    assert_eq!(report.inventory.files()[0].symbol_count(), 2);
+    assert_eq!(
+        serde_json::to_value(report.languages)?,
+        serde_json::json!([
+            {"language": "rust", "files": 2, "symbols": 1, "bytes": 2},
+            {"language": "python", "files": 1, "symbols": 2, "bytes": 1}
+        ])
+    );
+    runtime.shutdown(&request()?).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_and_standalone_numerical_reads_agree_on_file_coverage() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (runtime, store, db) = database(root.path()).await?;
+    let mut data = facts();
+    for (id, language, parse_status) in [
+        (2, "rust", FileParseStatus::Partial),
+        (3, "rust", FileParseStatus::Failed),
+        (4, "rust", FileParseStatus::Skipped),
+        (5, "python", FileParseStatus::Parsed),
+    ] {
+        data.files.push(FileInput {
+            file_id: FileId::from_uuid_v8([id; 16]),
+            normalized_path: format!("src/{id}"),
+            language: language.into(),
+            parse_status,
+            ..data.files[0].clone()
+        });
+    }
+    publish(&store, 1, data).await?;
+    let generation = GenerationId::from_uuid_v8([1; 16]);
+    let lookup = || crate::CurrentGenerationLookup::new(db.project_id(), &generation);
+    let standalone = db.current_numerical_site_stats(lookup()).await?;
+    assert_eq!(
+        (
+            standalone.supported_files(),
+            standalone.analyzed_files(),
+            standalone.unanalyzed_files()
+        ),
+        (4, 2, 2)
+    );
+    db.project_snapshot_by_root(&codevetra_domain::project_root_identity(&digest(1)))
+        .await?
+        .ok_or("missing snapshot")?;
+    assert!(
+        db.generation_file_totals
+            .numerical_coverage(&generation)
+            .is_some()
+    );
+    assert_eq!(db.current_numerical_site_stats(lookup()).await?, standalone);
+    runtime.shutdown(&request()?).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_declarations_keep_the_inventory_row_and_byte_allowances() -> TestResult {
+    use crate::retrieval::native::{visit_declarations, visit_files};
+
+    const BYTES: usize = 1_048_576;
+    let root = tempfile::tempdir()?;
+    let (runtime, store, db) = database(root.path()).await?;
+    publish(&store, 1, facts()).await?;
+    let mut updated = facts();
+    updated.symbols.pop();
+    updated.documents.pop();
+    publish(&store, 2, updated).await?;
+
+    db.state(
+        StateAccess::read_only(Some(GenerationId::from_uuid_v8([2; 16]))),
+        |tx, admission| {
+            let snapshot = tx.graph_snapshot()?;
+            let graph = snapshot.graph(admission)?;
+            let allowance = |rows, bytes| ReadBudget::new(rows, bytes, Duration::from_secs(10));
+            // The original inventory charged one file, 256 visible declarations
+            // and a tombstoned declaration. Measure serialized bytes independently
+            // using its ordinary page reads.
+            let mut original = allowance(258, BYTES)?;
+            visit_declarations(&graph, &mut original, |_, _| Ok(()))?;
+            let declaration_bytes = BYTES - original.remaining_bytes();
+            visit_files(&graph, &mut original, |_, _| Ok(()))?;
+            let all_bytes = BYTES - original.remaining_bytes();
+            for (rows, bytes, expected) in [
+                (
+                    257,
+                    BYTES,
+                    Err(RocksError::Limit {
+                        resource: "read_rows",
+                    }),
+                ),
+                (
+                    258,
+                    declaration_bytes,
+                    Err(RocksError::Limit {
+                        resource: "read_bytes",
+                    }),
+                ),
+                (258, all_bytes, Ok(256)),
+            ] {
+                let (_, declarations) =
+                    CountedDeclarations::read(tx, &SummaryCandidatePolicy::default(), admission)?;
+                let mut limited = allowance(rows, bytes)?;
+                let files = StatusFiles::read(&graph, &mut limited)?;
+                let mut joined = allowance(1024, BYTES)?;
+                limited.take_remaining().apply_to(&mut joined)?;
+                assert_eq!(
+                    declarations
+                        .inventory(files, &mut joined)
+                        .map(|(inventory, _)| inventory.total_symbols()),
+                    expected
+                );
+            }
+            Ok(())
+        },
+    )
+    .await?;
     runtime.shutdown(&request()?).await?;
     Ok(())
 }

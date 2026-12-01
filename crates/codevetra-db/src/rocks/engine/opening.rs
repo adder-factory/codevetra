@@ -32,6 +32,16 @@ impl ProjectOpening {
     }
 
     pub(in crate::rocks) fn open(&self, control: Option<StorageRequest>) -> Result<ProjectStore> {
+        self.open_with_options(control, database_options)
+    }
+
+    pub(super) fn open_with_options(
+        &self,
+        control: Option<StorageRequest>,
+        options_for: impl FnOnce(
+            StorePolicy,
+        ) -> (rocksdb::Options, Vec<rocksdb::ColumnFamilyDescriptor>),
+    ) -> Result<ProjectStore> {
         if let Some(control) = &control {
             control.check()?;
         }
@@ -78,7 +88,7 @@ impl ProjectOpening {
         if let Some(control) = &control {
             control.check()?;
         }
-        let (options, families) = database_options(policy);
+        let (options, families) = options_for(policy);
         let database = DB::open_cf_descriptors(&options, &directory, families)
             .map_err(|_| operation("open"))?;
         let store = ProjectStore {

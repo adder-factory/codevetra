@@ -87,7 +87,76 @@ pub struct ReadBudget {
     control: Option<super::StorageRequest>,
 }
 
+/// Consumable capacity carried across stages under the same parent request.
+/// Each worker keeps its own live cancellation and owner controls.
+pub(crate) struct ReadRemainder {
+    rows: usize,
+    bytes: usize,
+    deadline: Instant,
+}
+
+impl ReadRemainder {
+    pub(crate) fn apply_to(self, worker: &mut ReadBudget) -> Result<()> {
+        worker.remaining_rows = worker.remaining_rows.min(self.rows);
+        worker.remaining_bytes = worker.remaining_bytes.min(self.bytes);
+        worker.deadline = worker.deadline.min(self.deadline);
+        worker.checkpoint()
+    }
+}
+
+/// Physical work shared by two independently admitted reads.
+#[derive(Default)]
+pub(crate) struct ReadCost {
+    rows: usize,
+    bytes: usize,
+}
+
+impl ReadCost {
+    /// Meter a page load on its original allowance. Nested visitor lookups are
+    /// outside this call and retain their own accounting.
+    pub(crate) fn measure<T>(
+        &mut self,
+        budget: &mut ReadBudget,
+        read: impl FnOnce(&mut ReadBudget) -> Result<T>,
+    ) -> Result<T> {
+        let (rows, bytes) = (budget.remaining_rows, budget.remaining_bytes);
+        let value = read(budget)?;
+        self.rows =
+            self.rows
+                .checked_add(rows - budget.remaining_rows)
+                .ok_or(RocksError::Limit {
+                    resource: "read_rows",
+                })?;
+        self.bytes = self
+            .bytes
+            .checked_add(bytes - budget.remaining_bytes)
+            .ok_or(RocksError::Limit {
+                resource: "read_bytes",
+            })?;
+        Ok(value)
+    }
+
+    pub(crate) fn charge_to(self, budget: &mut ReadBudget) -> Result<()> {
+        budget.debit(self.rows, self.bytes)
+    }
+}
+
 impl ReadBudget {
+    /// Move the unspent physical allowance and its absolute deadline to a later
+    /// worker. The source can no longer authorize another row.
+    pub(crate) fn take_remaining(&mut self) -> ReadRemainder {
+        ReadRemainder {
+            rows: std::mem::take(&mut self.remaining_rows),
+            bytes: std::mem::take(&mut self.remaining_bytes),
+            deadline: self.deadline,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn remaining_bytes(&self) -> usize {
+        self.remaining_bytes
+    }
+
     const MAXIMUM_TIMEOUT: Duration = Duration::from_secs(300);
     const MAXIMUM_STREAM_ROWS: usize = 2_000_000;
     const MAXIMUM_STREAM_BYTES: usize = 8 * 1024 * MIB;
@@ -163,10 +232,14 @@ impl ReadBudget {
     }
 
     pub(super) fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.debit(1, bytes)
+    }
+
+    fn debit(&mut self, rows: usize, bytes: usize) -> Result<()> {
         self.checkpoint()?;
         self.remaining_rows = self
             .remaining_rows
-            .checked_sub(1)
+            .checked_sub(rows)
             .ok_or(RocksError::Limit {
                 resource: "read_rows",
             })?;

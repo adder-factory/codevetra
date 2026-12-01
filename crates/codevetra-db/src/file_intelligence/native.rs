@@ -13,70 +13,13 @@ use crate::{
     retrieval::native::{RankedRows, in_directory, visit_declarations, visit_files},
     rocks::{GraphLink, GraphSnapshot, ReadBudget, RocksError},
 };
-use codevetra_domain::{FileId, GenerationId, SymbolId};
+use codevetra_domain::{FileId, SymbolId};
+
+pub(super) mod status;
 
 type FileRows = BTreeMap<FileId, (FileInput, u64)>;
 
 impl NativeDatabase {
-    /// Read status inventory totals, one path-ordered file, and all language totals.
-    /// The inventory and language rollup share one generation and symbol scan.
-    /// # Errors
-    /// Rejects project mismatch, a replaced generation, or exhausted native bounds.
-    pub async fn current_status_inventory(
-        &self,
-        project: &ProjectId,
-        generation: &GenerationId,
-    ) -> Result<(FileSurfaceResult, Vec<FileLanguageAggregate>), StorageError> {
-        self.require_project(project)?;
-        self.graph(generation, FILE_QUERY_TIMEOUT, |graph, budget| {
-            let mut output = FileSurfaceResult {
-                files: Vec::new(),
-                total_files: 0,
-                total_bytes: 0,
-                total_symbols: 0,
-                truncated: false,
-            };
-            let mut selected = RankedRows::new(1, |a: &FileSurfaceRow, b| a.path.cmp(&b.path));
-            let mut aggregates = FileAggregates::default();
-            for (_, (file, symbols)) in file_rows(graph, budget)? {
-                output.total_files += 1;
-                output.total_bytes = output
-                    .total_bytes
-                    .checked_add(file.byte_size)
-                    .ok_or(RocksError::Format)?;
-                output.total_symbols = output
-                    .total_symbols
-                    .checked_add(symbols)
-                    .ok_or(RocksError::Format)?;
-                aggregates.add(AggregateKey::Language(&file.language), &file, symbols)?;
-                selected.insert(FileSurfaceRow {
-                    path: file.normalized_path,
-                    language: file.language,
-                    byte_size: file.byte_size,
-                    parse_status: file.parse_status.as_str().to_owned(),
-                    symbol_count: symbols,
-                });
-            }
-            output.files = selected.into_vec();
-            output.truncated = output.total_files > output.files.len() as u64;
-            let mut languages = aggregates
-                .languages
-                .into_iter()
-                .map(
-                    |(language, (files, symbols, bytes))| FileLanguageAggregate {
-                        language,
-                        files,
-                        symbols,
-                        bytes,
-                    },
-                )
-                .collect::<Vec<_>>();
-            languages.sort_by(|a, b| b.files.cmp(&a.files).then(a.language.cmp(&b.language)));
-            Ok((output, languages))
-        })
-        .await
-    }
-
     /// Return complete inventory totals and a bounded path-ordered page.
     /// # Errors
     /// Rejects invalid project, filters, limits, or exhausted native reads.
@@ -280,13 +223,7 @@ fn dependency_files(
     let mut workspace = 0_usize;
     let mut anchor = None;
     visit_files(graph, budget, |file, _| {
-        workspace =
-            workspace.saturating_add(file.normalized_path.len() + file.language.len() + 256);
-        if workspace > 32 * 1_048_576 {
-            return Err(RocksError::Limit {
-                resource: "file_workspace_bytes",
-            });
-        }
+        charge_file(&mut workspace, &file)?;
         if file.normalized_path == path {
             anchor = Some(file.file_id.clone());
         }
@@ -324,13 +261,7 @@ fn file_rows(
     let mut files = BTreeMap::new();
     let mut workspace = 0_usize;
     visit_files(graph, budget, |file, _| {
-        workspace =
-            workspace.saturating_add(file.normalized_path.len() + file.language.len() + 256);
-        if workspace > 32 * 1_048_576 {
-            return Err(RocksError::Limit {
-                resource: "file_workspace_bytes",
-            });
-        }
+        charge_file(&mut workspace, &file)?;
         files.insert(file.file_id.clone(), (file, 0_u64));
         Ok(())
     })?;
@@ -342,6 +273,20 @@ fn file_rows(
         Ok(())
     })?;
     Ok(files)
+}
+
+const FILE_WORKSPACE_BYTES: usize = 32 * 1_048_576;
+const FILE_ENTRY_BYTES: usize = 256;
+
+fn charge_file(workspace: &mut usize, file: &FileInput) -> Result<(), RocksError> {
+    *workspace = workspace
+        .saturating_add(file.normalized_path.len() + file.language.len() + FILE_ENTRY_BYTES);
+    if *workspace > FILE_WORKSPACE_BYTES {
+        return Err(RocksError::Limit {
+            resource: "file_workspace_bytes",
+        });
+    }
+    Ok(())
 }
 
 fn path_regex(request: &FileSurfaceQuery) -> Result<Option<regex::Regex>, StorageError> {

@@ -36,6 +36,26 @@ immutable snapshot. Every lookup re-seeks and checks the logical key and
 published revision. Read budgets include adjacent records inspected while
 seeking a missing key.
 
+Paged table and posting scans reuse one range iterator on the graph view.
+Each continuation seeks its exclusive cursor under the original prefix,
+snapshot, row and byte allowance, deadline, and cancellation control. The
+iterator is released at exhaustion or when its range is replaced. Scans leave
+data blocks out of the shared block cache. A current-generation graph query
+rechecks the publication pointer before returning evidence.
+
+Status counts each declaration once for file inventory, summary coverage and
+roles. An empty artifact scope index proves that every candidate role and
+summary lookup would miss in that snapshot. Numerical readiness uses the Rust
+parse counts collected during the project file summary. Requested biomarker rows and their full totals come
+from the same stored relation.
+
+The ignored `measure_compacted_status_and_review_scans` database test times
+both read shapes against the same flushed, compacted graph. Each sample
+reopens the database with a cold block cache. The test reports time, native
+iterator opens, SST index bytes read, and cache bytes still pinned after the
+view is dropped. Run it with
+`python3 scripts/rust-dev.py test --locked -p codevetra-db --lib measure_compacted_status_and_review_scans -- --ignored --nocapture`.
+
 Async calls carry deadlines and cooperative cancellation through queue wait
 and execution. A WAL sync already in progress cannot be interrupted safely;
 the owner retains that work and reports its actual commit outcome. These Rust

@@ -65,13 +65,11 @@ fn scan_pages_continue_across_tombstones_and_unpublished_only_keys() -> TestResu
         )],
     )?;
     let snapshot = store.current_snapshot(None)?;
+    let scan = snapshot.scan_prefix(Collection::Graph, b"");
+    let mut allowance = budget()?;
     let mut cursor = None;
     for expected in [b"a", b"b"] {
-        let page = snapshot.scan_prefix(Collection::Graph, b"").page(
-            cursor.as_ref(),
-            1,
-            &mut budget()?,
-        )?;
+        let page = scan.page(cursor.as_ref(), 1, &mut allowance)?;
         assert_eq!(page.rows.len(), 0);
         assert_eq!(
             page.next_after.as_ref().map(RecordKey::as_bytes),
@@ -79,19 +77,53 @@ fn scan_pages_continue_across_tombstones_and_unpublished_only_keys() -> TestResu
         );
         cursor = page.next_after;
     }
-    let page =
-        snapshot
-            .scan_prefix(Collection::Graph, b"")
-            .page(cursor.as_ref(), 1, &mut budget()?)?;
+    let page = scan.page(cursor.as_ref(), 1, &mut allowance)?;
     assert_eq!(page.rows.len(), 1);
     assert_eq!(page.rows[0].0.as_bytes(), b"c");
     assert_eq!(page.rows[0].1, b"visible");
-    let final_page = snapshot.scan_prefix(Collection::Graph, b"").page(
-        page.next_after.as_ref(),
-        1,
-        &mut budget()?,
-    )?;
+    let final_page = scan.page(page.next_after.as_ref(), 1, &mut allowance)?;
     assert!(final_page.rows.is_empty() && final_page.next_after.is_none());
+    Ok(())
+}
+
+#[test]
+fn interleaved_scans_reseek_the_exclusive_key_in_the_right_range() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let store = ProjectStore::open(
+        root.path(),
+        &ContentDigest::from_bytes([7; 32]),
+        StorePolicy::default(),
+    )?;
+    publish(
+        &store,
+        1,
+        &[
+            row(Collection::Graph, b"a", b"first")?,
+            row(Collection::Graph, b"a\0", b"child")?,
+            row(Collection::Graph, b"b", b"last")?,
+            row(Collection::Search, b"a", b"search")?,
+        ],
+    )?;
+    let snapshot = store.current_snapshot(None)?;
+    let reader = snapshot.scan_reader();
+    let mut allowance = budget()?;
+    let first = reader.page(Collection::Graph, b"a", None, 1, &mut allowance)?;
+    let after = first.next_after.ok_or("missing cursor")?;
+    assert_eq!(first.rows[0].1, b"first");
+    let search = reader.page(Collection::Search, b"a", None, 1, &mut allowance)?;
+    assert_eq!(search.rows[0].1, b"search");
+    let last = reader.page(Collection::Graph, b"b", None, 1, &mut allowance)?;
+    assert_eq!(last.rows[0].1, b"last");
+    let child = reader.page(Collection::Graph, b"a", Some(&after), 1, &mut allowance)?;
+    assert_eq!(child.rows[0].1, b"child");
+    let repeated = reader.page(Collection::Graph, b"a", None, 1, &mut allowance)?;
+    assert_eq!(repeated.rows[0].1, b"first");
+    assert!(matches!(
+        reader.page(Collection::Graph, b"b", Some(&after), 1, &mut allowance),
+        Err(RocksError::Limit {
+            resource: "scan_request"
+        })
+    ));
     Ok(())
 }
 

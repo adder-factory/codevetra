@@ -50,7 +50,9 @@ impl<'database> GraphRead<'database> {
             self.store
                 .with_request(&self.request)
                 .read(Some(self.expected), self.budget, move |snapshot, budget| {
-                    read(&snapshot.graph(budget)?, budget)
+                    let evidence = read(&snapshot.graph(budget)?, budget)?;
+                    snapshot.verify_current(budget)?;
+                    Ok(evidence)
                 })
                 .await
                 .map_err(storage_error)
