@@ -48,6 +48,7 @@ codevetra embedding-status [PROJECT]
 codevetra embed [PROJECT]
 codevetra find <QUERY> --by auto|name|content|env|sql|build|path|reference|bm25|hybrid
   [--format text|json] [--compact]
+codevetra find EXAMPLE_SETTING --by env --path-filter src --language typescript
 codevetra context <TASK> [--exact-name NAME] [--exact-path PATH] [--exact-reference TEXT]
 codevetra entry-points [--bucket routes|cli|cli-commands|mcp-tools|cli-files|public-exports]
   [--limit 20]
@@ -83,6 +84,22 @@ operator output.
 `--format json|text` selector. `--format text` renders bounded name/kind/path
 rows with freshness and truncation; `--compact` remains an independent exact-
 name JSON payload modifier and is still passed unchanged to the retrieval tool.
+
+Content, environment, SQL and build-context searches page through the current
+generation's indexed files. Use `--path-filter` for a case-sensitive literal
+substring of the project-relative path and `--language` for the indexed language.
+Content queries match Rust regular expressions one live source line at a time.
+Searches retain up to 500 hits in a reproducible order, taking the first matching
+line of each path in path order before the second matching line of any path.
+
+The live read budget is 1,000,000 bytes per file and 256 MiB per search.
+In JSON, `evidence.warnings` explains omissions and how to narrow the search.
+Text output prints
+the same guidance, including for empty partial results. `filesPrunedBySize`
+counts files whose live length rules out a regex match. A reference warning
+identifies the file and line when the 200-character display snippet clips evidence.
+A request that exhausts
+its deadline or native read allowance returns an error with narrowing guidance.
 
 Exact-name find checks live source after reading the returned generation's
 page. If publication changes the generation during the lookup, each retry

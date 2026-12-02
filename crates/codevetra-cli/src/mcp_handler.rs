@@ -26,8 +26,9 @@ use codevetra_agent::{
     RetrievalFailureStage, RetrievalOptions, RetrievalRequest, ReviewError, ReviewOptions,
     RoleCandidate, RoleVerdict, SourceCompareError, SourceCompareOptions, SourceContextOptions,
     SourceContextRequest, SourceSearchError, SourceSearchHit, SourceSearchOptions,
-    SupervisorStatus, SymbolSourceContext, TestEvidenceError, TestEvidenceOptions,
-    TestEvidenceReport, VerificationCommand, WorkingTreeOverlayRequest, judge_dead_code_candidates,
+    SourceSearchReport, SupervisorStatus, SymbolSourceContext, TestEvidenceError,
+    TestEvidenceOptions, TestEvidenceReport, VerificationCommand, WorkingTreeOverlayRequest,
+    judge_dead_code_candidates,
 };
 use codevetra_db::{
     AgentArtifactContent, AgentArtifactKind, AgentArtifactQuery, AgentArtifactScope,
@@ -7591,22 +7592,9 @@ impl FindSourceTools<'_> {
             ],
         )?;
         let query = required_bounded_text(arguments, "query", CONTEXT_QUERY_MAXIMUM_BYTES)?;
-        let path_prefix =
-            optional_bounded_text(arguments, "pathFilter", CONTEXT_ANCHOR_MAXIMUM_BYTES)?
-                .map(NormalizedPath::parse)
-                .transpose()
-                .map_err(|_| invalid_arguments())?;
-        let language = optional_bounded_text(arguments, "language", 64)?
-            .map(|language| {
-                SourceLanguage::from_stable_str(&language.to_ascii_lowercase())
-                    .ok_or_else(invalid_arguments)
-            })
-            .transpose()?;
-        let options = SourceSearchOptions::new(query, limit)
-            .map_err(source_search_error)?
-            .with_case_sensitive(optional_bool(arguments, "caseSensitive")?.unwrap_or(false))
-            .with_path_filter(path_prefix)
-            .with_language(language);
+        let options = SourceSearchScope::parse(arguments)?
+            .apply(SourceSearchOptions::new(query, limit).map_err(source_search_error)?)
+            .with_case_sensitive(optional_bool(arguments, "caseSensitive")?.unwrap_or(false));
         let report = self
             .runtime
             .search_source(project_id, options, cancellation)
@@ -7624,6 +7612,8 @@ impl FindSourceTools<'_> {
             },
             &json!({
                 "by": "content",
+                "truncated": !report.warnings().is_empty(),
+                "warnings": report.warnings(),
                 "report": report,
             }),
         )
@@ -7643,6 +7633,7 @@ impl FindSourceTools<'_> {
             cancellation,
         } = request;
         let query = parse_source_reference_query(arguments, axis)?;
+        let scope = SourceSearchScope::parse(arguments)?;
         let source_settings =
             load_project_source_settings(self.runtime.project_root_for_host_operations())
                 .map_err(project_llm_error)?;
@@ -7663,8 +7654,11 @@ impl FindSourceTools<'_> {
             .runtime
             .search_source(
                 project_id,
-                SourceSearchOptions::new(pattern, FIND_SOURCE_MAXIMUM_LIMIT)
-                    .map_err(source_search_error)?
+                scope
+                    .apply(
+                        SourceSearchOptions::new(pattern, FIND_SOURCE_MAXIMUM_LIMIT)
+                            .map_err(source_search_error)?,
+                    )
                     .with_case_sensitive(true),
                 cancellation,
             )
@@ -19853,8 +19847,8 @@ fn find_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
         "differentLanguage": {"type": "boolean"},
         "languageFilter": {"type": "string", "minLength": 1, "maxLength": FIND_FILTER_MAXIMUM_BYTES},
         "caseSensitive": {"type": "boolean", "description": "Content regex only; false by default."},
-        "pathFilter": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "Content search only: case-sensitive literal substring of a normalized project-relative path; not a glob or regex."},
-        "language": {"type": "string", "minLength": 1, "maxLength": FIND_FILTER_MAXIMUM_BYTES, "description": "Content regex language filter."},
+        "pathFilter": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "Content, env, sql and build: case-sensitive literal substring of a normalized project-relative path; not a glob or regex."},
+        "language": {"type": "string", "minLength": 1, "maxLength": FIND_FILTER_MAXIMUM_BYTES, "description": "Indexed language filter for content, env, sql and build searches."},
         "key": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "Exact environment variable, SQL relation, or build-context identifier."},
         "op": {"type": "string", "enum": ["read", "write", "ddl"], "description": "SQL reference operation filter."},
         "includeTests": {"type": "boolean", "default": true, "description": "Environment and SQL axes only."},
@@ -19867,11 +19861,19 @@ fn find_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
     });
     read_definition(ReadDefinition {
         name: FIND_TOOL,
-        description: "Find symbols by exact/fuzzy/semantic/intent evidence, search source with safe regex and enclosing-symbol attribution, or locate environment-variable, SQL-relation, and module build-context references. Native BM25/fuzzy and model-scoped vector provenance remain explicit; delta cursors are bounded and query-scoped.",
+        description: "Find symbols by exact/fuzzy/semantic/intent evidence, search source with safe regex and enclosing-symbol attribution, or locate environment-variable, SQL-relation, and module build-context references. Native BM25/fuzzy and model-scoped vector provenance remain explicit; delta cursors are bounded and query-scoped. Source scan warnings identify partial coverage or omitted results and how to narrow with pathFilter.",
         schema,
         required: &["by"],
         annotations,
-    })
+    })?.with_output_schema(json!({
+        "type": "object",
+        "properties": {"evidence": {"properties": {
+            "warnings": {"type": "array", "items": {"type": "string"},
+                "description": "For content, env, sql and build searches, names the bounds or omissions and gives a narrower scope or a source location to inspect."},
+            "truncated": {"type": "boolean",
+                "description": "For source searches, true when coverage or returned evidence is partial."}
+        }}}
+    }))
 }
 
 fn find_query_maximum_bytes(by: &str) -> usize {
@@ -19925,6 +19927,33 @@ fn parse_find_request(arguments: &Map<String, Value>) -> Result<ParsedFindReques
     })
 }
 
+struct SourceSearchScope {
+    path: Option<NormalizedPath>,
+    language: Option<SourceLanguage>,
+}
+
+impl SourceSearchScope {
+    fn parse(arguments: &Map<String, Value>) -> Result<Self, ToolError> {
+        let path = optional_bounded_text(arguments, "pathFilter", CONTEXT_ANCHOR_MAXIMUM_BYTES)?
+            .map(NormalizedPath::parse)
+            .transpose()
+            .map_err(|_| invalid_arguments())?;
+        let language = optional_bounded_text(arguments, "language", 64)?
+            .map(|language| {
+                SourceLanguage::from_stable_str(&language.to_ascii_lowercase())
+                    .ok_or_else(invalid_arguments)
+            })
+            .transpose()?;
+        Ok(Self { path, language })
+    }
+
+    fn apply(self, options: SourceSearchOptions) -> SourceSearchOptions {
+        options
+            .with_path_filter(self.path)
+            .with_language(self.language)
+    }
+}
+
 fn parse_source_reference_query(
     arguments: &Map<String, Value>,
     axis: FindAxis,
@@ -19939,8 +19968,6 @@ fn parse_source_reference_query(
             "differentLanguage",
             "languageFilter",
             "caseSensitive",
-            "pathFilter",
-            "language",
             "since",
             "compact",
             "fields",
@@ -20034,15 +20061,31 @@ fn source_reference_key_matches(axis: FindAxis, key: &str, selected: &str) -> bo
             .is_some_and(|part| part.eq_ignore_ascii_case(selected))
 }
 
-fn source_reference_scan(report: &impl Serialize) -> Result<Value, ToolError> {
+fn source_reference_scan(report: &SourceSearchReport) -> Result<Value, ToolError> {
     let mut scan = serde_json::to_value(report).map_err(|_| ToolError::internal())?;
-    if let Some(object) = scan.as_object_mut() {
-        object.remove("hits");
+    let object = scan.as_object_mut().ok_or_else(ToolError::internal)?;
+    object.remove("hits");
+    if let Some(hit) = report.hits().iter().find(|hit| hit.snippet_truncated()) {
+        let warnings = object
+            .get_mut("warnings")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(ToolError::internal)?;
+        warnings.push(json!(format!(
+            "The 200-character snippet limit can hide references on matching lines. Inspect {}:{} directly or narrow the search with pathFilter (--path-filter).",
+            hit.path().as_str().escape_debug(), hit.line()
+        )));
     }
     Ok(scan)
 }
 
 fn source_reference_presentation(input: &SourceReferencePresentation<'_>) -> Value {
+    let mut warnings = input.scan["warnings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if input.total_references > usize::from(input.limit) {
+        warnings.push(json!("The reference result limit omitted matches. Narrow the search with pathFilter (--path-filter) or a more specific key."));
+    }
     json!({
         "by": input.query.axis.as_str(),
         "key": input.query.key,
@@ -20051,7 +20094,8 @@ fn source_reference_presentation(input: &SourceReferencePresentation<'_>) -> Val
         "references": input.references,
         "rollup": input.rollup,
         "totalExtractedReferences": input.total_references,
-        "truncated": input.total_references > usize::from(input.limit),
+        "truncated": !warnings.is_empty(),
+        "warnings": warnings,
         "scan": input.scan,
         "provenance": "bounded_live_source_pattern_with_enclosing_symbol_attribution",
         "confidence": "pattern_evidence_not_ast_proof",
@@ -26201,6 +26245,18 @@ fn source_search_error(error: SourceSearchError) -> ToolError {
             ToolErrorCode::NotReady,
             "Current-generation source inventory is unavailable",
         ),
+        SourceSearchError::Deadline => safe_error(
+            ToolErrorCode::Timeout,
+            "Source search deadline reached. Narrow the search with pathFilter (--path-filter).",
+        ),
+        SourceSearchError::ReadCapacity => safe_error(
+            ToolErrorCode::NotReady,
+            "Native source search read capacity reached. Narrow the search with pathFilter (--path-filter).",
+        ),
+        SourceSearchError::GenerationChanged => safe_error(
+            ToolErrorCode::Conflict,
+            "Source search generation changed. Retry against the current generation.",
+        ),
         SourceSearchError::ProjectUnavailable => safe_error(
             ToolErrorCode::NotFound,
             "CodeVetra project source root is unavailable",
@@ -30966,6 +31022,9 @@ pub fn target(value: u32) -> u32 {
                         && description.contains("not a glob or regex")
                 })
         );
+        let evidence = &find["outputSchema"]["properties"]["evidence"]["properties"];
+        assert_eq!(evidence["warnings"]["items"]["type"], "string");
+        assert_eq!(evidence["truncated"]["type"], "boolean");
         let entry_points = tools
             .iter()
             .find(|tool| tool["name"] == ENTRY_POINTS_TOOL)
@@ -32484,6 +32543,22 @@ pub fn target(value: u32) -> u32 {
     }
 
     async fn verify_reported_find_and_node_regressions(handler: &CodeVetraMcpHandler) {
+        for (axis, key, file) in [
+            ("env", "CODEVETRA_TOKEN", "src/server.ts"),
+            ("sql", "orders", "src/lib.rs"),
+            ("build", "__dirname", "src/server.ts"),
+        ] {
+            let scoped = execute_live_tool(
+                handler,
+                FIND_TOOL,
+                json!({"by": axis, "key": key, "pathFilter": file}),
+            )
+            .await;
+            let evidence = &scoped["structuredContent"]["evidence"];
+            assert_eq!(evidence["scan"]["indexedFiles"], 1);
+            assert_eq!(evidence["references"][0]["path"], file);
+            assert_eq!(evidence["truncated"], false);
+        }
         let scoped_content = execute_live_tool(
             handler,
             FIND_TOOL,

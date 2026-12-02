@@ -9,7 +9,9 @@ const MAX_FILE_DEPENDENCY_ROWS: u16 = 500;
 const MAX_PATH_REGEX_BYTES: usize = 8_192;
 
 mod native;
+mod source_inventory;
 pub(crate) use native::status::{FileSymbolCounts, StatusFiles};
+pub use source_inventory::{SourceFileCursor, SourceFilePage, SourceLineCandidate};
 
 /// The status phase whose original read failed.
 #[derive(Debug, thiserror::Error)]

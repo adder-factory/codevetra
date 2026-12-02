@@ -500,7 +500,7 @@ alternative. With `minCommits: 0` it ranks structure alone as
 `ready_without_history`. A stopped inventory reports its deadline, read or
 workspace bound, or generation change instead of a generic failure.
 
-### Find content mode
+### Find content and source references
 
 `codevetra_find` content mode treats `query` as a bounded Rust regular
 expression. Its optional `pathFilter` is a case-sensitive literal substring of
@@ -508,7 +508,29 @@ the normalized project-relative path, not a glob or another regular
 expression; a basename such as `lib.rs`, a directory segment, or a longer path
 fragment therefore scopes the scanned inventory directly. Invalid expressions
 return a safe parser category and zero-based byte offset without echoing the
-query text.
+query text. The `env`, `sql` and `build` axes accept the same `pathFilter` and
+`language` filters. For example, `{"by":"env","key":"EXAMPLE_SETTING","pathFilter":"src"}`
+searches indexed paths containing `src`.
+
+The search reads file metadata in pages from one generation. It applies path
+and language filters before opening source, and skips file contents when the
+live byte length is shorter than any possible regex match. Other candidates,
+including those for expressions without a required literal, receive a bounded
+live line scan. BM25 documents contain selected extracted terms and cannot
+establish absence from comments, strings or arbitrary substrings.
+
+Inspect `evidence.warnings` on all four axes. These messages
+identify the 256 MiB byte budget, the result limit, the 1,000,000-byte per-file
+limit or unavailable files. An empty partial response describes only the source
+the scan covered. `indexedFiles` counts all indexed files matching the scope,
+`filesScanned` counts files read and searched, and `filesPrunedBySize` counts
+files ruled out by length. `bytesConsidered` charges live bytes admitted for
+reading. Reference responses retain the scan counters under `scan` and also
+set `truncated` when source coverage or the returned references are incomplete.
+A matching line longer than the 200-character snippet can hide a reference
+from extraction. The warning identifies a project-relative path and line to inspect.
+A deadline or native read-capacity error includes guidance to retry with a
+narrower scope.
 
 ### Node and graph batches
 
