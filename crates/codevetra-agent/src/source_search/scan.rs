@@ -51,34 +51,51 @@ impl SourceScan {
             if batch.len() == 1 {
                 self.scan_file(context, &batch[0], maximum)?;
             } else {
-                thread::scope(|scope| {
-                    let mut workers = Vec::new();
-                    for chunk in batch.chunks(batch.len().div_ceil(SCAN_CONCURRENCY)) {
-                        workers.push(
-                            thread::Builder::new()
-                                .spawn_scoped(scope, move || {
-                                    let mut part = Self::default();
-                                    for file in chunk {
-                                        context.check()?;
-                                        part.scan_file(context, file, maximum)?;
-                                    }
-                                    Ok::<_, SourceSearchError>(part)
-                                })
-                                .map_err(|_| SourceSearchError::WorkerFailed)?,
-                        );
-                    }
-                    for worker in workers {
-                        let part = worker
-                            .join()
-                            .map_err(|_| SourceSearchError::WorkerFailed)??;
-                        self.merge(part, context.limit);
-                    }
-                    Ok::<_, SourceSearchError>(())
-                })?;
+                self.scan_batch(context, batch, maximum)?;
             }
             files = rest;
         }
         Ok(())
+    }
+
+    /// Scans `batch` on scoped workers and merges their parts in worker order.
+    fn scan_batch(
+        &mut self,
+        context: &ScanContext,
+        batch: &[FileInput],
+        maximum: u64,
+    ) -> Result<(), SourceSearchError> {
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for chunk in batch.chunks(batch.len().div_ceil(SCAN_CONCURRENCY)) {
+                workers.push(
+                    thread::Builder::new()
+                        .spawn_scoped(scope, move || Self::scan_chunk(context, chunk, maximum))
+                        .map_err(|_| SourceSearchError::WorkerFailed)?,
+                );
+            }
+            for worker in workers {
+                let part = worker
+                    .join()
+                    .map_err(|_| SourceSearchError::WorkerFailed)??;
+                self.merge(part, context.limit);
+            }
+            Ok(())
+        })
+    }
+
+    /// One worker's share of a batch, scanned into its own part.
+    fn scan_chunk(
+        context: &ScanContext,
+        chunk: &[FileInput],
+        maximum: u64,
+    ) -> Result<Self, SourceSearchError> {
+        let mut part = Self::default();
+        for file in chunk {
+            context.check()?;
+            part.scan_file(context, file, maximum)?;
+        }
+        Ok(part)
     }
 
     fn scan_file(
