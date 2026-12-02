@@ -1836,8 +1836,13 @@ fn render_find_text_content(structured: &Map<String, Value>) -> Option<String> {
     let rows = find_text_rows(evidence);
     let total = find_text_total(evidence).unwrap_or(rows.len());
     let mut output = format!("CodeVetra find ({freshness})\n");
+    let truncated = find_text_truncated(evidence);
     if rows.is_empty() {
-        output.push_str("No matches.");
+        output.push_str(if truncated {
+            "No matches in the returned results (truncated)."
+        } else {
+            "No matches."
+        });
         if let Some(reason) = evidence
             .get("abstention")
             .or_else(|| evidence.get("state"))
@@ -1845,17 +1850,23 @@ fn render_find_text_content(structured: &Map<String, Value>) -> Option<String> {
         {
             let _ = write!(output, " Reason: {reason}.");
         }
-        return Some(output);
-    }
-    let _ = write!(
-        output,
-        "{total} result{}",
-        if total == 1 { "" } else { "s" }
-    );
-    if find_text_truncated(evidence) {
-        output.push_str(" (truncated)");
+    } else {
+        let _ = write!(
+            output,
+            "{total} result{}",
+            if total == 1 { "" } else { "s" }
+        );
+        if truncated {
+            output.push_str(" (truncated)");
+        }
     }
     output.push('\n');
+    for warning in find_text_warnings(evidence)
+        .iter()
+        .filter_map(Value::as_str)
+    {
+        let _ = writeln!(output, "{warning}");
+    }
     for row in rows {
         output.push_str("- ");
         output.push_str(&find_text_row(&row));
@@ -1888,6 +1899,7 @@ fn find_text_total(evidence: &Value) -> Option<usize> {
     for pointer in [
         "/total",
         "/totalCount",
+        "/totalExtractedReferences",
         "/report/total",
         "/report/totalMatches",
         "/report/totalMatchesInScannedFiles",
@@ -1901,16 +1913,24 @@ fn find_text_total(evidence: &Value) -> Option<usize> {
     None
 }
 
+fn find_text_warnings(evidence: &Value) -> &[Value] {
+    ["/warnings", "/report/warnings", "/scan/warnings"]
+        .into_iter()
+        .find_map(|pointer| evidence.pointer(pointer).and_then(Value::as_array))
+        .map_or(&[], Vec::as_slice)
+}
+
 fn find_text_truncated(evidence: &Value) -> bool {
-    [
-        "/truncated",
-        "/report/truncated",
-        "/report/resultTruncated",
-        "/report/byteBudgetTruncated",
-        "/report/fileInventoryTruncated",
-    ]
-    .into_iter()
-    .any(|pointer| evidence.pointer(pointer).and_then(Value::as_bool) == Some(true))
+    !find_text_warnings(evidence).is_empty()
+        || [
+            "/truncated",
+            "/report/truncated",
+            "/report/resultTruncated",
+            "/report/byteBudgetTruncated",
+            "/report/fileInventoryTruncated",
+        ]
+        .into_iter()
+        .any(|pointer| evidence.pointer(pointer).and_then(Value::as_bool) == Some(true))
 }
 
 fn find_text_row(row: &Value) -> String {
@@ -2474,6 +2494,22 @@ mod tests {
             .err(),
             Some(ParseFailure::Clap(_))
         );
+    }
+
+    #[test]
+    fn empty_source_find_text_explains_the_scan_bound() {
+        let warning =
+            "Source byte budget reached. Narrow the search with pathFilter (--path-filter).";
+        for evidence in [
+            serde_json::json!({"report": {"hits": [], "byteBudgetTruncated": true, "warnings": [warning]}}),
+            serde_json::json!({"references": [], "scan": {"byteBudgetTruncated": true, "warnings": [warning]}}),
+        ] {
+            let structured = serde_json::json!({"freshness": "current", "evidence": evidence});
+            let rendered = structured.as_object().and_then(render_find_text_content);
+            assert!(
+                rendered.is_some_and(|text| text.contains(warning) && text.contains("truncated"))
+            );
+        }
     }
 
     #[test]

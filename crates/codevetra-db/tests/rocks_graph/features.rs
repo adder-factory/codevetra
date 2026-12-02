@@ -16,6 +16,59 @@ fn document(value: u8) -> DocumentId {
     DocumentId::from_uuid_v8([value; 16])
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_search_candidates_preserve_custom_kinds_and_the_single_line_prefix() -> TestResult {
+    use codevetra_db::{CurrentGenerationLookup, CurrentSourceRangeLookup, SourceLineRange};
+    use codevetra_domain::{NormalizedPath, SymbolKind};
+
+    let root = tempfile::tempdir()?;
+    let runtime = StorageRuntime::new(WorkerPolicy::default())?;
+    let store = AsyncProjectStore::open(
+        &runtime,
+        codevetra_db::rocks::ProjectOpening::new(
+            root.path().to_owned(),
+            digest(1),
+            StorePolicy::default(),
+        ),
+        &request()?,
+    )
+    .await?;
+    let mut facts = raw_facts(21, vec![]);
+    facts.symbols[0].symbol_kind = "custom_declaration".to_owned();
+    let file_id = facts.files[0].file_id.clone();
+    store
+        .with_request(&request()?)
+        .publish_graph(input(1, canonical(facts)?)?)
+        .await?;
+    let database = NativeDatabase::new(store, &digest(1));
+    let generation = generation(1);
+    let lookup = CurrentGenerationLookup::new(database.project_id(), &generation);
+    let candidates = database
+        .current_source_line_candidates(lookup, &[(file_id, 1)])
+        .await?;
+    let single = database
+        .current_symbols_at_range(CurrentSourceRangeLookup::new(
+            lookup,
+            SourceLineRange::new(&NormalizedPath::parse("src/lib.rs")?, 1, 1),
+            20,
+        ))
+        .await?;
+    let [rows] = candidates.as_slice() else {
+        return Err("expected one source line".into());
+    };
+    assert_eq!(rows.len(), 20);
+    assert!(
+        rows.iter().map(|row| &row.symbol_id).eq(single
+            .iter()
+            .map(codevetra_db::CurrentSymbolRecord::symbol_id))
+    );
+    assert_eq!(single[0].symbol_kind(), "custom_declaration");
+    assert_eq!(rows[0].kind, None);
+    assert_eq!(rows[1].kind, Some(SymbolKind::Function));
+    runtime.shutdown(&request()?).await?;
+    Ok(())
+}
+
 fn searchable(changed: bool) -> TestResult<CanonicalGenerationFacts> {
     let mut facts = raw_facts(2, vec![edge(1, 2, "native")]);
     for symbol in &mut facts.symbols {

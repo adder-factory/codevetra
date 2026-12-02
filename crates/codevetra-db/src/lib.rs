@@ -52,7 +52,8 @@ pub use coverage::{
 pub use file_intelligence::{
     FileAggregateResult, FileDependencyDirection, FileDependencyQuery, FileDependencyResult,
     FileDependencyRow, FileDirectoryAggregate, FileLanguageAggregate, FileSurfaceQuery,
-    FileSurfaceResult, FileSurfaceRow, StatusInventoryReadiness, StatusInventoryReadinessError,
+    FileSurfaceResult, FileSurfaceRow, SourceFileCursor, SourceFilePage, SourceLineCandidate,
+    StatusInventoryReadiness, StatusInventoryReadinessError,
 };
 pub use history::{
     FileCochangeFact, FileCochangeMetrics, FileCochangeQuery, FileCochangeRecord, FileHistoryFact,
