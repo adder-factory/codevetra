@@ -156,14 +156,14 @@ jobs:
             asset_target: linux-x64
             shell: bash
             cache_key: release-linux-x64
-            build_image: rust:1.100.0-trixie@sha256:1e626a07e55b67d7fe19de7a590519e0cf4b75cf3788b058fa75cf4d599d9b5a
+            build_image: rust:1.100.1-trixie@sha256:93e5c1d19bd4c5af43700bb09111ce7de1f34e1658ce9a6ecb31c1e3054532c0
             runtime_image: debian:13-slim@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
           - os: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
             asset_target: linux-arm64
             shell: bash
             cache_key: release-linux-arm64
-            build_image: rust:1.100.0-trixie@sha256:5e152e7f94073f13c31dfe32c7ae396116ca0735eb1ae4096f62ea86a7d4de73
+            build_image: rust:1.100.1-trixie@sha256:ad2612941af57f00b5d33f31714e3b5969a273dcef68eafd95b8d82f8013e106
             runtime_image: debian:13-slim@sha256:65d15c0ac2dd6639a130a05ffaf36b9d60697ef8d07125d79aecaaa9871bc97b
           - os: macos-26
             rust_target: aarch64-apple-darwin
