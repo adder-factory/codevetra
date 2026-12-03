@@ -421,6 +421,9 @@ fn wait_for_stdio_owner<T>(
     };
     // Tokio services storage and timers on its worker threads while this
     // thread polls the scoped signal listener and the admission future.
+    // block_in_place needs the multi-thread runtime (#[tokio::main]); keep
+    // admission on it. A SIGINT landing between the final poll and the
+    // listener drop is consumed once; the next one sees the restored action.
     tokio::task::block_in_place(|| {
         let driver = LocalRuntime::new().map_err(setup_error)?;
         driver.block_on(async {
