@@ -575,7 +575,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      CODEVETRA_LINUX_BUILD_IMAGE: rust:1.100.0-trixie@sha256:1e626a07e55b67d7fe19de7a590519e0cf4b75cf3788b058fa75cf4d599d9b5a
+      CODEVETRA_LINUX_BUILD_IMAGE: rust:1.100.1-trixie@sha256:93e5c1d19bd4c5af43700bb09111ce7de1f34e1658ce9a6ecb31c1e3054532c0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

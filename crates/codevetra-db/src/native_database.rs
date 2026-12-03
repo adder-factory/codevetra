@@ -243,7 +243,7 @@ impl NativeDatabase {
     }
 }
 
-fn budget(timeout: Duration) -> Result<ReadBudget, StorageError> {
+pub(crate) fn budget(timeout: Duration) -> Result<ReadBudget, StorageError> {
     ReadBudget::streaming(2_000_000, 1024 * 1_048_576, timeout).map_err(storage_error)
 }
 

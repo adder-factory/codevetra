@@ -12,6 +12,100 @@ use std::{
 use serde_json::Value;
 
 #[test]
+fn late_environment_sql_and_build_references_are_searchable_by_cli() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    for index in 0..2_000 {
+        std::fs::write(root.path().join(format!("file{index:04}.ts")), "// stub\n")?;
+    }
+    std::fs::write(
+        root.path().join("last.ts"),
+        "const key = process.env.EXAMPLE_SETTING;\nconst sql = 'SELECT id FROM example_items';\nconst path = __dirname;\n",
+    )?;
+    json_success(root.path(), &["index", ".", "--format", "json"]);
+    for (axis, key) in [
+        ("env", "EXAMPLE_SETTING"),
+        ("sql", "example_items"),
+        ("build", "__dirname"),
+    ] {
+        let find = ["find", key, "--by", axis, "--project-path", "."];
+        let found = json_success(root.path(), &find);
+        let evidence = &found["evidence"];
+        assert_eq!(evidence["references"][0]["path"], "last.ts");
+        assert_eq!(evidence["scan"]["indexedFiles"], 2_001);
+        assert_eq!(evidence["truncated"], false);
+        let scoped = json_success(
+            root.path(),
+            &[find.as_slice(), &["--path-filter", "file0000.ts"]].concat(),
+        );
+        assert_eq!(scoped["evidence"]["scan"]["indexedFiles"], 1);
+        assert_eq!(scoped["evidence"]["references"], serde_json::json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn source_reference_snippet_limits_identify_the_file_and_line() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join("entry.ts"),
+        format!(
+            "{}const setting = process.env.EXAMPLE_SETTING; const sql = 'SELECT id FROM example_items'; const path = __dirname;\n",
+            " ".repeat(205)
+        ),
+    )?;
+    json_success(root.path(), &["index", ".", "--format", "json"]);
+    for (axis, key) in [
+        ("env", "EXAMPLE_SETTING"),
+        ("sql", "example_items"),
+        ("build", "__dirname"),
+    ] {
+        let output = json_success(
+            root.path(),
+            &["find", key, "--by", axis, "--project-path", "."],
+        );
+        let evidence = &output["evidence"];
+        assert_eq!(evidence["scan"]["totalMatchesInScannedFiles"], 1);
+        assert_eq!(evidence["references"], serde_json::json!([]));
+        assert_eq!(evidence["truncated"], true);
+        assert!(
+            evidence["warnings"][0]
+                .as_str()
+                .is_some_and(|text| text.contains("snippet limit") && text.contains("entry.ts:1"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn disabled_reference_axes_validate_the_same_source_scope() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join(".codevetra"))?;
+    std::fs::write(
+        root.path().join(".codevetra/config.json"),
+        r#"{"enableConfigRefs":false}"#,
+    )?;
+    std::fs::write(root.path().join("entry.ts"), "// stub\n")?;
+    json_success(root.path(), &["index", ".", "--format", "json"]);
+    let args = [
+        "find",
+        "EXAMPLE_SETTING",
+        "--by",
+        "env",
+        "--project-path",
+        ".",
+    ];
+    for scope in [["--path-filter", "../outside"], ["--language", "unknown"]] {
+        failure(root.path(), &[args.as_slice(), &scope].concat());
+    }
+    let valid = json_success(
+        root.path(),
+        &[args.as_slice(), &["--path-filter", "entry.ts"]].concat(),
+    );
+    assert_eq!(valid["evidence"]["state"], "disabled_by_project_config");
+    Ok(())
+}
+
+#[test]
 fn biomarker_hints_and_admin_format_target_the_selected_project() {
     let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir failed: {error}"));
     let cwd = temp.path();
