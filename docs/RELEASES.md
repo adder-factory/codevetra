@@ -24,6 +24,7 @@ provenance live on GitHub Releases.
 
 | Version | Date | Schema · Contract | Headline |
 | --- | --- | --- | --- |
+| [v4.0.16](releases/v4.0.16.md) | 2026-12-03 | Rocks v1 · V39 | Watchers and MCP servers wait through owner retirement and hand off cleanly, and forwarded tool calls fail exactly like direct ones under owner protocol v5 |
 | [v4.0.15](releases/v4.0.15.md) | 2026-12-02 | Rocks v1 · V39 | Worktree scope on query tools: results from a caller's changed files are marked with their indexed source withheld, and replies summarize what the index cannot prove |
 | [v4.0.14](releases/v4.0.14.md) | 2026-12-02 | Rocks v1 · V39 | Content, environment, SQL and build searches cover every indexed file, with omission warnings and path and language filters on all four axes |
 | [v4.0.13](releases/v4.0.13.md) | 2026-12-01 | Rocks v1 · V39 ↑ | Upgrades past older long-running owners, Rust inline-module imports and restricted re-exports, crate-scoped method fallback, and faster status and query discovery |

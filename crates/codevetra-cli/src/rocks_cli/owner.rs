@@ -9,6 +9,8 @@ pub(crate) use unix::CachedOwner;
 
 use futures_util::FutureExt as _;
 
+use super::OwnerStartupError;
+use codevetra_db::rocks::StorageRequest;
 use codevetra_mcp::{
     BoxToolFuture, ProtocolServer, ServerConfig, ToolCall, ToolCallContext, ToolDefinition,
     ToolError, ToolErrorCode, ToolHandler, ToolResult,
@@ -119,6 +121,17 @@ impl OwnerClient {
         connection.map(|result| result.map(|client| client.map(|inner| Self { inner })))
     }
 
+    pub(super) async fn connect_for_startup(
+        root: &Path,
+        request: &StorageRequest,
+    ) -> Result<Option<Self>, OwnerStartupError> {
+        tokio::select! {
+            biased;
+            error = request.stopped() => Err(OwnerStartupError::ProbeStopped(error)),
+            result = Self::connect(root) => result.map_err(OwnerStartupError::Probe),
+        }
+    }
+
     pub(crate) fn call_owned(
         self,
         call: ToolCall,
@@ -127,18 +140,28 @@ impl OwnerClient {
     ) -> impl Future<Output = Result<(String, ToolResult), ToolError>> {
         self.inner.call_owned(call, context, expected_owner)
     }
+
+    #[cfg(unix)]
+    pub(crate) async fn plain_cli_status(
+        self,
+        root: &Path,
+        context: ToolCallContext,
+    ) -> Result<ToolResult, ToolError> {
+        self.inner.plain_cli_status(root, context).await
+    }
 }
 
-pub(crate) fn existing_session(
+pub(super) fn existing_session(
     root: &Path,
-) -> impl Future<Output = Result<Option<std::fs::File>, String>> {
+    request: &StorageRequest,
+) -> impl Future<Output = Result<Option<std::fs::File>, OwnerStartupError>> {
     #[cfg(unix)]
     {
-        unix::existing_session(root)
+        unix::existing_session(root, request)
     }
     #[cfg(not(unix))]
     {
-        let _ = root;
+        let _ = (root, request);
         std::future::ready(Ok(None))
     }
 }
@@ -287,9 +310,17 @@ impl Shutdown {
         }
     }
 
-    #[cfg(unix)]
-    async fn requested(&mut self) {
-        tokio::select! { _ = self.interrupt.recv() => {}, _ = self.terminate.recv() => {} }
+    pub(super) async fn requested(&mut self) -> crate::supervised_index::InterruptSignal {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.interrupt.recv() => crate::supervised_index::InterruptSignal::Interrupt,
+            _ = self.terminate.recv() => crate::supervised_index::InterruptSignal::Terminate,
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+            std::future::pending().await
+        }
     }
 }
 

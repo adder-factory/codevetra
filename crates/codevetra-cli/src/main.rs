@@ -130,6 +130,8 @@ enum Command {
         command: backend::BackendCommand,
     },
     /// Atomically publish a native source generation and report skipped canonical items.
+    ///
+    /// If another process holds the project store, retry for up to five minutes.
     #[command(alias = "quickstart")]
     Index {
         /// Existing project root to index.
@@ -613,6 +615,8 @@ enum Command {
         format: OutputFormat,
     },
     /// Keep this project's graph current. If an owner is already serving, report the hand-off on stderr and exit successfully.
+    ///
+    /// During an ownership transition, wait for the owner to serve or release storage.
     Watch {
         /// Existing project root owned by this foreground process.
         #[arg(short = 'p', long, default_value = ".")]
@@ -627,8 +631,11 @@ enum Command {
     /// Manage the project's on-demand watcher with launchd or systemd --user.
     Service(rocks_cli::service::ServiceArguments),
     /// Serve CodeVetra's bounded Model Context Protocol connection over stdio.
+    ///
+    /// On Unix, wait for a starting or retiring project owner to serve or release storage.
+    /// After admission, resume ignoring SIGINT if the launching process ignored it.
     Serve {
-        /// Confirm stdio MCP transport (the only v2 transport in this release).
+        /// Use the CodeVetra v4 stdio MCP transport.
         #[arg(long)]
         mcp: bool,
         /// Existing project root exposed to this MCP process.
@@ -640,10 +647,10 @@ enum Command {
         /// Compatibility flag; native project ownership replaces the v1 writer daemon.
         #[arg(long, conflicts_with = "no_daemon")]
         daemon: bool,
-        /// Run this MCP connection directly (the native v2 default).
+        /// Run this MCP connection directly (the default).
         #[arg(long = "no-daemon", conflicts_with = "daemon")]
         no_daemon: bool,
-        /// Internal v1 compatibility flag; native v2 still serves this connection directly.
+        /// Internal v1 compatibility flag for a directly served connection.
         #[arg(long, hide = true)]
         daemon_child: bool,
         /// Advertise only explicitly read-only tool contracts.
@@ -2891,6 +2898,7 @@ enum IndexStartupError {
     /// Connecting or applying the append-only schema migrations failed.
     Connect(ProjectError),
     Transport(String),
+    HeldLeaseDeadline,
 }
 
 enum IndexTarget {
@@ -2899,9 +2907,7 @@ enum IndexTarget {
 }
 
 async fn connect_index_runtime(project_path: &Path) -> Result<IndexTarget, IndexStartupError> {
-    let deadline = tokio::time::Instant::now() + supervised_index::SUPERVISED_STARTUP_ALLOWANCE;
-    let mut reported_busy = false;
-    loop {
+    wait_for_index_owner(supervised_index::SUPERVISED_STARTUP_ALLOWANCE, async || {
         if rocks_cli::owner::OwnerClient::connect(project_path)
             .await
             .map_err(IndexStartupError::Transport)?
@@ -2909,20 +2915,34 @@ async fn connect_index_runtime(project_path: &Path) -> Result<IndexTarget, Index
         {
             return Ok(IndexTarget::Owner);
         }
-        match ProjectRuntime::open(project_path).await {
-            Err(ProjectError::IndexLeaseBusy) if tokio::time::Instant::now() < deadline => {
-                if !reported_busy {
-                    eprintln!(
-                        "codevetra: native project owner is active; waiting for storage admission"
-                    );
-                    reported_busy = true;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            Ok(runtime) => return Ok(IndexTarget::Local(Box::new(runtime))),
-            Err(error) => return Err(IndexStartupError::Connect(error)),
-        }
+        ProjectRuntime::open(project_path)
+            .await
+            .map(|runtime| IndexTarget::Local(Box::new(runtime)))
+            .map_err(IndexStartupError::Connect)
+    })
+    .await
+}
+
+async fn wait_for_index_owner(
+    timeout: Duration,
+    try_open: impl AsyncFn() -> Result<IndexTarget, IndexStartupError>,
+) -> Result<IndexTarget, IndexStartupError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let try_admit = async || match try_open().await {
+        Err(IndexStartupError::Connect(ProjectError::IndexLeaseBusy)) => Ok(None),
+        result => result.map(Some),
+    };
+    if let Some(target) = try_admit().await? {
+        return Ok(target);
     }
+    rocks_cli::retry_busy_owner(
+        async {
+            tokio::time::sleep_until(deadline).await;
+            IndexStartupError::HeldLeaseDeadline
+        },
+        try_admit,
+    )
+    .await
 }
 
 /// Report an index request that could not start. A schema that another
@@ -2949,6 +2969,11 @@ fn index_startup_failure(
         }
         IndexStartupError::Connect(error) => Err(error_codes::direct_index_failure_message(&error)),
         IndexStartupError::Transport(error) => Err(error),
+        IndexStartupError::HeldLeaseDeadline => Err(format!(
+            "{} (reason: {})",
+            rocks_cli::held_lease_deadline(),
+            upgrade::LEASE_BUSY_CODE
+        )),
     }
 }
 
@@ -5060,6 +5085,30 @@ fn render_doctor_report(report: &DoctorReport) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn index_backs_off_until_the_held_lease_deadline() {
+        let started = tokio::time::Instant::now();
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let error = wait_for_index_owner(Duration::from_secs(2), async || {
+            attempts.borrow_mut().push(started.elapsed().as_millis());
+            Err(IndexStartupError::Connect(ProjectError::IndexLeaseBusy))
+        })
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("index acquired held storage"));
+        assert_eq!(*attempts.borrow(), [0, 100, 300, 700, 1_200, 1_700]);
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        let message = index_startup_failure(error, OutputFormat::Text)
+            .err()
+            .unwrap_or_else(|| panic!("index startup succeeded"));
+        assert!(message.contains("operation_deadline"), "{message}");
+        assert!(
+            message.contains("another project storage owner or writer is active"),
+            "{message}"
+        );
+        assert!(message.ends_with("(reason: lease_busy)"), "{message}");
+    }
+
     #[test]
     fn owner_index_reports_optional_failure_instead_of_discarding_it() {
         let base = serde_json::json!({"published":false});

@@ -4,6 +4,43 @@ use super::*;
 mod native_read_tests;
 
 #[test]
+fn storage_and_schema_error_displays_identify_the_project_rocksdb_store() {
+    for (error, details) in [
+        (ProjectError::DatabaseUnavailable, &["unavailable"][..]),
+        (ProjectError::MigrationFailed, &["Migration", "failed"][..]),
+        (
+            ProjectError::SchemaMigrationBlocked {
+                database_schema_version: 2,
+                required_schema_version: 4,
+                pending_migration_version: 3,
+            },
+            &["at version 2", "requires version 4", "migration 3"][..],
+        ),
+        (
+            ProjectError::SchemaBusy,
+            &["deadline", "Restart or stop"][..],
+        ),
+        (
+            ProjectError::SchemaVersionAhead {
+                binary_version: "4.0.0",
+                database_schema_version: 4,
+                supported_schema_version: 2,
+            },
+            &["at version 4", "CodeVetra 4.0.0", "up to version 2"][..],
+        ),
+    ] {
+        let message = error.to_string();
+        assert!(
+            message.contains("project") && message.contains("RocksDB"),
+            "{message}"
+        );
+        for detail in details {
+            assert!(message.contains(detail), "{message}");
+        }
+    }
+}
+
+#[test]
 fn worker_selector_is_corpus_aware_bounded_and_monotonic() {
     const OVERSIZED_CORPUS: usize = EIGHT_WORKER_MAX_FILES * EIGHT_WORKER_MAX_FILES;
     const CALLER_CAP: u16 = 3;

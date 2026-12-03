@@ -3,7 +3,7 @@
 [Documentation home](README.md) · [Project overview](../README.md) ·
 [MCP usage](MCP-USAGE.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Last release audit: 2026-12-02 (`v4.0.15`).
+Last release audit: 2026-12-03 (`v4.0.16`).
 
 The installed executable is `codevetra`. Run `codevetra <command> --help` for
 the exact bounds in the installed version. Bounded maintenance and its
@@ -254,6 +254,11 @@ with `source_changed_during_index`. Only the supervised child of
 `upgrade --apply` publishes once and reports the change.
 
 ### Index cancellation
+
+When another process holds the project store during startup, `index` retries
+after 100, 200 and 400 ms, then every 500 ms up to its five-minute deadline.
+A deadline while the lease is held reports the active owner or writer and
+the retryable `lease_busy` reason.
 
 Once indexing starts, the first SIGINT or SIGTERM cancels it cooperatively.
 Before publication, the previous complete graph remains visible. Native work
@@ -730,8 +735,19 @@ or MCP process already serves the project, `watch` writes one line to stderr
 identifying the owner responsible for synchronization and exits with status 0. The line includes
 the peer PID when available and the version when the owner supports the bounded
 version probe. Older owners can report an unknown version. This probe leaves
-the owner's idle deadline intact and does not scan source. A new MCP
-session starts its own source catch-up when it becomes primary.
+the owner's idle deadline intact and does not scan source.
+
+If a Unix owner holds storage while its listener is absent, both `watch` and
+`serve --mcp` report the wait on stderr. If a listener appears, `watch` reports
+the serving owner and exits, and `serve --mcp` forwards calls to that owner.
+If storage becomes free first, the waiting process opens it as primary. SIGINT
+or SIGTERM ends the wait cleanly. After admission, a stdio MCP started with
+SIGINT ignored resumes ignoring it. The five-minute startup deadline reports
+the last storage contention if the lease stays held.
+
+During an upgrade, plain `codevetra status --format json` can read a protocol
+v4 owner's status and identify the responding process. This compatibility read
+accepts the unfiltered status request only.
 
 | Service command | Effect on this user's project watcher |
 | --- | --- |

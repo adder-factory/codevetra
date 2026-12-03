@@ -215,15 +215,14 @@ const RECONCILED_SOURCE_CHANGED: &str = "source_changed";
 /// a schema maintenance step that refuses new leases) kept the project busy
 /// throughout the child's bounded wait (`reason: lease_busy`). The database
 /// or index step also reports it, with `reason: schema_busy`, when another
-/// process's PostgreSQL locks kept the pending schema migration from applying
-/// for its whole lock-contention budget.
+/// process held the project's `RocksDB` store through the migration deadline.
 const ANOTHER_WRITER_ACTIVE: &str = "another_writer_active";
 const OWNER_OUTDATED: &str = "owner_outdated";
 const OWNER_MISMATCH: &str = "owner_mismatch";
 const WATCHER_PENDING: &str = "watcher_pending";
 const CONTRACT_MISMATCH: &str = "generation_contract_mismatch";
 /// Index child failure code for a project that stayed busy.
-const LEASE_BUSY_CODE: &str = "lease_busy";
+pub(super) const LEASE_BUSY_CODE: &str = "lease_busy";
 /// The next step after the database or index step reported
 /// [`ANOTHER_WRITER_ACTIVE`] because the schema stayed busy.
 const SCHEMA_BUSY_NEXT_STEP: &str = "Another CodeVetra process, often a long-running MCP server started from an older binary in another agent session, kept the database schema busy; nothing is broken and nothing was applied. Restart or stop that process (for example, close the agent host that runs it), then rerun `codevetra upgrade --apply --project-path <path>`; the installed binary resumes the remaining steps. Rerunning without stopping it can also succeed once that process is idle.";

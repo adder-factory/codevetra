@@ -35,11 +35,11 @@ abstention instead of presenting stale or incomplete data as certainty.
 > before indexing or reconnecting hosts. Existing RocksDB state is preserved;
 > PostgreSQL-era v2 projects also need a source rebuild. See [Upgrade](#upgrade).
 
-Version [4.0.15](docs/releases/v4.0.15.md) lets agents working in Git worktrees query a centrally indexed
-checkout safely: query tools accept an optional `scope` with the worktree's changed paths, mark results from those
-files as `changed` with their indexed source withheld, and summarize what the indexed answer cannot prove. Unscoped
-output is unchanged. No re-index is needed: generation contract V39 is unchanged. Restart existing MCP hosts to
-load the new binary. The storage engine remains RocksDB 11.12.0.
+Version [4.0.16](docs/releases/v4.0.16.md) lets `watch` and `serve --mcp` wait while a project owner retires,
+then hand off to the new owner or open the released store, instead of exiting on the still-held storage lease. A
+tool call forwarded to the project owner now fails exactly like a direct call, diagnostic included. The private
+owner protocol moves to v5, so restart MCP hosts and watchers together on the new binary. No re-index is needed:
+generation contract V39 is unchanged. The storage engine remains RocksDB 11.12.0.
 
 ## Start here
 

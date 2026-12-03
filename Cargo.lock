@@ -676,7 +676,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codevetra-agent"
-version = "4.0.15"
+version = "4.0.16"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-cli"
-version = "4.0.15"
+version = "4.0.16"
 dependencies = [
  "blake3",
  "clap",
@@ -732,11 +732,12 @@ dependencies = [
  "tokio",
  "toml_edit",
  "url",
+ "zruntime",
 ]
 
 [[package]]
 name = "codevetra-config"
-version = "4.0.15"
+version = "4.0.16"
 dependencies = [
  "codevetra-domain",
  "libc",
@@ -750,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-db"
-version = "4.0.15"
+version = "4.0.16"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -775,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-domain"
-version = "4.0.15"
+version = "4.0.16"
 dependencies = [
  "blake3",
  "serde",
@@ -784,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-extract"
-version = "4.0.15"
+version = "4.0.16"
 dependencies = [
  "arborium-bash",
  "arborium-c",
@@ -862,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-indexer"
-version = "4.0.15"
+version = "4.0.16"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -880,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-llm"
-version = "4.0.15"
+version = "4.0.16"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -901,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-mcp"
-version = "4.0.15"
+version = "4.0.16"
 dependencies = [
  "serde",
  "serde_json",
@@ -910,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-scip"
-version = "4.0.15"
+version = "4.0.16"
 dependencies = [
  "blake3",
  "codevetra-db",
@@ -922,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-search"
-version = "4.0.15"
+version = "4.0.16"
 dependencies = [
  "codevetra-db",
  "codevetra-domain",
@@ -3140,6 +3141,20 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zruntime"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac67096b97c00742108c4674db6bb6178adb78c4b66a506b0e4a7a9593aa5d9e"
+dependencies = [
+ "errno",
+ "futures-core",
+ "futures-io",
+ "libc",
+ "rustix",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "zstd-sys"

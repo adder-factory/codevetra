@@ -1,7 +1,7 @@
 [package]
 name = "codevetra-cli"
 publish = false
-description = "Rust CLI and MCP entry point for CodeVetra v2"
+description = "Rust CLI and MCP entry point for CodeVetra v4 with per-project RocksDB storage"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -41,6 +41,7 @@ url.workspace = true
 getrandom.workspace = true
 signal-hook.workspace = true
 rustix = { workspace = true, features = ["fs"] }
+zruntime.workspace = true
 
 [lints]
 workspace = true

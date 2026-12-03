@@ -27,7 +27,9 @@ const CONNECTIONS: usize = 8;
 // All listeners in this process share the original eight-connection admission.
 static ADMISSION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(CONNECTIONS);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-const PROTOCOL_VERSION: u8 = 4;
+const PROTOCOL_VERSION: u8 = 5;
+// Released updaters need the identity probe and the installed CLI's plain status.
+const PREVIOUS_PROTOCOL_VERSION: u8 = 4;
 const MAXIMUM_REQUEST_MILLIS: u32 = 300_000;
 const OWNER_INSTANCE_BYTES: usize = 16;
 const HEX_DIGITS_PER_BYTE: usize = 2;
@@ -55,10 +57,13 @@ enum Reply {
         owner_instance: String,
         result: ToolResult,
     },
-    Error {
-        code: String,
-        message: String,
-    },
+    Error(ToolError),
+}
+
+impl Reply {
+    async fn send(&self, stream: &mut UnixStream) {
+        let _ = tokio::time::timeout(IO_TIMEOUT, write_frame(stream, self, RESPONSE_BYTES)).await;
+    }
 }
 
 pub(crate) struct OwnerClient {
@@ -108,11 +113,65 @@ impl OwnerClient {
     }
 
     pub(crate) async fn call_owned(
-        mut self,
+        self,
         call: ToolCall,
         context: ToolCallContext,
         expected_owner: Option<String>,
     ) -> Result<(String, ToolResult), ToolError> {
+        let version = if call.name == super::VERSION_PROBE {
+            PREVIOUS_PROTOCOL_VERSION
+        } else {
+            PROTOCOL_VERSION
+        };
+        self.exchange(call, context, expected_owner, version)
+            .await?
+            .ok_or_else(owner_closed_without_reply)
+    }
+
+    pub(super) async fn plain_cli_status(
+        self,
+        root: &Path,
+        context: ToolCallContext,
+    ) -> Result<ToolResult, ToolError> {
+        let peer = self.peer;
+        let status = ToolCall {
+            name: "codevetra_status".to_owned(),
+            arguments: Map::new(),
+        };
+        if let Some((_, result)) = self
+            .exchange(status.clone(), context.clone(), None, PROTOCOL_VERSION)
+            .await?
+        {
+            return Ok(result);
+        }
+        // A v4 listener closes an incompatible request before dispatch. Only
+        // the CLI's argument-free read can be repeated on the authenticated peer.
+        if peer.pid().is_none() || context.should_stop() {
+            return Err(owner_closed_without_reply());
+        }
+        let legacy = tokio::time::timeout_at(context.deadline(), Self::connect(root))
+            .await
+            .map_err(|_| owner_closed_without_reply())?
+            .map_err(super::transport_error)?
+            .filter(|client| client.peer == peer)
+            .ok_or_else(owner_closed_without_reply)?;
+        if context.should_stop() {
+            return Err(owner_closed_without_reply());
+        }
+        legacy
+            .exchange(status, context, None, PREVIOUS_PROTOCOL_VERSION)
+            .await?
+            .map(|(_, result)| result)
+            .ok_or_else(owner_closed_without_reply)
+    }
+
+    async fn exchange(
+        mut self,
+        call: ToolCall,
+        context: ToolCallContext,
+        expected_owner: Option<String>,
+        version: u8,
+    ) -> Result<Option<(String, ToolResult)>, ToolError> {
         let remaining = context
             .deadline()
             .saturating_duration_since(tokio::time::Instant::now());
@@ -128,7 +187,7 @@ impl OwnerClient {
             ));
         }
         let request = Request {
-            version: PROTOCOL_VERSION,
+            version,
             project: self.project,
             expected_owner,
             tool: call.name,
@@ -152,7 +211,7 @@ impl OwnerClient {
             () = tokio::time::sleep_until(context.deadline()) => return Err(super::transport_error("native owner request deadline expired before admission; any transport outcome is unverified")),
         }
         let (mut reader, mut writer) = self.stream.into_split();
-        let reply = read_frame::<Reply>(&mut reader, RESPONSE_BYTES);
+        let reply = read_optional_frame::<Reply>(&mut reader, RESPONSE_BYTES);
         tokio::pin!(reply);
         let reply = tokio::select! {
             biased;
@@ -168,23 +227,12 @@ impl OwnerClient {
         }
         .map_err(super::transport_error)?;
         match reply {
-            Reply::Ok {
+            Some(Reply::Ok {
                 owner_instance,
                 result,
-            } => Ok((owner_instance, result)),
-            Reply::Error { code, message } => {
-                let code = match code.as_str() {
-                    "invalid_arguments" => ToolErrorCode::InvalidArguments,
-                    "scope_invalid" => ToolErrorCode::ScopeInvalid,
-                    "not_found" => ToolErrorCode::NotFound,
-                    "conflict" => ToolErrorCode::Conflict,
-                    "not_ready" => ToolErrorCode::NotReady,
-                    "timeout" => ToolErrorCode::Timeout,
-                    "unavailable" => ToolErrorCode::Unavailable,
-                    _ => return Err(ToolError::internal()),
-                };
-                Err(ToolError::safe(code, message).unwrap_or_else(|_| ToolError::internal()))
-            }
+            }) => Ok(Some((owner_instance, result))),
+            Some(Reply::Error(error)) => Err(error),
+            None => Ok(None),
         }
     }
 }
@@ -409,19 +457,40 @@ async fn session_directory(root: &Path) -> Result<fs::File, String> {
     .map_err(|_| unavailable())?
 }
 
-pub(super) async fn existing_session(root: &Path) -> Result<Option<fs::File>, String> {
-    if OwnerClient::connect(root).await?.is_none() {
+pub(super) async fn existing_session(
+    root: &Path,
+    request: &super::StorageRequest,
+) -> Result<Option<fs::File>, super::OwnerStartupError> {
+    use super::OwnerStartupError;
+    if super::OwnerClient::connect_for_startup(root, request)
+        .await?
+        .is_none()
+    {
         return Ok(None);
     }
-    let directory = session_directory(root).await?;
+    let directory = session_directory(root)
+        .await
+        .map_err(OwnerStartupError::Probe)?;
     let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
     loop {
         match directory.try_lock_shared() {
-            Ok(()) => return Ok(OwnerClient::connect(root).await?.map(|_| directory)),
-            Err(fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+            Ok(()) => {
+                return Ok(super::OwnerClient::connect_for_startup(root, request)
+                    .await?
+                    .map(|_| directory));
             }
-            Err(_) => return Err("project owner is parking; retry the MCP connection".to_owned()),
+            Err(fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::select! {
+                    biased;
+                    error = request.stopped() => return Err(OwnerStartupError::ProbeStopped(error)),
+                    () = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            }
+            Err(_) => {
+                return Err(OwnerStartupError::Probe(
+                    "project owner is parking; retry the MCP connection".to_owned(),
+                ));
+            }
         }
     }
 }
@@ -516,21 +585,13 @@ impl OwnerConnection {
                 Ok(Ok(request)) => request,
                 _ => return,
             };
-        if !request.compatible(&project) {
+        if request.project != project
+            || !(1..=MAXIMUM_REQUEST_MILLIS).contains(&request.timeout_millis)
+        {
             return;
         }
-        if request
-            .expected_owner
-            .as_ref()
-            .is_some_and(|expected| expected != &owner_instance)
-        {
-            let reply = Reply::Error {
-                code: "conflict".to_owned(),
-                message: "native project owner changed; prior job outcome is unverified".to_owned(),
-            };
-            let _ =
-                tokio::time::timeout(IO_TIMEOUT, write_frame(&mut stream, &reply, RESPONSE_BYTES))
-                    .await;
+        if let Some(error) = request.owner_error(&owner_instance) {
+            Reply::Error(error).send(&mut stream).await;
             return;
         }
         if request.tool == super::VERSION_PROBE {
@@ -546,15 +607,15 @@ impl OwnerConnection {
                         )]),
                     ),
                 };
-                let _ = tokio::time::timeout(
-                    IO_TIMEOUT,
-                    write_frame(&mut stream, &reply, RESPONSE_BYTES),
-                )
-                .await;
+                reply.send(&mut stream).await;
             }
             return;
         }
         let Some((call, context)) = request.admit(handler.as_ref()) else {
+            Reply::Error(super::transport_error(
+                "The owner rejected the tool or its authorization ceiling. Check the serving host's tool profile.",
+            ))
+            .send(&mut stream).await;
             return;
         };
         let scoped_listing =
@@ -573,31 +634,38 @@ impl OwnerConnection {
                 owner_instance,
                 result,
             },
-            Err(error) => Reply::Error {
-                code: error.code().as_str().to_owned(),
-                message: error.wire_message().to_owned(),
-            },
+            Err(error) => Reply::Error(error),
         };
         if serde_json::to_vec(&reply).is_ok_and(|bytes| bytes.len() > RESPONSE_BYTES) {
-            reply = Reply::Error {
-                code: "unavailable".to_owned(),
-                message: if scoped_listing {
-                    "native_owner_output_too_large: scoped files exceed the owner response frame. Reduce limit or narrow dir."
-                } else {
-                    "native_owner_output_too_large: response exceeds the owner transport bound; narrow pathFilter or maxChangedFiles, or request lowTokens for a summary"
-                }.to_owned(),
-        };
+            reply = Reply::Error(super::transport_error(if scoped_listing {
+                "native_owner_output_too_large: scoped files exceed the owner response frame. Reduce limit or narrow dir."
+            } else {
+                "native_owner_output_too_large: response exceeds the owner transport bound; narrow pathFilter or maxChangedFiles, or request lowTokens for a summary"
+            }));
         }
-        let _ = tokio::time::timeout(IO_TIMEOUT, write_frame(&mut stream, &reply, RESPONSE_BYTES))
-            .await;
+        reply.send(&mut stream).await;
     }
 }
 
 impl Request {
-    fn compatible(&self, project: &str) -> bool {
-        self.version == PROTOCOL_VERSION
-            && self.project == project
-            && (1..=MAXIMUM_REQUEST_MILLIS).contains(&self.timeout_millis)
+    fn owner_error(&self, owner_instance: &str) -> Option<ToolError> {
+        if self.version != PROTOCOL_VERSION
+            && !(self.version == PREVIOUS_PROTOCOL_VERSION && self.tool == super::VERSION_PROBE)
+        {
+            return Some(super::transport_error(
+                "native owner protocol versions are incompatible. Reconnect with matching owner and client binaries.",
+            ));
+        }
+        self.expected_owner
+            .as_ref()
+            .filter(|expected| *expected != owner_instance)
+            .map(|_| {
+                ToolError::safe(
+                    ToolErrorCode::Conflict,
+                    "native project owner changed; prior job outcome is unverified",
+                )
+                .unwrap_or_else(|_| ToolError::internal())
+            })
     }
     fn admit(self, handler: &dyn ToolHandler) -> Option<(ToolCall, ToolCallContext)> {
         if !handler.tools().iter().any(|tool| tool.name() == self.tool) {
@@ -628,8 +696,25 @@ async fn read_frame<T: serde::de::DeserializeOwned>(
     input: &mut (impl AsyncRead + Unpin),
     limit: usize,
 ) -> Result<T, String> {
-    let length = usize::try_from(input.read_u32().await.map_err(|_| unavailable())?)
+    read_optional_frame(input, limit)
+        .await?
+        .ok_or_else(unavailable)
+}
+
+async fn read_optional_frame<T: serde::de::DeserializeOwned>(
+    input: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> Result<Option<T>, String> {
+    let mut header = [0; 4];
+    let received = input.read(&mut header).await.map_err(|_| unavailable())?;
+    if received == 0 {
+        return Ok(None);
+    }
+    input
+        .read_exact(&mut header[received..])
+        .await
         .map_err(|_| unavailable())?;
+    let length = usize::try_from(u32::from_be_bytes(header)).map_err(|_| unavailable())?;
     if length == 0 || length > limit {
         return Err(FRAME_LIMIT_EXCEEDED.to_owned());
     }
@@ -638,7 +723,15 @@ async fn read_frame<T: serde::de::DeserializeOwned>(
         .read_exact(&mut bytes)
         .await
         .map_err(|_| unavailable())?;
-    serde_json::from_slice(&bytes).map_err(|_| "native owner frame is invalid".to_owned())
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| "native owner frame is invalid".to_owned())
+}
+
+fn owner_closed_without_reply() -> ToolError {
+    super::transport_error(
+        "native project owner closed without a frame. Verify that owner and client use compatible binaries.",
+    )
 }
 
 async fn write_frame<T: Serialize>(
@@ -685,7 +778,7 @@ pub(super) async fn watch(
     let reason = tokio::select! {
         biased;
         result = &mut owner => return result.map(|()| Vec::new()),
-        () = shutdown.requested() => Ok(("shutdown", Vec::new())),
+        _ = shutdown.requested() => Ok(("shutdown", Vec::new())),
         idle = idle_project_sessions(&handler, policy) => idle.map(|fences| ("idle_exit", fences)),
     };
     stop.send_replace(true);
@@ -1042,6 +1135,123 @@ mod tests {
         let serving = handler.clone();
         let task = tokio::spawn(async move { listener.run(serving, stopped).await });
         Ok((handler, stop, task))
+    }
+
+    #[tokio::test]
+    async fn previous_owner_protocol_can_probe_identity_but_cannot_dispatch_tools()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let (handler, stop, task) = start_owner(root.path()).await?;
+        let (socket, project, _) = endpoint(root.path())?;
+        for tool in [super::super::VERSION_PROBE, "codevetra_status"] {
+            let mut stream = UnixStream::connect(&socket).await?;
+            let request = json!({"version":4, "project":project, "expected_owner":null,
+                "tool":tool, "arguments":{}, "timeout_millis":5_000, "tool_ceiling":null});
+            write_frame(&mut stream, &request, REQUEST_BYTES).await?;
+            let reply: Value =
+                tokio::time::timeout(IO_TIMEOUT, read_frame(&mut stream, RESPONSE_BYTES)).await??;
+            if tool == super::super::VERSION_PROBE {
+                assert_eq!(
+                    reply["result"]["content"][0]["text"],
+                    env!("CARGO_PKG_VERSION")
+                );
+            } else {
+                assert_eq!(reply["status"], "error", "{reply}");
+                assert_eq!(reply["code"], "unavailable");
+                assert!(
+                    reply["message"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("incompatible"))
+                );
+                // A v4 peer rejects any extra error fields.
+                assert_eq!(reply.as_object().ok_or("missing error")?.len(), 3);
+            }
+        }
+        stop.send(true)?;
+        tokio::time::timeout(IO_TIMEOUT, task).await???;
+        handler.close().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn owner_errors_reject_unknown_fields_and_unredacted_internal_messages() {
+        let diagnostic = json!({"code":"example","stage":"lookup","cause":"timeout",
+            "retryable":true,"nextAction":"Try again"});
+        let error = json!({"status":"error","code":"unavailable","message":"Lookup failed","diagnostic":diagnostic});
+        assert!(serde_json::from_value::<Reply>(error.clone()).is_ok());
+        let mut extra = error.clone();
+        extra["diagnostic"]["extra"] = json!(true);
+        assert!(serde_json::from_value::<Reply>(extra).is_err());
+        let mut extra = error;
+        extra["extra"] = json!(true);
+        assert!(serde_json::from_value::<Reply>(extra).is_err());
+        for invalid in [
+            json!({"status":"error","code":"tool_failed","message":"unreviewed detail"}),
+            json!({"status":"error","code":"unavailable","message":"x".repeat(ToolError::MAXIMUM_SAFE_MESSAGE_BYTES + 1)}),
+        ] {
+            assert!(serde_json::from_value::<Reply>(invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_eof_before_the_reply_header_allows_a_legacy_status_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(
+            read_optional_frame::<Reply>(&mut &[][..], RESPONSE_BYTES)
+                .await?
+                .is_none()
+        );
+        for mut incomplete in [&[0][..], &[0, 0, 0][..], &[0, 0, 0, 1][..]] {
+            assert!(
+                read_optional_frame::<Reply>(&mut incomplete, RESPONSE_BYTES)
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn current_client_identifies_a_v4_owner_and_reports_incompatible_tool_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for tool in [super::super::VERSION_PROBE, "codevetra_status"] {
+            let (stream, mut legacy) = UnixStream::pair()?;
+            let client = OwnerClient {
+                stream,
+                project: "example".to_owned(),
+                peer: super::super::OwnerPeer { pid: None },
+            };
+            let serving = async move {
+                let request: Request = read_frame(&mut legacy, REQUEST_BYTES).await?;
+                // The released v4 listener closes a mismatched request without a reply.
+                if request.version == 4 {
+                    let reply = json!({"status":"ok", "owner_instance":"example",
+                        "result":{"content":[{"type":"text","text":"4.0.15"}]}});
+                    write_frame(&mut legacy, &reply, RESPONSE_BYTES).await?;
+                }
+                Ok::<_, String>(())
+            };
+            let calling = client.call_owned(
+                ToolCall {
+                    name: tool.to_owned(),
+                    arguments: Map::new(),
+                },
+                ToolCallContext::local(IO_TIMEOUT),
+                None,
+            );
+            let (served, reply) =
+                tokio::time::timeout(IO_TIMEOUT, async { tokio::join!(serving, calling) }).await?;
+            served?;
+            if tool == super::super::VERSION_PROBE {
+                assert_eq!(reply?.1.primary_text(), Some("4.0.15"));
+            } else {
+                assert!(
+                    reply.is_err_and(|error| error.code() == ToolErrorCode::Unavailable
+                        && error.wire_message().contains("compatible binaries"))
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn admin(
