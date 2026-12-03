@@ -343,6 +343,13 @@ fn query_cases(id: &Value) -> Vec<(&'static str, Value)> {
     let mut calls = individual_queries(id);
     add_find_modes(&mut calls);
     add_query_variants(&mut calls);
+    add_report_modes(&mut calls);
+    add_analysis_modes(&mut calls);
+    add_file_and_context_formats(&mut calls);
+    calls
+}
+
+fn add_report_modes(calls: &mut Vec<(&'static str, Value)>) {
     for mode in ["sites", "coverage", "explain", "plan"] {
         let mut args = json!({"mode":mode});
         if mode != "coverage" {
@@ -371,6 +378,9 @@ fn query_cases(id: &Value) -> Vec<(&'static str, Value)> {
         }
         calls.push(("history", args));
     }
+}
+
+fn add_analysis_modes(calls: &mut Vec<(&'static str, Value)>) {
     for mode in ["static", "judge"] {
         calls.push(("dead_code", json!({"mode":mode,"limit":1})));
     }
@@ -392,6 +402,9 @@ fn query_cases(id: &Value) -> Vec<(&'static str, Value)> {
             json!({"direction":direction,"start":"renderFrame"}),
         ));
     }
+}
+
+fn add_file_and_context_formats(calls: &mut Vec<(&'static str, Value)>) {
     for format in [
         "tree", "flat", "grouped", "summary", "symbols", "deps", "module", "read",
     ] {
@@ -416,7 +429,6 @@ fn query_cases(id: &Value) -> Vec<(&'static str, Value)> {
             json!({"query":"How does renderFrame work?","decision":"native","lowTokens":low}),
         ));
     }
-    calls
 }
 
 fn inspect(value: &Value, at: &str, issues: &mut BTreeSet<String>) {
@@ -455,33 +467,49 @@ fn inspect(value: &Value, at: &str, issues: &mut BTreeSet<String>) {
 // Compare against the unscoped reply as well: dropping a whole file or a path
 // would otherwise make a test that inspected only the scoped rows pass.
 fn check_edge_deltas(before: &Value, after: &Value, issues: &mut BTreeSet<String>) {
-    fn walk(before: &Value, after: &Value, count: &mut usize, issues: &mut BTreeSet<String>) {
-        if let Some(fields) = before.as_object() {
-            if fields.contains_key("edgeKind")
-                && fields.contains_key("source")
-                && fields.contains_key("target")
-            {
-                *count += 1;
-                if before["source"] != after["source"]
-                    || before["target"] != after["target"]
-                    || after["scope"] != "changed"
-                {
-                    issues.insert("changed source-local edge lost an endpoint or its mark".into());
-                }
-            }
-            for (key, v) in fields {
-                walk(v, &after[key], count, issues);
-            }
-        } else if let Some(items) = before.as_array() {
-            for (i, v) in items.iter().enumerate() {
-                walk(v, &after[i], count, issues);
-            }
-        }
-    }
     let mut count = 0;
-    walk(before, after, &mut count, issues);
+    walk_edge_deltas(before, after, &mut count, issues);
     if count == 0 {
         issues.insert("fixture emitted no edge delta".into());
+    }
+}
+
+fn walk_edge_deltas(
+    before: &Value,
+    after: &Value,
+    count: &mut usize,
+    issues: &mut BTreeSet<String>,
+) {
+    if let Some(fields) = before.as_object() {
+        check_edge_delta(before, after, count, issues);
+        for (key, v) in fields {
+            walk_edge_deltas(v, &after[key], count, issues);
+        }
+    } else if let Some(items) = before.as_array() {
+        for (i, v) in items.iter().enumerate() {
+            walk_edge_deltas(v, &after[i], count, issues);
+        }
+    }
+}
+
+fn check_edge_delta(
+    before: &Value,
+    after: &Value,
+    count: &mut usize,
+    issues: &mut BTreeSet<String>,
+) {
+    if ["edgeKind", "source", "target"]
+        .iter()
+        .any(|key| before.get(key).is_none())
+    {
+        return;
+    }
+    *count += 1;
+    if before["source"] != after["source"]
+        || before["target"] != after["target"]
+        || after["scope"] != "changed"
+    {
+        issues.insert("changed source-local edge lost an endpoint or its mark".into());
     }
 }
 
@@ -497,41 +525,54 @@ fn check_locations(before: &Value, after: &Value, at: &str, issues: &mut BTreeSe
     match before {
         Value::Object(fields) => {
             for (key, child) in fields {
-                let path = child.as_str().filter(|s| FILES.iter().any(|(p, _)| p == s));
-                if path.is_some() && (after.get(key) != Some(child) || after["scope"] != "changed")
-                {
-                    issues.insert(format!("lost or unmarked location {at}/{key}"));
-                }
-                if matches!(
-                    key.as_str(),
-                    "definition" | "candidate" | "symbol" | "location" | "document" | "file"
-                ) && child
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .is_some_and(|path| FILES.iter().any(|(p, _)| *p == path))
-                    && after["scope"] != "changed"
-                {
-                    issues.insert(format!("unmarked containing item {at}/{key}"));
-                }
-                if FILES.iter().any(|(p, _)| p == key) && after[key]["scope"] != "changed" {
-                    issues.insert(format!("unmarked file-keyed value {at}/{key}"));
-                }
+                check_location_field(key, child, after, at, issues);
                 check_locations(child, &after[key], &format!("{at}/{key}"), issues);
             }
         }
         Value::Array(rows) => {
             for (i, row) in rows.iter().enumerate() {
-                if row
-                    .as_str()
-                    .is_some_and(|s| FILES.iter().any(|(p, _)| *p == s))
-                    && (after[i]["path"] != *row || after[i]["scope"] != "changed")
-                {
-                    issues.insert(format!("lost or unmarked path list {at}"));
-                }
+                check_location_row(row, &after[i], at, issues);
                 check_locations(row, &after[i], &format!("{at}[]"), issues);
             }
         }
         _ => (),
+    }
+}
+
+fn check_location_row(row: &Value, after: &Value, at: &str, issues: &mut BTreeSet<String>) {
+    if row
+        .as_str()
+        .is_some_and(|s| FILES.iter().any(|(p, _)| *p == s))
+        && (after["path"] != *row || after["scope"] != "changed")
+    {
+        issues.insert(format!("lost or unmarked path list {at}"));
+    }
+}
+
+fn check_location_field(
+    key: &str,
+    child: &Value,
+    after: &Value,
+    at: &str,
+    issues: &mut BTreeSet<String>,
+) {
+    let path = child.as_str().filter(|s| FILES.iter().any(|(p, _)| p == s));
+    if path.is_some() && (after.get(key) != Some(child) || after["scope"] != "changed") {
+        issues.insert(format!("lost or unmarked location {at}/{key}"));
+    }
+    if matches!(
+        key,
+        "definition" | "candidate" | "symbol" | "location" | "document" | "file"
+    ) && child
+        .get("path")
+        .and_then(Value::as_str)
+        .is_some_and(|path| FILES.iter().any(|(p, _)| *p == path))
+        && after["scope"] != "changed"
+    {
+        issues.insert(format!("unmarked containing item {at}/{key}"));
+    }
+    if FILES.iter().any(|(p, _)| *p == key) && after[key]["scope"] != "changed" {
+        issues.insert(format!("unmarked file-keyed value {at}/{key}"));
     }
 }
 

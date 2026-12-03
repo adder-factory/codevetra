@@ -443,34 +443,69 @@ impl Projection<'_> {
         file_item: bool,
         payload: bool,
     ) -> Result<(), ToolError> {
+        let (changed, inherited) = self.classify(fields, inherited, file_item, payload);
+        let edge_changed = self.mark_edge_endpoints(fields);
+        let owned = edge_changed || changed || inherited;
+        if owned {
+            self.mark_owned(fields, changed || edge_changed, file_item);
+        }
+        self.visit_children(fields, owned)?;
+        finish_source_reports(fields)
+    }
+
+    // Returns whether the record itself is changed and whether its children inherit
+    // the changed owner, recording every changed path it names for local reading.
+    fn classify(
+        &mut self,
+        fields: &Fields,
+        inherited: bool,
+        file_item: bool,
+        payload: bool,
+    ) -> (bool, bool) {
         // A dependency edge has both the enclosing file and its own target path.
         let from_changed_file = inherited && fields.contains_key("edgeKinds");
         let location = owner_path(fields);
-        // A cached module paragraph can quote any descendant, including a caller-only file.
-        let module = fields
-            .get("directory")
-            .and_then(Value::as_str)
-            .filter(|_| fields.get("summary").is_some_and(Value::is_string))
-            .map(|directory| self.relative_path(directory));
-        let changed_module =
-            module.filter(|directory| self.scope.paths.intersects_directory(directory));
-        if let Some(directory) = changed_module {
-            self.local_files.insert(format!("{directory}/"));
-        }
-        let inherited = if module.is_some() {
-            changed_module.is_some()
+        let (module, changed_module) = self.module_paragraph(fields);
+        let inherited = if module {
+            changed_module
         } else {
             location.map_or(inherited, |path| self.matched_path(path).is_some())
         };
         let mut changed = from_changed_file
-            || changed_module.is_some()
+            || changed_module
             || (location.is_none() && (file_item || payload) && self.has_changed_identity(fields));
         if let Some(path) = location.and_then(|path| self.matched_path(path)) {
             self.local_files.insert(path.to_owned());
             changed = true;
         }
-        for (key, value) in fields.iter() {
-            if ((file_item && location.is_none()) || path_field(key))
+        changed |= self.mark_path_fields(fields, file_item && location.is_none());
+        (changed, inherited)
+    }
+
+    // A cached module paragraph can quote any descendant, including a caller-only
+    // file. Returns whether the record is one and whether its directory is changed.
+    fn module_paragraph(&mut self, fields: &Fields) -> (bool, bool) {
+        let Some(directory) = fields
+            .get("directory")
+            .and_then(Value::as_str)
+            .filter(|_| fields.get("summary").is_some_and(Value::is_string))
+        else {
+            return (false, false);
+        };
+        let directory = self.relative_path(directory);
+        if !self.scope.paths.intersects_directory(directory) {
+            return (true, false);
+        }
+        self.local_files.insert(format!("{directory}/"));
+        (true, true)
+    }
+
+    // Checks path-valued fields, or every string field of a list row without its own
+    // location, and returns whether any names a changed file.
+    fn mark_path_fields(&mut self, fields: &Fields, any_field: bool) -> bool {
+        let mut changed = false;
+        for (key, value) in fields {
+            if (any_field || path_field(key))
                 && let Some(relative) = value.as_str().and_then(|text| self.matched_path(text))
             {
                 changed = true;
@@ -479,24 +514,27 @@ impl Projection<'_> {
                 }
             }
         }
-        let edge_changed = self.mark_edge_endpoints(fields);
-        let owned = edge_changed || changed || inherited;
-        if owned {
-            let withheld = redact(fields);
-            if changed || edge_changed {
-                // A few domain records already expose their own scope (for example
-                // a router identity). Keep it if this record itself also needs a mark.
-                if let Some(previous) = fields.insert("scope".into(), json!("changed")) {
-                    fields.insert("indexedScope".into(), previous);
-                }
-                self.marked += 1;
-            } else if !fields.contains_key("scope")
-                && (withheld || (file_item && fields.values().any(Value::is_string)))
-            {
-                fields.insert("scope".into(), json!("changed"));
-                self.marked += 1;
+        changed
+    }
+
+    fn mark_owned(&mut self, fields: &mut Fields, changed: bool, file_item: bool) {
+        let withheld = redact(fields);
+        if changed {
+            // A few domain records already expose their own scope (for example
+            // a router identity). Keep it if this record itself also needs a mark.
+            if let Some(previous) = fields.insert("scope".into(), json!("changed")) {
+                fields.insert("indexedScope".into(), previous);
             }
+            self.marked += 1;
+        } else if !fields.contains_key("scope")
+            && (withheld || (file_item && fields.values().any(Value::is_string)))
+        {
+            fields.insert("scope".into(), json!("changed"));
+            self.marked += 1;
         }
+    }
+
+    fn visit_children(&mut self, fields: &mut Fields, owned: bool) -> Result<(), ToolError> {
         let drift = fields.contains_key("addedCount")
             && fields.contains_key("modifiedCount")
             && fields.contains_key("deletedCount");
@@ -520,7 +558,7 @@ impl Projection<'_> {
             // An answer has no per-sentence locations and can quote any grounding row.
             self.visit(answer, "answer", true, true)?;
         }
-        finish_source_reports(fields)
+        Ok(())
     }
 
     fn mark_edge_endpoints(&mut self, fields: &mut Fields) -> bool {
@@ -786,31 +824,12 @@ impl Scope {
         if let Some(limit) = self.trace_byte_limit {
             account_report(&mut fields, limit)?;
         }
-        let original = result.primary_text().unwrap_or_default();
-        let markdown = !original.starts_with(['{', '[']);
-        let display = if markdown
-            && projection
-                .local_files
-                .iter()
-                .any(|path| path.chars().any(char::is_control))
-        {
-            let mut display = fields.clone();
-            for (key, child) in &mut display {
-                escape_display_paths(child, key);
-            }
-            Some(display)
-        } else {
-            None
-        };
-        let mut text =
-            mapped_paths::scoped_text(output, original, display.as_ref().unwrap_or(&fields))?;
-        if markdown {
-            for path in projection.local_files {
-                let _ = write!(text, "\n[changed] {}", super::display_path(&path));
-            }
-            text.push('\n');
-            text.push_str(&super::summary_text(&fields["scope"]).ok_or_else(ToolError::internal)?);
-        }
+        let text = scoped_reply_text(
+            output,
+            result.primary_text().unwrap_or_default(),
+            &fields,
+            &projection.local_files,
+        )?;
         let projected = ToolResult::text(text).with_structured_content(fields);
         if projection.marked == 0 {
             return Ok(projected.with_additional_text_from(&result));
@@ -825,4 +844,36 @@ impl Scope {
         }
         Ok(projected)
     }
+}
+
+// Markdown replies list the changed files to read locally and end with the scope summary.
+fn scoped_reply_text(
+    output: Option<mapped_paths::Output>,
+    original: &str,
+    fields: &Fields,
+    local_files: &BTreeSet<String>,
+) -> Result<String, ToolError> {
+    let markdown = !original.starts_with(['{', '[']);
+    let display = if markdown
+        && local_files
+            .iter()
+            .any(|path| path.chars().any(char::is_control))
+    {
+        let mut display = fields.clone();
+        for (key, child) in &mut display {
+            escape_display_paths(child, key);
+        }
+        Some(display)
+    } else {
+        None
+    };
+    let mut text = mapped_paths::scoped_text(output, original, display.as_ref().unwrap_or(fields))?;
+    if markdown {
+        for path in local_files {
+            let _ = write!(text, "\n[changed] {}", super::display_path(path));
+        }
+        text.push('\n');
+        text.push_str(&super::summary_text(&fields["scope"]).ok_or_else(ToolError::internal)?);
+    }
+    Ok(text)
 }
