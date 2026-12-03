@@ -110,6 +110,10 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "=0.11.3"
 signal-hook = { version = "0.4.6", default-features = false }
+# zruntime: the only safe way in this unsafe-forbidding workspace to catch SIGINT for the stdio admission wait and
+# then restore the exact inherited disposition (SIG_IGN included). Tokio never restores, signal-hook keeps its own
+# handler installed, rustix has no safe sigaction. Do not replace it with signal-hook. Exact pin: young crate.
+zruntime = { version = "=0.2.4", default-features = false, features = ["signal"] }
 thiserror = "2.0.21"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = [

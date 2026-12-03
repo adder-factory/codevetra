@@ -139,6 +139,37 @@ fn public_mcp_inventory_and_bundled_skill_track_current_contracts() {
 }
 
 #[test]
+fn package_descriptions_name_the_current_codevetra_major() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mcp: toml_edit::DocumentMut = include_str!("../../../codevetra-mcp/Cargo.toml").parse()?;
+    let major = format!("CodeVetra v{}", env!("CARGO_PKG_VERSION_MAJOR"));
+    for description in [
+        env!("CARGO_PKG_DESCRIPTION"),
+        mcp["package"]["description"]
+            .as_str()
+            .ok_or("missing MCP description")?,
+    ] {
+        assert!(description.contains(&major), "{description}");
+    }
+    Ok(())
+}
+
+#[test]
+fn serve_help_names_the_current_stdio_transport() -> Result<(), String> {
+    let mut command = generated_cli::command()?;
+    let help = command
+        .find_subcommand_mut("serve")
+        .ok_or("missing serve command")?
+        .render_long_help()
+        .to_string();
+    assert!(
+        help.contains("stdio") && help.contains("CodeVetra v4") && !help.contains("v2"),
+        "{help}"
+    );
+    Ok(())
+}
+
+#[test]
 fn rocksdb_pin_tracks_the_actual_native_engine_contract() {
     const MANIFEST: &str = include_str!("../../../../Cargo.toml");
     const STORAGE: &str = include_str!("../../../../docs/STORAGE-BACKENDS.md");
@@ -146,6 +177,14 @@ fn rocksdb_pin_tracks_the_actual_native_engine_contract() {
     assert!(MANIFEST.contains("rocksdb ="));
     assert!(STORAGE.contains("RocksDB"));
     assert!(STORAGE.contains(codevetra_db::rocks::ENGINE_VERSION));
+}
+
+#[test]
+fn contributor_architecture_identifies_the_project_native_store() {
+    let rules = include_str!("../../../../docs/ARCHITECTURE.md");
+    assert!(rules.split("\n- ").any(|rule| {
+        rule.contains("RocksDB") && rule.contains(".codevetra/data") && rule.contains("fallback")
+    }));
 }
 
 #[test]

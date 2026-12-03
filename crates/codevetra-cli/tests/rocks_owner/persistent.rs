@@ -1,6 +1,7 @@
 use super::read_only::McpProcess;
 use super::*;
 use serde_json::json;
+use std::os::unix::process::ExitStatusExt as _;
 
 #[tokio::test]
 async fn service_help_includes_registration_and_mount_controls() -> Result<(), Box<dyn Error>> {
@@ -84,6 +85,33 @@ async fn cli_reuses_secondary_project_lease_and_reopens_after_mcp_exit()
         cli(root, &["status", "--json"]).await?["project"]["fresh"],
         true
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_forwards_the_complete_affected_tool_error() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    std::fs::write(
+        root.join("lib.rs"),
+        "pub fn leaf() {}\npub fn root() { leaf(); }\n",
+    )?;
+    cli(root, &["index", "--format", "json"]).await?;
+    let args = &["serve", "--mcp", "--profile", "full", "--no-auto-sync"];
+    let mut owner = McpProcess::open(root, args).await?;
+    let mut proxy = McpProcess::open(root, args).await?;
+    let query = json!({"files": ["lib.rs"], "maxNodes": 1});
+    let direct = owner.call("codevetra_affected", query.clone()).await?;
+    let forwarded = proxy.call("codevetra_affected", query).await?;
+    proxy.close().await?;
+    owner.close().await?;
+    assert_eq!(direct["result"]["isError"], true, "{direct}");
+    assert_eq!(direct["result"]["_meta"]["code"], "not_ready");
+    assert_eq!(
+        direct["result"]["structuredContent"]["error"]["code"],
+        "truncated_before_any_result"
+    );
+    assert_eq!(forwarded, direct);
     Ok(())
 }
 
@@ -295,6 +323,33 @@ async fn managed_watcher_logs_idle_exit_and_releases_the_owner() -> Result<(), B
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_cli_status_reports_a_restricted_current_owner() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    let host = McpProcess::open(
+        root,
+        &[
+            "serve",
+            "--mcp",
+            "--no-auto-sync",
+            "--disable-tool",
+            "codevetra_status",
+        ],
+    )
+    .await?;
+    let status = tokio::time::timeout(
+        Duration::from_secs(30),
+        command(root, &["status", "--json"]).output(),
+    )
+    .await??;
+    host.close().await?;
+    assert!(!status.status.success());
+    let message = std::str::from_utf8(&status.stderr)?;
+    assert!(message.contains("serving host's tool profile"), "{message}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_names_the_syncing_owner_and_exits_successfully() -> Result<(), Box<dyn Error>> {
     let project = tempfile::tempdir()?;
     let (mut host, stdin) = owner(
@@ -376,10 +431,265 @@ async fn cli_status_scopes_an_owner_biomarker_hint_to_the_selected_project()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_waits_for_a_retiring_primary_to_release_storage() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    // A parking watcher has already removed its socket while native storage drains.
+    let retiring = hold_storage(root).await?;
+    let watcher = waiting_for_storage(root, &["watch", "--idle-exit", "1s"]).await?;
+    retiring.shutdown().await?;
+    drop(retiring);
+    let output =
+        tokio::time::timeout(Duration::from_secs(30), watcher.wait_with_output()).await??;
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?["owner"],
+        "ready"
+    );
+    Ok(())
+}
+
+async fn hold_storage(
+    root: &Path,
+) -> Result<std::sync::Arc<codevetra_agent::RocksProjectRuntime>, Box<dyn Error>> {
+    Ok(codevetra_agent::RocksProjectRuntime::open(
+        root,
+        &codevetra_db::rocks::StorageRequest::new(Duration::from_secs(30))?,
+    )
+    .await?)
+}
+
+async fn waiting_for_storage(root: &Path, args: &[&str]) -> Result<Child, Box<dyn Error>> {
+    let mut child = command(root, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    wait_for_storage_notice(&mut child).await?;
+    Ok(child)
+}
+
+async fn wait_for_storage_notice(child: &mut Child) -> Result<(), Box<dyn Error>> {
+    let mut admission = String::new();
+    let stderr = child.stderr.as_mut().ok_or("missing startup stderr")?;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        BufReader::new(stderr).read_line(&mut admission),
+    )
+    .await??;
+    assert!(
+        admission.contains("waiting for storage admission"),
+        "{admission}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_waits_for_storage_then_serves_as_primary() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir_in("/tmp")?;
+    let root = project.path();
+    let retiring = hold_storage(root).await?;
+    let child = waiting_for_storage(root, &["serve", "--mcp", "--no-auto-sync"]).await?;
+    let pid = child.id().ok_or("missing MCP process")?;
+    retiring.shutdown().await?;
+    drop(retiring);
+
+    let mut primary = McpProcess::from_child(child)?;
+    let reply = primary.call("codevetra_status", json!({})).await?;
+    assert!(
+        reply["result"]["structuredContent"]["project"]["snapshot"].is_object(),
+        "{reply}"
+    );
+    let status = cli(root, &["status", "--json"]).await?;
+    assert_eq!(status["client"]["owner"]["pid"], pid);
+    assert_eq!(
+        sigterm(&mut primary.child).await?.signal(),
+        Some(signal_hook::consts::SIGTERM)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_waits_for_storage_then_calls_the_appearing_owner() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir_in("/tmp")?;
+    let root = project.path();
+    let mut watcher = command(root, &["watch", "--idle-exit", "10m"])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut ready = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        BufReader::new(watcher.stdout.take().ok_or("missing watcher stdout")?)
+            .read_line(&mut ready),
+    )
+    .await??;
+    assert_eq!(serde_json::from_str::<Value>(&ready)?["owner"], "ready");
+    // Keep the real listener and its storage lease alive while its name is absent.
+    let socket = root.join(".codevetra/owner.sock");
+    let parked = socket.with_extension("parked");
+    std::fs::rename(&socket, &parked)?;
+    let child = waiting_for_storage(root, &["serve", "--mcp", "--no-auto-sync"]).await?;
+    let waiting_watch = waiting_for_storage(root, &["watch"]).await?;
+    std::fs::rename(parked, socket)?;
+
+    let mut proxy = McpProcess::from_child(child)?;
+    let reply = proxy.call("codevetra_status", json!({})).await?;
+    assert_eq!(
+        reply["result"]["structuredContent"]["autoSync"]["idleExitSeconds"], 600,
+        "{reply}"
+    );
+    proxy.close().await?;
+    let handoff =
+        tokio::time::timeout(Duration::from_secs(5), waiting_watch.wait_with_output()).await??;
+    assert!(handoff.status.success() && handoff.stdout.is_empty());
+    let stderr = std::str::from_utf8(&handoff.stderr)?;
+    assert!(
+        stderr.contains("already serving this project")
+            && stderr.contains(&watcher.id().ok_or("watcher exited")?.to_string()),
+        "{stderr}"
+    );
+    assert!(sigterm(&mut watcher).await?.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_stops_watch_and_mcp_while_waiting_for_storage() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let retiring = hold_storage(project.path()).await?;
+    for args in [&["watch"][..], &["serve", "--mcp"]] {
+        let mut child = waiting_for_storage(project.path(), args).await?;
+        let _input = child.stdin.take().ok_or("missing startup stdin")?;
+        assert!(sigterm(&mut child).await?.success());
+    }
+    retiring.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncontended_mcp_preserves_an_inherited_ignored_sigint() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let child = mcp_ignoring_sigint(project.path())?;
+    verify_mcp_survives_sigint(child).await
+}
+
+#[tokio::test]
+async fn contended_mcp_preserves_an_inherited_ignored_sigint() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let retiring = hold_storage(project.path()).await?;
+    let mut child = mcp_ignoring_sigint(project.path())?;
+    wait_for_storage_notice(&mut child).await?;
+    retiring.shutdown().await?;
+    drop(retiring);
+    verify_mcp_survives_sigint(child).await
+}
+
+#[tokio::test]
+async fn sigint_drains_the_mcp_admission_wait_even_when_inherited_as_ignored()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let retiring = hold_storage(project.path()).await?;
+    let mut child = mcp_ignoring_sigint(project.path())?;
+    wait_for_storage_notice(&mut child).await?;
+    let _stdin = child.stdin.take().ok_or("missing MCP stdin")?;
+    send_signal(&child, "-INT").await?;
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
+    retiring.shutdown().await?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+fn mcp_ignoring_sigint(root: &Path) -> std::io::Result<Child> {
+    Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"trap '' INT; exec "$0" "$@""#,
+            env!("CARGO_BIN_EXE_codevetra"),
+            "serve",
+            "--mcp",
+            "--no-auto-sync",
+        ])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+async fn verify_mcp_survives_sigint(child: Child) -> Result<(), Box<dyn Error>> {
+    let mut mcp = McpProcess::from_child(child)?;
+    assert!(mcp.request("ping", json!({})).await?["result"].is_object());
+    send_signal(&mcp.child, "-INT").await?;
+    let reply = mcp.call("codevetra_status", json!({})).await?;
+    assert!(
+        reply["result"]["structuredContent"]["project"].is_object(),
+        "{reply}"
+    );
+    mcp.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admitted_mcp_accepts_sigterm_after_stdout_fails_with_stdin_open()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let retiring = hold_storage(project.path()).await?;
+    let mut child =
+        waiting_for_storage(project.path(), &["serve", "--mcp", "--no-auto-sync"]).await?;
+    let mut input = child.stdin.take().ok_or("missing MCP stdin")?;
+    drop(child.stdout.take().ok_or("missing MCP stdout")?);
+    retiring.shutdown().await?;
+    drop(retiring);
+    // Tokio stdout reports the first failed blocking write on the next write.
+    for id in [1, 2] {
+        let ping = json!({"jsonrpc":"2.0","id":id,"method":"ping"});
+        input.write_all(format!("{ping}\n").as_bytes()).await?;
+    }
+    let mut failure = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        BufReader::new(child.stderr.take().ok_or("missing MCP stderr")?).read_line(&mut failure),
+    )
+    .await
+    .map_err(|_| "no MCP output failure on stderr")??;
+    assert!(failure.contains("MCP output stream failed"), "{failure}");
+    assert_eq!(
+        sigterm(&mut child).await?.signal(),
+        Some(signal_hook::consts::SIGTERM)
+    );
+    Ok(())
+}
+
+async fn sigterm(child: &mut Child) -> Result<std::process::ExitStatus, Box<dyn Error>> {
+    send_signal(child, "-TERM").await?;
+    Ok(tokio::time::timeout(Duration::from_secs(5), child.wait()).await??)
+}
+
+async fn send_signal(child: &Child, signal: &str) -> Result<(), Box<dyn Error>> {
+    let pid = child
+        .id()
+        .ok_or("process exited before signal")?
+        .to_string();
+    assert!(
+        Command::new("/bin/kill")
+            .args([signal, &pid])
+            .status()
+            .await?
+            .success()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_watch_handoffs_let_the_serving_watcher_exit_when_idle()
 -> Result<(), Box<dyn Error>> {
     let project = tempfile::tempdir()?;
     let root = project.path();
+    // Hold the same shared session lock as an attached MCP proxy until two
+    // handoffs finish, even when child startup takes longer than the idle window.
+    let state = root.join(".codevetra");
+    std::fs::create_dir(&state)?;
+    let session = std::fs::File::open(state)?;
+    session.try_lock_shared()?;
     let mut primary = command(root, &["watch", "--idle-exit", "2s"])
         .stdout(Stdio::piped())
         .spawn()?;
@@ -391,33 +701,44 @@ async fn repeated_watch_handoffs_let_the_serving_watcher_exit_when_idle()
     )
     .await??;
     assert_eq!(serde_json::from_str::<Value>(&ready)?["owner"], "ready");
-    let mut handoffs = 0;
-    let while_probed = tokio::time::timeout(Duration::from_secs(8), async {
+    for _ in 0..2 {
+        let probe = watch_probe(root).await?;
+        assert_eq!(probe.stdout.as_slice(), b"");
+        assert!(std::str::from_utf8(&probe.stderr)?.contains("already serving this project"));
+    }
+    drop(session);
+
+    let while_probed = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut probes = tokio::time::interval(Duration::from_millis(150));
+        probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let mut probe = command(root, &["watch", "--idle-exit", "1s"]);
             tokio::select! {
                 biased;
-                status = primary.wait() => return status,
-                output = probe.output() => {
-                    let output = output?;
-                    assert!(output.status.success());
-                    if output.stdout.is_empty() {
-                        handoffs += 1;
-                    }
-                }
+                status = primary.wait() => return Ok::<_, Box<dyn Error>>(status?),
+                _ = probes.tick() => { watch_probe(root).await?; }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
         }
     })
     .await;
-    // Reap the original owner even when a regression kept renewing its timer.
-    assert!(
-        tokio::time::timeout(Duration::from_secs(8), primary.wait())
-            .await??
-            .success()
-    );
-    assert!(while_probed?.is_ok_and(|status| status.success()) && handoffs >= 2);
+    if while_probed.is_err() {
+        primary.kill().await?;
+    }
+    assert!(while_probed??.success());
     Ok(())
+}
+
+async fn watch_probe(root: &Path) -> Result<std::process::Output, Box<dyn Error>> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        command(root, &["watch", "--idle-exit", "1s"]).output(),
+    )
+    .await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
 }
 
 async fn wait_fresh(root: &Path, name: &str) -> Result<(), Box<dyn Error>> {

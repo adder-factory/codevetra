@@ -33,7 +33,7 @@ guides below own the detailed operational and implementation contracts.
 | Understand code-health findings | [Native code-health detectors](BIOMARKER-DETECTORS.md) |
 | Export the graph to another tool | [Graph export formats](GRAPH-EXPORT-FORMATS.md) |
 | Add a language, grammar, resolver, or framework bridge | [Extending extraction and resolution](EXTENDING-EXTRACTORS-RESOLVERS.md) |
-| Understand architecture and trust boundaries | [CodeVetra v2 architecture](v2/ARCHITECTURE.md) |
+| Understand architecture and trust boundaries | [CodeVetra v4 architecture](v2/ARCHITECTURE.md) |
 | Inspect scaling and task-quality evidence | [Verification and benchmarks](v2/benchmarks/README.md) |
 | See what changed between releases | [Changelog](RELEASES.md) |
 
@@ -71,7 +71,7 @@ guides below own the detailed operational and implementation contracts.
 
 **🛠️ Operations and large repositories**
 
-1. Choose database ownership in [Storage and operations](STORAGE-BACKENDS.md).
+1. Check per-project RocksDB ownership in [Storage and operations](STORAGE-BACKENDS.md).
 2. Review source admission and hard limits in [Configuration](CONFIGURATION.md).
 3. Measure before changing workers or timeouts with
    [Performance tuning](PERF-TUNING.md).
@@ -106,7 +106,7 @@ guides below own the detailed operational and implementation contracts.
 | [CLI reference](CLI-REFERENCE.md) | Complete top-level command inventory and stable automation behavior |
 | [MCP usage](MCP-USAGE.md) | Registration, profiles, protocol behavior, tool selection, transport proof, and reliable agent loops |
 | [CLI/MCP alignment](cli-mcp-alignment.md) | One-to-one and family mappings between the two public surfaces |
-| [Configuration](CONFIGURATION.md) | Project policy, database environment, optional model tiers, and bounded runtime settings |
+| [Configuration](CONFIGURATION.md) | Project policy, native storage, optional model tiers, and bounded runtime settings |
 
 ### Languages and code intelligence
 
@@ -132,7 +132,7 @@ guides below own the detailed operational and implementation contracts.
 
 | Guide | What it covers |
 | --- | --- |
-| [CodeVetra v2 architecture](v2/ARCHITECTURE.md) | Implemented crate, database, generation, retrieval, lease, MCP, and release architecture |
+| [CodeVetra v4 architecture](v2/ARCHITECTURE.md) | Implemented crate, database, generation, retrieval, lease, MCP, and release architecture |
 | [Native extraction contract](v2/EXTRACTION.md) | Discovery, parsing, facts, resolution, publication, and test routing |
 | [Extending extraction and resolution](EXTENDING-EXTRACTORS-RESOLVERS.md) | Implementation checklist and required gates |
 | [Adding a language](ADDING-A-LANGUAGE.md) | Concise entry point for selecting an extension mechanism |

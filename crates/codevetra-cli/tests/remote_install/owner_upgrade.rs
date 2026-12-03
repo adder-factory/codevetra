@@ -17,6 +17,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 enum Setup {
     Serving,
     ReadOnly,
+    PreviousProtocol,
 }
 
 /// Only the project owner knows its version. Its no-op index and status agree
@@ -45,6 +46,18 @@ async fn serve_older_generation(
         let mut bytes = vec![0; usize::try_from(size)?];
         stream.read_exact(&mut bytes).await?;
         let request: Value = serde_json::from_slice(&bytes)?;
+        let protocol = if setup == Setup::PreviousProtocol {
+            4
+        } else {
+            5
+        };
+        if request["version"] != protocol {
+            continue; // The released listener closes an incompatible request before dispatch.
+        }
+        if setup == Setup::PreviousProtocol {
+            assert_eq!(request["tool"], "codevetra_status");
+            assert_eq!(request["arguments"], json!({}));
+        }
         let payload = match (
             request["tool"].as_str(),
             request["arguments"]["action"].as_str(),
@@ -130,12 +143,12 @@ async fn check_owner_upgrade(version: Option<&str>, setup: Setup) -> TestResult 
 
 #[tokio::test]
 async fn older_owner_cannot_certify_the_installed_generation_contract() -> TestResult {
-    check_owner_upgrade(Some("4.0.11"), Setup::Serving).await
+    check_owner_upgrade(Some("4.0.11"), Setup::PreviousProtocol).await
 }
 
 #[tokio::test]
 async fn unversioned_owner_cannot_certify_the_installed_generation_contract() -> TestResult {
-    check_owner_upgrade(None, Setup::Serving).await
+    check_owner_upgrade(None, Setup::PreviousProtocol).await
 }
 
 #[tokio::test]
@@ -149,7 +162,7 @@ async fn older_owner_that_denies_indexing_still_reports_its_version() -> TestRes
 }
 
 #[tokio::test]
-async fn cli_status_json_adds_client_evidence_to_the_native_pretty_output() -> TestResult {
+async fn plain_cli_status_preserves_v4_owner_and_new_client_evidence() -> TestResult {
     let project = tempfile::tempdir_in("/tmp")?;
     let root = project.path().canonicalize()?;
     fs::create_dir(root.join(".codevetra"))?;
@@ -189,7 +202,7 @@ async fn cli_status_json_adds_client_evidence_to_the_native_pretty_output() -> T
             .args(flags)
             .kill_on_drop(true);
         let output = tokio::select! {
-            served = serve_older_generation(&listener, Some("4.0.11"), Setup::Serving) => return served,
+            served = serve_older_generation(&listener, Some("4.0.11"), Setup::PreviousProtocol) => return served,
             result = tokio::time::timeout(Duration::from_secs(10), command.output()) => result??,
         };
         assert!(output.status.success());

@@ -86,12 +86,25 @@ handshake for an entire initial index. Other Unix CLI/MCP processes reuse the
 same-user owner IPC service rather than opening another primary. Windows
 currently requires one primary process at a time for a project.
 
+During a Unix owner transition, `serve --mcp` reports a held storage lease on
+stderr and waits up to its five-minute startup deadline. It attaches when the
+owner's listener appears or opens the store when the lease is released.
+After admission, a server launched with SIGINT ignored continues serving
+when it receives a terminal interrupt.
+
 A secondary project opened through `projectPath` gets its own same-user Unix
 IPC endpoint for the lifetime of that cached runtime. CLI calls and additional
 MCP hosts connect to the correct project's owner. The serving host's profile,
 write restrictions, request deadlines and concurrent connection limit also
 apply to those endpoints. Each project socket accepts a `projectPath` only
 when it resolves to its own project, including during macro replay.
+
+A forwarded tool failure carries the same text, error code, and optional
+`structuredContent.error` diagnostic as a direct call. Each received diagnostic
+string (`code`, `stage`, `cause`, and `nextAction`) must contain 1–1,024 UTF-8
+bytes. An invalid field rejects the owner reply. Tool calls require
+compatible owner and client binaries. After an owner protocol mismatch,
+restart the project owner and reconnect the client using matching binaries.
 Caller-supplied discovery roots, files, directories and report paths on a
 project socket must stay inside its checkout after client path mapping and
 symlink resolution. Relative filesystem arguments use the socket's project
