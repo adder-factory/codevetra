@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 import copy
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 SPEC = importlib.util.spec_from_file_location('formal_sandbox', Path(__file__).with_name('formal-sandbox.py'))
@@ -295,6 +295,55 @@ class AdmissionTests(unittest.TestCase):
             self.assertEqual(report['outcome'], 'incomplete')
             self.assertEqual(report['cleanup'], 'unconfirmed')
 
+
+    def test_late_oom_event_still_reports_the_memory_limit(self):
+        class LateOom:
+            calls = 0
+            def inspect(self, _identity):
+                self.calls += 1
+                return {'State': {'Running': False, 'ExitCode': 137, 'OOMKilled': self.calls >= 3}}
+        docker = LateOom()
+        with tempfile.TemporaryDirectory() as directory, patch.object(sandbox.time, 'sleep') as sleep:
+            run = sandbox.ContainerRun(docker, sandbox.ContainerSpec(image='image', source=sandbox.ROOT, command=('true',)), Path(directory))
+            run.client = Mock(returncode=137)
+            run.confirm_completion()
+        self.assertEqual(run.report['outcome'], 'memory_limit')
+        self.assertTrue(run.report['oom_killed'])
+        self.assertEqual(docker.calls, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_kill_without_oom_event_is_bounded_and_stays_timeout_or_killed(self):
+        class PlainKill:
+            calls = 0
+            def inspect(self, _identity):
+                self.calls += 1
+                return {'State': {'Running': False, 'ExitCode': 137, 'OOMKilled': False}}
+        clock = iter(range(100))
+        docker = PlainKill()
+        with tempfile.TemporaryDirectory() as directory, patch.object(sandbox.time, 'sleep'), \
+                patch.object(sandbox.time, 'monotonic', side_effect=lambda: next(clock) * 0.5):
+            run = sandbox.ContainerRun(docker, sandbox.ContainerSpec(image='image', source=sandbox.ROOT, command=('true',)), Path(directory))
+            run.client = Mock(returncode=137)
+            run.confirm_completion()
+        self.assertEqual(run.report['outcome'], 'timeout_or_killed')
+        self.assertFalse(run.report['oom_killed'])
+        # Clock 0.5 s per read, 2 s grace: the first inspection plus re-inspections at 0.5, 1.0 and 1.5 s.
+        self.assertEqual(docker.calls, 4)
+
+    def test_other_exits_are_classified_from_one_inspection(self):
+        class Exited:
+            calls = 0
+            def inspect(self, _identity):
+                self.calls += 1
+                return {'State': {'Running': False, 'ExitCode': 1, 'OOMKilled': False}}
+        docker = Exited()
+        with tempfile.TemporaryDirectory() as directory, patch.object(sandbox.time, 'sleep') as sleep:
+            run = sandbox.ContainerRun(docker, sandbox.ContainerSpec(image='image', source=sandbox.ROOT, command=('true',)), Path(directory))
+            run.client = Mock(returncode=1)
+            run.confirm_completion()
+        self.assertEqual(run.report['outcome'], 'failed')
+        self.assertEqual(docker.calls, 1)
+        sleep.assert_not_called()
 
 def live_tests():
     docker = sandbox.Docker()

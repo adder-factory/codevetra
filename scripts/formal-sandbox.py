@@ -31,6 +31,10 @@ MAXIMUM_SETUP_SECONDS = 900
 DOCKER_CREATE_TIMEOUT_SECONDS = 180
 ATTACH_GRACE_SECONDS = 15
 CLIENT_STOP_SECONDS = 5
+# Docker can record a SIGKILL exit before it processes the cgroup OOM event, so OOMKilled may turn true just after
+# the container stops (#275). A 137 exit is re-inspected this long before it is reported as timeout_or_killed.
+OOM_EVENT_GRACE_SECONDS = 2
+OOM_EVENT_POLL_SECONDS = 0.1
 MINIMUM_CLI_MEMORY_MIB = 128
 PRIVATE_DIRECTORY_MODE = 0o700
 PUBLIC_DIRECTORY_MODE = 0o755
@@ -201,13 +205,21 @@ class ContainerRun:
                 self.report['outcome'] = 'timeout'
                 raise Refusal('Host deadline expired; terminating the entire proof container.')
 
-    def confirm_completion(self):
+    def completed_state(self):
         inspected = self.docker.inspect(self.cid)
         if inspected is None or inspected['State']['Running']:
             raise Refusal('Cannot confirm verifier completion.')
-        state = inspected['State']
+        return inspected['State']
+
+    def confirm_completion(self):
+        state = self.completed_state()
         if self.client.returncode != state['ExitCode']:
             raise Refusal('Docker attach status disagrees with the container; evidence is incomplete.')
+        if state['ExitCode'] == 137:
+            deadline = time.monotonic() + OOM_EVENT_GRACE_SECONDS
+            while not state['OOMKilled'] and time.monotonic() < deadline:
+                time.sleep(OOM_EVENT_POLL_SECONDS)
+                state = self.completed_state()
         self.report.update(exit_code=state['ExitCode'], oom_killed=state['OOMKilled'],
                            outcome=container_outcome(state))
 
