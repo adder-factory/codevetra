@@ -460,14 +460,17 @@ async fn session_directory(root: &Path) -> Result<fs::File, String> {
 pub(super) async fn existing_session(
     root: &Path,
     request: &super::StorageRequest,
-) -> Result<Option<fs::File>, String> {
+) -> Result<Option<fs::File>, super::OwnerStartupError> {
+    use super::OwnerStartupError;
     if super::OwnerClient::connect_for_startup(root, request)
         .await?
         .is_none()
     {
         return Ok(None);
     }
-    let directory = session_directory(root).await?;
+    let directory = session_directory(root)
+        .await
+        .map_err(OwnerStartupError::Probe)?;
     let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
     loop {
         match directory.try_lock_shared() {
@@ -479,11 +482,15 @@ pub(super) async fn existing_session(
             Err(fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
                 tokio::select! {
                     biased;
-                    error = request.stopped() => return Err(error.to_string()),
+                    error = request.stopped() => return Err(OwnerStartupError::ProbeStopped(error)),
                     () = tokio::time::sleep(Duration::from_millis(25)) => {}
                 }
             }
-            Err(_) => return Err("project owner is parking; retry the MCP connection".to_owned()),
+            Err(_) => {
+                return Err(OwnerStartupError::Probe(
+                    "project owner is parking; retry the MCP connection".to_owned(),
+                ));
+            }
         }
     }
 }

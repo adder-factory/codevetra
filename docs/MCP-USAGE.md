@@ -89,6 +89,8 @@ currently requires one primary process at a time for a project.
 During a Unix owner transition, `serve --mcp` reports a held storage lease on
 stderr and waits up to its five-minute startup deadline. It attaches when the
 owner's listener appears or opens the store when the lease is released.
+After admission, a server launched with SIGINT ignored continues serving
+when it receives a terminal interrupt.
 
 A secondary project opened through `projectPath` gets its own same-user Unix
 IPC endpoint for the lifetime of that cached runtime. CLI calls and additional

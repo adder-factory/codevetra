@@ -1756,39 +1756,37 @@ pub enum ProjectError {
     /// Project root is missing, inaccessible, or not a directory.
     #[error("CodeVetra project root is unavailable")]
     ProjectRootUnavailable,
-    /// Database URL/settings did not yield a live PostgreSQL connection.
-    #[error("CodeVetra PostgreSQL database is unavailable")]
+    /// The project's native store could not be opened or read.
+    #[error("The project's RocksDB store is unavailable")]
     DatabaseUnavailable,
     /// Required capabilities or append-only migrations failed.
-    #[error("CodeVetra PostgreSQL migration failed")]
+    #[error("Migration of the project's RocksDB store failed")]
     MigrationFailed,
     /// An older otherwise valid schema could not apply its next append-only migration.
     #[error(
-        "CodeVetra PostgreSQL schema version {database_schema_version} is below required version {required_schema_version}; pending migration {pending_migration_version} could not be applied"
+        "The project's RocksDB schema is at version {database_schema_version} and requires version {required_schema_version}. Pending migration {pending_migration_version} could not be applied"
     )]
     SchemaMigrationBlocked {
-        /// Highest migration version still recorded by PostgreSQL after rollback.
+        /// Highest migration version still recorded in the project store.
         database_schema_version: i64,
         /// Exact migration version required by this binary.
         required_schema_version: i64,
         /// First append-only migration that remains unapplied.
         pending_migration_version: i64,
     },
-    /// Another PostgreSQL session held a lock that the pending schema migration
-    /// needed for the migration's whole lock-contention budget. Nothing was
-    /// applied, and retrying once that session ends is safe.
+    /// Another process held the project store through the migration deadline.
     #[error(
-        "CodeVetra PostgreSQL schema migration could not acquire its locks within its bounded lock-contention wait; another CodeVetra process, often a long-running MCP server started from an older binary, is using the schema. Restart or stop that process, or retry"
+        "Another CodeVetra process, often a long-running MCP server started from an older binary, held the project's RocksDB store through the migration deadline. The migration made no changes. Restart or stop that process, then retry"
     )]
     SchemaBusy,
     /// The database was migrated by a newer CodeVetra binary.
     #[error(
-        "CodeVetra {binary_version} supports schema version {supported_schema_version}, but the database is at newer schema version {database_schema_version}; upgrade the CodeVetra binary and repin the MCP registration before retrying"
+        "The project's RocksDB schema is at version {database_schema_version}. CodeVetra {binary_version} supports up to version {supported_schema_version}. Upgrade the CodeVetra binary and repin the MCP registration before retrying"
     )]
     SchemaVersionAhead {
         /// Version of the binary that detected the mismatch.
         binary_version: &'static str,
-        /// Newer schema version recorded by PostgreSQL.
+        /// Newer schema version recorded in the project store.
         database_schema_version: i64,
         /// Highest schema version this binary can safely use.
         supported_schema_version: i64,

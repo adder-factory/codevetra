@@ -161,6 +161,15 @@ pub struct ToolErrorDiagnostic<Text = &'static str> {
     pub next_action: Text,
 }
 
+impl<Text: AsRef<str>> ToolErrorDiagnostic<Text> {
+    fn validate(&self) -> Result<(), ToolContractError> {
+        for field in [&self.code, &self.stage, &self.cause, &self.next_action] {
+            ToolError::validate_safe_text(field.as_ref())?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireToolError {
@@ -174,14 +183,7 @@ impl TryFrom<WireToolError> for ToolError {
 
     fn try_from(wire: WireToolError) -> Result<Self, Self::Error> {
         if let Some(diagnostic) = wire.diagnostic.as_deref() {
-            for field in [
-                &diagnostic.code,
-                &diagnostic.stage,
-                &diagnostic.cause,
-                &diagnostic.next_action,
-            ] {
-                Self::validate_safe_text(field)?;
-            }
+            diagnostic.validate()?;
         }
         let mut error = if wire.code == ToolErrorCode::Internal {
             let internal = Self::internal();
@@ -242,8 +244,17 @@ impl ToolError {
     }
 
     /// Attach an explicitly safe, source-free operation diagnostic.
+    ///
+    /// # Panics
+    ///
+    /// Debug builds assert that each text field contains 1 through
+    /// [`Self::MAXIMUM_SAFE_MESSAGE_BYTES`] UTF-8 bytes.
     #[must_use]
     pub fn with_diagnostic(mut self, diagnostic: ToolErrorDiagnostic) -> Self {
+        debug_assert!(
+            diagnostic.validate().is_ok(),
+            "invalid tool error diagnostic"
+        );
         self.diagnostic = Some(Box::new(ToolErrorDiagnostic {
             code: diagnostic.code.to_owned(),
             stage: diagnostic.stage.to_owned(),
@@ -402,6 +413,19 @@ pub(crate) const fn valid_deadline(deadline: Duration) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "invalid tool error diagnostic")]
+    fn attaching_an_invalid_diagnostic_fails_at_the_producer() {
+        let _error = ToolError::internal().with_diagnostic(ToolErrorDiagnostic {
+            code: "failed",
+            stage: "",
+            cause: "busy",
+            retryable: true,
+            next_action: "Retry",
+        });
+    }
 
     #[test]
     fn received_diagnostics_require_each_string_to_fit_the_safe_byte_bound()

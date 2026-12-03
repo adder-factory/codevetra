@@ -465,6 +465,11 @@ async fn waiting_for_storage(root: &Path, args: &[&str]) -> Result<Child, Box<dy
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    wait_for_storage_notice(&mut child).await?;
+    Ok(child)
+}
+
+async fn wait_for_storage_notice(child: &mut Child) -> Result<(), Box<dyn Error>> {
     let mut admission = String::new();
     let stderr = child.stderr.as_mut().ok_or("missing startup stderr")?;
     tokio::time::timeout(
@@ -474,9 +479,9 @@ async fn waiting_for_storage(root: &Path, args: &[&str]) -> Result<Child, Box<dy
     .await??;
     assert!(
         admission.contains("waiting for storage admission"),
-        "{args:?}: {admission}"
+        "{admission}"
     );
-    Ok(child)
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -563,7 +568,38 @@ async fn sigterm_stops_watch_and_mcp_while_waiting_for_storage() -> Result<(), B
 #[tokio::test]
 async fn uncontended_mcp_preserves_an_inherited_ignored_sigint() -> Result<(), Box<dyn Error>> {
     let project = tempfile::tempdir()?;
-    let child = Command::new("/bin/sh")
+    let child = mcp_ignoring_sigint(project.path())?;
+    verify_mcp_survives_sigint(child).await
+}
+
+#[tokio::test]
+async fn contended_mcp_preserves_an_inherited_ignored_sigint() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let retiring = hold_storage(project.path()).await?;
+    let mut child = mcp_ignoring_sigint(project.path())?;
+    wait_for_storage_notice(&mut child).await?;
+    retiring.shutdown().await?;
+    drop(retiring);
+    verify_mcp_survives_sigint(child).await
+}
+
+#[tokio::test]
+async fn sigint_drains_the_mcp_admission_wait_even_when_inherited_as_ignored()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let retiring = hold_storage(project.path()).await?;
+    let mut child = mcp_ignoring_sigint(project.path())?;
+    wait_for_storage_notice(&mut child).await?;
+    let _stdin = child.stdin.take().ok_or("missing MCP stdin")?;
+    send_signal(&child, "-INT").await?;
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
+    retiring.shutdown().await?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+fn mcp_ignoring_sigint(root: &Path) -> std::io::Result<Child> {
+    Command::new("/bin/sh")
         .args([
             "-c",
             r#"trap '' INT; exec "$0" "$@""#,
@@ -572,12 +608,15 @@ async fn uncontended_mcp_preserves_an_inherited_ignored_sigint() -> Result<(), B
             "--mcp",
             "--no-auto-sync",
         ])
-        .current_dir(project.path())
+        .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .spawn()?;
+        .spawn()
+}
+
+async fn verify_mcp_survives_sigint(child: Child) -> Result<(), Box<dyn Error>> {
     let mut mcp = McpProcess::from_child(child)?;
     assert!(mcp.request("ping", json!({})).await?["result"].is_object());
     send_signal(&mcp.child, "-INT").await?;

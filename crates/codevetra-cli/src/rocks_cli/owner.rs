@@ -9,6 +9,7 @@ pub(crate) use unix::CachedOwner;
 
 use futures_util::FutureExt as _;
 
+use super::OwnerStartupError;
 use codevetra_db::rocks::StorageRequest;
 use codevetra_mcp::{
     BoxToolFuture, ProtocolServer, ServerConfig, ToolCall, ToolCallContext, ToolDefinition,
@@ -123,11 +124,11 @@ impl OwnerClient {
     pub(super) async fn connect_for_startup(
         root: &Path,
         request: &StorageRequest,
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, OwnerStartupError> {
         tokio::select! {
             biased;
-            error = request.stopped() => Err(error.to_string()),
-            result = Self::connect(root) => result,
+            error = request.stopped() => Err(OwnerStartupError::ProbeStopped(error)),
+            result = Self::connect(root) => result.map_err(OwnerStartupError::Probe),
         }
     }
 
@@ -153,7 +154,7 @@ impl OwnerClient {
 pub(super) fn existing_session(
     root: &Path,
     request: &StorageRequest,
-) -> impl Future<Output = Result<Option<std::fs::File>, String>> {
+) -> impl Future<Output = Result<Option<std::fs::File>, OwnerStartupError>> {
     #[cfg(unix)]
     {
         unix::existing_session(root, request)
@@ -284,20 +285,6 @@ pub(super) struct Shutdown {
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
-}
-
-#[cfg(unix)]
-pub(super) fn resume_stdio_signal_defaults() -> Result<(), String> {
-    use signal_hook::{
-        consts::{SIGINT, SIGTERM},
-        flag::register_conditional_default,
-    };
-    static USE_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    for signal in [SIGINT, SIGTERM] {
-        register_conditional_default(signal, &USE_DEFAULT)
-            .map_err(|_| "could not restore MCP termination signals".to_owned())?;
-    }
-    Ok(())
 }
 
 impl Shutdown {

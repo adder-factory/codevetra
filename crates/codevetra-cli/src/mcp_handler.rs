@@ -23065,18 +23065,22 @@ fn require_test_impact_results(
     max_nodes: u16,
 ) -> Result<(), ToolError> {
     if impact.nodes_truncated() && impact.tests().is_empty() {
-        return Err(safe_error(
-            ToolErrorCode::NotReady,
-            format!("truncated_before_any_result: affected-test traversal reached maxNodes={max_nodes} before finding a test; increase maxNodes or split the input files before deciding which tests to run"),
-        ).with_diagnostic(ToolErrorDiagnostic {
-            code: "truncated_before_any_result",
-            stage: "affected_test_traversal",
-            cause: "node_budget_exhausted",
-            retryable: false,
-            next_action: "Increase maxNodes or split the input files; an empty truncated search does not establish that no tests are affected",
-        }));
+        return Err(truncated_test_impact_error(max_nodes));
     }
     Ok(())
+}
+
+fn truncated_test_impact_error(max_nodes: u16) -> ToolError {
+    safe_error(
+        ToolErrorCode::NotReady,
+        format!("truncated_before_any_result: affected-test traversal reached maxNodes={max_nodes} before finding a test; increase maxNodes or split the input files before deciding which tests to run"),
+    ).with_diagnostic(ToolErrorDiagnostic {
+        code: "truncated_before_any_result",
+        stage: "affected_test_traversal",
+        cause: "node_budget_exhausted",
+        retryable: false,
+        next_action: "Increase maxNodes or split the input files; an empty truncated search does not establish that no tests are affected",
+    })
 }
 
 fn validate_review_mode_arguments(
@@ -26472,7 +26476,7 @@ fn project_lookup_error(error: &ProjectError) -> ToolError {
         ),
         ProjectError::HnswCreateSharedMemoryUnavailable => safe_error(
             ToolErrorCode::Unavailable,
-            "HNSW creation could not allocate shared memory; existing vectors remain resumable after `codevetra db backup` and the confirmed managed database upgrade",
+            "Legacy HNSW creation could not allocate shared memory. From the project directory, migrate legacy storage with `codevetra db migrate --to rocksdb --project-path .` before running `codevetra upgrade --apply --project-path .`. Check model coverage with `codevetra embedding-status`.",
         ),
         _ => ToolError::internal(),
     }
@@ -26828,6 +26832,38 @@ mod tests {
         assert_eq!(report["presentation"]["detailsOmitted"], true);
         assert_eq!(report["files"][0]["addedCount"], 1);
         assert!(report["files"][0].get("added").is_none());
+    }
+
+    #[test]
+    fn every_produced_diagnostic_passes_the_owner_wire_validator() -> serde_json::Result<()> {
+        let round_trip = |error: ToolError| -> serde_json::Result<()> {
+            assert!(error.diagnostic().is_some());
+            let decoded: ToolError = serde_json::from_value(serde_json::to_value(&error)?)?;
+            assert_eq!(decoded, error);
+            Ok(())
+        };
+        round_trip(truncated_test_impact_error(1))?;
+        for stage in [
+            RetrievalFailureStage::Retrieval,
+            RetrievalFailureStage::ContextAssembly,
+            RetrievalFailureStage::WorkingTreeOverlay,
+        ] {
+            for cause in [
+                RetrievalFailureCause::GenerationChanged,
+                RetrievalFailureCause::StorageTimeout,
+                RetrievalFailureCause::StorageUnavailable,
+                RetrievalFailureCause::InvalidRequest,
+                RetrievalFailureCause::InvalidEvidence,
+                RetrievalFailureCause::NativeCapacityExceeded,
+                RetrievalFailureCause::NativeRecordInvalid,
+                RetrievalFailureCause::CandidateMetadataInvalid,
+                RetrievalFailureCause::CandidateRankingInvalid,
+                RetrievalFailureCause::ChannelIdentityInvalid,
+            ] {
+                round_trip(context_failure_error(stage, cause))?;
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -28520,6 +28556,25 @@ mod tests {
         let public = project_error(&parse_file);
         assert_eq!(public.code(), ToolErrorCode::Unavailable);
         assert!(public.wire_message().contains("src/broken.rs"));
+    }
+
+    #[test]
+    fn legacy_hnsw_failure_points_to_the_supported_project_upgrade() {
+        let error = project_error(&ProjectError::HnswCreateSharedMemoryUnavailable);
+        assert_eq!(error.code(), ToolErrorCode::Unavailable);
+        let message = error.wire_message();
+        for command in [
+            "codevetra db migrate --to rocksdb --project-path .",
+            "codevetra upgrade --apply --project-path .",
+            "codevetra embedding-status",
+        ] {
+            assert!(message.contains(&format!("`{command}`")), "{message}");
+            assert!(
+                crate::generated_cli::parse_from(command.split_whitespace()).is_ok(),
+                "{command}"
+            );
+        }
+        assert!(!message.contains("codevetra db backup"), "{message}");
     }
 
     #[test]

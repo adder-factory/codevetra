@@ -268,8 +268,9 @@ connection, schema, port, connection pool, or TLS configuration. Retired
 select a backend. Old database CLI flags are rejected.
 
 On Unix, clients reuse a live MCP primary through its private same-user owner
-socket. During an ownership transition, `watch` and `serve --mcp` wait up to
-five minutes for the listener or the project's storage lease. Windows
+socket. During an ownership transition, `index`, `watch` and `serve --mcp`
+retry after 100, 200 and 400 ms, then every 500 ms, for up to five minutes
+while waiting for the listener or the project's storage lease. Windows
 currently requires one process at a time for a given project.
 Native I/O uses bounded dedicated workers with finite deadlines/cancellation.
 See [storage operations](STORAGE-BACKENDS.md) for policy values and limits.

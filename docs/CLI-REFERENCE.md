@@ -255,6 +255,11 @@ with `source_changed_during_index`. Only the supervised child of
 
 ### Index cancellation
 
+When another process holds the project store during startup, `index` retries
+after 100, 200 and 400 ms, then every 500 ms up to its five-minute deadline.
+A deadline while the lease is held reports the active owner or writer and
+the retryable `lease_busy` reason.
+
 Once indexing starts, the first SIGINT or SIGTERM cancels it cooperatively.
 Before publication, the previous complete graph remains visible. Native work
 keeps its writer admission until the actual source, extractor, or storage task
@@ -736,8 +741,9 @@ If a Unix owner holds storage while its listener is absent, both `watch` and
 `serve --mcp` report the wait on stderr. If a listener appears, `watch` reports
 the serving owner and exits, and `serve --mcp` forwards calls to that owner.
 If storage becomes free first, the waiting process opens it as primary. SIGINT
-or SIGTERM ends the wait cleanly. The five-minute startup deadline reports the
-last storage contention if the lease stays held.
+or SIGTERM ends the wait cleanly. After admission, a stdio MCP started with
+SIGINT ignored resumes ignoring it. The five-minute startup deadline reports
+the last storage contention if the lease stays held.
 
 During an upgrade, plain `codevetra status --format json` can read a protocol
 v4 owner's status and identify the responding process. This compatibility read
