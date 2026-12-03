@@ -4,7 +4,7 @@
 [Coverage report](LANGUAGE-COVERAGE-REPORT.md) ·
 [Extend support](EXTENDING-EXTRACTORS-RESOLVERS.md)
 
-Last release audit: 2026-12-02 (`v4.0.14`).
+Last release audit: 2026-12-02 (`v4.0.15`).
 
 Use this page to decide whether CodeVetra can extract useful graph structure
 from a project before you install it. A supported language means files are
