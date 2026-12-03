@@ -730,11 +730,14 @@ or MCP process already serves the project, `watch` writes one line to stderr
 identifying the owner responsible for synchronization and exits with status 0. The line includes
 the peer PID when available and the version when the owner supports the bounded
 version probe. Older owners can report an unknown version. This probe leaves
-the owner's idle deadline intact and does not scan source. If storage is held
-while the owner starts or drains, `watch` reports the wait on stderr. Within
-its startup deadline it hands off once an owner is serving or becomes the
-watcher once storage is free. A new MCP session starts its own source catch-up
-when it becomes primary.
+the owner's idle deadline intact and does not scan source.
+
+If a Unix owner holds storage while its listener is absent, both `watch` and
+`serve --mcp` report the wait on stderr. If a listener appears, `watch` reports
+the serving owner and exits, and `serve --mcp` forwards calls to that owner.
+If storage becomes free first, the waiting process opens it as primary. SIGINT
+or SIGTERM ends the wait cleanly. The five-minute startup deadline reports the
+last storage contention if the lease stays held.
 
 During an upgrade, plain `codevetra status --format json` can read a protocol
 v4 owner's status and identify the responding process. This compatibility read

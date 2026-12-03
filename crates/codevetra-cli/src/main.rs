@@ -629,8 +629,10 @@ enum Command {
     /// Manage the project's on-demand watcher with launchd or systemd --user.
     Service(rocks_cli::service::ServiceArguments),
     /// Serve CodeVetra's bounded Model Context Protocol connection over stdio.
+    ///
+    /// On Unix, wait for a starting or retiring project owner to serve or release storage.
     Serve {
-        /// Confirm stdio MCP transport (the only v2 transport in this release).
+        /// Use the CodeVetra v4 stdio MCP transport.
         #[arg(long)]
         mcp: bool,
         /// Existing project root exposed to this MCP process.
@@ -642,10 +644,10 @@ enum Command {
         /// Compatibility flag; native project ownership replaces the v1 writer daemon.
         #[arg(long, conflicts_with = "no_daemon")]
         daemon: bool,
-        /// Run this MCP connection directly (the native v2 default).
+        /// Run this MCP connection directly (the default).
         #[arg(long = "no-daemon", conflicts_with = "daemon")]
         no_daemon: bool,
-        /// Internal v1 compatibility flag; native v2 still serves this connection directly.
+        /// Internal v1 compatibility flag for a directly served connection.
         #[arg(long, hide = true)]
         daemon_child: bool,
         /// Advertise only explicitly read-only tool contracts.

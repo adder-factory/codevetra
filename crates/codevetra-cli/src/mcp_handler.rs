@@ -26586,13 +26586,13 @@ fn project_actionable_index_error(error: &ProjectError) -> ToolError {
         } => ToolError::safe(
             ToolErrorCode::NotReady,
             format!(
-                "PostgreSQL schema version {database_schema_version} is below required version {required_schema_version}; pending migration {pending_migration_version} could not be applied; resume the approved database upgrade before retrying"
+                "This project's RocksDB schema is at version {database_schema_version} and requires version {required_schema_version}. Migration {pending_migration_version} could not be applied. Resume the approved project upgrade and retry."
             ),
         )
         .unwrap_or_else(|_| ToolError::internal()),
         ProjectError::SchemaBusy => safe_error(
             ToolErrorCode::Unavailable,
-            "Another CodeVetra process, often a long-running MCP server started from an older binary, held the PostgreSQL schema locks a pending migration needs for its whole bounded lock-contention wait; nothing was applied. Restart or stop that process, then retry",
+            "Another CodeVetra process, often a long-running MCP server started from an older binary, held this project's RocksDB store through the migration deadline. The migration made no changes. Restart or stop that process, then retry.",
         ),
         ProjectError::SchemaVersionAhead {
             binary_version,
@@ -26601,7 +26601,7 @@ fn project_actionable_index_error(error: &ProjectError) -> ToolError {
         } => ToolError::safe(
             ToolErrorCode::NotReady,
             format!(
-                "CodeVetra {binary_version} supports schema version {supported_schema_version}, but PostgreSQL is at newer schema version {database_schema_version}; upgrade the binary and repin this MCP registration before retrying"
+                "This project's RocksDB schema is at version {database_schema_version}. CodeVetra {binary_version} supports up to version {supported_schema_version}. Upgrade the binary and repin this MCP registration before retrying."
             ),
         )
         .unwrap_or_else(|_| ToolError::internal()),
@@ -28567,6 +28567,50 @@ mod tests {
             let public = project_error(&error);
             assert_eq!(public.code(), expected_code);
             assert!(public.wire_message().contains(expected_message));
+        }
+    }
+
+    #[test]
+    fn schema_errors_identify_the_project_rocksdb_store() {
+        for (error, code, details) in [
+            (
+                ProjectError::SchemaMigrationBlocked {
+                    database_schema_version: 2,
+                    required_schema_version: 4,
+                    pending_migration_version: 3,
+                },
+                ToolErrorCode::NotReady,
+                &["at version 2", "requires version 4", "Migration 3"][..],
+            ),
+            (
+                ProjectError::SchemaBusy,
+                ToolErrorCode::Unavailable,
+                &[][..],
+            ),
+            (
+                ProjectError::SchemaVersionAhead {
+                    binary_version: "4.0.0",
+                    database_schema_version: 3,
+                    supported_schema_version: 2,
+                },
+                ToolErrorCode::NotReady,
+                &[
+                    "CodeVetra 4.0.0",
+                    "at version 3",
+                    "supports up to version 2",
+                ][..],
+            ),
+        ] {
+            let public = project_error(&error);
+            let message = public.wire_message();
+            assert_eq!(public.code(), code);
+            assert!(
+                message.contains("RocksDB") && message.contains("project"),
+                "{message}"
+            );
+            for detail in details {
+                assert!(message.contains(detail), "{message}");
+            }
         }
     }
 

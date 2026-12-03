@@ -173,6 +173,16 @@ impl TryFrom<WireToolError> for ToolError {
     type Error = ToolContractError;
 
     fn try_from(wire: WireToolError) -> Result<Self, Self::Error> {
+        if let Some(diagnostic) = wire.diagnostic.as_deref() {
+            for field in [
+                &diagnostic.code,
+                &diagnostic.stage,
+                &diagnostic.cause,
+                &diagnostic.next_action,
+            ] {
+                Self::validate_safe_text(field)?;
+            }
+        }
         let mut error = if wire.code == ToolErrorCode::Internal {
             let internal = Self::internal();
             if wire.message != internal.wire_message() {
@@ -203,17 +213,22 @@ impl ToolError {
         safe_message: impl Into<String>,
     ) -> Result<Self, ToolContractError> {
         let safe_message = safe_message.into();
-        if code == ToolErrorCode::Internal
-            || safe_message.is_empty()
-            || safe_message.len() > Self::MAXIMUM_SAFE_MESSAGE_BYTES
-        {
+        if code == ToolErrorCode::Internal {
             return Err(ToolContractError::InvalidSafeError);
         }
+        Self::validate_safe_text(&safe_message)?;
         Ok(Self {
             code,
             message: safe_message.into(),
             diagnostic: None,
         })
+    }
+
+    fn validate_safe_text(text: &str) -> Result<(), ToolContractError> {
+        if text.is_empty() || text.len() > Self::MAXIMUM_SAFE_MESSAGE_BYTES {
+            return Err(ToolContractError::InvalidSafeError);
+        }
+        Ok(())
     }
 
     /// Construct a failure whose details must not cross the MCP boundary.
@@ -381,4 +396,37 @@ impl Error for ServeError {}
 pub(crate) const fn valid_deadline(deadline: Duration) -> bool {
     !deadline.is_zero()
         && (deadline.as_secs() < 600 || (deadline.as_secs() == 600 && deadline.subsec_nanos() == 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn received_diagnostics_require_each_string_to_fit_the_safe_byte_bound()
+    -> serde_json::Result<()> {
+        let limit = ToolError::MAXIMUM_SAFE_MESSAGE_BYTES;
+        let boundary = "é".repeat(limit / 2);
+        let mut wire = json!({
+            "code": "unavailable", "message": "Request failed",
+            "diagnostic": {"code": "failed", "stage": "lookup", "cause": "busy",
+                           "retryable": true, "nextAction": "Retry"}
+        });
+        for field in ["code", "stage", "cause", "nextAction"] {
+            wire["diagnostic"][field] = json!(boundary);
+            let decoded: ToolError = serde_json::from_value(wire.clone())?;
+            assert_eq!(serde_json::to_value(decoded)?, wire);
+            for invalid in [format!("{boundary}x"), String::new()] {
+                wire["diagnostic"][field] = json!(invalid);
+                assert!(
+                    serde_json::from_value::<ToolError>(wire.clone()).is_err(),
+                    "accepted {field} with {} bytes",
+                    invalid.len()
+                );
+            }
+            wire["diagnostic"][field] = json!("valid");
+        }
+        Ok(())
+    }
 }

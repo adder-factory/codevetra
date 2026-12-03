@@ -3,9 +3,9 @@
 use std::{path::Path, process::ExitCode, sync::Arc, time::Duration};
 
 use clap::{Args, ValueEnum};
-use codevetra_agent::{RocksIndexOptions, RocksProjectRuntime};
+use codevetra_agent::{RocksIndexOptions, RocksProjectError, RocksProjectRuntime};
 use codevetra_config::{record_rocksdb_migration, storage_migration_guard};
-use codevetra_db::rocks::StorageRequest;
+use codevetra_db::rocks::{RocksError, StorageRequest};
 use codevetra_mcp::ProtocolServer;
 use serde_json::json;
 
@@ -46,9 +46,9 @@ pub(super) async fn validate_project_storage(root: &Path) -> Result<(), String> 
         .map_err(|error| error.to_string())
 }
 
-fn request() -> Result<StorageRequest, String> {
-    StorageRequest::new(Duration::from_secs(300)).map_err(|error| error.to_string())
-}
+const OWNER_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
+const INITIAL_OWNER_RETRY: Duration = Duration::from_millis(100);
+const MAXIMUM_OWNER_RETRY: Duration = Duration::from_millis(500);
 
 /// One full source rebuild receives the index operation budget; each storage
 /// call inside it keeps its own five-minute bound.
@@ -147,27 +147,58 @@ pub(super) async fn serve(mut arguments: McpServeArguments) -> Result<ExitCode, 
     let read_only = arguments.no_write_tools || arguments.profile == crate::McpProfile::ReadOnly;
     arguments.disable_tool = crate::canonical_disabled_tools(&arguments.disable_tool);
     let config = crate::mcp_server_config(arguments.profile, &arguments.disable_tool, read_only)?;
-    if let Some(_session_pin) = owner::existing_session(&arguments.project_path).await? {
-        let mut definitions = crate::mcp_handler::RocksHandler::definitions(read_only)
-            .map_err(|error| error.to_string())?;
-        definitions.retain(|tool| {
-            tool.included_in(arguments.profile.into())
-                && !arguments
-                    .disable_tool
-                    .iter()
-                    .any(|name| name == tool.name())
-        });
-        let proxy = owner::OwnerProxy::new(&arguments.project_path, definitions, read_only);
-        ProtocolServer::new(config, proxy)
-            .map_err(|error| error.to_string())?
-            .serve_stdio()
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(ExitCode::SUCCESS);
+    let mut wait_signals = None;
+    let admission = admit_owner(
+        &arguments.project_path,
+        OWNER_STARTUP_TIMEOUT,
+        || Ok(wait_signals.insert(owner::Shutdown::new()?)),
+        owner::existing_session,
+    )
+    .await
+    .map_err(|(_, error)| error)?;
+    let serving = serve_admitted(arguments, config, read_only, admission);
+    #[cfg(unix)]
+    if let Some(mut shutdown) = wait_signals {
+        // Tokio keeps its handlers installed. Cover teardown (which may still
+        // be reading stdin) as well as a signal already queued during admission.
+        owner::resume_stdio_signal_defaults()?;
+        return tokio::select! {
+            biased;
+            signal = shutdown.requested() => crate::supervised_index::end_process_by(signal),
+            result = serving => result,
+        };
     }
-    let runtime = RocksProjectRuntime::open(&arguments.project_path, &request()?)
-        .await
-        .map_err(|error| error.to_string())?;
+    serving.await
+}
+
+async fn serve_admitted(
+    arguments: McpServeArguments,
+    config: codevetra_mcp::ServerConfig,
+    read_only: bool,
+    admission: OwnerAdmission<std::fs::File>,
+) -> Result<ExitCode, String> {
+    let runtime = match admission {
+        OwnerAdmission::Shutdown => return Ok(ExitCode::SUCCESS),
+        OwnerAdmission::Primary(runtime) => runtime,
+        OwnerAdmission::Serving(_session_pin) => {
+            let mut definitions = crate::mcp_handler::RocksHandler::definitions(read_only)
+                .map_err(|error| error.to_string())?;
+            definitions.retain(|tool| {
+                tool.included_in(arguments.profile.into())
+                    && !arguments
+                        .disable_tool
+                        .iter()
+                        .any(|name| name == tool.name())
+            });
+            let proxy = owner::OwnerProxy::new(&arguments.project_path, definitions, read_only);
+            ProtocolServer::new(config, proxy)
+                .map_err(|error| error.to_string())?
+                .serve_stdio()
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
     let mut handler = crate::mcp_handler::RocksHandler::new(runtime, read_only)
         .map_err(|error| error.to_string())?
         .restrict(arguments.profile.into(), &arguments.disable_tool)
@@ -197,7 +228,7 @@ pub(super) async fn watch(
     let policy =
         crate::watch_policy::WatchPolicy::new(idle, managed_log.then(|| root.to_path_buf()));
     policy.record("starting", None).await;
-    match run_watch(root, &policy).await {
+    match run_watch(root, &policy, OWNER_STARTUP_TIMEOUT).await {
         Ok(code) => Ok(code),
         Err((phase, error)) => {
             policy.record("watch_failed", Some(phase)).await;
@@ -209,15 +240,20 @@ pub(super) async fn watch(
 async fn run_watch(
     root: &Path,
     policy: &crate::watch_policy::WatchPolicy,
+    timeout: Duration,
 ) -> Result<ExitCode, (&'static str, String)> {
     let mut shutdown = owner::Shutdown::new().map_err(|error| ("signal_setup_failed", error))?;
-    let request = request().map_err(|error| ("request_setup_failed", error))?;
-    let mut reported_busy = false;
-    let runtime = loop {
-        if let Some(client) = owner::OwnerClient::connect(root)
-            .await
-            .map_err(|error| ("owner_probe_failed", error))?
-        {
+    let runtime = match admit_owner(
+        root,
+        timeout,
+        || Ok(&mut shutdown),
+        owner::OwnerClient::connect_for_startup,
+    )
+    .await?
+    {
+        OwnerAdmission::Shutdown => return Ok(ExitCode::SUCCESS),
+        OwnerAdmission::Primary(runtime) => runtime,
+        OwnerAdmission::Serving(client) => {
             let peer = client.peer();
             let binary = client.binary().await;
             eprintln!(
@@ -226,28 +262,6 @@ async fn run_watch(
             );
             policy.record("owner_already_serving", None).await;
             return Ok(ExitCode::SUCCESS);
-        }
-        match RocksProjectRuntime::open(root, &request).await {
-            Ok(runtime) => break runtime,
-            // A primary can hold storage before binding its listener or after
-            // removing it to drain. Recheck both under the same request deadline.
-            Err(codevetra_agent::RocksProjectError::Storage(
-                codevetra_db::rocks::RocksError::WriterBusy,
-            )) => {
-                if !reported_busy {
-                    eprintln!(
-                        "codevetra: native project owner is active; waiting for storage admission"
-                    );
-                    reported_busy = true;
-                }
-                tokio::select! {
-                    biased;
-                    () = shutdown.requested() => return Ok(ExitCode::SUCCESS),
-                    error = request.stopped() => return Err(("project_open_failed", error.to_string())),
-                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
-                }
-            }
-            Err(error) => return Err(("project_open_failed", error.to_string())),
         }
     };
     let handler = Arc::new(
@@ -263,4 +277,100 @@ async fn run_watch(
     let _idle_fences = result.map_err(|error| ("owner_transport_failed", error))?;
     closed.map_err(|error| ("storage_shutdown_failed", error.to_string()))?;
     Ok(ExitCode::SUCCESS)
+}
+
+enum OwnerAdmission<T> {
+    Serving(T),
+    Primary(Arc<RocksProjectRuntime>),
+    Shutdown,
+}
+
+/// A primary may hold storage before binding its socket or after removing it to drain.
+async fn admit_owner<'wait, T>(
+    root: &Path,
+    timeout: Duration,
+    wait_signals: impl FnOnce() -> Result<&'wait mut owner::Shutdown, String>,
+    probe: impl AsyncFn(&Path, &StorageRequest) -> Result<Option<T>, String>,
+) -> Result<OwnerAdmission<T>, (&'static str, String)> {
+    let request = StorageRequest::new(timeout)
+        .map_err(|error| ("request_setup_failed", error.to_string()))?;
+    let try_open = async || {
+        if let Some(serving) = probe(root, &request)
+            .await
+            .map_err(|error| ("owner_probe_failed", error))?
+        {
+            return Ok(Some(OwnerAdmission::Serving(serving)));
+        }
+        match RocksProjectRuntime::open(root, &request).await {
+            Ok(runtime) => Ok(Some(OwnerAdmission::Primary(runtime))),
+            Err(RocksProjectError::Storage(RocksError::WriterBusy)) if cfg!(unix) => Ok(None),
+            Err(error) => Err(("project_open_failed", error.to_string())),
+        }
+    };
+    if let Some(admission) = try_open().await? {
+        return Ok(admission);
+    }
+    let shutdown = wait_signals().map_err(|error| ("signal_setup_failed", error))?;
+    eprintln!("codevetra: native project owner is active; waiting for storage admission");
+    let retry = async {
+        let mut delay = INITIAL_OWNER_RETRY;
+        loop {
+            tokio::select! {
+                biased;
+                error = request.stopped() => return Err(("project_open_failed", error.to_string())),
+                () = tokio::time::sleep(delay) => {}
+            }
+            if let Some(admission) = try_open().await? {
+                return Ok(admission);
+            }
+            delay = (delay * 2).min(MAXIMUM_OWNER_RETRY);
+        }
+    };
+    tokio::pin!(retry);
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.requested() => {
+            request.cancel();
+            let _drained = retry.await;
+            return Ok(OwnerAdmission::Shutdown);
+        }
+        result = &mut retry => result,
+    };
+    request.check().map_err(|stopped| {
+        (
+            "project_open_failed",
+            format!("{stopped} ({})", RocksError::WriterBusy),
+        )
+    })?;
+    result
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn startup_deadline_reports_the_held_storage_lease()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = tempfile::tempdir()?;
+        let runtime = RocksProjectRuntime::open(
+            project.path(),
+            &StorageRequest::new(Duration::from_secs(30))?,
+        )
+        .await?;
+        let policy =
+            crate::watch_policy::WatchPolicy::new(crate::watch_policy::IdleExit::default(), None);
+        let (phase, message) = run_watch(project.path(), &policy, Duration::from_secs(2))
+            .await
+            .err()
+            .ok_or("watch acquired held storage")?;
+        runtime.shutdown().await?;
+        assert_eq!(phase, "project_open_failed");
+        assert!(message.contains("operation_deadline"), "{message}");
+        assert!(
+            message.contains("another project storage owner or writer is active"),
+            "{message}"
+        );
+        Ok(())
+    }
 }

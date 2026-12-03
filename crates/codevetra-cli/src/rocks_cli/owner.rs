@@ -9,6 +9,7 @@ pub(crate) use unix::CachedOwner;
 
 use futures_util::FutureExt as _;
 
+use codevetra_db::rocks::StorageRequest;
 use codevetra_mcp::{
     BoxToolFuture, ProtocolServer, ServerConfig, ToolCall, ToolCallContext, ToolDefinition,
     ToolError, ToolErrorCode, ToolHandler, ToolResult,
@@ -119,6 +120,17 @@ impl OwnerClient {
         connection.map(|result| result.map(|client| client.map(|inner| Self { inner })))
     }
 
+    pub(super) async fn connect_for_startup(
+        root: &Path,
+        request: &StorageRequest,
+    ) -> Result<Option<Self>, String> {
+        tokio::select! {
+            biased;
+            error = request.stopped() => Err(error.to_string()),
+            result = Self::connect(root) => result,
+        }
+    }
+
     pub(crate) fn call_owned(
         self,
         call: ToolCall,
@@ -138,16 +150,17 @@ impl OwnerClient {
     }
 }
 
-pub(crate) fn existing_session(
+pub(super) fn existing_session(
     root: &Path,
+    request: &StorageRequest,
 ) -> impl Future<Output = Result<Option<std::fs::File>, String>> {
     #[cfg(unix)]
     {
-        unix::existing_session(root)
+        unix::existing_session(root, request)
     }
     #[cfg(not(unix))]
     {
-        let _ = root;
+        let _ = (root, request);
         std::future::ready(Ok(None))
     }
 }
@@ -273,6 +286,20 @@ pub(super) struct Shutdown {
     terminate: tokio::signal::unix::Signal,
 }
 
+#[cfg(unix)]
+pub(super) fn resume_stdio_signal_defaults() -> Result<(), String> {
+    use signal_hook::{
+        consts::{SIGINT, SIGTERM},
+        flag::register_conditional_default,
+    };
+    static USE_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    for signal in [SIGINT, SIGTERM] {
+        register_conditional_default(signal, &USE_DEFAULT)
+            .map_err(|_| "could not restore MCP termination signals".to_owned())?;
+    }
+    Ok(())
+}
+
 impl Shutdown {
     pub(super) fn new() -> Result<Self, String> {
         #[cfg(unix)]
@@ -296,13 +323,16 @@ impl Shutdown {
         }
     }
 
-    pub(super) async fn requested(&mut self) {
+    pub(super) async fn requested(&mut self) -> crate::supervised_index::InterruptSignal {
         #[cfg(unix)]
-        tokio::select! { _ = self.interrupt.recv() => {}, _ = self.terminate.recv() => {} }
+        tokio::select! {
+            _ = self.interrupt.recv() => crate::supervised_index::InterruptSignal::Interrupt,
+            _ = self.terminate.recv() => crate::supervised_index::InterruptSignal::Terminate,
+        }
         #[cfg(not(unix))]
         {
             let _ = self;
-            std::future::pending::<()>().await;
+            std::future::pending().await
         }
     }
 }

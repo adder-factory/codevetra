@@ -1,6 +1,7 @@
 use super::read_only::McpProcess;
 use super::*;
 use serde_json::json;
+use std::os::unix::process::ExitStatusExt as _;
 
 #[tokio::test]
 async fn service_help_includes_registration_and_mount_controls() -> Result<(), Box<dyn Error>> {
@@ -434,30 +435,207 @@ async fn watch_waits_for_a_retiring_primary_to_release_storage() -> Result<(), B
     let project = tempfile::tempdir()?;
     let root = project.path();
     // A parking watcher has already removed its socket while native storage drains.
-    let retiring = codevetra_agent::RocksProjectRuntime::open(
-        root,
-        &codevetra_db::rocks::StorageRequest::new(Duration::from_secs(30))?,
-    )
-    .await?;
-    let mut watcher = command(root, &["watch", "--idle-exit", "1s"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stderr = BufReader::new(watcher.stderr.take().ok_or("missing watcher stderr")?);
-    let mut admission = String::new();
-    tokio::time::timeout(Duration::from_secs(30), stderr.read_line(&mut admission)).await??;
+    let retiring = hold_storage(root).await?;
+    let watcher = waiting_for_storage(root, &["watch", "--idle-exit", "1s"]).await?;
     retiring.shutdown().await?;
     drop(retiring);
     let output =
         tokio::time::timeout(Duration::from_secs(30), watcher.wait_with_output()).await??;
-    assert!(output.status.success(), "{admission}");
-    assert!(
-        admission.contains("waiting for storage admission"),
-        "{admission}"
-    );
+    assert!(output.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout)?["owner"],
         "ready"
+    );
+    Ok(())
+}
+
+async fn hold_storage(
+    root: &Path,
+) -> Result<std::sync::Arc<codevetra_agent::RocksProjectRuntime>, Box<dyn Error>> {
+    Ok(codevetra_agent::RocksProjectRuntime::open(
+        root,
+        &codevetra_db::rocks::StorageRequest::new(Duration::from_secs(30))?,
+    )
+    .await?)
+}
+
+async fn waiting_for_storage(root: &Path, args: &[&str]) -> Result<Child, Box<dyn Error>> {
+    let mut child = command(root, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut admission = String::new();
+    let stderr = child.stderr.as_mut().ok_or("missing startup stderr")?;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        BufReader::new(stderr).read_line(&mut admission),
+    )
+    .await??;
+    assert!(
+        admission.contains("waiting for storage admission"),
+        "{args:?}: {admission}"
+    );
+    Ok(child)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_waits_for_storage_then_serves_as_primary() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir_in("/tmp")?;
+    let root = project.path();
+    let retiring = hold_storage(root).await?;
+    let child = waiting_for_storage(root, &["serve", "--mcp", "--no-auto-sync"]).await?;
+    let pid = child.id().ok_or("missing MCP process")?;
+    retiring.shutdown().await?;
+    drop(retiring);
+
+    let mut primary = McpProcess::from_child(child)?;
+    let reply = primary.call("codevetra_status", json!({})).await?;
+    assert!(
+        reply["result"]["structuredContent"]["project"]["snapshot"].is_object(),
+        "{reply}"
+    );
+    let status = cli(root, &["status", "--json"]).await?;
+    assert_eq!(status["client"]["owner"]["pid"], pid);
+    assert_eq!(
+        sigterm(&mut primary.child).await?.signal(),
+        Some(signal_hook::consts::SIGTERM)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_waits_for_storage_then_calls_the_appearing_owner() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir_in("/tmp")?;
+    let root = project.path();
+    let mut watcher = command(root, &["watch", "--idle-exit", "10m"])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut ready = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        BufReader::new(watcher.stdout.take().ok_or("missing watcher stdout")?)
+            .read_line(&mut ready),
+    )
+    .await??;
+    assert_eq!(serde_json::from_str::<Value>(&ready)?["owner"], "ready");
+    // Keep the real listener and its storage lease alive while its name is absent.
+    let socket = root.join(".codevetra/owner.sock");
+    let parked = socket.with_extension("parked");
+    std::fs::rename(&socket, &parked)?;
+    let child = waiting_for_storage(root, &["serve", "--mcp", "--no-auto-sync"]).await?;
+    let waiting_watch = waiting_for_storage(root, &["watch"]).await?;
+    std::fs::rename(parked, socket)?;
+
+    let mut proxy = McpProcess::from_child(child)?;
+    let reply = proxy.call("codevetra_status", json!({})).await?;
+    assert_eq!(
+        reply["result"]["structuredContent"]["autoSync"]["idleExitSeconds"], 600,
+        "{reply}"
+    );
+    proxy.close().await?;
+    let handoff =
+        tokio::time::timeout(Duration::from_secs(5), waiting_watch.wait_with_output()).await??;
+    assert!(handoff.status.success() && handoff.stdout.is_empty());
+    let stderr = std::str::from_utf8(&handoff.stderr)?;
+    assert!(
+        stderr.contains("already serving this project")
+            && stderr.contains(&watcher.id().ok_or("watcher exited")?.to_string()),
+        "{stderr}"
+    );
+    assert!(sigterm(&mut watcher).await?.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_stops_watch_and_mcp_while_waiting_for_storage() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let retiring = hold_storage(project.path()).await?;
+    for args in [&["watch"][..], &["serve", "--mcp"]] {
+        let mut child = waiting_for_storage(project.path(), args).await?;
+        let _input = child.stdin.take().ok_or("missing startup stdin")?;
+        assert!(sigterm(&mut child).await?.success());
+    }
+    retiring.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncontended_mcp_preserves_an_inherited_ignored_sigint() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"trap '' INT; exec "$0" "$@""#,
+            env!("CARGO_BIN_EXE_codevetra"),
+            "serve",
+            "--mcp",
+            "--no-auto-sync",
+        ])
+        .current_dir(project.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut mcp = McpProcess::from_child(child)?;
+    assert!(mcp.request("ping", json!({})).await?["result"].is_object());
+    send_signal(&mcp.child, "-INT").await?;
+    let reply = mcp.call("codevetra_status", json!({})).await?;
+    assert!(
+        reply["result"]["structuredContent"]["project"].is_object(),
+        "{reply}"
+    );
+    mcp.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admitted_mcp_accepts_sigterm_after_stdout_fails_with_stdin_open()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let retiring = hold_storage(project.path()).await?;
+    let mut child =
+        waiting_for_storage(project.path(), &["serve", "--mcp", "--no-auto-sync"]).await?;
+    let mut input = child.stdin.take().ok_or("missing MCP stdin")?;
+    drop(child.stdout.take().ok_or("missing MCP stdout")?);
+    retiring.shutdown().await?;
+    drop(retiring);
+    // Tokio stdout reports the first failed blocking write on the next write.
+    for id in [1, 2] {
+        let ping = json!({"jsonrpc":"2.0","id":id,"method":"ping"});
+        input.write_all(format!("{ping}\n").as_bytes()).await?;
+    }
+    let mut failure = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        BufReader::new(child.stderr.take().ok_or("missing MCP stderr")?).read_line(&mut failure),
+    )
+    .await
+    .map_err(|_| "no MCP output failure on stderr")??;
+    assert!(failure.contains("MCP output stream failed"), "{failure}");
+    assert_eq!(
+        sigterm(&mut child).await?.signal(),
+        Some(signal_hook::consts::SIGTERM)
+    );
+    Ok(())
+}
+
+async fn sigterm(child: &mut Child) -> Result<std::process::ExitStatus, Box<dyn Error>> {
+    send_signal(child, "-TERM").await?;
+    Ok(tokio::time::timeout(Duration::from_secs(5), child.wait()).await??)
+}
+
+async fn send_signal(child: &Child, signal: &str) -> Result<(), Box<dyn Error>> {
+    let pid = child
+        .id()
+        .ok_or("process exited before signal")?
+        .to_string();
+    assert!(
+        Command::new("/bin/kill")
+            .args([signal, &pid])
+            .status()
+            .await?
+            .success()
     );
     Ok(())
 }

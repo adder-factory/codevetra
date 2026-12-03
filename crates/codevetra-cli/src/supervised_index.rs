@@ -362,7 +362,7 @@ async fn forward_interrupts(mut interrupts: Interrupts, route: InterruptRoute) {
 
 /// One interrupt the process received.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InterruptSignal {
+pub(crate) enum InterruptSignal {
     /// `SIGINT`, such as a terminal's Ctrl-C.
     #[cfg(unix)]
     Interrupt,
@@ -381,7 +381,7 @@ enum InterruptSignal {
 /// listener's handler is replaced by `SIG_DFL`, the signal unblocked and
 /// raised again. On Windows the default console handler exits with
 /// `STATUS_CONTROL_C_EXIT`.
-fn end_process_by(interrupt: InterruptSignal) -> ! {
+pub(crate) fn end_process_by(interrupt: InterruptSignal) -> ! {
     match interrupt {
         #[cfg(unix)]
         InterruptSignal::Interrupt => raise_with_default_disposition(signal_hook::consts::SIGINT),

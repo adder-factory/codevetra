@@ -457,17 +457,31 @@ async fn session_directory(root: &Path) -> Result<fs::File, String> {
     .map_err(|_| unavailable())?
 }
 
-pub(super) async fn existing_session(root: &Path) -> Result<Option<fs::File>, String> {
-    if OwnerClient::connect(root).await?.is_none() {
+pub(super) async fn existing_session(
+    root: &Path,
+    request: &super::StorageRequest,
+) -> Result<Option<fs::File>, String> {
+    if super::OwnerClient::connect_for_startup(root, request)
+        .await?
+        .is_none()
+    {
         return Ok(None);
     }
     let directory = session_directory(root).await?;
     let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
     loop {
         match directory.try_lock_shared() {
-            Ok(()) => return Ok(OwnerClient::connect(root).await?.map(|_| directory)),
+            Ok(()) => {
+                return Ok(super::OwnerClient::connect_for_startup(root, request)
+                    .await?
+                    .map(|_| directory));
+            }
             Err(fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::select! {
+                    biased;
+                    error = request.stopped() => return Err(error.to_string()),
+                    () = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
             }
             Err(_) => return Err("project owner is parking; retry the MCP connection".to_owned()),
         }
@@ -757,7 +771,7 @@ pub(super) async fn watch(
     let reason = tokio::select! {
         biased;
         result = &mut owner => return result.map(|()| Vec::new()),
-        () = shutdown.requested() => Ok(("shutdown", Vec::new())),
+        _ = shutdown.requested() => Ok(("shutdown", Vec::new())),
         idle = idle_project_sessions(&handler, policy) => idle.map(|fences| ("idle_exit", fences)),
     };
     stop.send_replace(true);

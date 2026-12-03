@@ -5,28 +5,32 @@ use serde_json::json;
 use tokio::process::ChildStdout;
 
 pub(super) struct McpProcess {
-    child: Child,
+    pub(super) child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
 
 impl McpProcess {
     pub(super) async fn open(root: &Path, arguments: &[&str]) -> Result<Self, Box<dyn Error>> {
-        let mut child = command(root, arguments)
+        let child = command(root, arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let stdin = child.stdin.take().ok_or("MCP stdin missing")?;
-        let stdout = BufReader::new(child.stdout.take().ok_or("MCP stdout missing")?);
-        let mut process = Self {
-            child,
-            stdin,
-            stdout,
-        };
+        let mut process = Self::from_child(child)?;
         let ready = process.request("ping", json!({})).await?;
         assert!(ready["result"].is_object(), "MCP ping failed: {ready}");
         Ok(process)
+    }
+
+    pub(super) fn from_child(mut child: Child) -> Result<Self, Box<dyn Error>> {
+        let stdin = child.stdin.take().ok_or("MCP stdin missing")?;
+        let stdout = BufReader::new(child.stdout.take().ok_or("MCP stdout missing")?);
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
     }
 
     pub(super) async fn request(
