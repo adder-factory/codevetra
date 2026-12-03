@@ -42,6 +42,17 @@ pub(super) struct Reuse {
     ignored: usize,
 }
 
+impl Reuse {
+    fn full() -> Result<Self, ToolError> {
+        Ok(Self {
+            acknowledged: Vec::new(),
+            mode: "full".to_owned(),
+            now: now()?,
+            ignored: 0,
+        })
+    }
+}
+
 fn now() -> Result<u64, ToolError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -102,6 +113,12 @@ pub(super) fn take(
     let Some(mode) = arguments.remove("sourceReuse") else {
         if arguments.contains_key("knownSources") {
             return Err(invalid_arguments());
+        }
+        if name == super::FILES_TOOL
+            && arguments.contains_key("sourceHandle")
+            && super::worktree_scope::active().is_some()
+        {
+            return Ok(Some(Reuse::full()?));
         }
         return Ok(None);
     };
@@ -385,16 +402,16 @@ pub(super) async fn recover(
         ));
     }
     payload["recovery"] = json!({"state":"revalidated_full_source","previousHandleExpired":now()?.saturating_sub(handle.issued_at) > LIFETIME_SECONDS});
+    // For scoped reads the shared response layer withholds changed source before
+    // offering any handles and accounting for the complete returned envelope.
+    if super::worktree_scope::active().is_some() {
+        return result(&payload);
+    }
     apply(
         result(&payload)?,
         Projection::new(
             handler.runtime.root_identity(),
-            Reuse {
-                acknowledged: Vec::new(),
-                mode: "full".to_owned(),
-                now: now()?,
-                ignored: 0,
-            },
+            Reuse::full()?,
             &cancellation,
         ),
     )

@@ -20,6 +20,7 @@ use tokio::{
     sync::watch,
 };
 
+const FRAME_LIMIT_EXCEEDED: &str = "native owner frame exceeded its bound";
 const REQUEST_BYTES: usize = 64 * 1024;
 const RESPONSE_BYTES: usize = 2 * 1024 * 1024 + 4096;
 const CONNECTIONS: usize = 8;
@@ -141,7 +142,11 @@ impl OwnerClient {
             biased;
             sent = tokio::time::timeout(IO_TIMEOUT, write_frame(&mut self.stream, &request, REQUEST_BYTES)) => {
                 sent.map_err(|_| super::transport_error(unavailable()))?
-                    .map_err(super::transport_error)?;
+                    .map_err(|error| {
+                        if error == FRAME_LIMIT_EXCEEDED && request.arguments.contains_key("scope") {
+                            crate::mcp_handler::worktree_scope::invalid("the combined request exceeds the 65536-byte owner frame")
+                        } else { super::transport_error(error) }
+                    })?;
             },
             () = context.cancellation().cancelled() => return Err(super::transport_error("native owner request was cancelled before admission; any transport outcome is unverified")),
             () = tokio::time::sleep_until(context.deadline()) => return Err(super::transport_error("native owner request deadline expired before admission; any transport outcome is unverified")),
@@ -170,6 +175,7 @@ impl OwnerClient {
             Reply::Error { code, message } => {
                 let code = match code.as_str() {
                     "invalid_arguments" => ToolErrorCode::InvalidArguments,
+                    "scope_invalid" => ToolErrorCode::ScopeInvalid,
                     "not_found" => ToolErrorCode::NotFound,
                     "conflict" => ToolErrorCode::Conflict,
                     "not_ready" => ToolErrorCode::NotReady,
@@ -551,6 +557,8 @@ impl OwnerConnection {
         let Some((call, context)) = request.admit(handler.as_ref()) else {
             return;
         };
+        let scoped_listing =
+            call.name == crate::mcp_handler::FILES_TOOL && call.arguments.contains_key("scope");
         let operation = handler.call(call, context.clone());
         tokio::pin!(operation);
         let mut unexpected = [0_u8; 1];
@@ -572,8 +580,12 @@ impl OwnerConnection {
         };
         if serde_json::to_vec(&reply).is_ok_and(|bytes| bytes.len() > RESPONSE_BYTES) {
             reply = Reply::Error {
-            code: "unavailable".to_owned(),
-            message: "native_owner_output_too_large: response exceeds the owner transport bound; narrow pathFilter or maxChangedFiles, or request lowTokens for a summary".to_owned(),
+                code: "unavailable".to_owned(),
+                message: if scoped_listing {
+                    "native_owner_output_too_large: scoped files exceed the owner response frame. Reduce limit or narrow dir."
+                } else {
+                    "native_owner_output_too_large: response exceeds the owner transport bound; narrow pathFilter or maxChangedFiles, or request lowTokens for a summary"
+                }.to_owned(),
         };
         }
         let _ = tokio::time::timeout(IO_TIMEOUT, write_frame(&mut stream, &reply, RESPONSE_BYTES))
@@ -619,7 +631,7 @@ async fn read_frame<T: serde::de::DeserializeOwned>(
     let length = usize::try_from(input.read_u32().await.map_err(|_| unavailable())?)
         .map_err(|_| unavailable())?;
     if length == 0 || length > limit {
-        return Err("native owner frame exceeded its bound".to_owned());
+        return Err(FRAME_LIMIT_EXCEEDED.to_owned());
     }
     let mut bytes = vec![0; length];
     input
@@ -636,7 +648,7 @@ async fn write_frame<T: Serialize>(
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec(value).map_err(|_| unavailable())?;
     if bytes.len() > limit {
-        return Err("native owner frame exceeded its bound".to_owned());
+        return Err(FRAME_LIMIT_EXCEEDED.to_owned());
     }
     output
         .write_u32(u32::try_from(bytes.len()).map_err(|_| unavailable())?)

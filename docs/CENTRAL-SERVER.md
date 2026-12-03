@@ -71,6 +71,31 @@ paths use the server namespace. The primary Markdown or JSON result keeps its
 usual format. The CLI prints the warning on stderr. A macro retains the warning
 with the affected step, including when the step's output preview is truncated.
 
+## Querying from another worktree
+
+Use the commit represented by the indexed checkout as the comparison base.
+In the caller's worktree, a thin client can collect tracked differences and
+untracked, nonignored files. Disabling rename detection includes both the old
+and the new name. Run from the repository root.
+
+```sh
+git diff --no-renames --name-only -z "$indexed_commit" --
+git ls-files --others --exclude-standard -z
+```
+
+Split the output on NUL, deduplicate, then send the project-relative names
+relative to the indexed project root as `scope.changedPaths`. Preserve Git's exact case and Unicode normalization. For example, `["src/framing.rs","src/codec/"]`
+covers an individual file and every file under the directory. Use directory
+prefixes when the list would exceed the request bounds. The client is
+responsible for supplying a complete comparison, including any uncommitted
+differences in the indexed checkout if its commit alone is insufficient.
+
+The server answers from its existing index. Read files marked `changed`
+directly in the caller's worktree. Other file results keep their usual
+evidence. Caller-only files have no indexed rows, so an empty caller or test
+list cannot establish absence for the declared changes. See the request
+and reply example in [MCP usage](MCP-USAGE.md#querying-an-indexed-checkout-from-a-different-worktree).
+
 ## Register the client
 
 From the laptop checkout run
