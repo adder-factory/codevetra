@@ -22,7 +22,7 @@ const DEFAULT_TRACE_STEPS: u32 = 128;
 const MAXIMUM_TRACE_STEPS: u32 = 512;
 const DEFAULT_TRACE_DEPTH: u32 = 2;
 const MAXIMUM_TRACE_DEPTH: u32 = 4;
-const DEFAULT_TRACE_BYTES: u32 = 128 * 1024;
+pub(super) const DEFAULT_TRACE_BYTES: u32 = 128 * 1024;
 const MINIMUM_TRACE_BYTES: u32 = 16 * 1024;
 const MAXIMUM_TRACE_BYTES: u32 = 512 * 1024;
 const SUMMARY_STEPS: usize = 32;
@@ -206,14 +206,23 @@ async fn static_trace(
     );
     let mut shown = 0;
     for function in &report.functions {
+        let mark = if super::worktree_scope::hidden_path_changed(function.symbol.path().as_str()) {
+            " [changed]"
+        } else {
+            ""
+        };
         for step in &function.syntax.steps {
             if shown == SUMMARY_STEPS {
                 break;
             }
             let _written = write!(
                 summary,
-                "\n{}:{} step={} parent={:?} {} [{}]",
-                function.symbol.path().as_str(),
+                "\n{}:{}{mark} step={} parent={:?} {} [{}]",
+                if mark.is_empty() {
+                    std::borrow::Cow::Borrowed(function.symbol.path().as_str())
+                } else {
+                    super::worktree_scope::display_path(function.symbol.path().as_str())
+                },
                 step.span.start_line,
                 step.id,
                 step.parent,

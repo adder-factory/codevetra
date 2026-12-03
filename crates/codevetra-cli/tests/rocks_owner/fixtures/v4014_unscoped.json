@@ -1,0 +1,101 @@
+[
+  {
+    "content": [
+      {
+        "text": "{\n  \"evidence\": [],\n  \"freshness\": \"current\"\n}",
+        "type": "text"
+      }
+    ],
+    "structuredContent": {
+      "evidence": [],
+      "freshness": "current"
+    }
+  },
+  {
+    "content": [
+      {
+        "text": "## Indexed files — flat (1/1)\n- src/engine.ts",
+        "type": "text"
+      }
+    ],
+    "structuredContent": {
+      "evidence": {
+        "aggregates": null,
+        "aggregationComplete": true,
+        "directory": null,
+        "fileSummaries": {},
+        "format": "flat",
+        "inventory": {
+          "files": [
+            {
+              "byteSize": 38,
+              "language": "typescript",
+              "parseStatus": "parsed",
+              "path": "src/engine.ts",
+              "symbolCount": 1
+            }
+          ],
+          "totalBytes": 38,
+          "totalFiles": 1,
+          "totalSymbols": 1,
+          "truncated": false
+        },
+        "maxDepth": 3,
+        "metadata": false,
+        "moduleSummary": null,
+        "pattern": null,
+        "projection": {
+          "files": [
+            {
+              "byteSize": 38,
+              "language": "typescript",
+              "parseStatus": "parsed",
+              "path": "src/engine.ts",
+              "symbolCount": 1
+            }
+          ]
+        }
+      },
+      "freshness": "current"
+    }
+  },
+  {
+    "content": [
+      {
+        "text": "{\n  \"evidence\": {\n    \"compact\": true,\n    \"fields\": [\n      \"name\",\n      \"line\"\n    ],\n    \"perRangeLimit\": 10,\n    \"rangeCount\": 1,\n    \"ranges\": [\n      {\n        \"endLine\": 1,\n        \"file\": \"src/engine.ts\",\n        \"indexed\": true,\n        \"startLine\": 1,\n        \"symbols\": [\n          {\n            \"line\": 1,\n            \"name\": \"entry\"\n          },\n          {\n            \"line\": 1,\n            \"name\": \"src/engine.ts\"\n          }\n        ],\n        \"truncated\": false\n      }\n    ]\n  },\n  \"freshness\": \"current\"\n}",
+        "type": "text"
+      }
+    ],
+    "structuredContent": {
+      "evidence": {
+        "compact": true,
+        "fields": [
+          "name",
+          "line"
+        ],
+        "perRangeLimit": 10,
+        "rangeCount": 1,
+        "ranges": [
+          {
+            "endLine": 1,
+            "file": "src/engine.ts",
+            "indexed": true,
+            "startLine": 1,
+            "symbols": [
+              {
+                "line": 1,
+                "name": "entry"
+              },
+              {
+                "line": 1,
+                "name": "src/engine.ts"
+              }
+            ],
+            "truncated": false
+          }
+        ]
+      },
+      "freshness": "current"
+    }
+  }
+]

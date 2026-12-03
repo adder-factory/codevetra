@@ -365,6 +365,64 @@ For exact-name projections, request the supported combination:
 `fields` requires exact name mode and `compact: true` or `lowTokens: true`.
 Bounds are still enforced; requests are not silently clamped or coerced.
 
+### Querying an indexed checkout from a different worktree
+
+The query input contract adds an optional `scope` argument. Supply it when the caller's files differ
+from the indexed checkout. For example, this request looks for a name that may
+exist only in the caller's worktree.
+
+```json
+{"name":"codevetra_find","arguments":{"by":"name","query":"caller_only_symbol","scope":{"label":"worktree topic/framing","changedPaths":["src/framing.rs","src/codec/","docs/old-name.md"]}}}
+```
+
+An exact path marks that file. A trailing slash marks descendants of that
+directory on a component boundary. Include added and deleted paths and both
+sides of renames. Supply at most 2,000 entries, including duplicates. Each
+path must be a nonempty UTF-8 string relative to the indexed project root, up to 4,096 bytes. Use
+forward slashes, with no drive prefix, control characters, empty components,
+`.` or `..`. Use the case, whitespace and Unicode normalization Git reports for the path. Matching compares those exact bytes. The optional label accepts
+200 UTF-8 bytes. The complete compact JSON encoding of `scope`, including
+escapes and duplicates, must fit in 32,768 bytes. A proxied request including
+its other arguments and owner envelope must fit in 65,536 bytes.
+
+A matching item carries `"scope":"changed"` and retains its identity and
+location. For a marked record, projection keeps structural metadata and withholds unrecognized text, including nested descriptions, code, commit subjects and generated explanations. Read that path in your worktree for the current source. A withheld
+source window keeps its excerpt coordinates in `sourceRange`. A symbol window
+reports its full declaration span in `omitted_ranges`. Source reuse offers
+handles only for delivered source. A generated `ask` answer can quote any of
+its grounding, so its answer text is withheld if the grounding includes a
+marked result. A cached module paragraph is withheld when its directory contains a
+declared file or overlaps a declared prefix. The returned directory keeps the
+`changed` mark. Git edge deltas retain both endpoint names. A name alone cannot
+locate a target in another file. Nested router identities keep their original
+`scope`. If a file-bearing record itself needs both scopes, `indexedScope`
+retains its original value. The existing tool and transport byte limits still apply.
+
+A marked relationship can also carry `changedEndpointPaths` when its endpoints were
+represented by symbol IDs. Each request resolves at most four batches of 500 distinct
+IDs from its opening generation. Further IDs set `scope.edgeMarkingIncomplete`
+to true and add a notice to the note. A non-symbol or live-overlay ID has no
+indexed endpoint to mark. A concurrent generation change during lookup returns
+`conflict` and asks the caller to repeat the query. A marked item in a list of plain paths becomes
+`{"path":"src/framing.rs","scope":"changed"}`. Ordering and ordinary index
+counts retain their existing meanings. A successful structured response includes a top-level
+`scope` summary alongside the evidence, including on an empty result.
+
+```json
+{"scope":{"label":"worktree topic/framing","changedPathCount":3,"markedItemCount":0,"note":"Results marked changed come from the indexed checkout and may differ in your worktree. Read those files locally. Files added only in your worktree are absent from the index. Counts, rankings and absence claims may be incomplete for changed files. Absence is not proven for changed files."}}
+```
+
+`changedPathCount` counts distinct declarations. `markedItemCount` counts
+marked records in this response, including nested records and marked edges.
+Only declared paths represented in the results can be identified for local
+reading. Tool errors, cancellations, deadlines and text-only results keep their original response. Omitting `scope` selects the ordinary presentation.
+
+The query tools accept scope, including the read branches of `coverage`,
+`history` and `summaries`. The server rejects it on `status`, `host`,
+`admin` (including doctor), `note`, `role`, `session`, `playbook`, `ask` in
+`local_chat` mode and mutating branches. An invalid or unsupported declaration
+returns the tool error code `scope_invalid` before the operation runs.
+
 ### Graph traversal fields
 
 Edge-kind, confidence and test-target filters run before retaining the bounded

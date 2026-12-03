@@ -99,6 +99,8 @@ impl StableErrorCode {
 pub enum ToolErrorCode {
     /// Tool arguments failed validation.
     InvalidArguments,
+    /// A client-declared worktree scope was invalid or unsupported by this operation.
+    ScopeInvalid,
     /// The requested entity does not exist.
     NotFound,
     /// Current state conflicts with the requested operation.
@@ -119,6 +121,7 @@ impl ToolErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InvalidArguments => "invalid_arguments",
+            Self::ScopeInvalid => "scope_invalid",
             Self::NotFound => "not_found",
             Self::Conflict => "conflict",
             Self::NotReady => "not_ready",

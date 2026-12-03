@@ -1,3 +1,7 @@
+mod worktree_scope;
+use crate::mcp_handler::worktree_scope::summary_text as scope_text;
+use worktree_scope::StdinOwner;
+
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -159,6 +163,7 @@ struct ArgumentConfiguration<'property> {
 }
 
 struct CompatibilityContext<'context> {
+    stdin: StdinOwner,
     spec: &'context GeneratedSpec,
     matches: &'context ArgMatches,
     project_path: &'context mut PathBuf,
@@ -249,6 +254,10 @@ fn command_for_tool(
     let mut command = base_tool_command(definition, spec);
     for (name, property) in properties {
         if name == "projectPath" {
+            continue;
+        }
+        if name == "scope" {
+            command = worktree_scope::flags(command);
             continue;
         }
         command = command.arg(tool_property_argument(ToolPropertyInput {
@@ -926,7 +935,7 @@ fn invocation_from_matches(
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
     let mut arguments = Map::new();
     for (name, property) in properties {
-        if name == "projectPath" {
+        if matches!(name.as_str(), "projectPath" | "scope") {
             continue;
         }
         append_invocation_argument(
@@ -942,6 +951,7 @@ fn invocation_from_matches(
         )?;
     }
     let render_mode = apply_compatibility_matches(CompatibilityContext {
+        stdin: StdinOwner::from_matches(matches),
         spec,
         matches,
         project_path: &mut project_path,
@@ -959,9 +969,15 @@ fn apply_compatibility_matches(
     mut context: CompatibilityContext<'_>,
 ) -> Result<CliRenderMode, String> {
     apply_positional_compatibility(&mut context)?;
-    apply_input_compatibility(context.spec, context.matches, context.arguments)?;
+    apply_input_compatibility(
+        context.spec,
+        context.matches,
+        context.arguments,
+        context.stdin,
+    )?;
     apply_boolean_compatibility(context.spec, context.matches, context.arguments)?;
     apply_family_compatibility(&mut context)?;
+    worktree_scope::append(&mut context)?;
     Ok(compatibility_render_mode(
         context.spec,
         context.matches,
@@ -1027,6 +1043,7 @@ fn apply_input_compatibility(
     spec: &GeneratedSpec,
     matches: &ArgMatches,
     arguments: &mut Map<String, Value>,
+    stdin: StdinOwner,
 ) -> Result<(), String> {
     if let Some(files) = matches.try_get_many::<String>(COMPAT_FILES).ok().flatten() {
         arguments.insert(
@@ -1035,10 +1052,13 @@ fn apply_input_compatibility(
         );
     }
     if compatibility_flag(matches, COMPAT_STDIN) {
-        arguments.insert("files".to_owned(), read_stdin_paths()?);
+        arguments.insert("files".to_owned(), read_stdin_paths(stdin)?);
     }
     if spec.command_name == "trace-to-culprits" && !arguments.contains_key("trace") {
-        arguments.insert("trace".to_owned(), Value::String(read_bounded_stdin()?));
+        arguments.insert(
+            "trace".to_owned(),
+            Value::String(read_bounded_stdin(stdin)?),
+        );
     }
     if spec.command_name == "ask"
         && arguments.get("mode").and_then(Value::as_str) == Some("local_chat")
@@ -1126,9 +1146,11 @@ fn apply_family_compatibility(context: &mut CompatibilityContext<'_>) -> Result<
     let second = compatibility_one(context.matches, COMPAT_SECOND_POSITIONAL).cloned();
     match context.spec.command_name.as_str() {
         "admin" => apply_admin_compatibility(context, second.as_ref()),
-        "review" => apply_review_compatibility(second.as_ref(), context.arguments),
+        "review" => apply_review_compatibility(second.as_ref(), context.arguments, context.stdin),
         "session" => apply_session_compatibility(second.as_ref(), context.arguments),
-        "summaries" => apply_summaries_compatibility(second.as_ref(), context.arguments),
+        "summaries" => {
+            apply_summaries_compatibility(second.as_ref(), context.arguments, context.stdin)
+        }
         _ => Ok(()),
     }
 }
@@ -1194,6 +1216,7 @@ fn absolute_cli_path(path: &str) -> Result<PathBuf, String> {
 fn apply_review_compatibility(
     second: Option<&String>,
     arguments: &mut Map<String, Value>,
+    stdin: StdinOwner,
 ) -> Result<(), String> {
     if arguments.get("mode").and_then(Value::as_str) != Some("context") {
         if second.is_some() {
@@ -1208,7 +1231,10 @@ fn apply_review_compatibility(
             .map(str::to_owned)
     });
     if let Some(raw) = raw {
-        arguments.insert("diff".to_owned(), Value::String(read_diff_input(&raw)?));
+        arguments.insert(
+            "diff".to_owned(),
+            Value::String(read_diff_input(&raw, stdin)?),
+        );
     }
     Ok(())
 }
@@ -1233,6 +1259,7 @@ fn apply_session_compatibility(
 fn apply_summaries_compatibility(
     second: Option<&String>,
     arguments: &mut Map<String, Value>,
+    stdin: StdinOwner,
 ) -> Result<(), String> {
     match arguments.get("action").and_then(Value::as_str) {
         Some("pending") => {
@@ -1247,7 +1274,7 @@ fn apply_summaries_compatibility(
             if !arguments.contains_key("items") {
                 let raw = match second {
                     Some(path) => read_bounded_file(path, "summaries JSON")?,
-                    None => read_bounded_stdin()?,
+                    None => read_bounded_stdin(stdin)?,
                 };
                 let parsed: Value = serde_json::from_str(&raw)
                     .map_err(|_| "could not parse summaries JSON".to_owned())?;
@@ -1276,9 +1303,9 @@ fn apply_summaries_compatibility(
     Ok(())
 }
 
-fn read_diff_input(raw: &str) -> Result<String, String> {
+fn read_diff_input(raw: &str, stdin: StdinOwner) -> Result<String, String> {
     if raw == "-" {
-        return read_bounded_stdin();
+        return read_bounded_stdin(stdin);
     }
     if raw.contains('\n') || raw.starts_with("@@") || raw.starts_with("diff --git") {
         if raw.is_empty() || raw.len() as u64 > MAXIMUM_COMPAT_STDIN_BYTES || raw.contains('\0') {
@@ -1322,9 +1349,10 @@ fn compatibility_flag(matches: &ArgMatches, id: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn read_bounded_stdin() -> Result<String, String> {
+fn read_bounded_stdin(stdin: StdinOwner) -> Result<String, String> {
     let mut bytes = Vec::new();
-    std::io::stdin()
+    stdin
+        .reader(StdinOwner::Query)?
         .take(MAXIMUM_COMPAT_STDIN_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| "could not read stdin".to_owned())?;
@@ -1338,8 +1366,8 @@ fn read_bounded_stdin() -> Result<String, String> {
     Ok(text)
 }
 
-fn read_stdin_paths() -> Result<Value, String> {
-    let text = read_bounded_stdin()?;
+fn read_stdin_paths(stdin: StdinOwner) -> Result<Value, String> {
+    let text = read_bounded_stdin(stdin)?;
     let paths = text
         .lines()
         .map(str::trim)
@@ -1576,7 +1604,18 @@ impl BiomarkerCliHints {
                 "Biomarker findings have not been computed for the current generation.\n\n{command}"
             ),
         };
-        Ok(ToolResult::text(text).with_structured_content(report))
+        if !report.contains_key("scope") {
+            return Ok(ToolResult::text(text).with_structured_content(report));
+        }
+        let mut text = text;
+        if !matches!(self.presentation, BiomarkerCliPresentation::Json)
+            && let Some(summary) = report.get("scope").and_then(scope_text)
+        {
+            let _ = write!(text, "\n{summary}");
+        }
+        Ok(ToolResult::text(text)
+            .with_structured_content(report)
+            .with_additional_text_from(&output))
     }
 }
 
@@ -1872,6 +1911,9 @@ fn render_find_text_content(structured: &Map<String, Value>) -> Option<String> {
         output.push_str(&find_text_row(&row));
         output.push('\n');
     }
+    if let Some(scope) = structured.get("scope").and_then(scope_text) {
+        let _ = writeln!(output, "{scope}");
+    }
     while output.ends_with('\n') {
         output.pop();
     }
@@ -1961,13 +2003,47 @@ fn find_text_row(row: &Value) -> String {
         .or_else(|| row.get("startLine"))
         .and_then(Value::as_u64);
     let mut rendered = name.to_owned();
+    if row
+        .get("scope")
+        .or_else(|| identity.get("scope"))
+        .and_then(Value::as_str)
+        == Some("changed")
+    {
+        rendered.push_str(" [changed]");
+    }
     if let Some(kind) = kind {
         let _ = write!(rendered, " [{kind}]");
     }
     if let Some(path) = path {
-        let _ = write!(rendered, " — {path}");
+        if row
+            .get("scope")
+            .or_else(|| identity.get("scope"))
+            .and_then(Value::as_str)
+            == Some("changed")
+        {
+            let _ = write!(
+                rendered,
+                " — {}",
+                mcp_handler::worktree_scope::display_path(path)
+            );
+        } else {
+            let _ = write!(rendered, " — {path}");
+        }
         if let Some(line) = line {
             let _ = write!(rendered, ":{line}");
+        }
+    }
+    if let Some(endpoints) = row.get("changedEndpointPaths").and_then(Value::as_array) {
+        for endpoint in endpoints
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|endpoint| Some(*endpoint) != path)
+        {
+            let _ = write!(
+                rendered,
+                " [changed] {}",
+                mcp_handler::worktree_scope::display_path(endpoint)
+            );
         }
     }
     rendered
@@ -2015,6 +2091,9 @@ fn render_quiet_ask(result: &ToolResult) -> bool {
         return false;
     };
     println!("{answer}");
+    if let Some(summary) = structured.get("scope").and_then(scope_text) {
+        println!("{summary}");
+    }
     true
 }
 
@@ -2029,12 +2108,22 @@ fn render_quiet_affected(result: &ToolResult) -> bool {
     else {
         return false;
     };
-    for path in tests
-        .iter()
-        .filter_map(|test| test.get("path"))
-        .filter_map(Value::as_str)
-    {
-        println!("{path}");
+    for test in tests {
+        if let Some(path) = test.get("path").and_then(Value::as_str) {
+            let mark = if test.get("scope").and_then(Value::as_str) == Some("changed") {
+                " [changed]"
+            } else {
+                ""
+            };
+            if mark.is_empty() {
+                println!("{path}");
+            } else {
+                println!("{}{mark}", mcp_handler::worktree_scope::display_path(path));
+            }
+        }
+    }
+    if let Some(summary) = structured.get("scope").and_then(scope_text) {
+        println!("{summary}");
     }
     true
 }

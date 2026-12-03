@@ -29,7 +29,11 @@ impl McpProcess {
         Ok(process)
     }
 
-    async fn request(&mut self, method: &str, mut params: Value) -> Result<Value, Box<dyn Error>> {
+    pub(super) async fn request(
+        &mut self,
+        method: &str,
+        mut params: Value,
+    ) -> Result<Value, Box<dyn Error>> {
         params["_meta"] = json!({
             "io.modelcontextprotocol/protocolVersion": codevetra_mcp::MODERN_PROTOCOL_VERSION,
             "io.modelcontextprotocol/clientInfo": {"name":"owner-read-only-test","version":"1"},

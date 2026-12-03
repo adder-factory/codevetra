@@ -1,0 +1,34 @@
+{
+  "tools": [
+    "affected", "ask", "at_range", "biomarkers", "blame", "changed_since",
+    "compare_to_ref", "context", "coverage", "dead_code", "deps", "digest",
+    "entry_points", "explore", "files", "find", "graph", "history", "hotspots",
+    "imports", "navigate", "node", "numerical", "propose_rename", "review",
+    "summaries", "tests_for", "trace_to_culprits", "verify"
+  ],
+  "input": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["changedPaths"],
+    "properties": {
+      "changedPaths": {"type":"array","maxItems":2000,"items":{"type":"string","minLength":1,"maxLength":4096}},
+      "label": {"type":"string","maxLength":200}
+    },
+    "description": "Paths relative to the indexed project root, with Git's case and Unicode spelling. A trailing / covers descendants. 32 KiB compact JSON. Path and label limits use UTF-8 bytes. Read marked files locally."
+  },
+  "output": {
+    "type": "object",
+    "properties": {
+      "label": {"type":"string","maxLength":200},
+      "changedPathCount": {"type":"integer","minimum":0,"maximum":2000},
+      "markedItemCount": {"type":"integer","minimum":0},
+      "edgeMarkingIncomplete": {"type":"boolean","description":"True when the bounded endpoint lookup left relationships unchecked."},
+      "note": {"type":"string"}
+    },
+    "required": ["changedPathCount","markedItemCount","note"]
+  },
+  "help": [
+    ["scope-changed-paths-file", "PATH", "Read paths relative to the indexed project root, one per line, using Git's case and Unicode spelling. A trailing / covers descendants. Use - for stdin."],
+    ["scope-label", "TEXT", "Label the caller's worktree scope (up to 200 UTF-8 bytes)."]
+  ]
+}

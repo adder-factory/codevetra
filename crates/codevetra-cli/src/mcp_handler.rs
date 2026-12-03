@@ -108,6 +108,7 @@ mod position_tools;
 mod rocks;
 mod source_reuse;
 mod source_selection;
+pub(crate) mod worktree_scope;
 use crate::byte_format::format_binary_bytes;
 use crate::error_codes::{SecondaryFailure, index_stage_failure_code};
 use crate::host::{
@@ -130,7 +131,7 @@ const DIGEST_TOOL: &str = "codevetra_digest";
 const EXPLORE_TOOL: &str = "codevetra_explore";
 const FIND_TOOL: &str = "codevetra_find";
 const NODE_TOOL: &str = "codevetra_node";
-const FILES_TOOL: &str = "codevetra_files";
+pub(crate) const FILES_TOOL: &str = "codevetra_files";
 const ENTRY_POINTS_TOOL: &str = "codevetra_entry_points";
 const AT_RANGE_TOOL: &str = "codevetra_at_range";
 const NAVIGATE_TOOL: &str = "codevetra_navigate";
@@ -4774,7 +4775,7 @@ impl CoreTools<'_> {
 
     async fn execute_with_macro_stack(
         &self,
-        call: ToolCall,
+        mut call: ToolCall,
         context: ToolCallContext,
         macro_stack: Vec<String>,
     ) -> Result<ToolResult, ToolError> {
@@ -4793,6 +4794,19 @@ impl CoreTools<'_> {
                 "This mutating tool branch is disabled by the MCP server read-only write gate",
             ));
         }
+        if let Some(scope) = worktree_scope::take(&mut call, &self.definitions)? {
+            let operation = Box::pin(self.execute_admitted(call, context, macro_stack));
+            return scope.run(operation).await;
+        }
+        self.execute_admitted(call, context, macro_stack).await
+    }
+
+    async fn execute_admitted(
+        &self,
+        call: ToolCall,
+        context: ToolCallContext,
+        macro_stack: Vec<String>,
+    ) -> Result<ToolResult, ToolError> {
         let cancellation = RequestCancellation::new();
         let storage_request = codevetra_db::NativeDatabase::request_control(
             context
@@ -4877,6 +4891,11 @@ impl CoreTools<'_> {
         )
         .await?;
         ensure_request_active(&request.context)?;
+        let scope = worktree_scope::active();
+        let generation = match &scope {
+            Some(scope) => scope.opening_generation(self).await?,
+            None => None,
+        };
         let started = Instant::now();
         // `dispatch` contains every MCP branch and therefore compiles into a large
         // future. Keep that state machine on the heap so a bounded macro replay
@@ -4885,6 +4904,12 @@ impl CoreTools<'_> {
         let result = match (Box::pin(self.dispatch(request)).await, output) {
             (Ok(result), Some(output)) => output.present(result, &self.project_cache).await,
             (result, _) => result,
+        };
+        let result = match (scope, result) {
+            (Some(scope), Ok(result)) => {
+                Box::pin(scope.present(result, self, output, generation.as_ref(), &context)).await
+            }
+            (_, result) => result,
         };
         let result = result.and_then(|result| match reuse {
             Some(reuse) => source_reuse::apply(
@@ -6100,6 +6125,8 @@ async fn explore_source_windows(
         .map_err(|error| project_error(&error))
 }
 
+const COMPACT_EXPLORE_EVIDENCE_BYTES: usize = 16 * 1024;
+
 fn compact_explore_packet(packet: &ContextPacket) -> Result<Value, ToolError> {
     let retrieval = packet.retrieval();
     let mut evidence = Vec::new();
@@ -6112,10 +6139,11 @@ fn compact_explore_packet(packet: &ContextPacket) -> Result<Value, ToolError> {
         let size = serde_json::to_vec(&row)
             .map_err(|_| ToolError::internal())?
             .len();
-        if bytes.saturating_add(size) > 16 * 1024 {
+        if bytes.saturating_add(size) > COMPACT_EXPLORE_EVIDENCE_BYTES {
             continue;
         }
         bytes += size;
+        worktree_scope::keep_reference_endpoints(&mut row, item);
         evidence.push(row);
     }
     Ok(json!({
@@ -19604,6 +19632,7 @@ struct ReadDefinition {
 
 fn read_definition(mut input: ReadDefinition) -> Result<ToolDefinition, ToolContractError> {
     source_reuse::schema(input.name, &mut input.schema);
+    worktree_scope::schema(input.name, &mut input.schema);
     ToolDefinition::new(ToolDefinitionInput::new(
         input.name,
         input.description,
@@ -19867,7 +19896,7 @@ fn find_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
         annotations,
     })?.with_output_schema(json!({
         "type": "object",
-        "properties": {"evidence": {"properties": {
+        "properties": {"scope": worktree_scope::summary_schema(), "evidence": {"properties": {
             "warnings": {"type": "array", "items": {"type": "string"},
                 "description": "For content, env, sql and build searches, names the bounds or omissions and gives a narrower scope or a source location to inspect."},
             "truncated": {"type": "boolean",
@@ -20775,7 +20804,7 @@ fn session_definition() -> Result<ToolDefinition, ToolContractError> {
 }
 
 fn summaries_definition() -> Result<ToolDefinition, ToolContractError> {
-    let schema = json!({
+    let mut schema = json!({
         "action": {"type": "string", "enum": ["pending", "save"]},
         "limit": {"type": "integer", "minimum": 1, "maximum": SUMMARY_MAXIMUM_BATCH},
         "modelHint": {"type": "string", "minLength": 1, "maxLength": ARTIFACT_MAXIMUM_LABEL_BYTES},
@@ -20797,6 +20826,7 @@ fn summaries_definition() -> Result<ToolDefinition, ToolContractError> {
         "model": {"type": "string", "minLength": 1, "maxLength": ARTIFACT_MAXIMUM_LABEL_BYTES},
         "allowStale": {"type": "boolean"}
     });
+    worktree_scope::schema(SUMMARIES_TOOL, &mut schema);
     ToolDefinition::new(ToolDefinitionInput::new(
         SUMMARIES_TOOL,
         "Digest-fenced agent summary bridge. Pull pending current-generation symbols, then save bounded summaries only when the echoed structural hash still matches; stale items are skipped rather than overwriting evidence.",
@@ -21320,6 +21350,13 @@ fn credential_url(value: &str) -> bool {
 
 fn trace_result_summary(result: &Result<ToolResult, ToolError>) -> (bool, String) {
     let raw = match result {
+        Ok(result)
+            if result
+                .structured_content()
+                .is_some_and(|fields| fields.get("scope").is_some_and(Value::is_object)) =>
+        {
+            return (!result.is_error(), "worktree-scoped query".to_owned());
+        }
         Ok(result) => result
             .primary_text()
             .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
@@ -22035,11 +22072,12 @@ fn render_file_listing_markdown(evidence: &Value, low_tokens: bool) -> String {
 }
 
 fn file_listing_line(file: &Value, prefix: &str, metadata: bool) -> String {
+    let mark = worktree_scope::text_mark(file);
     if !metadata {
-        return prefix.to_owned();
+        return format!("{prefix}{mark}");
     }
     format!(
-        "{prefix} [{}; {} symbols; {} bytes]",
+        "{prefix}{mark} [{}; {} symbols; {} bytes]",
         file.get("language")
             .and_then(Value::as_str)
             .unwrap_or("unknown"),
@@ -22062,7 +22100,7 @@ fn render_grouped_files_markdown(evidence: &Value, low_tokens: bool) -> String {
         for file in files {
             let path = file.get("path").and_then(Value::as_str).unwrap_or_default();
             if low_tokens {
-                lines.push(path.to_owned());
+                lines.push(file_listing_line(file, path, false));
             } else {
                 lines.push(file_listing_line(file, &format!("- {path}"), true));
             }
@@ -22128,7 +22166,10 @@ fn render_cached_module_summaries(page: &Value) -> String {
             .get("summary")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        lines.push(format!("### {directory}"));
+        lines.push(format!(
+            "### {directory}{}",
+            worktree_scope::text_mark(summary)
+        ));
         lines.push(body.to_owned());
     }
     if page
@@ -22153,6 +22194,14 @@ fn append_single_module_summary(lines: &mut Vec<String>, evidence: &Value, forma
     {
         lines.push(summary.to_owned());
     } else if let Some(directory) = evidence.get("directory").and_then(Value::as_str) {
+        if evidence
+            .pointer("/moduleSummary/summaries/0/scope")
+            .and_then(Value::as_str)
+            == Some("changed")
+        {
+            lines.push(format!("Cached summary for `{directory}` [changed] is withheld. Read the changed files locally."));
+            return;
+        }
         lines.push(format!(
             "_No cached prose summary exists for `{directory}` yet; the structural totals below remain exact._"
         ));
@@ -22232,9 +22281,12 @@ fn render_file_symbols_markdown(evidence: &Value, low_tokens: bool) -> String {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         lines.push(if low_tokens {
-            format!("{line} {kind} {name}")
+            format!("{line} {kind} {name}{}", worktree_scope::text_mark(symbol))
         } else {
-            format!("- L{line} `{kind}` `{name}`")
+            format!(
+                "- L{line} `{kind}` `{name}`{}",
+                worktree_scope::text_mark(symbol)
+            )
         });
     }
     lines.join("\n")
@@ -22258,9 +22310,15 @@ fn render_file_dependencies_markdown(evidence: &Value, low_tokens: bool) -> Stri
         let related = row.get("path").and_then(Value::as_str).unwrap_or_default();
         let sites = row.get("siteCount").and_then(Value::as_u64).unwrap_or(0);
         lines.push(if low_tokens {
-            format!("{direction} {related} sites={sites}")
+            format!(
+                "{direction} {related} sites={sites}{}",
+                worktree_scope::text_mark(row)
+            )
         } else {
-            format!("- **{direction}** `{related}` ({sites} represented sites)")
+            format!(
+                "- **{direction}** `{related}` ({sites} represented sites){}",
+                worktree_scope::text_mark(row)
+            )
         });
     }
     if let Some(defines) = evidence.get("defines").and_then(Value::as_array) {
@@ -22274,6 +22332,9 @@ fn render_file_source_markdown(evidence: &Value) -> String {
         .pointer("/source/file/path")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
+    if evidence.pointer("/source/scope").and_then(Value::as_str) == Some("changed") {
+        return format!("Source for `{path}` is withheld. Read the file in your worktree.");
+    }
     let fresh = evidence
         .pointer("/source/fresh")
         .and_then(Value::as_bool)
@@ -22473,7 +22534,7 @@ fn render_ranked_biomarker_markdown(evidence: &Value, low_tokens: bool) -> Strin
         )];
         for finding in findings {
             lines.push(format!(
-                "{} {} metric={} centrality={} {}:{} {}",
+                "{} {} metric={} centrality={} {}:{} {}{}",
                 finding_text(finding, "severity"),
                 finding_text(finding, "finding"),
                 compact_number(finding_metric(finding)),
@@ -22484,6 +22545,7 @@ fn render_ranked_biomarker_markdown(evidence: &Value, low_tokens: bool) -> Strin
                 finding_text(finding, "path"),
                 finding_line(finding),
                 finding_text(finding, "qualifiedName"),
+                worktree_scope::text_mark(finding),
             ));
         }
         return lines.join("\n");
@@ -22498,7 +22560,7 @@ fn render_ranked_biomarker_markdown(evidence: &Value, low_tokens: bool) -> Strin
     ];
     for finding in findings {
         lines.push(format!(
-            "| {} | {} | {} | {} | {} | {}:{} |",
+            "| {} | {} | {} | {} | {} | {}:{}{} |",
             markdown_cell(finding_text(finding, "severity")),
             markdown_cell(finding_text(finding, "finding")),
             compact_number(finding_metric(finding)),
@@ -22509,6 +22571,7 @@ fn render_ranked_biomarker_markdown(evidence: &Value, low_tokens: bool) -> Strin
             markdown_cell(finding_text(finding, "qualifiedName")),
             markdown_cell(finding_text(finding, "path")),
             finding_line(finding),
+            worktree_scope::text_mark(finding),
         ));
     }
     lines.join("\n")
@@ -22553,10 +22616,11 @@ fn render_symbol_biomarker_markdown(evidence: &Value, low_tokens: bool) -> Strin
             ));
             for finding in findings {
                 lines.push(format!(
-                    "  {} {} metric={}",
+                    "  {} {} metric={}{}",
                     finding_text(finding, "severity"),
                     finding_text(finding, "finding"),
                     compact_number(finding_metric(finding)),
+                    worktree_scope::text_mark(finding),
                 ));
             }
             continue;
@@ -22575,10 +22639,11 @@ fn render_symbol_biomarker_markdown(evidence: &Value, low_tokens: bool) -> Strin
         } else {
             for finding in findings {
                 lines.push(format!(
-                    "| {} | {} | {} |",
+                    "| {} | {} | {}{} |",
                     markdown_cell(finding_text(finding, "finding")),
                     markdown_cell(finding_text(finding, "severity")),
                     compact_number(finding_metric(finding)),
+                    worktree_scope::text_mark(finding),
                 ));
             }
         }
@@ -23292,7 +23357,11 @@ fn compact_context_plan(evidence: ContextEvidence<'_, '_>) -> Result<Value, Tool
         .evidence()
         .iter()
         .take(CONTEXT_PREVIEW_LIMIT)
-        .map(|item| compact_context_evidence(item, evidence.parsed.presentation.explain))
+        .map(|item| {
+            let mut row = compact_context_evidence(item, evidence.parsed.presentation.explain);
+            worktree_scope::keep_reference_endpoints(&mut row, item);
+            row
+        })
         .collect::<Vec<_>>();
     let test_preview = packet
         .affected_tests()
@@ -24091,7 +24160,7 @@ fn graph_node_projection(
             Value::String(symbol.symbol_kind().to_owned()),
         );
     }
-    if fields.contains("path") {
+    if fields.contains("path") || worktree_scope::hidden_path_changed(symbol.path().as_str()) {
         row.insert(
             "path".to_owned(),
             Value::String(symbol.path().as_str().to_owned()),
@@ -24167,7 +24236,9 @@ fn at_range_projection(projection: AtRangeProjection<'_>) -> Value {
                     Value::String(symbol.symbol_kind().to_owned()),
                 );
             }
-            if field_set.contains("path") {
+            if field_set.contains("path")
+                || worktree_scope::hidden_path_changed(symbol.path().as_str())
+            {
                 row.insert(
                     "path".to_owned(),
                     Value::String(symbol.path().as_str().to_owned()),
@@ -24578,7 +24649,9 @@ fn find_symbol_row(request: FindSymbolRow<'_>) -> Value {
             Value::String(symbol.symbol_kind().to_owned()),
         );
     }
-    if filters.fields.contains("path") {
+    if filters.fields.contains("path")
+        || worktree_scope::hidden_path_changed(symbol.path().as_str())
+    {
         row.insert(
             "path".to_owned(),
             Value::String(symbol.path().as_str().to_owned()),

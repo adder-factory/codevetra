@@ -171,6 +171,24 @@ impl TextShape {
     }
 }
 
+/// Re-render scoped evidence in the primary block's original format. An array
+/// needs the result envelope so its scope summary also reaches text-only clients.
+pub(super) fn scoped_text(
+    output: Option<Output>,
+    original: &str,
+    fields: &Map<String, Value>,
+) -> Result<String, ToolError> {
+    let shape = TextShape::of(original);
+    if shape.json {
+        return render_json(fields, shape.compact);
+    }
+    match output {
+        Some(output) => output.render(shape, fields),
+        // A static trace's Markdown summary contains only typed locations and step kinds.
+        None => Ok(original.to_owned()),
+    }
+}
+
 fn render_json(value: &impl serde::Serialize, compact: bool) -> Result<String, ToolError> {
     if compact {
         serde_json::to_string(value)
