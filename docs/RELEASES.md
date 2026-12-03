@@ -24,6 +24,7 @@ provenance live on GitHub Releases.
 
 | Version | Date | Schema · Contract | Headline |
 | --- | --- | --- | --- |
+| [v4.0.15](releases/v4.0.15.md) | 2026-12-02 | Rocks v1 · V39 | Worktree scope on query tools: results from a caller's changed files are marked with their indexed source withheld, and replies summarize what the index cannot prove |
 | [v4.0.14](releases/v4.0.14.md) | 2026-12-02 | Rocks v1 · V39 | Content, environment, SQL and build searches cover every indexed file, with omission warnings and path and language filters on all four axes |
 | [v4.0.13](releases/v4.0.13.md) | 2026-12-01 | Rocks v1 · V39 ↑ | Upgrades past older long-running owners, Rust inline-module imports and restricted re-exports, crate-scoped method fallback, and faster status and query discovery |
 | [v4.0.12](releases/v4.0.12.md) | 2026-11-30 | Rocks v1 · V38 ↑ | Rust calls through facade re-exports, dense files no longer fail an index, faster evidence queries, a working hotspots lens, and semantic search that stays on in watched projects |

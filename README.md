@@ -35,10 +35,11 @@ abstention instead of presenting stale or incomplete data as certainty.
 > before indexing or reconnecting hosts. Existing RocksDB state is preserved;
 > PostgreSQL-era v2 projects also need a source rebuild. See [Upgrade](#upgrade).
 
-Version [4.0.14](docs/releases/v4.0.14.md) makes content, environment, SQL and build searches cover every
-indexed file instead of silently stopping after 2,000, explains any omission in `evidence.warnings`, and adds path
-and language filters to all four. No re-index is needed: generation contract V39 is unchanged. Restart existing
-MCP hosts to load the new binary. The storage engine remains RocksDB 11.12.0.
+Version [4.0.15](docs/releases/v4.0.15.md) lets agents working in Git worktrees query a centrally indexed
+checkout safely: query tools accept an optional `scope` with the worktree's changed paths, mark results from those
+files as `changed` with their indexed source withheld, and summarize what the indexed answer cannot prove. Unscoped
+output is unchanged. No re-index is needed: generation contract V39 is unchanged. Restart existing MCP hosts to
+load the new binary. The storage engine remains RocksDB 11.12.0.
 
 ## Start here
 

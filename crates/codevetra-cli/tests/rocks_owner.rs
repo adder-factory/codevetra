@@ -1,6 +1,8 @@
 //! Real CLI processes share one native owner while source edits are published.
 
 mod dependency_ownership;
+#[path = "rocks_owner/scope_cli_inputs.rs"]
+mod scope_cli_inputs;
 
 #[cfg(unix)]
 #[path = "rocks_owner"]
@@ -15,6 +17,12 @@ mod unix {
     mod persistent;
     #[path = "read_only.rs"]
     mod read_only;
+
+    #[path = "scope_sweep.rs"]
+    mod scope_sweep;
+
+    #[path = "worktree_scope.rs"]
+    mod worktree_scope;
 
     use serde_json::Value;
     use std::{error::Error, path::Path, process::Stdio, time::Duration};

@@ -3,7 +3,7 @@
 [Documentation home](README.md) · [Project overview](../README.md) ·
 [MCP usage](MCP-USAGE.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Last release audit: 2026-12-02 (`v4.0.14`).
+Last release audit: 2026-12-02 (`v4.0.15`).
 
 The installed executable is `codevetra`. Run `codevetra <command> --help` for
 the exact bounds in the installed version. Bounded maintenance and its
@@ -106,6 +106,27 @@ page. If publication changes the generation during the lookup, each retry
 performs its own source check. For fuzzy, intent and semantic find, `freshness`
 describes the observation taken before retrieval. Edits or publications during
 retrieval can supersede that observation before the response arrives.
+
+### Worktree scope
+
+On query commands, pass `--scope-changed-paths-file <PATH>` for an LF- or
+CRLF-delimited UTF-8 list and `--scope-label <TEXT>` for an optional label.
+An empty file or a label alone declares zero changed paths. A final newline
+is optional. Blank path entries are invalid. Whitespace in a filename is
+significant. Paths are relative to the indexed project root. Use the exact case and Unicode normalization Git reports. A directory prefix such as `src/codec/` covers its descendants.
+
+```sh
+codevetra find frame --by name --scope-changed-paths-file changed-files.txt --scope-label 'topic/framing'
+printf '%s\n' src/framing.rs src/codec/ | codevetra find frame --by name --scope-changed-paths-file - --format text
+```
+
+Use a named scope file when the query itself consumes stdin, including
+`affected --stdin`, a review diff supplied as `-`, or `trace-to-culprits`
+with an implicit stack trace. The CLI rejects competing stdin consumers
+before reading either input. Scoped query output marks returned changed
+files, withholds their source and describes the limits of the indexed
+answer. The request limits, tool coverage and JSON summary are documented
+in [MCP usage](MCP-USAGE.md#querying-an-indexed-checkout-from-a-different-worktree).
 
 ### Index failure reporting
 

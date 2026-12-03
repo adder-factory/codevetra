@@ -676,7 +676,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "codevetra-agent"
-version = "4.0.14"
+version = "4.0.15"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-cli"
-version = "4.0.14"
+version = "4.0.15"
 dependencies = [
  "blake3",
  "clap",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-config"
-version = "4.0.14"
+version = "4.0.15"
 dependencies = [
  "codevetra-domain",
  "libc",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-db"
-version = "4.0.14"
+version = "4.0.15"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-domain"
-version = "4.0.14"
+version = "4.0.15"
 dependencies = [
  "blake3",
  "serde",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-extract"
-version = "4.0.14"
+version = "4.0.15"
 dependencies = [
  "arborium-bash",
  "arborium-c",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-indexer"
-version = "4.0.14"
+version = "4.0.15"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-llm"
-version = "4.0.14"
+version = "4.0.15"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-mcp"
-version = "4.0.14"
+version = "4.0.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-scip"
-version = "4.0.14"
+version = "4.0.15"
 dependencies = [
  "blake3",
  "codevetra-db",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-search"
-version = "4.0.14"
+version = "4.0.15"
 dependencies = [
  "codevetra-db",
  "codevetra-domain",
