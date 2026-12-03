@@ -88,6 +88,33 @@ async fn cli_reuses_secondary_project_lease_and_reopens_after_mcp_exit()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_forwards_the_complete_affected_tool_error() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    std::fs::write(
+        root.join("lib.rs"),
+        "pub fn leaf() {}\npub fn root() { leaf(); }\n",
+    )?;
+    cli(root, &["index", "--format", "json"]).await?;
+    let args = &["serve", "--mcp", "--profile", "full", "--no-auto-sync"];
+    let mut owner = McpProcess::open(root, args).await?;
+    let mut proxy = McpProcess::open(root, args).await?;
+    let query = json!({"files": ["lib.rs"], "maxNodes": 1});
+    let direct = owner.call("codevetra_affected", query.clone()).await?;
+    let forwarded = proxy.call("codevetra_affected", query).await?;
+    proxy.close().await?;
+    owner.close().await?;
+    assert_eq!(direct["result"]["isError"], true, "{direct}");
+    assert_eq!(direct["result"]["_meta"]["code"], "not_ready");
+    assert_eq!(
+        direct["result"]["structuredContent"]["error"]["code"],
+        "truncated_before_any_result"
+    );
+    assert_eq!(forwarded, direct);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn secondary_socket_accepts_its_own_root_and_confines_nested_calls()
 -> Result<(), Box<dyn Error>> {
     let primary = tempfile::tempdir()?;
@@ -295,6 +322,33 @@ async fn managed_watcher_logs_idle_exit_and_releases_the_owner() -> Result<(), B
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_cli_status_reports_a_restricted_current_owner() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    let host = McpProcess::open(
+        root,
+        &[
+            "serve",
+            "--mcp",
+            "--no-auto-sync",
+            "--disable-tool",
+            "codevetra_status",
+        ],
+    )
+    .await?;
+    let status = tokio::time::timeout(
+        Duration::from_secs(30),
+        command(root, &["status", "--json"]).output(),
+    )
+    .await??;
+    host.close().await?;
+    assert!(!status.status.success());
+    let message = std::str::from_utf8(&status.stderr)?;
+    assert!(message.contains("serving host's tool profile"), "{message}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_names_the_syncing_owner_and_exits_successfully() -> Result<(), Box<dyn Error>> {
     let project = tempfile::tempdir()?;
     let (mut host, stdin) = owner(
@@ -376,10 +430,49 @@ async fn cli_status_scopes_an_owner_biomarker_hint_to_the_selected_project()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_waits_for_a_retiring_primary_to_release_storage() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    // A parking watcher has already removed its socket while native storage drains.
+    let retiring = codevetra_agent::RocksProjectRuntime::open(
+        root,
+        &codevetra_db::rocks::StorageRequest::new(Duration::from_secs(30))?,
+    )
+    .await?;
+    let mut watcher = command(root, &["watch", "--idle-exit", "1s"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stderr = BufReader::new(watcher.stderr.take().ok_or("missing watcher stderr")?);
+    let mut admission = String::new();
+    tokio::time::timeout(Duration::from_secs(30), stderr.read_line(&mut admission)).await??;
+    retiring.shutdown().await?;
+    drop(retiring);
+    let output =
+        tokio::time::timeout(Duration::from_secs(30), watcher.wait_with_output()).await??;
+    assert!(output.status.success(), "{admission}");
+    assert!(
+        admission.contains("waiting for storage admission"),
+        "{admission}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?["owner"],
+        "ready"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_watch_handoffs_let_the_serving_watcher_exit_when_idle()
 -> Result<(), Box<dyn Error>> {
     let project = tempfile::tempdir()?;
     let root = project.path();
+    // Hold the same shared session lock as an attached MCP proxy until two
+    // handoffs finish, even when child startup takes longer than the idle window.
+    let state = root.join(".codevetra");
+    std::fs::create_dir(&state)?;
+    let session = std::fs::File::open(state)?;
+    session.try_lock_shared()?;
     let mut primary = command(root, &["watch", "--idle-exit", "2s"])
         .stdout(Stdio::piped())
         .spawn()?;
@@ -391,33 +484,44 @@ async fn repeated_watch_handoffs_let_the_serving_watcher_exit_when_idle()
     )
     .await??;
     assert_eq!(serde_json::from_str::<Value>(&ready)?["owner"], "ready");
-    let mut handoffs = 0;
-    let while_probed = tokio::time::timeout(Duration::from_secs(8), async {
+    for _ in 0..2 {
+        let probe = watch_probe(root).await?;
+        assert_eq!(probe.stdout.as_slice(), b"");
+        assert!(std::str::from_utf8(&probe.stderr)?.contains("already serving this project"));
+    }
+    drop(session);
+
+    let while_probed = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut probes = tokio::time::interval(Duration::from_millis(150));
+        probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let mut probe = command(root, &["watch", "--idle-exit", "1s"]);
             tokio::select! {
                 biased;
-                status = primary.wait() => return status,
-                output = probe.output() => {
-                    let output = output?;
-                    assert!(output.status.success());
-                    if output.stdout.is_empty() {
-                        handoffs += 1;
-                    }
-                }
+                status = primary.wait() => return Ok::<_, Box<dyn Error>>(status?),
+                _ = probes.tick() => { watch_probe(root).await?; }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
         }
     })
     .await;
-    // Reap the original owner even when a regression kept renewing its timer.
-    assert!(
-        tokio::time::timeout(Duration::from_secs(8), primary.wait())
-            .await??
-            .success()
-    );
-    assert!(while_probed?.is_ok_and(|status| status.success()) && handoffs >= 2);
+    if while_probed.is_err() {
+        primary.kill().await?;
+    }
+    assert!(while_probed??.success());
     Ok(())
+}
+
+async fn watch_probe(root: &Path) -> Result<std::process::Output, Box<dyn Error>> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        command(root, &["watch", "--idle-exit", "1s"]).output(),
+    )
+    .await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
 }
 
 async fn wait_fresh(root: &Path, name: &str) -> Result<(), Box<dyn Error>> {

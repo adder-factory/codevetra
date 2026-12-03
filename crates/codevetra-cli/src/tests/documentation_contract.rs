@@ -149,6 +149,14 @@ fn rocksdb_pin_tracks_the_actual_native_engine_contract() {
 }
 
 #[test]
+fn contributor_architecture_identifies_the_project_native_store() {
+    let rules = include_str!("../../../../docs/ARCHITECTURE.md");
+    assert!(rules.split("\n- ").any(|rule| {
+        rule.contains("RocksDB") && rule.contains(".codevetra/data") && rule.contains("fallback")
+    }));
+}
+
+#[test]
 fn native_storage_references_identify_engine_and_binding() {
     const ARCHITECTURE: &str = include_str!("../../../../docs/v2/ARCHITECTURE.md");
     let (_, references) = ARCHITECTURE

@@ -1,4 +1,4 @@
-use std::{error::Error, fmt, time::Duration};
+use std::{borrow::Cow, error::Error, fmt, time::Duration};
 
 /// Standard and server-defined JSON-RPC numeric error codes.
 pub struct ErrorCode;
@@ -95,7 +95,8 @@ impl StableErrorCode {
 }
 
 /// Stable tool-level failure categories exposed to coding agents.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolErrorCode {
     /// Tool arguments failed validation.
     InvalidArguments,
@@ -112,6 +113,7 @@ pub enum ToolErrorCode {
     /// A bounded operation exceeded its published deadline.
     Timeout,
     /// An internal failure whose details must remain redacted.
+    #[serde(rename = "tool_failed")]
     Internal,
 }
 
@@ -133,27 +135,56 @@ impl ToolErrorCode {
 }
 
 /// Tool execution failure with an explicitly safe or fully redacted message.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "WireToolError")]
 pub struct ToolError {
     code: ToolErrorCode,
-    safe_message: Option<String>,
-    diagnostic: Option<ToolErrorDiagnostic>,
+    message: Cow<'static, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<Box<ToolErrorDiagnostic<String>>>,
 }
 
 /// Source-free failure evidence shared by text-only and structured MCP clients.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolErrorDiagnostic {
+/// Adapters supply static labels. A received diagnostic owns its decoded text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolErrorDiagnostic<Text = &'static str> {
     /// Stable operation-specific failure identifier.
-    pub code: &'static str,
+    pub code: Text,
     /// Stage which could not complete.
-    pub stage: &'static str,
+    pub stage: Text,
     /// Redacted failure category, never provider or driver text.
-    pub cause: &'static str,
+    pub cause: Text,
     /// Whether the same read can reasonably be retried.
     pub retryable: bool,
     /// Bounded corrective action independent of user input.
-    pub next_action: &'static str,
+    pub next_action: Text,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireToolError {
+    code: ToolErrorCode,
+    message: String,
+    diagnostic: Option<Box<ToolErrorDiagnostic<String>>>,
+}
+
+impl TryFrom<WireToolError> for ToolError {
+    type Error = ToolContractError;
+
+    fn try_from(wire: WireToolError) -> Result<Self, Self::Error> {
+        let mut error = if wire.code == ToolErrorCode::Internal {
+            let internal = Self::internal();
+            if wire.message != internal.wire_message() {
+                return Err(ToolContractError::InvalidSafeError);
+            }
+            internal
+        } else {
+            Self::safe(wire.code, wire.message)?
+        };
+        error.diagnostic = wire.diagnostic;
+        Ok(error)
+    }
 }
 
 impl ToolError {
@@ -180,7 +211,7 @@ impl ToolError {
         }
         Ok(Self {
             code,
-            safe_message: Some(safe_message),
+            message: safe_message.into(),
             diagnostic: None,
         })
     }
@@ -190,22 +221,28 @@ impl ToolError {
     pub const fn internal() -> Self {
         Self {
             code: ToolErrorCode::Internal,
-            safe_message: None,
+            message: Cow::Borrowed("Tool execution failed"),
             diagnostic: None,
         }
     }
 
     /// Attach an explicitly safe, source-free operation diagnostic.
     #[must_use]
-    pub const fn with_diagnostic(mut self, diagnostic: ToolErrorDiagnostic) -> Self {
-        self.diagnostic = Some(diagnostic);
+    pub fn with_diagnostic(mut self, diagnostic: ToolErrorDiagnostic) -> Self {
+        self.diagnostic = Some(Box::new(ToolErrorDiagnostic {
+            code: diagnostic.code.to_owned(),
+            stage: diagnostic.stage.to_owned(),
+            cause: diagnostic.cause.to_owned(),
+            retryable: diagnostic.retryable,
+            next_action: diagnostic.next_action.to_owned(),
+        }));
         self
     }
 
     /// Source-free operation diagnostic when the adapter supplied one.
     #[must_use]
-    pub const fn diagnostic(&self) -> Option<&ToolErrorDiagnostic> {
-        self.diagnostic.as_ref()
+    pub fn diagnostic(&self) -> Option<&ToolErrorDiagnostic<String>> {
+        self.diagnostic.as_deref()
     }
 
     /// Stable safe category for adapters composing or auditing tool calls.
@@ -217,9 +254,7 @@ impl ToolError {
     /// Agent-safe message, with internal failures fully redacted.
     #[must_use]
     pub fn wire_message(&self) -> &str {
-        self.safe_message
-            .as_deref()
-            .unwrap_or("Tool execution failed")
+        &self.message
     }
 }
 
@@ -228,8 +263,11 @@ impl fmt::Debug for ToolError {
         formatter
             .debug_struct("ToolError")
             .field("code", &self.code)
-            .field("message", &self.safe_message.as_ref().map(|_| "<safe>"))
-            .field("diagnostic", &self.diagnostic)
+            .field("message", &"<redacted>")
+            .field(
+                "diagnostic",
+                &self.diagnostic.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }

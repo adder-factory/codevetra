@@ -210,24 +210,46 @@ async fn run_watch(
     root: &Path,
     policy: &crate::watch_policy::WatchPolicy,
 ) -> Result<ExitCode, (&'static str, String)> {
-    let shutdown = owner::Shutdown::new().map_err(|error| ("signal_setup_failed", error))?;
-    if let Some(client) = owner::OwnerClient::connect(root)
-        .await
-        .map_err(|error| ("owner_probe_failed", error))?
-    {
-        let peer = client.peer();
-        let binary = client.binary().await;
-        eprintln!(
-            "The {} is already serving this project and handles its sync requests.",
-            peer.description(binary.as_ref().map(|b| b.version.as_str()))
-        );
-        policy.record("owner_already_serving", None).await;
-        return Ok(ExitCode::SUCCESS);
-    }
+    let mut shutdown = owner::Shutdown::new().map_err(|error| ("signal_setup_failed", error))?;
     let request = request().map_err(|error| ("request_setup_failed", error))?;
-    let runtime = RocksProjectRuntime::open(root, &request)
-        .await
-        .map_err(|error| ("project_open_failed", error.to_string()))?;
+    let mut reported_busy = false;
+    let runtime = loop {
+        if let Some(client) = owner::OwnerClient::connect(root)
+            .await
+            .map_err(|error| ("owner_probe_failed", error))?
+        {
+            let peer = client.peer();
+            let binary = client.binary().await;
+            eprintln!(
+                "The {} is already serving this project and handles its sync requests.",
+                peer.description(binary.as_ref().map(|b| b.version.as_str()))
+            );
+            policy.record("owner_already_serving", None).await;
+            return Ok(ExitCode::SUCCESS);
+        }
+        match RocksProjectRuntime::open(root, &request).await {
+            Ok(runtime) => break runtime,
+            // A primary can hold storage before binding its listener or after
+            // removing it to drain. Recheck both under the same request deadline.
+            Err(codevetra_agent::RocksProjectError::Storage(
+                codevetra_db::rocks::RocksError::WriterBusy,
+            )) => {
+                if !reported_busy {
+                    eprintln!(
+                        "codevetra: native project owner is active; waiting for storage admission"
+                    );
+                    reported_busy = true;
+                }
+                tokio::select! {
+                    biased;
+                    () = shutdown.requested() => return Ok(ExitCode::SUCCESS),
+                    error = request.stopped() => return Err(("project_open_failed", error.to_string())),
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+            Err(error) => return Err(("project_open_failed", error.to_string())),
+        }
+    };
     let handler = Arc::new(
         crate::mcp_handler::RocksHandler::new(runtime, false)
             .map_err(|error| ("handler_setup_failed", error.to_string()))?

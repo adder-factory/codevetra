@@ -613,6 +613,8 @@ enum Command {
         format: OutputFormat,
     },
     /// Keep this project's graph current. If an owner is already serving, report the hand-off on stderr and exit successfully.
+    ///
+    /// During an ownership transition, wait for the owner to serve or release storage.
     Watch {
         /// Existing project root owned by this foreground process.
         #[arg(short = 'p', long, default_value = ".")]

@@ -92,6 +92,11 @@ MCP hosts connect to the correct project's owner. The serving host's profile,
 write restrictions, request deadlines and concurrent connection limit also
 apply to those endpoints. Each project socket accepts a `projectPath` only
 when it resolves to its own project, including during macro replay.
+
+A forwarded tool failure carries the same text, error code, and optional
+`structuredContent.error` diagnostic as a direct call. Tool calls require
+compatible owner and client binaries. After an owner protocol mismatch,
+restart the project owner and reconnect the client using matching binaries.
 Caller-supplied discovery roots, files, directories and report paths on a
 project socket must stay inside its checkout after client path mapping and
 symlink resolution. Relative filesystem arguments use the socket's project

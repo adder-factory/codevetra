@@ -127,6 +127,15 @@ impl OwnerClient {
     ) -> impl Future<Output = Result<(String, ToolResult), ToolError>> {
         self.inner.call_owned(call, context, expected_owner)
     }
+
+    #[cfg(unix)]
+    pub(crate) async fn plain_cli_status(
+        self,
+        root: &Path,
+        context: ToolCallContext,
+    ) -> Result<ToolResult, ToolError> {
+        self.inner.plain_cli_status(root, context).await
+    }
 }
 
 pub(crate) fn existing_session(
@@ -287,9 +296,14 @@ impl Shutdown {
         }
     }
 
-    #[cfg(unix)]
-    async fn requested(&mut self) {
+    pub(super) async fn requested(&mut self) {
+        #[cfg(unix)]
         tokio::select! { _ = self.interrupt.recv() => {}, _ = self.terminate.recv() => {} }
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+            std::future::pending::<()>().await;
+        }
     }
 }
 

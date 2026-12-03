@@ -1636,6 +1636,14 @@ async fn execute_tool(
     if let Some(client) = OwnerClient::connect(&invocation.project_path).await? {
         let peer = client.peer();
         let timeout = generated_tool_timeout(&invocation.tool_name, &invocation.arguments);
+        #[cfg(unix)]
+        if invocation.tool_name == "codevetra_status" && invocation.arguments.is_empty() {
+            let status = client
+                .plain_cli_status(&invocation.project_path, ToolCallContext::local(timeout))
+                .await
+                .map_err(|error| error.wire_message().to_owned())?;
+            return Ok((status, Some(peer)));
+        }
         let result = crate::rocks_cli::remote_job::RemoteJobs::new(&invocation.project_path)
             .run_connected(
                 client,
