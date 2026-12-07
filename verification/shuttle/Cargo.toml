@@ -11,7 +11,7 @@ publish = false
 [workspace]
 
 [dependencies]
-shuttle = "=0.9.10"
+shuttle = "=0.9.11"
 tokio = { package = "shuttle-tokio", version = "=1.0.0", features = ["shuttle", "rt", "sync", "time", "macros"] }
 
 [profile.dev]
