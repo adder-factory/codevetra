@@ -65,6 +65,9 @@ pub struct TestEvidenceReport {
 /// Path-, source-, and credential-safe test-evidence failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum TestEvidenceError {
+    /// A native evidence request exceeded a named allowance or deadline.
+    #[error(transparent)]
+    Budget(codevetra_db::NativeBudgetError),
     #[error("test evidence options are invalid")]
     /// Supplied options violate a documented bound or invariant.
     InvalidOptions,
@@ -83,6 +86,14 @@ pub enum TestEvidenceError {
     #[error("test evidence was cancelled")]
     /// The caller requested cancellation before the bounded operation completed.
     Cancelled,
+}
+
+impl From<codevetra_db::StorageError> for TestEvidenceError {
+    fn from(error: codevetra_db::StorageError) -> Self {
+        error
+            .native_budget()
+            .map_or(Self::StorageUnavailable, Self::Budget)
+    }
 }
 
 impl ProjectRuntime {
@@ -108,8 +119,7 @@ impl ProjectRuntime {
         let before = self
             .database()
             .project_snapshot_by_root(self.root_identity())
-            .await
-            .map_err(|_| TestEvidenceError::StorageUnavailable)?
+            .await?
             .ok_or(TestEvidenceError::NotIndexed)?;
         let current = before
             .current
@@ -122,8 +132,7 @@ impl ProjectRuntime {
         let fingerprints = self
             .database()
             .current_file_fingerprints(&project_id)
-            .await
-            .map_err(|_| TestEvidenceError::StorageUnavailable)?
+            .await?
             .into_iter()
             .filter(|fingerprint| requested.contains(fingerprint.path()))
             .map(|fingerprint| {
@@ -159,8 +168,7 @@ impl ProjectRuntime {
         let after = self
             .database()
             .project_snapshot_by_root(self.root_identity())
-            .await
-            .map_err(|_| TestEvidenceError::StorageUnavailable)?;
+            .await?;
         let unchanged = after.as_ref().is_some_and(|snapshot| {
             snapshot.project_id == project_id
                 && snapshot.current.as_ref().is_some_and(|observed| {

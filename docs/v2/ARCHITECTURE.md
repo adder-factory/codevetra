@@ -358,11 +358,22 @@ Sparse replacement updates only affected terms and statistics; deletion removes
 obsolete terms. Bootstrap derives postings from every canonical document. The
 index does not change canonical identities or digests. Older generations and
 vocabularies exceeding the optional per-document workspace use complete bounded
-corpus search. Exact query terms read all matching postings into a 32 MiB
-candidate workspace, then hydrate bounded top-K from the same snapshot. Capacity,
-ID/term allocations, native rows, bytes, cancellation, and deadline remain
-bounded. Common-term work scales with matching postings, and exhaustion is
-explicit.
+corpus search. Fuzzy names seek between distinct posting tokens, apply bounded
+Damerau-Levenshtein distance, and count only declaration-name occurrences.
+The indexed scorer merges selected posting lists by document ID. It counts
+each document once per query term and keeps compact candidates until exact
+document frequencies are known. If candidates outgrow the space left by
+tokens, cursors, pages and ranking in the 32 MiB workspace, it discards
+the buffer and finishes counting. Only then does it replay the merge
+under the original snapshot, row, byte, cancellation and deadline controls.
+A bounded heap retains the best scores with stable document-ID ties.
+Only those rows are hydrated.
+
+Single and batch `node` lookups filter by optional kind, prefer exact case
+and break remaining ties with declared changed paths. Selection precedes
+the display limit. Ambiguity remains explicit with ordered candidate
+identities. CLI and MCP share bounded diagnostics for ambiguity and
+native resource exhaustion.
 
 ## Semantic and hybrid retrieval
 

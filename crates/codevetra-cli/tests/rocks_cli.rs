@@ -125,6 +125,127 @@ fn file_read_derives_freshness_from_its_single_source_capture() -> TestResult {
 }
 
 #[test]
+fn single_node_cli_uses_scope_kind_and_actionable_ambiguity() -> TestResult {
+    let root = project()?;
+    let root = root.path();
+    fs::write(root.join("src/other.rs"), "pub fn target() {}\n")?;
+    fs::write(root.join("paths.txt"), "src/provider.rs\n")?;
+    json(root, &["index", "--format", "json"])?;
+    for args in [&["node", "target"][..], &["node", "--symbol", "target"]] {
+        let failure = cli(root, args)?;
+        assert!(!failure.status.success());
+        let error = String::from_utf8(failure.stderr)?;
+        for field in ["symbolId", "src/other.rs", "src/provider.rs", "startLine"] {
+            assert!(error.contains(field), "{error}");
+        }
+    }
+    let report = json(
+        root,
+        &[
+            "node",
+            "target",
+            "--kind",
+            "function",
+            "--scope-changed-paths-file",
+            "paths.txt",
+        ],
+    )?;
+    let symbol = &report["evidence"]["results"][0]["symbol"];
+    assert_eq!(symbol["path"], "src/provider.rs");
+    assert_eq!(symbol["scope"], "changed");
+    Ok(())
+}
+
+#[test]
+fn node_cli_exact_case_precedes_changed_paths_for_single_and_batch_names() -> TestResult {
+    let root = project()?;
+    let root = root.path();
+    fs::write(root.join("src/types.rs"), "pub struct Config {}\n")?;
+    fs::write(root.join("src/main.rs"), "pub fn config() {}\n")?;
+    json(root, &["index", "--format", "json"])?;
+    for (name, changed, expected) in [
+        ("Config", "src/main.rs", "src/types.rs"),
+        ("config", "src/types.rs", "src/main.rs"),
+    ] {
+        fs::write(root.join("paths.txt"), format!("{changed}\n"))?;
+        for names in [vec![name], vec![name, "caller"]] {
+            let mut args = vec!["node"];
+            args.extend(names);
+            args.extend(["--scope-changed-paths-file", "paths.txt"]);
+            let result = json(root, &args)?;
+            let symbol = &result["evidence"]["results"][0]["symbol"];
+            assert_eq!(symbol["qualified_name"], name, "{result}");
+            assert_eq!(symbol["path"], expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn single_symbol_tools_return_candidate_locations_on_the_cli() -> TestResult {
+    let root = project()?;
+    let root = root.path();
+    fs::write(root.join("src/other.rs"), "pub fn target() {}\n")?;
+    json(root, &["index", "--format", "json"])?;
+    for tool in ["graph", "blame", "tests-for"] {
+        let result = cli(root, &[tool, "target"])?;
+        assert!(!result.status.success());
+        let message = String::from_utf8(result.stderr)?;
+        for field in ["symbolId", "src/other.rs", "src/provider.rs", "startLine"] {
+            assert!(message.contains(field), "{tool} {message}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn node_cli_help_explains_that_exact_case_precedes_scope_and_missing_names_fail() -> TestResult {
+    let root = project()?;
+    let help = cli(root.path(), &["node", "--help"])?;
+    assert!(help.status.success());
+    let output = String::from_utf8(help.stdout)?;
+    let words = output.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains("--kind"));
+    assert!(words.contains("exact case before"), "{words}");
+    assert!(words.contains("missing or ambiguous"), "{words}");
+    Ok(())
+}
+
+#[test]
+fn missing_single_node_cli_fails_while_batch_keeps_the_other_result() -> TestResult {
+    let root = project()?;
+    let root = root.path();
+    json(root, &["index", "--format", "json"])?;
+    let missing = cli(root, &["node", "missing"])?;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8(missing.stderr)?.contains("Symbol was not found"));
+    let report = json(root, &["node", "caller", "missing"])?;
+    assert_eq!(report["evidence"]["unresolved"][0]["requested"], "missing");
+    assert_eq!(
+        report["evidence"]["results"][0]["symbol"]["qualified_name"],
+        "caller"
+    );
+    Ok(())
+}
+
+#[test]
+fn find_cli_reports_lexical_term_budget_without_query_text() -> TestResult {
+    let root = project()?;
+    json(root.path(), &["index", "--format", "json"])?;
+    let query = (0..33)
+        .map(|i| format!("needle{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let failure = cli(root.path(), &["find", "--by", "bm25", "--query", &query])?;
+    assert!(!failure.status.success());
+    let message = String::from_utf8(failure.stderr)?;
+    assert!(message.contains("lexical_query_terms"), "{message}");
+    assert!(!message.contains("needle"));
+    assert!(!message.contains("src/"));
+    Ok(())
+}
+
+#[test]
 fn node_batch_shares_one_source_discovery_for_all_requested_symbols() -> TestResult {
     let root = project()?;
     json(root.path(), &["index", "--format", "json"])?;

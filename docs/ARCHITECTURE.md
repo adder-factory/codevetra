@@ -26,6 +26,10 @@ repository rules for contributors.
   produce identical logical facts, digests, and ordered retrieval evidence.
 - A visible generation is immutable and atomic. Derived BM25/vector state is
   validated before publication and never substitutes for canonical rows.
+- Indexed lexical scoring retains compact candidates within its workspace.
+  Any replay for exact scoring shares the snapshot and remaining read
+  budget. The `node` lookup applies kind and case before worktree preferences.
+  See [BM25 and exact retrieval](v2/ARCHITECTURE.md#bm25-and-exact-retrieval).
 - Credentials, source literals, query text, and absolute project paths do not
   enter public errors, debug output, archives, or persisted telemetry.
 - Add focused regression tests for every corrected failure mode, then run the
