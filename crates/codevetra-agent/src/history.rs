@@ -431,7 +431,7 @@ fn parse_git_log(
             return Err(HistoryIndexError::Cancelled);
         }
         let raw_field = fields[index];
-        if crate::trim_ascii_bytes(raw_field) == COMMIT_MARKER {
+        if raw_field.trim_ascii() == COMMIT_MARKER {
             apply_pending_commit(&mut history, &mut current, &mut changes)?;
             if history.commits_scanned >= u64::from(max_commits) {
                 truncated = true;
@@ -632,7 +632,7 @@ async fn git_head(root: &Path) -> Result<String, HistoryIndexError> {
     if !output.success {
         return Err(HistoryIndexError::NotGitRepository);
     }
-    let head = text_field(Some(crate::trim_ascii_bytes(&output.stdout)))?.to_ascii_lowercase();
+    let head = text_field(Some(output.stdout.trim_ascii()))?.to_ascii_lowercase();
     valid_commit(&head)
         .then_some(head)
         .ok_or(HistoryIndexError::GitOutputInvalid)
@@ -651,7 +651,7 @@ async fn git_commit_count(root: &Path, limit: u64) -> Result<u64, HistoryIndexEr
     if !output.success {
         return Err(HistoryIndexError::NotGitRepository);
     }
-    std::str::from_utf8(crate::trim_ascii_bytes(&output.stdout))
+    std::str::from_utf8(output.stdout.trim_ascii())
         .ok()
         .and_then(|count| count.parse::<u64>().ok())
         .ok_or(HistoryIndexError::GitOutputInvalid)
@@ -664,7 +664,7 @@ async fn git_is_shallow(root: &Path) -> Result<bool, HistoryIndexError> {
     if !output.success {
         return Err(HistoryIndexError::NotGitRepository);
     }
-    match crate::trim_ascii_bytes(&output.stdout) {
+    match output.stdout.trim_ascii() {
         b"true" => Ok(true),
         b"false" => Ok(false),
         _ => Err(HistoryIndexError::GitOutputInvalid),

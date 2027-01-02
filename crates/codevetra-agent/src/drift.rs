@@ -131,7 +131,7 @@ impl From<StorageError> for FileDriftError {
 }
 
 impl ProjectRuntime {
-    /// Compare supported live source with the current PostgreSQL manifest.
+    /// Compare supported live source with the published source manifest.
     /// Without a threshold, modified means an exact digest mismatch; with a
     /// threshold it means only that the live mtime is newer than that instant.
     /// # Errors

@@ -99,10 +99,9 @@ impl<Inputs, Observer> NativeExtractionRequest<Inputs, Observer> {
 
 /// Temporary synchronous observation hook for one ordered native extraction output.
 ///
-/// This trusted contract is for fixed-size digest/validation state only. It does not transfer
-/// ownership and is not the production resolve/COPY handoff: implementations can still copy public
-/// fields, so callers must not retain corpus-proportional state. Owned output plus transferable
-/// reservations/backpressure belongs in the later supervised persistence pipeline.
+/// Keep only fixed-size digest or validation state here. The supervised pipeline
+/// owns the extracted facts and their byte reservations through resolution and
+/// preparation for publication.
 pub trait NativeExtractionObserver: Send {
     /// Consume one in-order borrowed output while its parse reservation remains held.
     /// # Errors

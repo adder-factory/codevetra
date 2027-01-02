@@ -160,7 +160,7 @@ pub async fn build_native_rocks_graph(
     ))
 }
 
-/// Own native stage tasks without a PostgreSQL lease or connection.
+/// Own native stage tasks through completion and cleanup.
 ///
 /// The project `RocksDB` owner supplies exclusive writer admission. This scope
 /// reuses the normal ordered stages, byte admission, cancellation, and reaping.

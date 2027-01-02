@@ -685,8 +685,7 @@ fn normalize_doc(
                 .or_else(|| cleaned.strip_prefix("/*"))
                 .unwrap_or(cleaned)
                 .trim();
-            cleaned = cleaned.strip_suffix("*/").unwrap_or(cleaned).trim();
-            cleaned = cleaned.strip_prefix('*').unwrap_or(cleaned).trim();
+            cleaned = cleaned.trim_suffix("*/").trim().trim_prefix('*').trim();
         } else {
             cleaned = cleaned
                 .trim_start_matches('/')
@@ -2489,8 +2488,8 @@ fn starts_inside_line_literal(source: &str, offset: usize) -> bool {
     let Some(window) = source.as_bytes().get(window_start..offset) else {
         return true;
     };
-    let line = match window.iter().rposition(|byte| *byte == b'\n') {
-        Some(newline) => &window[newline + 1..],
+    let line = match window.rsplit_once(|&byte| byte == b'\n') {
+        Some((_, line)) => line,
         None if window_start == 0 => window,
         None => return true,
     };

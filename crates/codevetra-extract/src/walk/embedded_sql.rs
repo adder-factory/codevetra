@@ -486,7 +486,7 @@ fn literal_arguments(node: Node<'_>) -> bool {
         {
             return false;
         }
-        literal = !literal;
+        literal.toggle();
     }
     true
 }

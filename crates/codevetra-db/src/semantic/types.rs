@@ -1057,7 +1057,7 @@ pub enum SemanticStorageError {
         /// Exact readiness state that blocked semantic retrieval.
         state: SemanticReadinessState,
     },
-    /// PostgreSQL could not allocate the shared-memory segment for HNSW creation.
+    /// Legacy HNSW build failure retained for error compatibility.
     #[error("CodeVetra PostgreSQL HNSW creation failed because shared memory is unavailable")]
     HnswCreateSharedMemoryUnavailable,
     /// A stored identity, enum, count, or score violated the schema contract.

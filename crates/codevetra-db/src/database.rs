@@ -116,7 +116,7 @@ pub enum StorageError {
         /// Sequence already published for the project.
         current_sequence: i64,
     },
-    /// A generation mutation did not hold the current unexpired exact lease token.
+    /// Legacy writer-fence failure retained for compatibility.
     #[error("CodeVetra generation mutation lost its exact native storage lease fence")]
     LeaseFenceLost,
     /// A read stage's expected publication is no longer the project pointer.
@@ -128,16 +128,16 @@ pub enum StorageError {
     /// A project reached the hard bound for retained generation search relations.
     #[error("CodeVetra project search relation limit is reached")]
     SearchRelationLimitReached,
-    /// A generation spill exhausted its explicit row or logical-byte quota.
+    /// Legacy generation quota error retained for compatibility.
     #[error("CodeVetra native generation spill exceeded its {resource} limit")]
     GenerationSpillLimitReached {
         /// Stable quota name; source and database details are intentionally omitted.
         resource: &'static str,
     },
-    /// A repeated spill batch disagreed with the already durable deterministic batch.
+    /// Legacy generation batch conflict retained for compatibility.
     #[error("CodeVetra native generation spill batch conflicts with durable state")]
     GenerationSpillConflict,
-    /// Cooperative cancellation stopped spill reduction or digest traversal.
+    /// Legacy generation cancellation retained for compatibility.
     #[error("CodeVetra native generation spill was cancelled")]
     GenerationSpillCancelled,
 }

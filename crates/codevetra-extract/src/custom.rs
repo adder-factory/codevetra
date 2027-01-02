@@ -1398,9 +1398,8 @@ fn scan_visualforce_action(
 
 /// The identifier of an exact `{!name}` merge field, with its offset.
 fn salesforce_merge_field(value: &str) -> Option<(usize, &str)> {
-    let leading = value.len() - value.trim_start().len();
-    let (offset, name) = merge_field_body(value.trim())?;
-    is_salesforce_identifier(name).then_some((leading + offset, name))
+    let name = merge_field_body(value.trim())?;
+    is_salesforce_identifier(name).then_some((value.substr_range(name)?.start, name))
 }
 
 const fn is_salesforce_word_byte(byte: u8) -> bool {
@@ -1600,10 +1599,10 @@ fn extract_aura_action_refs(
 
 /// The action of an exact `{!c.name}` / `{!controller.name}` expression.
 fn aura_action_name(expression: &str) -> Option<(usize, &str)> {
-    let (offset, inner) = merge_field_body(expression)?;
+    let inner = merge_field_body(expression)?;
     AURA_ACTION_PROVIDERS.into_iter().find_map(|provider| {
         let name = inner.strip_prefix(provider)?;
-        is_salesforce_identifier(name).then_some((offset + provider.len(), name))
+        is_salesforce_identifier(name).then_some((expression.substr_range(name)?.start, name))
     })
 }
 
@@ -1612,11 +1611,9 @@ const AURA_ACTION_PROVIDERS: [&str; 2] = ["c.", "controller."];
 /// Opening delimiter of a Salesforce `{!expr}` merge field.
 const MERGE_FIELD_OPEN: &str = "{!";
 
-/// The trimmed body of an exact `{!...}` merge field and its byte offset.
-fn merge_field_body(value: &str) -> Option<(usize, &str)> {
-    let body = value.strip_prefix(MERGE_FIELD_OPEN)?.strip_suffix('}')?;
-    let leading = body.len() - body.trim_start().len();
-    Some((MERGE_FIELD_OPEN.len() + leading, body.trim()))
+/// The trimmed body of an exact `{!...}` merge field.
+fn merge_field_body(value: &str) -> Option<&str> {
+    value.strip_circumfix(MERGE_FIELD_OPEN, '}').map(str::trim)
 }
 
 fn is_salesforce_identifier(name: &str) -> bool {
@@ -2257,7 +2254,7 @@ fn vb6_mask_strings(line: &str) -> String {
     let mut inside = false;
     for character in line.chars() {
         if character == '"' {
-            inside = !inside;
+            inside.toggle();
             masked.push(character);
         } else if inside {
             masked.extend(std::iter::repeat_n(' ', character.len_utf8()));
@@ -2562,12 +2559,10 @@ fn extract_mybatis_body_refs(
 }
 
 fn mybatis_qualified_reference(namespace: &str, raw: &str) -> String {
-    let mut parts = raw.rsplitn(2, '.');
-    let tail = parts.next().unwrap_or(raw);
-    let owner = parts
-        .next()
-        .and_then(|prefix| prefix.rsplit('.').next())
-        .unwrap_or(namespace);
+    let Some((prefix, tail)) = raw.rsplit_once('.') else {
+        return format!("{namespace}::{raw}");
+    };
+    let owner = prefix.rsplit_once('.').map_or(prefix, |(_, name)| name);
     format!("{owner}::{tail}")
 }
 

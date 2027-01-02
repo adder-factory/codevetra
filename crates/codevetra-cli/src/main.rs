@@ -3373,7 +3373,9 @@ fn parse_max_file_size(raw: &str) -> Result<usize, String> {
     let split = value
         .find(|character: char| !character.is_ascii_digit())
         .unwrap_or(value.len());
-    let (quantity, unit) = value.split_at(split);
+    let (quantity, unit) = value
+        .split_at_checked(split)
+        .ok_or_else(|| max_file_size_error(raw))?;
     let unit = unit.trim();
     let multiplier = match unit {
         "" | "b" | "byte" | "bytes" => 1_usize,
@@ -3420,7 +3422,6 @@ async fn run_status(input: StatusRunInput) -> Result<ExitCode, String> {
     }
     if let Some(path) = input.overlay_path {
         let path = path
-            .into_os_string()
             .into_string()
             .map_err(|_| "linked worktree path is not valid UTF-8".to_owned())?;
         arguments.insert(
@@ -4448,7 +4449,7 @@ async fn probe_native_doctor(
         observation => {
             let cause = observation
                 .err()
-                .map_or_else(String::new, |error| format!(" Cause: {error}."));
+                .map_or_default(|error| format!(" Cause: {error}."));
             checks.push(doctor_fail(
                 "database-native",
                 format!("Native project storage could not be opened or read.{cause}"),
@@ -5264,9 +5265,8 @@ fn watcher_summary(
     log: &str,
     reason: Option<&str>,
 ) -> String {
-    let idle = idle.map_or_else(String::new, |s| format!(", idle exit after {s}s"));
-    let availability =
-        reason.map_or_else(String::new, |reason| format!(" (unavailable: {reason})"));
+    let idle = idle.map_or_default(|s| format!(", idle exit after {s}s"));
+    let availability = reason.map_or_default(|reason| format!(" (unavailable: {reason})"));
     let activity = match (running, pid) {
         (Some(true), Some(pid)) => format!(", running (PID {pid})"),
         (Some(true), None) => ", running".to_owned(),

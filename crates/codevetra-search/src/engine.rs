@@ -367,11 +367,11 @@ impl DeterministicRetriever {
         Err(codevetra_db::StorageError::CurrentGenerationChanged.into())
     }
 
-    /// Current-generation `ParadeDB` fuzzy name search with explicit edit distance.
+    /// Search current declaration names within the requested edit distance.
     /// # Errors
     ///
-    /// Returns an error if the current generation cannot be read or `ParadeDB`
-    /// cannot execute the requested bounded edit-distance search.
+    /// Returns an error if the current generation cannot be read or the bounded
+    /// edit-distance search fails.
     pub async fn fuzzy_name(
         &self,
         request: FuzzyNameRequest,
@@ -396,11 +396,11 @@ impl DeterministicRetriever {
             .map_err(Into::into)
     }
 
-    /// Current-generation `ParadeDB` name-only search.
+    /// Search the name field of the current generation with native BM25.
     /// # Errors
     ///
-    /// Returns an error if the current generation cannot be read or `ParadeDB`
-    /// cannot execute the bounded name-field query.
+    /// Returns an error if the current generation cannot be read or the bounded
+    /// name query fails.
     pub async fn name(
         &self,
         project_id: ProjectId,
@@ -413,11 +413,11 @@ impl DeterministicRetriever {
         .await
     }
 
-    /// Current-generation `ParadeDB` natural-language intent search.
+    /// Search the natural-language field of the current generation with native BM25.
     /// # Errors
     ///
-    /// Returns an error if the current generation cannot be read or `ParadeDB`
-    /// cannot execute the natural-language intent query.
+    /// Returns an error if the current generation cannot be read or the bounded
+    /// intent query fails.
     pub async fn intent(
         &self,
         project_id: ProjectId,

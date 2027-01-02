@@ -60,7 +60,7 @@ pub(super) struct ImportQuery<'a, 'b> {
 }
 
 /// Prepare one indexed alias per Python file beneath a detected package root
-/// or the conventional `src/` root. Both memory and spill preparation call it.
+/// or the conventional `src/` root.
 pub(super) fn index_source_roots<Cancel>(
     target: &mut ResolutionIndexTarget<'_>,
     cancelled: &mut Cancel,
@@ -83,7 +83,7 @@ where
         let Some(stem) = strip_module_extension(relative, &file.language) else {
             continue;
         };
-        let key = stem.strip_suffix("/__init__").unwrap_or(stem);
+        let key = stem.trim_suffix("/__init__");
         insert_source_alias(&mut aliases, (key, file_id), target.budget)?;
     }
     target.index.modules.python_source_roots = aliases;

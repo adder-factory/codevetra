@@ -2205,7 +2205,7 @@ impl VersionedInstallLayout {
 
 #[cfg(unix)]
 fn version_release_directory(version: &str) -> Result<String, String> {
-    let version = version.strip_prefix('v').unwrap_or(version);
+    let version = version.trim_prefix('v');
     if version.is_empty()
         || version.len() > 128
         || parse_version(version).is_none()
@@ -2366,7 +2366,7 @@ const ASSET_NAME: Result<&str, &str> = cfg_select! {
 };
 
 fn parse_version(raw: &str) -> Option<Version> {
-    let raw = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let raw = raw.trim().trim_prefix('v');
     let raw = raw.split_once('+').map_or(raw, |(core, _)| core);
     let (core, prerelease) = raw.split_once('-').unwrap_or((raw, ""));
     let mut numbers = core.split('.');

@@ -237,9 +237,9 @@ struct JavaImport<'source> {
 fn parse_java_import(raw: &str) -> Option<JavaImport<'_>> {
     let mut body = strip_keyword(raw, "import")?;
     body = strip_keyword(body, "static").unwrap_or(body);
-    body = body.strip_suffix(';').unwrap_or(body).trim();
+    body = body.trim_suffix(';').trim();
     let wildcard = body.ends_with(".*");
-    let target = body.strip_suffix(".*").unwrap_or(body).trim();
+    let target = body.trim_suffix(".*").trim();
     safe_import_target(target).then_some(JavaImport { target, wildcard })
 }
 
@@ -295,7 +295,7 @@ struct CsharpUsing<'source> {
 fn parse_csharp_using(raw: &str) -> Option<CsharpUsing<'_>> {
     let mut body = strip_keyword(raw, "global").unwrap_or(raw.trim());
     body = strip_keyword(body, "using")?;
-    body = body.strip_suffix(';').unwrap_or(body).trim();
+    body = body.trim_suffix(';').trim();
     let static_body = strip_keyword(body, "static");
     let static_import = static_body.is_some();
     body = static_body.unwrap_or(body);
@@ -1393,7 +1393,7 @@ pub(super) fn managed_outer_type_name(
     node: Node<'_>,
 ) -> Result<Option<String>, ExtractError> {
     let raw = builder.context.text(node).trim();
-    let without_global = raw.strip_prefix("global::").unwrap_or(raw);
+    let without_global = raw.trim_prefix("global::");
     // `Outer<A>.Inner<B>` names `Outer.Inner`: generic argument ranges are
     // removed rather than truncating the qualified chain at the first `<`.
     let nested = without_global
@@ -1482,7 +1482,7 @@ fn java_call_name(
     let Some(object_name) = safe_reference_node_text(builder, object)? else {
         return Ok(Some(local_name));
     };
-    let object_name = object_name.strip_prefix("this.").unwrap_or(&object_name);
+    let object_name = object_name.trim_prefix("this.");
     let length = object_name
         .len()
         .checked_add(local_name.len())

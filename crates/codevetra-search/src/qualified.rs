@@ -45,7 +45,7 @@ pub enum QualifiedSort {
     Centrality,
 }
 
-/// Structured filters plus the remaining `ParadeDB` free-text query.
+/// Structured filters plus the remaining free text for native BM25 search.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedQualifiedQuery {
     text: String,
@@ -284,7 +284,7 @@ fn quote_aware_tokens(raw: &str) -> Vec<&str> {
             start = Some(offset);
         }
         if character == '"' {
-            quoted = !quoted;
+            quoted.toggle();
         } else if character.is_whitespace()
             && !quoted
             && let Some(token_start) = start.take()

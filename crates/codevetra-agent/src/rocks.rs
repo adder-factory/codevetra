@@ -152,9 +152,10 @@ impl RocksIndexOptions {
         {
             return Err(RocksProjectError::InvalidQuery);
         }
-        let excludes = self.additional_excludes.clone().unwrap_or_else(|| {
-            inherited.map_or_else(Vec::new, |revision| revision.run_excludes.clone())
-        });
+        let excludes = self
+            .additional_excludes
+            .clone()
+            .unwrap_or_else(|| inherited.map_or_default(|revision| revision.run_excludes.clone()));
         let ceiling = if self.additional_excludes.is_some() {
             self.maximum_file_bytes
         } else {
@@ -411,7 +412,7 @@ impl RocksProjectRuntime {
         &self.root
     }
 
-    /// Open this project's owned native database without resolving PostgreSQL.
+    /// Open the project's native database under its exclusive primary lock.
     ///
     /// # Errors
     /// Rejects unsafe ownership, native primary lock contention, or invalid policy.

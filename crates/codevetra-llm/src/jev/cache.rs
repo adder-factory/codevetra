@@ -2,7 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -54,8 +54,8 @@ pub(super) enum Access {
 
 impl DecisionCache {
     pub(super) fn shared() -> Arc<Self> {
-        static CACHE: OnceLock<Arc<DecisionCache>> = OnceLock::new();
-        CACHE.get_or_init(|| Arc::new(Self::default())).clone()
+        static CACHE: LazyLock<Arc<DecisionCache>> = LazyLock::new(Arc::default);
+        Arc::clone(&CACHE)
     }
 
     pub(super) fn access(self: &Arc<Self>, key: [u8; 32], now: Instant) -> Access {

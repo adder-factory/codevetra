@@ -211,18 +211,6 @@ const DEFAULT_STAGE_TIMEOUT: Duration = Duration::from_mins(90);
 const DEFAULT_CANCELLATION_GRACE: Duration = Duration::from_secs(10);
 const OVERSIZED_SOURCE_DIGEST_DOMAIN: &[u8] = b"cartograph-v2-oversized-source-v1";
 
-pub(crate) fn trim_ascii_bytes(value: &[u8]) -> &[u8] {
-    let start = value
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .unwrap_or(value.len());
-    let end = value
-        .iter()
-        .rposition(|byte| !byte.is_ascii_whitespace())
-        .map_or(start, |index| index + 1);
-    &value[start..end]
-}
-
 /// User-controlled bounds for one full source index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexOptions {
@@ -428,7 +416,7 @@ pub struct NativeIndexMetrics {
     pub validation_high_water_bytes: u64,
     /// Persistent SCIP replacement accounting, absent when no overlay is configured.
     pub scip_overlay: Option<ScipOverlayMetrics>,
-    /// PostgreSQL incremental parse-cache evidence.
+    /// Incremental parse-cache evidence from the native store.
     pub parse_cache: NativeParseCacheMetrics,
     /// Working-set strategy selected for native construction.
     pub generation_storage: NativeGenerationStorageMetrics,
@@ -679,7 +667,7 @@ pub struct IndexProfile {
     /// Complete byte-hashed manifest was reused by the full native pipeline.
     /// Discovery time is included in preparation instead of a second scan.
     pub source_manifest_reused: bool,
-    /// Supervisor-owned extraction, COPY, derived-index, and publication time.
+    /// Time spent extracting, preparing, indexing and publishing native facts.
     pub pipeline_millis: u64,
     /// Per-stage timings in exact native pipeline order.
     pub pipeline_stages: Vec<PipelineStageTiming>,
@@ -811,7 +799,7 @@ pub struct ProjectCancellation {
 pub struct ReservedIndexGeneration {
     /// Project that owns the generation.
     pub project_id: ProjectId,
-    /// The reserved generation; its lease, while held, names it.
+    /// Identity of the generation reserved by this request.
     pub generation_id: codevetra_domain::GenerationId,
 }
 
@@ -1166,7 +1154,7 @@ impl ProjectWatchFilter {
     /// reconciliation remains the final correctness boundary.
     #[must_use]
     pub fn relevant_relative_path(&self, path: &Path) -> bool {
-        if path.as_os_str().is_empty() {
+        if path.is_empty() {
             return true;
         }
         let Some(raw) = path.to_str() else {
@@ -1848,7 +1836,7 @@ pub enum ProjectError {
     /// The storage read backing a status or coverage check failed.
     #[error("CodeVetra project status is unavailable")]
     StatusReadFailed(RetrievalFailureCause),
-    /// A bounded extraction/COPY/publication stage failed.
+    /// A bounded extraction, preparation or publication stage failed.
     #[error("CodeVetra index operation failed; the previous generation remains visible")]
     IndexFailed,
     /// One exact native pipeline stage failed before publication.
@@ -1882,10 +1870,8 @@ pub enum ProjectError {
         /// Validated project-relative path plus an allowlisted failure reason.
         failure: PipelineFileFailure,
     },
-    /// Another live operation owns the project lease, or another writer still
-    /// holds the project lock. Contention detected before reservation reserves
-    /// no generation; a writer that wins after that check is still rejected at
-    /// lease acquisition. Retry after it finishes.
+    /// Another operation holds the project lock or publication guard.
+    /// Retry after the current owner finishes.
     #[error(
         "CodeVetra index is waiting for another project operation; the previous generation remains visible"
     )]
@@ -1895,7 +1881,7 @@ pub enum ProjectError {
         "CodeVetra deferred automatic indexing until failed generations are cleaned up; the previous generation remains visible"
     )]
     IndexRetentionBacklog,
-    /// The index operation could not acquire or retain its exact lease.
+    /// The index operation could not acquire or retain writer ownership.
     #[error(
         "CodeVetra index operation failed during the lease stage; the previous generation remains visible"
     )]
@@ -1931,13 +1917,13 @@ pub enum ProjectError {
     /// Required endpoint/model embedding configuration is absent or invalid.
     #[error("CodeVetra embedding configuration is unavailable")]
     EmbeddingConfigurationUnavailable,
-    /// A bounded embedding endpoint, model, or PostgreSQL semantic operation failed.
+    /// A bounded embedding endpoint, model, or native vector operation failed.
     #[error("CodeVetra embedding operation failed")]
     EmbeddingOperationFailed,
     /// Embedding requires a committed source generation.
     #[error("No published generation is available. Run codevetra index first.")]
     NoPublishedGeneration,
-    /// PostgreSQL could not allocate the shared-memory segment for HNSW creation.
+    /// Legacy HNSW build failure retained for error compatibility.
     #[error(
         "CodeVetra HNSW creation could not allocate shared memory; vectors remain resumable after the managed database upgrade"
     )]

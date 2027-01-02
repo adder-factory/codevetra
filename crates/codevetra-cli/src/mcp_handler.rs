@@ -4,6 +4,7 @@ use std::{
     fs::File,
     future::Future,
     io::Read as _,
+    mem::DropGuard,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -1100,16 +1101,21 @@ fn parse_similar_bounds(
     Ok((semantic_limit, minimum_score))
 }
 
+fn single_graph_root(roots: Vec<SymbolId>) -> Result<SymbolId, ToolError> {
+    let [root]: [_; 1] = roots.try_into().map_err(|_| invalid_arguments())?;
+    Ok(root)
+}
+
 struct SimilarGraphExecution<'input> {
     cursor: GraphCursorContext<'input>,
-    roots: Vec<SymbolId>,
+    root: SymbolId,
     limit: u16,
     edge_kind_text: Option<&'input str>,
 }
 
 struct PathGraphExecution<'input> {
     cursor: GraphCursorContext<'input>,
-    roots: Vec<SymbolId>,
+    root: SymbolId,
     budget: TraversalBudget,
     minimum_confidence: f32,
     edge_kind: Option<EdgeKind>,
@@ -2861,28 +2867,6 @@ impl CursorCacheState {
         if let Some(entry) = self.entries.remove(&call_id) {
             self.total_keys = self.total_keys.saturating_sub(entry.keys.len());
         }
-    }
-}
-
-struct RequestCancellation {
-    signal: ProjectCancellation,
-}
-
-impl RequestCancellation {
-    fn new() -> Self {
-        Self {
-            signal: ProjectCancellation::new(),
-        }
-    }
-
-    fn signal(&self) -> ProjectCancellation {
-        self.signal.clone()
-    }
-}
-
-impl Drop for RequestCancellation {
-    fn drop(&mut self) {
-        self.signal.cancel();
     }
 }
 
@@ -5012,7 +4996,7 @@ impl CoreTools<'_> {
         context: ToolCallContext,
         macro_stack: Vec<String>,
     ) -> Result<ToolResult, ToolError> {
-        let cancellation = RequestCancellation::new();
+        let cancellation = DropGuard::new(ProjectCancellation::new(), |request| request.cancel());
         let storage_request = codevetra_db::NativeDatabase::request_control(
             context
                 .deadline()
@@ -5026,19 +5010,19 @@ impl CoreTools<'_> {
                 call,
                 context: context.clone(),
                 macro_stack,
-                cancellation: cancellation.signal().with_query_scope(),
+                cancellation: cancellation.clone().with_query_scope(),
             }),
         );
         tokio::pin!(operation);
         tokio::select! {
             biased;
             () = context.cancellation().cancelled() => {
-                cancellation.signal.cancel();
+                cancellation.cancel();
                 storage_request.cancel();
                 operation.await
             },
             () = tokio::time::sleep_until(context.deadline()) => {
-                cancellation.signal.cancel();
+                cancellation.cancel();
                 storage_request.cancel();
                 let result = operation.await;
                 // Keep a business result that actually completed before tracing drained.
@@ -8756,7 +8740,7 @@ impl GraphTools<'_> {
             return self
                 .graph_similar(SimilarGraphExecution {
                     cursor,
-                    roots,
+                    root: single_graph_root(roots)?,
                     limit: traversal.limit,
                     edge_kind_text,
                 })
@@ -8766,7 +8750,7 @@ impl GraphTools<'_> {
             return self
                 .graph_path(PathGraphExecution {
                     cursor,
-                    roots,
+                    root: single_graph_root(roots)?,
                     budget: traversal.budget,
                     minimum_confidence: traversal.minimum_confidence,
                     edge_kind: traversal.edge_kind,
@@ -8789,11 +8773,10 @@ impl GraphTools<'_> {
 
     async fn graph_similar(
         &self,
-        mut execution: SimilarGraphExecution<'_>,
+        execution: SimilarGraphExecution<'_>,
     ) -> Result<ToolResult, ToolError> {
         let arguments = execution.cursor.arguments;
-        if execution.roots.len() != 1
-            || arguments.contains_key("toSymbolId")
+        if arguments.contains_key("toSymbolId")
             || arguments.contains_key("to")
             || (execution.edge_kind_text.is_some()
                 && execution.edge_kind_text != Some("similar_to"))
@@ -8815,7 +8798,7 @@ impl GraphTools<'_> {
         let same_language = optional_bool(arguments, "sameLanguage")?.unwrap_or(false);
         let mut request = SimilarRequest::new(
             execution.cursor.project_id.clone(),
-            execution.roots.remove(0),
+            execution.root,
             semantic_limit,
         )
         .and_then(|request| request.with_minimum_score(minimum_score))
@@ -8844,11 +8827,8 @@ impl GraphTools<'_> {
         .await
     }
 
-    async fn graph_path(
-        &self,
-        mut execution: PathGraphExecution<'_>,
-    ) -> Result<ToolResult, ToolError> {
-        if execution.roots.len() != 1 || execution.include_roles || execution.include_tests {
+    async fn graph_path(&self, execution: PathGraphExecution<'_>) -> Result<ToolResult, ToolError> {
+        if execution.include_roles || execution.include_tests {
             return Err(invalid_arguments());
         }
         let arguments = execution.cursor.arguments;
@@ -8869,7 +8849,7 @@ impl GraphTools<'_> {
             .await?;
         let mut request = GraphPathRequest::new(GraphPathRequestInput {
             project_id: execution.cursor.project_id.clone(),
-            start: execution.roots.remove(0),
+            start: execution.root,
             target,
             budget: execution.budget,
         })
@@ -24262,7 +24242,7 @@ fn diff_post_image_path(raw_path: &str) -> Option<NormalizedPath> {
     if raw_path == "/dev/null" || raw_path.starts_with('"') {
         return None;
     }
-    NormalizedPath::parse(raw_path.strip_prefix("b/").unwrap_or(raw_path)).ok()
+    NormalizedPath::parse(raw_path.trim_prefix("b/")).ok()
 }
 
 struct UnifiedDiffRanges<'a> {
@@ -28977,9 +28957,6 @@ mod tests {
         assert!(parse_context_review_controls(&invalid).is_err());
     }
 
-    /// A spilled reduce statement that outlives its timeout is the reduce
-    /// deadline. Admin jobs used to collapse it into `reduce_failed`, while the
-    /// CLI reported `reduce_deadline_exceeded` for the same failure.
     #[test]
     fn admin_jobs_report_the_reduce_deadline_with_the_cli_code() {
         let reduce_deadline = ProjectError::IndexStageFailedWithReason {

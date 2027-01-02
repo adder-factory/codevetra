@@ -146,11 +146,9 @@ fn bind_tree(
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
     {
-        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+        let Some((header, path)) = entry.split_once(|&byte| byte == b'\t') else {
             return Ok(None);
         };
-        let header = &entry[..tab];
-        let path = &entry[tab + 1..];
         if !(header.starts_with(b"100644 blob ")
             || header.starts_with(b"100755 blob ")
             || header.starts_with(b"120000 blob "))

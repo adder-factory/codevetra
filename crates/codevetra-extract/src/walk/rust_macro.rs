@@ -216,7 +216,7 @@ fn pattern_scope(macro_name: &str) -> PatternScope {
 
 /// A raw identifier and its ordinary spelling name the same macro.
 pub(in crate::walk) fn macro_identifier(name: &str) -> &str {
-    name.strip_prefix("r#").unwrap_or(name)
+    name.trim_prefix("r#")
 }
 
 pub(in crate::walk) fn bare_assertion(name: &str) -> Option<&'static str> {

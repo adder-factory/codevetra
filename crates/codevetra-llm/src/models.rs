@@ -83,10 +83,7 @@ impl InstallModelsOptions {
         concurrency: u16,
     ) -> Result<Self, InstallModelsError> {
         let directory = directory.into();
-        if directory.as_os_str().is_empty()
-            || concurrency == 0
-            || concurrency > MAXIMUM_INSTALL_CONCURRENCY
-        {
+        if directory.is_empty() || concurrency == 0 || concurrency > MAXIMUM_INSTALL_CONCURRENCY {
             return Err(InstallModelsError::InvalidOptions);
         }
         Ok(Self {
