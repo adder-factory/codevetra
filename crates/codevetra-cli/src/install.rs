@@ -51,6 +51,13 @@ control path; a CLI result does not prove an already-open host restarted MCP.
 For SSH registrations, run CLI checks and index operations on the server mirror.
 The client checkout does not need a local database.
 
+After `_meta.ownerChanged`, discard prior job IDs, delta cursors and source
+handles. Check `codevetra_status` before starting work again. The previous
+job outcome is unverified. The MCP session stays connected.
+Use a current session job ID to cancel after a handoff. Macro steps use
+the same checks. On `owner_busy`, wait one second and retry the source scan.
+Check `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots` in status.
+
 If legacy `.cartograph/` state exists, stop its host and run
 `codevetra migrate-name --project-path <project>` before indexing. Preserve the
 original state and permissions, reinstall managed registration, and restart

@@ -26,3 +26,4 @@ pub use tool::{
     BoxShutdownFuture, BoxToolFuture, TextContent, ToolAnnotations, ToolCall, ToolCallContext,
     ToolDefinition, ToolDefinitionInput, ToolHandler, ToolResult,
 };
+pub use transport::encode_bounded_json;

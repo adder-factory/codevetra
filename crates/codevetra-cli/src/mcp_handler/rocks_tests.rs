@@ -2337,3 +2337,75 @@ async fn active_and_retained_admin_jobs_are_visible_only_to_the_originating_proj
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_admits_lookups_and_reports_busy_only_for_a_scan_out_of_time() -> TestResult {
+    use crate::rocks_cli::owner::{CachedOwner, OwnerProxy};
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join("lib.rs"), "pub fn example() {}\n")?;
+    let deadline = Duration::from_secs(20);
+    let control = StorageRequest::new(deadline)?;
+    let native = RocksProjectRuntime::open(root.path(), &control).await?;
+    native
+        .index(codevetra_agent::RocksIndexOptions::default(), &control)
+        .await?;
+    let mut handler = RocksHandler::new(native, false)?;
+    Arc::get_mut(&mut handler.handler.project_cache)
+        .ok_or("cache already shared")?
+        .memory = crate::owner_memory::Budget::default();
+    let handler = Arc::new(handler);
+    let context = || ToolCallContext::local(deadline);
+    let listener = CachedOwner::start(root.path(), handler.project_socket(), &context()).await?;
+    let proxy = OwnerProxy::new(root.path(), handler.tools(), false);
+    let permit = handler
+        .handler
+        .project_cache
+        .memory
+        .read(&context())
+        .await?;
+    let find = |by: &str| -> serde_json::Result<ToolCall> {
+        Ok(ToolCall {
+            name: "codevetra_find".to_owned(),
+            arguments: serde_json::from_value(json!({"by":by, "query":"example"}))?,
+        })
+    };
+    let exact = proxy.call(find("name")?, context()).await;
+    let status = proxy
+        .call(
+            ToolCall {
+                name: "codevetra_status".to_owned(),
+                arguments: Map::new(),
+            },
+            context(),
+        )
+        .await;
+    let busy = proxy
+        .call(
+            find("content")?,
+            ToolCallContext::local(Duration::from_millis(500)),
+        )
+        .await;
+    drop(permit);
+    let after = proxy.call(find("content")?, context()).await;
+    listener.close().await?;
+    handler.close().await?;
+    assert_eq!(
+        exact?.structured_content().ok_or("lookup missing")?["evidence"]["rows"][0]["name"],
+        "example"
+    );
+    let error = busy.err().ok_or("owner admitted a second heavy read")?;
+    let diagnostic = error.diagnostic().ok_or("missing retry guidance")?;
+    assert_eq!(error.code().as_str(), "unavailable");
+    assert_eq!(diagnostic.code, "owner_busy");
+    assert!(diagnostic.retryable && diagnostic.next_action.contains("1 second"));
+    assert_eq!(
+        status?.structured_content().ok_or("status missing")?["project"]["fresh"],
+        true
+    );
+    assert_eq!(
+        after?.structured_content().ok_or("scan missing")?["evidence"]["report"]["filesScanned"],
+        1
+    );
+    Ok(())
+}

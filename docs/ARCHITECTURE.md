@@ -24,6 +24,9 @@ repository rules for contributors.
   cancellation, subprocess output, and serialized responses.
 - Parallel work must reduce deterministically. Supported worker counts must
   produce identical logical facts, digests, and ordered retrieval evidence.
+- Share native index slots across processes using the same home. Keep
+  source scan admission independent so readers retain the last complete
+  snapshot. Check owner-scoped continuations at every concrete macro step.
 - A visible generation is immutable and atomic. Derived BM25/vector state is
   validated before publication and never substitutes for canonical rows.
 - Credentials, source literals, query text, and absolute project paths do not

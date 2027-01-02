@@ -3,6 +3,9 @@ use std::{path::PathBuf, str::FromStr, time::Duration};
 
 use tokio::{sync::watch, time::Instant};
 
+mod memory;
+pub(crate) use memory::{IndexJob, measure_index, measure_read};
+
 pub(crate) const LOG_PATH: &str = ".codevetra/logs/watch.log";
 const MAX_IDLE_SECONDS: u64 = 7 * 24 * 60 * 60;
 
@@ -58,6 +61,7 @@ pub(crate) struct WatchPolicy {
     changes: watch::Sender<Activity>,
     log_root: Option<PathBuf>,
     log_writer: std::sync::Arc<tokio::sync::Mutex<()>>,
+    read_peaks: std::sync::Arc<memory::ReadPeaks>,
 }
 
 impl WatchPolicy {
@@ -76,6 +80,7 @@ impl WatchPolicy {
             changes,
             log_root,
             log_writer: std::sync::Arc::default(),
+            read_peaks: std::sync::Arc::default(),
         }
     }
 
@@ -90,6 +95,15 @@ impl WatchPolicy {
     }
 
     pub(crate) async fn record(&self, event: &'static str, code: Option<&'static str>) {
+        self.write_event(event, code, None).await;
+    }
+
+    async fn write_event(
+        &self,
+        event: &'static str,
+        code: Option<&'static str>,
+        peaks: Option<memory::Peaks>,
+    ) {
         let Some(root) = self.log_root.clone() else {
             return;
         };
@@ -98,12 +112,12 @@ impl WatchPolicy {
             return;
         }
         #[cfg(unix)]
-        let recorded = tokio::task::spawn_blocking(move || log::append(&root, event, code))
+        let recorded = tokio::task::spawn_blocking(move || log::append(&root, event, code, peaks))
             .await
             .is_ok_and(|result| result.is_ok());
         #[cfg(not(unix))]
         let recorded = {
-            let _ = (root, event, code);
+            let _ = (root, event, code, peaks);
             false
         };
         if !recorded {

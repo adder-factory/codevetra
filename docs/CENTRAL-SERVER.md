@@ -16,13 +16,40 @@ OpenSSH and exchanges MCP messages on the SSH process's standard input and outpu
    and sockets. Keep the server's project configuration in the mirror.
 3. On the server run `codevetra index /srv/mirror/app`, then
    `codevetra status /srv/mirror/app --format json`. For continuous indexing between agent
-   sessions, run `codevetra watch --project-path /srv/mirror/app --idle-exit 168h` under the
+   sessions, run `codevetra watch --project-path /srv/mirror/app --managed-log --idle-exit 168h` under the
    SSH account from a service manager that restarts it after any exit, for example a
    systemd unit with `Restart=always`. A watcher exits successfully once its idle window
    passes without source events or client calls: 30 minutes by default, at most 7 days
    (`168h`; the value takes `s`, `m` or `h`).
    A watcher registered with `codevetra service install` stays parked after such an exit.
    On Unix, SSH-launched MCP processes reuse that watcher through private same-user IPC.
+
+## Sharing an 8 GB host
+
+For about a dozen projects under one service account, start with
+`CODEVETRA_HOST_INDEX_SLOTS=1` and `CODEVETRA_OWNER_HEAVY_READS=1`.
+Use the same home and settings in service units and noninteractive shells.
+Restart the owners after changing settings. The first limit serializes
+automatic and explicit index jobs across those processes. The second
+allows one content or source-reference scan per owner. Multiple owners
+can still scan at once. Lookups continue against the last complete
+snapshot during indexing.
+
+These settings limit overlap. A single large publication can still exhaust
+memory. The multi-gigabyte peak on a large repository has not been reproduced
+in the [generated workload](PERF-TUNING.md#owner-memory). Leave memory for
+RocksDB, the OS and local model services. Park unused watchers.
+
+Use `--managed-log` on foreground watchers. Inspect
+`.codevetra/logs/watch.log` and its rotated predecessor `watch.log.1`
+for `owner_read`, `auto_sync` and `explicit_index`. Stage records precede
+work, so an interrupted index leaves evidence of its last stage.
+See [troubleshooting](TROUBLESHOOTING.md#memory-peak-or-oom-kill).
+
+After a compatible watcher restarts, keep the MCP session open. On
+`_meta.ownerChanged`, discard prior job IDs, delta cursors and source
+handles. Check `codevetra_status` before starting work again. For
+`owner_busy`, wait one second and retry only the source scan.
 
 ## Map checkout paths
 

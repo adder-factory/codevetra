@@ -13,6 +13,28 @@ use tokio::{
     time::Instant,
 };
 
+/// Source-free transitions emitted by a supervised native index operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeIndexPhase {
+    /// Contending for host publication capacity.
+    Waiting,
+    /// Admitted and observing the source manifest.
+    Preparation,
+    /// The named pipeline stage is starting.
+    Stage(PipelineStage),
+    /// Native work has been drained.
+    Finished,
+}
+
+/// Optional host diagnostics. A transition is delivered before its work starts.
+pub trait NativeIndexObserver: Send + Sync {
+    /// Record one bounded transition without access to source or paths.
+    fn observe(
+        &self,
+        phase: NativeIndexPhase,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
 /// Ordered stages in the v2 indexing and publication pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -339,6 +361,7 @@ struct ProgressRecord {
 /// drives pipeline work on its own task.
 #[derive(Clone)]
 pub(crate) struct SharedProgress {
+    pub(crate) observer: Option<Arc<dyn NativeIndexObserver>>,
     record: Arc<RwLock<ProgressRecord>>,
     pulse: Arc<ProgressPulse>,
 }
@@ -346,6 +369,7 @@ pub(crate) struct SharedProgress {
 impl SharedProgress {
     pub(crate) fn new() -> Self {
         Self {
+            observer: None,
             record: Arc::new(RwLock::new(ProgressRecord {
                 status: SupervisorStatus {
                     state: SupervisorState::Queued,
@@ -466,6 +490,10 @@ impl SharedProgress {
             .stage
             .store(stage.position().saturating_add(1), Ordering::Release);
         self.pulse.events.fetch_add(1, Ordering::Release);
+        drop(record);
+        if let Some(observer) = &self.observer {
+            observer.observe(NativeIndexPhase::Stage(stage)).await;
+        }
         Ok(())
     }
 

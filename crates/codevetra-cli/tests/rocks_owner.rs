@@ -11,6 +11,8 @@ mod unix {
     mod admin_status;
     #[path = "freshness.rs"]
     mod freshness;
+    #[path = "memory.rs"]
+    mod memory;
     #[path = "mixed_soak.rs"]
     mod mixed_soak;
     #[path = "persistent.rs"]
