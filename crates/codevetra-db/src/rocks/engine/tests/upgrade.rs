@@ -128,8 +128,8 @@ fn assert_sample(snapshot: &RevisionSnapshot<'_>, sequence: u8) -> TestResult {
 /// and a generation that exists only in the write-ahead log.
 fn write_sample(root: &Path) -> TestResult {
     let store = ProjectOpening::new(root.to_owned(), identity(7), StorePolicy::default())
-        .open_with_options(None, |policy| {
-            let (mut options, families) = database_options(policy);
+        .open_with_options(None, shared_cache, |policy, cache| {
+            let (mut options, families) = database_options(policy, cache);
             // Table properties record the writing host; keep a real name out of the fixture.
             assert_eq!(options.set_db_host_id(SAMPLE_HOST), Ok(()));
             (options, families)

@@ -296,18 +296,16 @@ impl<'store> StateTransaction<'store> {
             .store
             .inner
             .database
-            .batched_multi_get_pinned_cf_opt(&meta, &keys, false, &options);
+            .batched_multi_get_pinned_batch_cf_opt(&meta, &keys, keys.is_sorted(), &options)
+            .map_err(|_| operation("state_multi_get"))?;
         let mut output = Vec::with_capacity(keys.len());
         let mut retained = 0_usize;
-        for (key, value) in keys.into_iter().zip(rows) {
+        for (key, value) in keys.into_iter().zip(&rows) {
             let value = value.map_err(|_| operation("state_multi_get"))?;
-            budget.charge(
-                key.len()
-                    .saturating_add(value.as_ref().map_or(0, |value| value.len())),
-            )?;
+            budget.charge(key.len().saturating_add(value.map_or(0, <[u8]>::len)))?;
             let local = self.changes.get(&key);
             let bytes = local.map_or_else(
-                || value.as_ref().map_or(0, |value| value.len()),
+                || value.map_or(0, <[u8]>::len),
                 |value| value.as_ref().map_or(0, Vec::len),
             );
             retained = retained.checked_add(bytes).ok_or(RocksError::Limit {
@@ -322,7 +320,7 @@ impl<'store> StateTransaction<'store> {
                 budget.charge(value.as_ref().map_or(0, Vec::len))?;
                 value.clone()
             } else {
-                value.map(|value| value.to_vec())
+                value.map(<[u8]>::to_vec)
             };
             output.push(value);
         }

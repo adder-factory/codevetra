@@ -3,16 +3,17 @@ use std::time::{Duration, Instant};
 use super::{Result, RocksError};
 
 const MIB: usize = 1_048_576;
+const MEMORY_MIB: &str = "CODEVETRA_ROCKSDB_MEMORY_MIB";
 
-/// Resource policy shared by every column family in one project database.
+/// Process-wide cache and project-local write-buffer and batch limits.
 ///
-/// Cache and memtable budgets are soft engine limits. Iterators, request
-/// buffers, native metadata, and the filesystem cache require additional RAM.
+/// Concurrent projects must agree on the soft cache capacity. Iterators,
+/// request buffers, native metadata and the filesystem cache need additional RAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorePolicy {
-    /// Shared block-cache capacity, including charged memtable allocations.
+    /// Soft capacity for data, index and filter blocks shared across projects.
     pub cache_bytes: usize,
-    /// Shared write-buffer budget across all column families.
+    /// Separate write-buffer target across the column families of this database.
     pub memtable_bytes: usize,
     /// Maximum encoded logical bytes in one foreground atomic write.
     pub maximum_batch_bytes: usize,
@@ -22,7 +23,24 @@ pub struct StorePolicy {
 
 impl Default for StorePolicy {
     fn default() -> Self {
-        Self::DEFAULT
+        static POLICY: std::sync::LazyLock<StorePolicy> = std::sync::LazyLock::new(|| {
+            use std::io::Write as _;
+
+            let Some(value) = codevetra_config::product_var_os(MEMORY_MIB) else {
+                return StorePolicy::DEFAULT;
+            };
+            if let Some(policy) = value.to_str().and_then(StorePolicy::configured) {
+                return policy;
+            }
+            // Never echo environment data or fail an open on a closed stderr.
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "codevetra: warning: invalid {MEMORY_MIB}, using {} MiB",
+                StorePolicy::DEFAULT.cache_mib()
+            );
+            StorePolicy::DEFAULT
+        });
+        *POLICY
     }
 }
 
@@ -33,6 +51,23 @@ impl StorePolicy {
         maximum_batch_bytes: 64 * MIB,
         maximum_batch_rows: 100_000,
     };
+
+    /// Block-cache target in whole MiB, as reported by the serving process.
+    #[must_use]
+    pub const fn cache_mib(&self) -> usize {
+        self.cache_bytes / MIB
+    }
+
+    fn configured(setting: &str) -> Option<Self> {
+        let cache_bytes = setting.parse::<usize>().ok()?.checked_mul(MIB)?;
+        Self {
+            cache_bytes,
+            memtable_bytes: (cache_bytes / 2).min(Self::DEFAULT.memtable_bytes),
+            ..Self::DEFAULT
+        }
+        .validate()
+        .ok()
+    }
 
     pub(super) fn validate(self) -> Result<Self> {
         if !super::arithmetic::valid_store_policy(&self) {
@@ -250,5 +285,32 @@ impl ReadBudget {
                     resource: "read_bytes",
                 })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MIB, StorePolicy};
+
+    #[test]
+    fn memory_setting_preserves_store_bounds_and_batch_limits() {
+        for value in ["", "64MB", "7", "4097", "-1", "18446744073709551615"] {
+            assert_eq!(StorePolicy::configured(value), None);
+        }
+        for (setting, cache, buffers) in [
+            ("8", 8, 4),
+            ("32", 32, 16),
+            ("128", 128, 32),
+            ("4096", 4096, 32),
+        ] {
+            assert_eq!(
+                StorePolicy::configured(setting),
+                Some(StorePolicy {
+                    cache_bytes: cache * MIB,
+                    memtable_bytes: buffers * MIB,
+                    ..StorePolicy::DEFAULT
+                })
+            );
+        }
     }
 }

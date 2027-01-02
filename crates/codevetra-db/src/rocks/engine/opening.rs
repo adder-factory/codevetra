@@ -1,9 +1,10 @@
 //! One requested native opening carries its path, identity and resource policy.
 
 use super::{
-    ACTIVE_KEY, ContentDigest, DB, FORMAT_KEY, FORMAT_VERSION, Inner, IteratorMode, PROJECT_KEY,
-    ProjectStore, Result, RevisionState, RocksError, StorePolicy, WriteBatch, database_options,
-    family_names, operation, ownership, private_directory, put_revision, staging,
+    ACTIVE_KEY, Cache, ContentDigest, DB, FORMAT_KEY, FORMAT_VERSION, Inner, IteratorMode,
+    PROJECT_KEY, ProjectStore, Result, RevisionState, RocksError, StorePolicy, WriteBatch,
+    database_options, family_names, operation, ownership, private_directory, put_revision,
+    shared_cache, staging,
 };
 use crate::rocks::StorageRequest;
 use std::{
@@ -32,20 +33,23 @@ impl ProjectOpening {
     }
 
     pub(in crate::rocks) fn open(&self, control: Option<StorageRequest>) -> Result<ProjectStore> {
-        self.open_with_options(control, database_options)
+        self.open_with_options(control, shared_cache, database_options)
     }
 
     pub(super) fn open_with_options(
         &self,
         control: Option<StorageRequest>,
+        cache_for: impl FnOnce(StorePolicy) -> Result<Arc<Cache>>,
         options_for: impl FnOnce(
             StorePolicy,
+            &Cache,
         ) -> (rocksdb::Options, Vec<rocksdb::ColumnFamilyDescriptor>),
     ) -> Result<ProjectStore> {
         if let Some(control) = &control {
             control.check()?;
         }
         let policy = self.policy.validate()?;
+        let cache = cache_for(policy)?;
         let root = self
             .root
             .canonicalize()
@@ -84,17 +88,18 @@ impl ProjectOpening {
         // Refuse foreign storage before RocksDB can recover a WAL, create a
         // column family, or write its options/log files.
         ownership::admit(&directory, &self.identity)?;
-        ownership::validate_native(&directory, &self.identity)?;
+        ownership::validate_native(&directory, &self.identity, policy, &cache)?;
         if let Some(control) = &control {
             control.check()?;
         }
-        let (options, families) = options_for(policy);
+        let (options, families) = options_for(policy, &cache);
         let database = DB::open_cf_descriptors(&options, &directory, families)
             .map_err(|_| operation("open"))?;
         let store = ProjectStore {
             inner: Arc::new(Inner {
                 database,
                 _primary: primary,
+                _cache: cache,
                 identity: self.identity.clone(),
                 mutation: RwLock::new(()),
                 stripes: std::array::from_fn(|_| Mutex::new(())),

@@ -61,6 +61,7 @@ Every key is optional. Byte values are plain integers in the file.
 
 | Variable | Default | Accepted values | Details |
 | --- | --- | --- | --- |
+| `CODEVETRA_ROCKSDB_MEMORY_MIB` | 64 | 8..4096 MiB per process | [Owner memory](PERF-TUNING.md#owner-memory) |
 | `CODEVETRA_WATCH_DEBOUNCE_MS` | 150 | 50..60000 ms; an invalid value uses 150 | [Auto-sync and MCP routing](#auto-sync-and-mcp-routing) |
 | `CODEVETRA_DISABLE_TIERS` | unset | Comma-separated tier names, up to 128 bytes; applied before provider credentials, endpoint overrides and summarize fallback | [Central server](CENTRAL-SERVER.md#disable-optional-tiers-on-the-server) |
 | `CODEVETRA_ALLOWED_PROJECTS` | unset (no extra restriction) | OS path list of project directories | [Auto-sync and MCP routing](#auto-sync-and-mcp-routing) |
@@ -273,6 +274,9 @@ retry after 100, 200 and 400 ms, then every 500 ms, for up to five minutes
 while waiting for the listener or the project's storage lease. Windows
 currently requires one process at a time for a given project.
 Native I/O uses bounded dedicated workers with finite deadlines/cancellation.
+Set `CODEVETRA_ROCKSDB_MEMORY_MIB` in the process environment for all projects
+that owner opens. The [owner settings](#auto-sync-and-mcp-routing) apply to
+local storage owners as well as watchers.
 See [storage operations](STORAGE-BACKENDS.md) for policy values and limits.
 
 ## Auto-sync and MCP routing
@@ -294,13 +298,19 @@ retain one previous file beside `.codevetra/logs/watch.log`.
 | --- | --- |
 | `CODEVETRA_OWNER_HEAVY_READS` | Concurrent source scans (`find` by `content`, `env`, `sql` or `build`) across one owner's projects. Accepts 1 through 4. Missing or invalid values use 1. Each project still runs one source scan at a time. |
 | `CODEVETRA_HOST_INDEX_SLOTS` | Concurrent native index jobs across processes sharing one user's home on the host. Accepts 1 through 4. Missing or invalid values use 1. Applies to automatic and explicit indexing, including forced publication. |
+| `CODEVETRA_ROCKSDB_MEMORY_MIB` | Soft target for the process's shared block cache only (data, index and Bloom filter blocks). Accepts whole MiB from 8 through 4096. Unset uses 64. Invalid values warn once on stderr and use 64. Each database manages memtables separately with a target of half the configured cache size, up to 32 MiB per database. |
 | `CODEVETRA_WATCH_DEBOUNCE_MS` | MCP auto-sync quiet window, 50 through 60,000 ms; an unset, unparsable, or out-of-range value uses the 150 ms default. See [Performance tuning](PERF-TUNING.md#auto-sync-watcher) for the coalescing deadline |
 | `CODEVETRA_ALLOWED_PROJECTS` | Restricts the MCP `projectPath` argument. When set, it is an OS path list (`:`-separated on Unix, `;` on Windows) of directories; a routed project must be the server's own project, a directory below it, or one of the listed directories or below it. Entries that do not resolve to an existing directory are ignored. Other projects fail with `projectPath is outside CODEVETRA_ALLOWED_PROJECTS`. When unset, any initialized project can be routed |
 
-On an 8 GB host, start with both limits at 1. Set the same host slot count
+On an 8 GB host, start with both concurrency limits at 1 and the RocksDB
+cache at 64 MiB. Twelve open projects have a combined memtable target
+of 384 MiB at defaults. Each separate owner has its own cache. The process reads
+the budget on first use. See [owner memory](PERF-TUNING.md#owner-memory)
+for allocation overhead and cache measurements. Set the same host slot count
 for every watcher, CLI and MCP service account process sharing that home.
-Restart running owners to apply changes. Check `autoSync.heavyReadLimit`
-and `autoSync.hostIndexSlots` in status. Increasing one process's slot
+Restart running owners to apply changes. Check `autoSync.rocksdbMemoryMiB`
+in status alongside an active watcher's `autoSync.heavyReadLimit` and
+`autoSync.hostIndexSlots`. Increasing one process's slot
 count lets it use additional slots even if other processes use the default.
 
 A scan waits within its request deadline. Indexing has a separate queue

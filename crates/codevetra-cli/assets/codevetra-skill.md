@@ -41,8 +41,9 @@ previous job outcome is unverified.
 Use a current session job ID to cancel after a handoff. Macro steps check
 continuations after substitution. Check `failedSteps` before using results.
 On `owner_busy`, wait one second and retry the source scan. Check status for
-freshness, `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`. Lookups
-remain available during indexing.
+freshness and the serving process's cache target in `autoSync.rocksdbMemoryMiB`.
+Active watchers also report `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`.
+Lookups remain available during indexing.
 
 | Tool | Use |
 | --- | --- |

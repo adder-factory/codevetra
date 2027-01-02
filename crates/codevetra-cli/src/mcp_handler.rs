@@ -475,7 +475,7 @@ CodeVetra is generation-scoped evidence over per-project RocksDB, code-aware BM2
 6. Run the repository's real formatter, linter, type, test, security, and release gates.
 
 After a Unix owner restart, keep the session open. Check `codevetra_status` on `_meta.ownerChanged`. The previous job outcome is unverified. Discard prior job IDs, delta cursors and source handles. Poll or cancel only with a current session job ID. These checks also apply to macro steps. Inspect `failedSteps`.
-On `owner_busy`, wait one second before retrying the source scan. Active watcher status reports `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`. Lookups can use the last complete revision during indexing.
+On `owner_busy`, wait one second before retrying the source scan. Status reports the serving process's cache target in `autoSync.rocksdbMemoryMiB`. Active watchers also report `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`. Lookups can use the last complete revision during indexing.
 
 ## Which tool answers which question
 
@@ -2627,7 +2627,13 @@ impl ProjectRuntimeCache {
             .runtimes
             .get(root)
             .and_then(|entry| entry.auto_sync.as_ref())
-            .map_or_default(ProjectAutoSync::status)
+            .map_or_else(
+                || AutoSyncStatus {
+                    rocksdb_memory_mib: codevetra_db::rocks::StorePolicy::default().cache_mib(),
+                    ..AutoSyncStatus::default()
+                },
+                ProjectAutoSync::status,
+            )
     }
 
     fn resolve_project_root(&self, input: &str) -> Result<PathBuf, ProjectRouteError> {
@@ -19750,7 +19756,7 @@ fn read_definition(mut input: ReadDefinition) -> Result<ToolDefinition, ToolCont
 fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: STATUS_TOOL,
-        description: "Report native storage health and current-generation inventory. project.fresh compares live source. project.complete requires a published generation representing every admitted source file and canonical item. Counts report skipped items, failed and skipped parses, and unindexable files. project.snapshot.current.skipped_items contains bounded examples. Includes the last failed index attempt, feature readiness, watcher registration, idle policy and log availability, with optional bounded hotspot and biomarker rollups. Active autoSync reports heavyReadLimit for source scans and hostIndexSlots for index jobs. After ownerChanged, discard previous job IDs, cursors and source handles.",
+        description: "Report native storage health and current-generation inventory. project.fresh compares live source. project.complete requires a published generation representing every admitted source file and canonical item. Counts report skipped items, failed and skipped parses, and unindexable files. project.snapshot.current.skipped_items contains bounded examples. Includes the last failed index attempt, feature readiness, watcher registration, idle policy and log availability, with optional bounded hotspot and biomarker rollups. autoSync.rocksdbMemoryMiB is the serving process's soft RocksDB cache target in whole MiB. Active autoSync also reports heavyReadLimit for source scans and hostIndexSlots for index jobs. After ownerChanged, discard previous job IDs, cursors and source handles.",
         schema: json!({
             "topHotspots": {
                 "type": "number",

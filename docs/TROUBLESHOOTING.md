@@ -130,8 +130,9 @@ job had priority. `preparation` and pipeline stages identify admitted work.
 A missing final sample does not rule out an OOM. Check
 `watcherService.logUnavailableReason` if logs are missing.
 
-On an 8 GB host start with [both settings](PERF-TUNING.md#owner-memory)
-at 1, park idle watchers and check model memory. For host admission errors
+On an 8 GB host start with [both concurrency settings](PERF-TUNING.md#owner-memory)
+at 1 and `CODEVETRA_ROCKSDB_MEMORY_MIB=64`. Park idle watchers and check model memory.
+For host admission errors
 verify that each process can create and lock private files under
 `~/.codevetra/index-slots`. Never delete live lock files. If one publication
 alone exhausts memory, review the admitted sources and generation budget.
@@ -139,6 +140,31 @@ After restart, check `codevetra_status`. A surviving session can make fresh
 calls. Discard old job IDs, cursor and source tokens on `ownerChanged`.
 A previous job's outcome is unverified. Check [rollback guidance](MCP-USAGE.md)
 if the replacement owner is 4.0.16.
+
+### RocksDB memory pressure
+
+Check `autoSync.rocksdbMemoryMiB` in `codevetra status --format json`
+or `codevetra_status`. It reports only the serving process's soft block-cache
+target. A warning about `CODEVETRA_ROCKSDB_MEMORY_MIB` means the owner used
+64 MiB. Set a whole number from 8 through 4096 without a unit suffix, or
+remove the override.
+Restart that owner and check status again.
+
+A full cache evicts blocks. Pinned blocks can take the cache above its target.
+Memtables consume additional RAM outside the cache. Each database's
+write-buffer manager targets half the configured cache size, up to 32 MiB
+(384 MiB across twelve projects at defaults). A batch can exceed that target.
+Compare `databaseStorage.native.memtableBytes`
+across projects and check the [owner RSS records](PERF-TUNING.md#owner-memory).
+Smaller caches can increase disk reads. Separate watcher processes each have
+their own cache. For a managed watcher that should stay parked, use
+`codevetra service disable --project-path .`.
+
+A writer can wait while its own database flushes or compacts. This wait does
+not count as a generation capacity failure. For persistent storage errors
+check available disk space, permissions, pending compaction bytes and owner
+logs. Preserve the WAL and lock files. Library callers seeing
+`process_memory_policy` must set the same cache capacity on concurrent opens.
 
 ## Native storage keeps growing
 

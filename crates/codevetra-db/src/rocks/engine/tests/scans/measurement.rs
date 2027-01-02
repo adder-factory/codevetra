@@ -15,7 +15,71 @@ use rocksdb::{BottommostLevelCompaction, CompactOptions, perf};
 
 const FILES: u32 = 12_288;
 
-fn facts(file_count: u32) -> GenerationFacts {
+#[test]
+#[ignore = "paired native reads of generated graph records and state batches"]
+fn measure_snapshot_point_and_batch_reads() -> TestResult {
+    use crate::rocks::StateAccess;
+
+    let root = tempfile::tempdir()?;
+    let (store, stats, _) = open_counted(root.path(), false)?;
+    let expected = files(4_096);
+    publish(
+        &store,
+        GenerationFacts {
+            files: expected.clone(),
+            ..GenerationFacts::default()
+        },
+    )?;
+    let keys = (0_u32..4096)
+        .map(|id| id.to_be_bytes().to_vec())
+        .collect::<Vec<_>>();
+    let mut budget = ReadBudget::new(1_000_000, 256 * 1_048_576, Duration::from_secs(30))?;
+    let namespace = StateNamespace::Artifacts;
+    store.state(
+        &StateAccess::write(None, 2_000_000, 4096),
+        &mut budget,
+        |tx, _| {
+            for key in &keys {
+                tx.put(namespace, key, key.repeat(32))?;
+            }
+            Ok(())
+        },
+    )?;
+    let snapshot = store.current_snapshot(None)?;
+    for _ in 0..5 {
+        let graph = snapshot.graph(&mut budget)?;
+        let before = stats.get_ticker_count(Ticker::NumberKeysRead);
+        let start = Instant::now();
+        for file in &expected {
+            assert_eq!(graph.file(&file.file_id, &mut budget)?.as_ref(), Some(file));
+        }
+        println!(
+            "POINT_READS elapsed={:?} markerGets={}",
+            start.elapsed(),
+            stats.get_ticker_count(Ticker::NumberKeysRead) - before
+        );
+        let before = stats.get_ticker_count(Ticker::NumberMultigetCalls);
+        let start = Instant::now();
+        store.state(&StateAccess::read_only(None), &mut budget, |tx, budget| {
+            for page in keys.chunks(128).cycle().take(256) {
+                let rows = tx.get_many(namespace, page, budget)?;
+                assert_eq!(rows.len(), page.len());
+                for (row, key) in rows.iter().zip(page) {
+                    assert_eq!(row.as_ref(), Some(&key.repeat(32)));
+                }
+            }
+            Ok(())
+        })?;
+        println!(
+            "BATCH_READS elapsed={:?} calls={}",
+            start.elapsed(),
+            stats.get_ticker_count(Ticker::NumberMultigetCalls) - before
+        );
+    }
+    Ok(())
+}
+
+pub(in super::super) fn facts(file_count: u32) -> GenerationFacts {
     let mut facts = GenerationFacts {
         files: files(file_count),
         ..GenerationFacts::default()
