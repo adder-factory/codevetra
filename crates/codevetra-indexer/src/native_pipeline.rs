@@ -15235,8 +15235,9 @@ mod tests {
 
     const FULL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::FULL;
     const STRUCTURAL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::STRUCTURAL;
-    // Independently encoded frozen rows reproduce the V39 pins and yield
-    // these V40 pins under the new domain.
+    // Independently encoded frozen rows reproduce the V39 pins and yield these V40 pins under
+    // the new domain: neither the Rust resolution changes nor Tree-sitter 0.27.3 in V40 moves
+    // a row.
     const PARSER_ONLY_FILE_COUNT: usize = 6;
     const EXPECTED_PARSER_ONLY_DIGEST: &str =
         "2dc415503636480d0846061c7fe83b04cc06477860c90a49a52969527e365d7a";

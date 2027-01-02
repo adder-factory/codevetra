@@ -8,8 +8,8 @@ export PATH="$verus_directory:$PATH"
 export CARGO_BUILD_JOBS=1
 export RAYON_NUM_THREADS=1
 export RUSTFLAGS='--edition=2024'
-kani --version | grep -Fx 'Kani Rust Verifier 0.68.0 (standalone)'
-verus --version | grep -F '0.2026.11.22.1ce6a59'
+kani --version | grep -Fx 'Kani Rust Verifier 0.69.0 (standalone)'
+verus --version | grep -F '0.2026.12.27.fb52791'
 cp -R /source/crates /source/verification /work/
 cd /work
 # The outer parser admits only the required suite, Verus, or one exact Kani

@@ -124,8 +124,10 @@ fn permission_denied_on_listed_sources_remains_a_walk_or_read_failure() -> TestR
 fn full_discovery_keeps_a_disappearing_listed_entry_as_a_walk_failure() -> TestResult {
     let fixture = tempfile::tempdir()?;
     let root = SourceRoot::open(fixture.path())?;
+    fs::write(root.canonical_path().join("first.rs"), "fn first() {}")?;
     let path = root.canonical_path().join("vanishes.rs");
     fs::write(&path, "fn target() {}")?;
+    let mut entries = 0_u8;
     let mut collector = SourceCollector::new(
         root.canonical_path(),
         root.discovery_policy(),
@@ -140,8 +142,12 @@ fn full_discovery_keeps_a_disappearing_listed_entry_as_a_walk_failure() -> TestR
         },
         None,
         &mut || {
-            // The sorted walker has enumerated the directory before yielding its root.
-            if let Some(path) = removal.take() {
+            // The walker yields the root before it reads that directory. Once it
+            // yields the first file, the sorted listing already holds both.
+            entries += 1;
+            if entries == 2
+                && let Some(path) = removal.take()
+            {
                 fs::remove_file(path).unwrap_or_else(|e| panic!("remove listed file: {e}"));
             }
             false
@@ -164,6 +170,106 @@ fn full_discovery_keeps_a_disappearing_listed_entry_as_a_walk_failure() -> TestR
         super::super::listed_walk_error(&failure),
         SourceDiscoveryError::Walk
     );
+    Ok(())
+}
+
+/// Chained directories `d00/d01/...`. One file sorts before and one after each
+/// child directory, so entries stay unread in every directory the walk closes early.
+fn nested_directories(root: &Path, depth: usize) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut files = Vec::new();
+    let mut directory = PathBuf::new();
+    for level in 0..depth {
+        directory.push(format!("d{level:02}"));
+        fs::create_dir(root.join(&directory))?;
+        for name in ["a.rs", "z.rs"] {
+            let path = directory.join(name);
+            fs::write(root.join(&path), "fn target() {}")?;
+            files.push(path.to_str().ok_or("non-UTF-8 fixture")?.to_owned());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+#[test]
+fn sources_below_the_open_directory_limit_are_discovered() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let root = SourceRoot::open(fixture.path())?;
+    let depth = super::super::MAX_OPEN_WALK_DIRECTORIES + 2;
+    let expected = nested_directories(root.canonical_path(), depth)?;
+    let files = root.discover(DiscoveryLimits::new(100, 65_536)?)?;
+    let found: Vec<_> = files.iter().map(|file| file.path().as_str()).collect();
+    assert_eq!(found, expected);
+    Ok(())
+}
+
+/// Descriptors this process holds on `directories`, matched by file identity, so
+/// descriptors that other tests open do not count.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_descriptors(
+    directories: &std::collections::BTreeSet<(u64, u64)>,
+) -> Result<usize, std::io::Error> {
+    use std::os::unix::fs::MetadataExt;
+    const DESCRIPTORS: &str = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    let listed = fs::read_dir(DESCRIPTORS)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut open = 0;
+    for path in listed {
+        // The listing's own descriptor and concurrent tests' files can close first.
+        // macOS reports the directory's own device only for a reopened descriptor.
+        if fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+            && let Ok(metadata) = fs::File::open(&path).and_then(|file| file.metadata())
+            && directories.contains(&(metadata.dev(), metadata.ino()))
+        {
+            open += 1;
+        }
+    }
+    Ok(open)
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn a_deep_walk_holds_no_more_directories_open_than_its_limit() -> TestResult {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = tempfile::tempdir()?;
+    let root = SourceRoot::open(fixture.path())?;
+    let limit = super::super::MAX_OPEN_WALK_DIRECTORIES;
+    let files = nested_directories(root.canonical_path(), limit + 2)?;
+    let mut directories = std::collections::BTreeSet::new();
+    for file in &files {
+        for directory in Path::new(file).ancestors().skip(1) {
+            let metadata = fs::metadata(root.canonical_path().join(directory))?;
+            directories.insert((metadata.dev(), metadata.ino()));
+        }
+    }
+    assert_eq!(directories.len(), limit + 3);
+    let mut collector = SourceCollector::new(
+        root.canonical_path(),
+        root.discovery_policy(),
+        DiscoveryLimits::new(100, 65_536)?,
+    );
+    let mut counts = Vec::new();
+    collector.collect_walk(
+        WalkRequest {
+            root: root.canonical_path(),
+            prefix: None,
+            nested_roots: &std::collections::BTreeSet::new(),
+        },
+        None,
+        &mut || {
+            counts.push(open_descriptors(&directories));
+            false
+        },
+    )?;
+    let counts = counts.into_iter().collect::<Result<Vec<_>, _>>()?;
+    // One poll for the root, each directory and each file.
+    assert_eq!(counts.len(), directories.len() + files.len());
+    assert_eq!(counts.into_iter().max(), Some(limit));
     Ok(())
 }
 

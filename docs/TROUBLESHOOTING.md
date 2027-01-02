@@ -37,6 +37,7 @@ failure, generation, freshness, truncation, and cleanup fields.
 | Owner changed during job polling | The previous job outcome is unverified; inspect current status with the new owner before starting new work |
 | Missing `CURRENT` or no published generation | Run the explicit native migration or first index |
 | `operation_deadline` or byte/row budget reached | Inspect the specific bound and reduce the requested work; never remove all bounds |
+| `written by a newer CodeVetra` or `violates its revision contract` | See [rollback](#an-older-executable-cannot-open-a-project-after-a-rollback). Do not delete the store |
 | Native ownership or format check fails | Preserve `.codevetra`; use the matching binary and inspect the safe error. Do not remove locks or edit RocksDB files |
 | A tool call returns `unknown_tool` | The message says whether the server's `--profile` or its options leave that tool out, and which profiles have it. Since v4.0.17 `coding`, `review` and `read-only` list fewer tools; choose a [profile](MCP-USAGE.md#profiles) that has it, such as `core`, and add `--no-write-tools` if it must not change anything |
 | A read-only server says the owner closed without a frame | The project's owner runs an older version that cannot promise to store nothing, so the call is refused. Update CodeVetra and restart the process that owns the project |
@@ -94,6 +95,30 @@ is reported independently of post-publication freshness and maintenance.
 `cleanup_failure` or MCP `cleanupFailure` describes a secondary cleanup failure
 and never replaces the original failure. A timeout is unverified cleanup, not
 proof that work stopped. Preserve those diagnostics before retrying.
+
+## An older executable cannot open a project after a rollback
+
+Two messages can appear when a newer CodeVetra has already indexed the project:
+
+| Message | Meaning |
+| --- | --- |
+| `written by a newer CodeVetra (contract V<n>)`, code `schema_version_ahead` | This executable recognized the newer generation contract and changed nothing in the store |
+| `RocksDB stored value violates its revision contract` | v4.0.16 and earlier print this for a contract they do not know, such as V40. They print the same text for a damaged store, so it does not prove that the store is intact |
+
+1. Run `codevetra doctor .` and `codevetra status .` with the newer executable. If
+   both can read the project, the store is usable. The simplest fix is to keep the
+   newer executable.
+2. To stay on the older executable, stop the project owner and move the whole
+   `.codevetra` directory to another place. Do not delete it: it holds notes,
+   sessions, summaries and embeddings that a rebuild does not restore.
+3. Restore the copy of `.codevetra` that you made before the upgrade. Without a
+   copy, run `codevetra index .` with the older executable to rebuild the graph
+   from source. Copy `.codevetra/config.json` back first if the project has one.
+
+If the newer executable cannot read the project either, keep the moved directory
+for diagnosis and use step 3.
+
+See [engine updates and rollback](STORAGE-BACKENDS.md#engine-updates-and-rollback).
 
 ## Source scan reports `owner_busy`
 

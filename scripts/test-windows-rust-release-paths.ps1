@@ -187,7 +187,7 @@ try {
     [PSCustomObject]@{
       Name = 'ascii-isolated-build-root'
       Bytes = [System.Text.Encoding]::ASCII.GetBytes(
-        'D:\codevetra-release-build-windows-x64\cargo-home\registry\src\ring-0.17.14\crypto\fipsmodule\bn\montgomery.c'
+        'D:\codevetra-release-build-windows-x64\cargo-home\registry\src\aws-lc-sys-0.48.0\aws-lc\crypto\fipsmodule\bn\montgomery.c'
       )
     }
   )
@@ -217,7 +217,28 @@ try {
   [System.IO.File]::WriteAllBytes($CleanPath, [System.Text.Encoding]::UTF8.GetBytes('codevetra release'))
   Assert-NoReleaseBuildRoots -Path $CleanPath -Roots $ForbiddenRoots
 
-  Write-Host '[rust-release] Windows path-remapping and complete build-root regressions passed'
+  $Lockfile = Join-Path $PSScriptRoot '../Cargo.lock'
+  if ([System.IO.File]::ReadAllText($Lockfile) -notmatch '(?m)^name = "aws-lc-sys"\r?\nversion = "([0-9.]+)"') {
+    throw 'Cargo.lock does not pin aws-lc-sys'
+  }
+  $AssertionText = "assertion aws_lc_$($Matches[1].Replace('.', '_'))_BN_is_zero(v)"
+  $BinaryPath = Join-Path $TestDirectory 'aws-lc.bin'
+  [System.IO.File]::WriteAllBytes($BinaryPath, [System.Text.Encoding]::Unicode.GetBytes($AssertionText))
+  Assert-BundledAwsLc -Path $BinaryPath -Lockfile $Lockfile
+  foreach ($Sample in @(
+    [PSCustomObject]@{ Name = 'an unprefixed system library'; Bytes = [System.Text.Encoding]::Unicode.GetBytes('assertion BN_is_zero(v)') },
+    [PSCustomObject]@{ Name = 'another AWS-LC version'; Bytes = [System.Text.Encoding]::Unicode.GetBytes('assertion aws_lc_0_0_1_BN_is_zero(v)') },
+    [PSCustomObject]@{ Name = 'a DLL import'; Bytes = [System.Text.Encoding]::ASCII.GetBytes($AssertionText) }
+  )) {
+    [System.IO.File]::WriteAllBytes($BinaryPath, $Sample.Bytes)
+    $Failure = $null
+    try { Assert-BundledAwsLc -Path $BinaryPath -Lockfile $Lockfile } catch { $Failure = $_.Exception.Message }
+    if ($Failure -notlike 'release binary does not contain the bundled AWS-LC*') {
+      throw "AWS-LC audit accepted $($Sample.Name)"
+    }
+  }
+
+  Write-Host '[rust-release] Windows path-remapping, build-root and bundled AWS-LC regressions passed'
 } finally {
   foreach ($Name in $SavedEnvironment.Keys) {
     [Environment]::SetEnvironmentVariable($Name, $SavedEnvironment[$Name])

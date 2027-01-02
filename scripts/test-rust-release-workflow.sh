@@ -304,7 +304,7 @@ windows_commands = {
   "Windows state migration coverage" => ["migration", <<~'POWERSHELL'.strip]
     rustup component add llvm-tools-preview
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    cargo install cargo-llvm-cov --version 0.9.2 --locked
+    cargo install cargo-llvm-cov --version 0.9.4 --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     cargo llvm-cov test --locked -p codevetra-config --lcov --output-path target/windows-config.lcov name_migration -- --nocapture
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -610,10 +610,10 @@ for formal_contract in \
     fail "quality job omitted required formal verification: $formal_contract"
 done
 for formal_install_contract in \
-  'rustup toolchain install 1.100.0 --profile minimal' \
-  'cargo install --locked kani-verifier --version 0.68.0' \
+  'rustup toolchain install 1.100.1 --profile minimal' \
+  'cargo install --locked kani-verifier --version 0.69.0' \
   'cargo kani setup --use-local-bundle' \
-  'verus-0.2026.11.22.1ce6a59-' \
+  'verus-0.2026.12.27.fb52791-' \
   'sha256sum --check --strict'; do
   grep -Fq -- "$formal_install_contract" "$ROOT/scripts/formal/setup.sh" || \
     fail "bounded formal installer omitted required pin/check: $formal_install_contract"
@@ -745,7 +745,7 @@ grep -Fq '#[cfg(not(target_pointer_width = "64"))]' "$CLI_SOURCE" || \
   fail 'the native CLI does not fail closed on 32-bit targets'
 grep -Fq 'CodeVetra v4 supports only 64-bit operating systems.' "$CLI_SOURCE" || \
   fail 'the 32-bit compile failure is not actionable'
-grep -Fq "rust:1.100.1-trixie@sha256:" "$VALIDATION" || \
+grep -Fq "rust:1.101.0-trixie@sha256:" "$VALIDATION" || \
   fail 'Linux validation does not build on current stable Debian'
 grep -Fq "rustup toolchain install \"\$CODEVETRA_RELEASE_TOOLCHAIN\" --profile minimal" "$LINUX_BUILD_HELPER" || \
   fail 'Linux builds do not install the exact reviewed compiler independently of the base image'
@@ -755,7 +755,7 @@ grep -Fq "rust-version: '$rust_toolchain'" "$VALIDATION" || \
   fail 'cargo-deny does not use the pinned stable Rust toolchain'
 grep -Fq 'debian:13-slim@sha256:' "$VALIDATION" || \
   fail 'Linux validation does not smoke on current stable Debian'
-grep -Fq "rust:1.100.1-trixie@sha256:" "$RELEASE" || \
+grep -Fq "rust:1.101.0-trixie@sha256:" "$RELEASE" || \
   fail 'Linux releases do not build on current stable Debian'
 grep -Fq 'debian:13-slim@sha256:' "$RELEASE" || \
   fail 'Linux releases do not smoke on current stable Debian'
@@ -952,5 +952,37 @@ EOF
 chmod 0755 "$space_binary"
 fixture_version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "codevetra-cli") | .version')"
 CODEVETRA_SMOKE_FIXTURE_VERSION="$fixture_version" "$SMOKE_HELPER" "$space_binary" >/dev/null
+
+# The release audit must read the built binary: the dependency graph is the same
+# when the AWS-LC build script links a system library.
+audit_fixture="$space_binary_directory/audit"
+audit_stage="$audit_fixture/stage"
+mkdir -p "$audit_stage/bin" "$audit_stage/share/codevetra" "$audit_fixture/tools"
+touch "$audit_stage"/{ACKNOWLEDGEMENTS.md,LICENSE,README.md,bin/codevetra} \
+  "$audit_stage/share/codevetra"/{NATIVE-STORAGE-NOTICE.md,THIRD-PARTY-STORAGE-LICENSES.txt}
+# The real dependency tree would download the whole registry in this job.
+cat >"$audit_fixture/tools/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' 'rust-rocksdb v0.55.0' 'aws-lc-rs v1.20.0'
+EOF
+chmod 0755 "$audit_fixture/tools/cargo"
+aws_lc_version="$(awk '$0 == "name = \"aws-lc-sys\"" { getline; gsub(/[^0-9.]/, ""); print }' "$ROOT/Cargo.lock")"
+aws_lc_prefix="aws_lc_${aws_lc_version//./_}_"
+audit_result() {
+  printf '%s\0' "$@" >"$audit_fixture/binary"
+  (cd "$ROOT" && PATH="$audit_fixture/tools:$PATH" scripts/audit-rust-release.sh "$audit_stage" "$audit_fixture/binary" 2>&1) || true
+}
+bundled_result="$(audit_result "${aws_lc_prefix}BN_ucmp" '/aws-lc/crypto/fipsmodule/bn/bytes.c')"
+[[ "$bundled_result" == *'AWS-LC-only checks passed'* ]] || \
+  fail "the release audit rejects a binary with the bundled AWS-LC: $bundled_result"
+system_result="$(audit_result 'BN_ucmp' '/aws-lc/crypto/fipsmodule/bn/bytes.c')"
+[[ "$system_result" == *'does not contain the bundled AWS-LC'* ]] || \
+  fail 'the release audit accepts a binary that uses a system AWS-LC'
+for binary_strings in 'aws_lc_0_0_1_BN_ucmp /aws-lc/crypto/bn.c' "${aws_lc_prefix}BN_ucmp"; do
+  printf '%s\0' "$binary_strings" >"$audit_fixture/binary"
+  if "$ROOT/scripts/verify-bundled-aws-lc.sh" "$audit_fixture/binary" >/dev/null 2>&1; then
+    fail 'the AWS-LC check accepts another version or a library outside the binary'
+  fi
+done
 
 echo 'Release workflow attestation, sharding, and pinned-image retry contracts passed.'

@@ -5,7 +5,8 @@ use super::{
     validate_generation_facts,
 };
 
-// The same independently encoded rows reproduce both the V39 and V40 pins.
+// The same independently encoded rows reproduce both the V39 and V40 pins. V40 changes only the
+// domain here: neither its Rust resolution changes nor Tree-sitter 0.27.3 moves a row.
 const PREVIOUS_GENERIC_DIGEST: &str =
     "4e5d82070328d283adefb54b5463e10b639577b14bb826c434da49f3c8880896";
 

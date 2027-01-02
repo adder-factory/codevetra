@@ -6,7 +6,9 @@ use crate::rocks::StorageRequest;
 mod batching;
 mod cache;
 mod idle_retention;
+mod newer_contract;
 mod scans;
+mod upgrade;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 

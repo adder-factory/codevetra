@@ -296,6 +296,38 @@ fn degraded_file(snapshot: &SourceSnapshot, diagnostic: DiagnosticCode) -> Extra
     }
 }
 
+/// Credential-safe native grammar, cancellation, or source-boundary failure.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum ExtractError {
+    /// No executable extractor exists, or production admission has not been granted.
+    #[error("source language is not available through this native extractor entry point")]
+    UnsupportedLanguage,
+    /// The reusable parser was called with a snapshot for another grammar.
+    #[error("native parser language does not match the source snapshot")]
+    LanguageMismatch,
+    /// A statically linked grammar was incompatible with the parser ABI.
+    #[error("native grammar is unavailable")]
+    GrammarUnavailable,
+    /// Tree-sitter stopped without a supervisor cancellation request.
+    #[error("native parser stopped before producing a syntax tree")]
+    ParserStopped,
+    /// The supervisor requested cancellation before extraction completed.
+    #[error("native extraction was cancelled")]
+    Cancelled,
+    /// A parser offset could not fit the durable source-span contract.
+    #[error("native parser produced an invalid source span")]
+    InvalidSpan,
+    /// A source syntax tree exceeded the defensive nesting ceiling.
+    #[error("native source nesting exceeds the extraction limit")]
+    NestingLimit,
+    /// A caller supplied an AST-depth policy outside the hard safety range.
+    #[error("native extraction nesting limit is outside the supported range")]
+    InvalidNestingLimit,
+    /// Extracted facts exceeded the per-file fact, string, or modeled-output bound.
+    #[error("native extraction output exceeds the configured bound")]
+    OutputLimit,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,36 +383,4 @@ mod tests {
             assert_eq!(recover_file_local_failure(&snapshot, error), Err(error));
         }
     }
-}
-
-/// Credential-safe native grammar, cancellation, or source-boundary failure.
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-pub enum ExtractError {
-    /// No executable extractor exists, or production admission has not been granted.
-    #[error("source language is not available through this native extractor entry point")]
-    UnsupportedLanguage,
-    /// The reusable parser was called with a snapshot for another grammar.
-    #[error("native parser language does not match the source snapshot")]
-    LanguageMismatch,
-    /// A statically linked grammar was incompatible with the parser ABI.
-    #[error("native grammar is unavailable")]
-    GrammarUnavailable,
-    /// Tree-sitter stopped without a supervisor cancellation request.
-    #[error("native parser stopped before producing a syntax tree")]
-    ParserStopped,
-    /// The supervisor requested cancellation before extraction completed.
-    #[error("native extraction was cancelled")]
-    Cancelled,
-    /// A parser offset could not fit the durable source-span contract.
-    #[error("native parser produced an invalid source span")]
-    InvalidSpan,
-    /// A source syntax tree exceeded the defensive nesting ceiling.
-    #[error("native source nesting exceeds the extraction limit")]
-    NestingLimit,
-    /// A caller supplied an AST-depth policy outside the hard safety range.
-    #[error("native extraction nesting limit is outside the supported range")]
-    InvalidNestingLimit,
-    /// Extracted facts exceeded the per-file fact, string, or modeled-output bound.
-    #[error("native extraction output exceeds the configured bound")]
-    OutputLimit,
 }

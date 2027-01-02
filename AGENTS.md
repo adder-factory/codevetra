@@ -37,7 +37,7 @@ If the project has no CodeVetra setup, ask:
 
 ## Architecture and hard requirements
 
-This checkout replaces PostgreSQL completely with per-project RocksDB 11.12.0.
+This checkout replaces PostgreSQL completely with per-project RocksDB 11.14.0.
 Cartograph `v3.0.0` introduced the native backend; CodeVetra `v4.0.0` continues it
 under the new name. Existing v2 installations need the v4 executable, explicit
 name migration, a source rebuild, and host restart before using RocksDB.

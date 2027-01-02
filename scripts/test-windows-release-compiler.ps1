@@ -6,6 +6,13 @@ $WrapperNames = @(
   'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER'
 )
 
+# A caller can select a system AWS-LC with each of these, and the second form wins.
+$AwsLcNames = @(
+  'AWS_LC_SYS_USE_SYSTEM', 'AWS_LC_SYS_USE_SYSTEM_x86_64_pc_windows_msvc',
+  'AWS_LC_SYS_SYSTEM_DIR', 'AWS_LC_SYS_SYSTEM_DIR_x86_64_pc_windows_msvc'
+)
+$IsolatedNames = $WrapperNames + $AwsLcNames
+
 function Assert-ReleaseCargoArguments {
   param([string[]]$Actual, [string[]]$Expected)
 
@@ -22,7 +29,7 @@ function Assert-ReleaseCargoArguments {
 function Assert-ReleaseCompilerOutcome {
   param(
     [Parameter(Mandatory = $true)][string]$Outcome,
-    [Parameter(Mandatory = $true)][hashtable]$ExpectedWrappers
+    [Parameter(Mandatory = $true)][hashtable]$ExpectedEnvironment
   )
 
   $Failure = $null
@@ -39,16 +46,16 @@ function Assert-ReleaseCompilerOutcome {
   if ($Failure -cne $ExpectedFailure) {
     throw "release Cargo did not preserve the $Outcome outcome: $Failure"
   }
-  foreach ($Name in $WrapperNames) {
-    if ([Environment]::GetEnvironmentVariable($Name) -cne $ExpectedWrappers[$Name]) {
-      throw 'release Cargo did not restore the caller wrapper environment'
+  foreach ($Name in $IsolatedNames) {
+    if ([Environment]::GetEnvironmentVariable($Name) -cne $ExpectedEnvironment[$Name]) {
+      throw 'release Cargo did not restore the caller environment'
     }
   }
 }
 
 function Test-ReleaseCompilerPolicy {
   $SavedEnvironment = @{}
-  foreach ($Name in $WrapperNames) {
+  foreach ($Name in $IsolatedNames) {
     $SavedEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name)
   }
   $SavedExitCode = $global:LASTEXITCODE
@@ -70,6 +77,11 @@ function Test-ReleaseCompilerPolicy {
         throw 'release Cargo inherited a compiler wrapper'
       }
     }
+    $AwsLcSettings = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'AWS_LC_SYS_*' } |
+      ForEach-Object { "$($_.Name)=$($_.Value)" })
+    if (($AwsLcSettings -join ',') -cne 'AWS_LC_SYS_USE_SYSTEM=0') {
+      throw 'release Cargo can link an AWS-LC that the caller selected'
+    }
     Assert-ReleaseCargoArguments -Actual $args -Expected $ExpectedArguments
     foreach ($Name in $BuildEnvironment.Keys) {
       if ([Environment]::GetEnvironmentVariable($Name) -cne $BuildEnvironment[$Name]) {
@@ -83,17 +95,17 @@ function Test-ReleaseCompilerPolicy {
 
   try {
     foreach ($InitialState in $InitialStates) {
-      $ExpectedWrappers = @{}
-      foreach ($Name in $WrapperNames) {
+      $ExpectedEnvironment = @{}
+      foreach ($Name in $IsolatedNames) {
         if (Test-Path -LiteralPath "Env:$Name") { Remove-Item -LiteralPath "Env:$Name" }
         if ($InitialState -ne 'unset') {
           $Value = if ($InitialState -eq 'empty') { '' } else { "inherited-$Name" }
           [Environment]::SetEnvironmentVariable($Name, $Value)
         }
-        $ExpectedWrappers[$Name] = [Environment]::GetEnvironmentVariable($Name)
+        $ExpectedEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name)
       }
       foreach ($Outcome in $Outcomes) {
-        Assert-ReleaseCompilerOutcome -Outcome $Outcome -ExpectedWrappers $ExpectedWrappers
+        Assert-ReleaseCompilerOutcome -Outcome $Outcome -ExpectedEnvironment $ExpectedEnvironment
       }
     }
     $ExpectedCalls = foreach ($InitialState in $InitialStates) { $Outcomes }

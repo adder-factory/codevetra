@@ -2,7 +2,7 @@
 name = "codevetra-shuttle-checks"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 license = "MIT"
 publish = false
 
@@ -11,7 +11,7 @@ publish = false
 [workspace]
 
 [dependencies]
-shuttle = "=0.9.10"
+shuttle = "=0.9.12"
 tokio = { package = "shuttle-tokio", version = "=1.0.0", features = ["shuttle", "rt", "sync", "time", "macros"] }
 
 [profile.dev]

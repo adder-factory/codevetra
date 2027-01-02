@@ -3,7 +3,8 @@
 
 use super::*;
 
-// The same independently encoded rows reproduce both the V39 and V40 pins.
+// The same independently encoded rows reproduce both the V39 and V40 pins. V40 changes only the
+// domain here: neither its Rust resolution changes nor Tree-sitter 0.27.3 moves a row.
 pub(super) const PREVIOUS_GENERIC_DIGEST: &str =
     "510a6928b17db168eb716aa39b3fc04995cd1adf912346e91f77362d3ab7d456";
 const PHYSICAL_ALIAS_EDGES: usize = 6;

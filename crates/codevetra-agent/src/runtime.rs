@@ -16,6 +16,7 @@ use super::{
     monotonic_millis, project_root_identity, source_revision,
 };
 use codevetra_db::rocks::{RocksError, StorageRequest, StoreCreation};
+use codevetra_domain::GenerationDigestVersion;
 
 fn query_publication_changed() -> ProjectError {
     ProjectError::RetrievalFailed {
@@ -60,7 +61,7 @@ fn snapshot_freshness(
     }
     Ok(
         generation.source_revision == source.live_source_revision.as_str()
-            && generation.digest_version == codevetra_domain::GenerationDigestVersion::CURRENT,
+            && generation.digest_version == GenerationDigestVersion::CURRENT,
     )
 }
 
@@ -651,6 +652,11 @@ fn native_storage_error(error: RocksError) -> ProjectError {
         RocksError::WriterBusy => ProjectError::IndexLeaseBusy,
         RocksError::StorageMissing => ProjectError::ProjectNotInitialized,
         RocksError::GenerationChanged => ProjectError::SourceChangedDuringIndex,
+        RocksError::NewerContract { contract } => ProjectError::SchemaVersionAhead {
+            binary_version: env!("CARGO_PKG_VERSION"),
+            database_schema_version: i64::from(contract),
+            supported_schema_version: i64::from(GenerationDigestVersion::CURRENT.database_value()),
+        },
         RocksError::Limit {
             resource: "operation_deadline" | "read_deadline" | "deadline",
         } => ProjectError::IndexStageFailedWithReason {
