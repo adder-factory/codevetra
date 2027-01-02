@@ -62,15 +62,17 @@ if grep -Eq '(sqlx|tokio-postgres|postgres-protocol) v[0-9]' <<<"$DEPENDENCY_TRE
   echo "Native release dependency graph contains a PostgreSQL runtime" >&2
   exit 1
 fi
-grep -Eq 'rust-rocksdb v0\.54\.1([[:space:]]|$)' <<<"$DEPENDENCY_TREE"
-if grep -Eq 'aws-lc-(rs|sys) v[0-9]' <<<"$DEPENDENCY_TREE"; then
-  echo "CodeVetra release dependency graph contains the duplicate AWS-LC Rustls provider" >&2
+grep -Eq 'rust-rocksdb v0\.55\.0([[:space:]]|$)' <<<"$DEPENDENCY_TREE"
+if grep -Eq '(^|[^[:alnum:]_-])ring v[0-9]' <<<"$DEPENDENCY_TREE"; then
+  echo "CodeVetra release dependency graph contains the duplicate ring Rustls provider" >&2
   exit 1
 fi
-if ! grep -Eq 'ring v[0-9]' <<<"$DEPENDENCY_TREE"; then
-  echo "CodeVetra release dependency graph does not contain the required ring Rustls provider" >&2
+if ! grep -Eq 'aws-lc-rs v[0-9]' <<<"$DEPENDENCY_TREE"; then
+  echo "CodeVetra release dependency graph does not contain the required AWS-LC Rustls provider" >&2
   exit 1
 fi
+# The graph names the crate, not the library that its build script linked.
+"$(dirname "${BASH_SOURCE[0]}")/verify-bundled-aws-lc.sh" "$BINARY"
 
 TRACKED_LEGACY="$({
   git ls-files '*.ts' '*.tsx' '*.js' '*.jsx' '*.mts' '*.cts' '*.mjs' '*.cjs'
@@ -93,4 +95,4 @@ if git ls-files 'src/**' '__tests__/**' 'bench/**' | grep -q .; then
   exit 1
 fi
 
-echo "[rust-release] archive allowlist, privacy, license, native-runtime, RocksDB-only, and ring-only checks passed"
+echo "[rust-release] archive allowlist, privacy, license, native-runtime, RocksDB-only, and AWS-LC-only checks passed"

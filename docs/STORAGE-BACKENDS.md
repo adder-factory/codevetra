@@ -4,7 +4,7 @@ CodeVetra v4 uses RocksDB exclusively. Earlier v2 releases used
 PostgreSQL; install v4 and follow the source-rebuild migration below.
 
 CodeVetra stores each project's graph and agent state in its own
-`.codevetra/data` RocksDB database. RocksDB **11.12.0** is compiled into the
+`.codevetra/data` RocksDB database. RocksDB **11.14.0** is compiled into the
 Rust executable through the pinned `rust-rocksdb` binding. There is no database
 server, Docker requirement, SQL runtime, or selectable PostgreSQL backend.
 
@@ -146,6 +146,33 @@ migration marker, not an engine-selection switch.
 New projects can run `codevetra index .` directly. Doctor reports native
 capabilities separately from index freshness, model readiness, registration,
 and live MCP transport. Re-running an unchanged index should skip publication.
+
+### Engine updates and rollback
+
+A CodeVetra release can include a newer RocksDB. It opens an existing store in
+place, without a rebuild or a migration command. The store format version and the
+RocksDB table format are separate from the engine version, and neither changed
+between RocksDB 11.12.0 and 11.14.0. RocksDB 11.12.0 can therefore open, read and
+write a store that 11.14.0 has written.
+
+The generation contract limits rollback, not the engine. Once a newer CodeVetra
+has indexed a project under a newer contract, an older executable cannot read
+that generation or publish after it. V40 has this effect for v4.0.16 and earlier,
+which report `RocksDB stored value violates its revision contract`.
+
+Later releases recognize a newer contract before they open the store for writing.
+Every command then fails with `written by a newer CodeVetra (contract V<n>)` and
+changes no file in the store, `index --force` included.
+
+To keep a way back, before an upgrade:
+
+1. Stop the project owner and its agent hosts.
+2. Copy the whole `.codevetra` directory.
+3. Replace the executable, then index.
+
+To roll back, stop the owner again and move the current `.codevetra` directory
+aside. Then restore the copy and the older executable. Without a copy, see
+[Troubleshooting](TROUBLESHOOTING.md#an-older-executable-cannot-open-a-project-after-a-rollback).
 
 ## Usage and bounded maintenance
 

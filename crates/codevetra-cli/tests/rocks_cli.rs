@@ -1,6 +1,8 @@
 //! Black-box native CLI proof. Invalid PostgreSQL/Docker settings catch cross-routing.
 
 mod dependency_ownership;
+#[path = "rocks_cli/newer_state.rs"]
+mod newer_state;
 
 use serde_json::Value;
 use std::{

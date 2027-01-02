@@ -6,7 +6,7 @@
 Last release audit: 2026-12-03 (`v4.0.16`).
 
 CodeVetra v4 is a native Rust code-intelligence server for AI coding agents.
-Each project owns an embedded RocksDB 11.12.0 store. Rust implements
+Each project owns an embedded RocksDB 11.14.0 store. Rust implements
 code-aware BM25 and model-scoped exact cosine retrieval. Exact,
 lexical, graph, review, freshness, and affected-test workflows require no LLM.
 
@@ -222,7 +222,7 @@ not prove. It never stores the source expression or literal. Static heuristic
 evidence is not relabeled as a runtime observation or formal proof;
 `codevetra_numerical`, status, and numerical review report observation and
 formal adapters as `not_configured`. Generations recorded under an older digest
-contract (anything before the current V39) remain explicitly stale until an
+contract (anything before the current V40) remain explicitly stale until an
 ordinary index republishes them; for generations older than V7, which predate
 numerical sites, that republication is also what publishes numerical evidence.
 
@@ -552,7 +552,7 @@ before that public boundary.
 
 ## Storage operations, durability, and distribution
 
-RocksDB 11.12.0 is compiled into the executable with LZ4/Zstandard support.
+RocksDB 11.14.0 is compiled into the executable with LZ4/Zstandard support.
 There is no database server/container lifecycle. Native WAL sync, atomic batch
 publication, and snapshot readers provide local crash-consistent revisions;
 physical reclamation follows LSM compaction after logical deletion.

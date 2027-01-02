@@ -219,6 +219,8 @@ const CORPUS_FINGERPRINT_DOMAIN: &[u8] = b"cartograph-v2-native-real-corpus-v1";
 const EXPECTED_CORPUS_FINGERPRINT: &str =
     "ab91088c482ed36d31759382283342654ce6958be4e601429b8181da531c5fc1";
 
+// V40 changes only the domain for this corpus: every source parses as before, and
+// the V39 pin still held with Tree-sitter 0.27.3 before the V40 pin was derived.
 // V38 and V39 change only the domain for this non-Rust corpus. Independent
 // encoding of all six tables reproduces the V38 and V39 identities.
 // V37 removes references to scoped TypeScript type parameters (twelve rows: nine
@@ -236,7 +238,7 @@ const EXPECTED_CORPUS_FINGERPRINT: &str =
 // targets, declarations, documents, source bytes and BM25 identities stay fixed.
 // Independent wire encoding reproduces the old V25 digest before deriving V26.
 const EXPECTED_LOGICAL_DIGEST: &str =
-    "42d575fc4aa7e144e7b473cc23cd923a09eec639259bfd142ee0cd04da4624be";
+    "4dfb57b00808c51bb0ba256ddbc77132ca3c72a1bdaef04375f3234b75ca8243";
 
 // Native scoring uses k1=1.2, b=.75 and name/code/natural weights 4/1/2.
 // Independently checked corpus statistics: N=6362, weighted tokens=348835,

@@ -2,68 +2,68 @@
   "schemaVersion": 1,
   "tools": {
     "sccache": {
-      "version": "0.20.1",
+      "version": "0.23.0",
       "repository": "mozilla/sccache",
       "platforms": {
         "darwin-aarch64": {
-          "url": "https://github.com/mozilla/sccache/releases/download/v0.20.1/sccache-v0.20.1-aarch64-apple-darwin.tar.gz",
-          "sha256": "d2658c9a24bab25a24fdc1917cb5b614b7c20a4ce8f363e5303d37b7e699d5ec"
+          "url": "https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-aarch64-apple-darwin.tar.gz",
+          "sha256": "7fb58b9f629842d2922912ba81ef27b06c41f32e2b5b44db389b4a98da55753b"
         },
         "darwin-x86_64": {
-          "url": "https://github.com/mozilla/sccache/releases/download/v0.20.1/sccache-v0.20.1-x86_64-apple-darwin.tar.gz",
-          "sha256": "9e828824e52e12bd9c164859e893f0fb344cb3811faf7ea708f3c718d108c100"
+          "url": "https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-apple-darwin.tar.gz",
+          "sha256": "39bb185430daf7bb3fce6e1ddc5be4d97a1cb6824031818d29a1e10ebd1ebf37"
         },
         "linux-aarch64": {
-          "url": "https://github.com/mozilla/sccache/releases/download/v0.20.1/sccache-v0.20.1-aarch64-unknown-linux-musl.tar.gz",
-          "sha256": "505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230"
+          "url": "https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-aarch64-unknown-linux-musl.tar.gz",
+          "sha256": "1fbb6f1e11cd2ffff123b448c45d4b436f79f308a7134a9f1bfb3f1138109007"
         },
         "linux-x86_64": {
-          "url": "https://github.com/mozilla/sccache/releases/download/v0.20.1/sccache-v0.20.1-x86_64-unknown-linux-musl.tar.gz",
-          "sha256": "c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9"
+          "url": "https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz",
+          "sha256": "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb"
         },
         "windows-x86_64": {
-          "url": "https://github.com/mozilla/sccache/releases/download/v0.20.1/sccache-v0.20.1-x86_64-pc-windows-msvc.tar.gz",
-          "sha256": "d96117e04c04449151a84818596356df7887026809f6fb988817ff76460d1073"
+          "url": "https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-pc-windows-msvc.tar.gz",
+          "sha256": "46af930d69ee37e5a2153813d726b77597517c77a01d0744c56e2d19a4e7bc9d"
         }
       }
     },
     "cargo-nextest": {
-      "version": "0.9.152",
+      "version": "0.9.155",
       "repository": "nextest-rs/nextest",
       "platforms": {
         "darwin-aarch64": {
-          "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-universal-apple-darwin.tar.gz",
-          "sha256": "2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76"
+          "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.155/cargo-nextest-0.9.155-universal-apple-darwin.tar.gz",
+          "sha256": "af610191a52cf5a939385b49f5bdb2eea2800235a19ec71ea2a0e4e34fe0fec2"
         },
         "darwin-x86_64": {
-          "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-universal-apple-darwin.tar.gz",
-          "sha256": "2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76"
+          "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.155/cargo-nextest-0.9.155-universal-apple-darwin.tar.gz",
+          "sha256": "af610191a52cf5a939385b49f5bdb2eea2800235a19ec71ea2a0e4e34fe0fec2"
         },
         "linux-aarch64": {
-          "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-aarch64-unknown-linux-musl.tar.gz",
-          "sha256": "f168dbfe9c9c3a4b247cf10d9c260f3dac90a1373f5c4b1bfd3b0b8ac8d77095"
+          "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.155/cargo-nextest-0.9.155-aarch64-unknown-linux-musl.tar.gz",
+          "sha256": "b85cfb34a2c4cd6abfff0fdc7d0fab7e27cbaeddf689e8271cf2578243c6d4a8"
         },
         "linux-x86_64": {
-          "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-musl.tar.gz",
-          "sha256": "521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71"
+          "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.155/cargo-nextest-0.9.155-x86_64-unknown-linux-musl.tar.gz",
+          "sha256": "1fa5aff4abf87311a070010485aed1d71758181e6d520b9077558b0b2474ea64"
         },
         "windows-x86_64": {
-          "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.tar.gz",
-          "sha256": "0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941"
+          "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.155/cargo-nextest-0.9.155-x86_64-pc-windows-msvc.tar.gz",
+          "sha256": "b587e0589dc53fab9054eda963897cebc7f8a185732213a61c6e3cc0bd694328"
         }
       }
     },
     "mold": {
-      "version": "3.0.0",
+      "version": "3.1.0",
       "repository": "rui314/mold",
       "platforms": {
         "linux-aarch64": {
-          "url": "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-aarch64-linux.tar.gz",
-          "sha256": "52c759d3689babaea4c42af2f31062a74ab83e17ffb5a8090232534c67b70577"
+          "url": "https://github.com/rui314/mold/releases/download/v3.1.0/mold-3.1.0-aarch64-linux.tar.gz",
+          "sha256": "0d909d590c4e4bdba49722cf7a6c5afabc1475823d27e5af677eb58bb8f4118e"
         },
         "linux-x86_64": {
-          "url": "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz",
-          "sha256": "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189"
+          "url": "https://github.com/rui314/mold/releases/download/v3.1.0/mold-3.1.0-x86_64-linux.tar.gz",
+          "sha256": "9254744b9abdc64614d3a1fdd9b651344f5e41d2519e1a17dc41ff65a37bd76d"
         }
       }
     },

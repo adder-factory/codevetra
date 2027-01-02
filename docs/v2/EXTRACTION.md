@@ -145,7 +145,13 @@ path/content-digest pairs in deterministic order. The encoding lives in
 source context, indexing, and v1 import. An exact set mismatch fails closed.
 
 Generation freshness additionally requires the current native generation-digest
-contract. V39 scopes Rust imports to their declaring module, follows restricted
+contract. V40 publishes the facts that Tree-sitter 0.27.3 recovers from files with
+syntax errors. In a comparison of 7,251 files, each complete and in three damaged
+forms, none of the 13,006 inputs that parsed without errors changed. Of the inputs
+with syntax errors, 1 of 641 complete files and 394 of 15,357 damaged forms did.
+Three files that changed between the two runs were left out. The comparison does
+not cover every possible source file.
+V39 scopes Rust imports to their declaring module, follows restricted
 re-exports from their permitted ancestor subtree, and limits name-only receiver
 calls to reachable crates. An ordinary index republishes older generations.
 V38 resolves Rust paths through a facade module's file-level named
@@ -191,10 +197,11 @@ separate from the source-manifest digest so v1 import still compares exact
 checkout bytes rather than a binary-specific identity.
 
 <details>
-<summary>Details: generation-digest contract history (V5–V39)</summary>
+<summary>Details: generation-digest contract history (V5–V40)</summary>
 
 | Contract | What it fences |
 | --- | --- |
+| V40 | Tree-sitter 0.27.3 error recovery: symbols, references, containment and diagnostics in files with syntax errors |
 | V39 | Rust inline-module imports, ancestor visibility for re-exports, and crate-scoped dynamic-dispatch fallback |
 | V38 | Rust paths through facade modules' named and glob `use` re-exports, bounded and abstaining on ambiguity |
 | V37 | Constant SQL fragments, documented catches, structured logging adapters, contextual HTTP statuses, scoped TypeScript type parameters, script-relative shell libraries, SQL relation names across adjacent static literals, and quarantine of invalid source items |

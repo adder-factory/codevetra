@@ -3,19 +3,27 @@ function Invoke-WindowsReleaseCargo {
 
   # Release archives use Cargo's direct rustc invocation and its argument-file
   # support, independent of compiler wrappers configured by the caller.
-  $SavedWrappers = @{}
+  # AWS_LC_SYS_* settings can make the AWS-LC build script link a system library,
+  # and their target-specific form overrides .cargo/config.toml. Release builds
+  # ignore all inherited ones and compile the source that Cargo.lock pins.
+  $InheritedAwsLcSettings = @(
+    Get-ChildItem Env: | Where-Object { $_.Name -like 'AWS_LC_SYS_*' } | ForEach-Object { $_.Name }
+  )
+  $SavedEnvironment = @{}
   foreach ($Name in @(
     'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',
-    'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER'
-  )) {
-    $SavedWrappers[$Name] = [Environment]::GetEnvironmentVariable($Name)
+    'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER',
+    'AWS_LC_SYS_USE_SYSTEM'
+  ) + $InheritedAwsLcSettings) {
+    $SavedEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name)
   }
   try {
-    foreach ($Name in $SavedWrappers.Keys) {
+    foreach ($Name in $SavedEnvironment.Keys) {
       if (Test-Path -LiteralPath "Env:$Name") {
         Remove-Item -LiteralPath "Env:$Name"
       }
     }
+    $env:AWS_LC_SYS_USE_SYSTEM = '0'
     # Explicit config overrides also work on PowerShell versions where an
     # empty environment assignment removes the variable instead of setting it.
     & cargo --config "build.rustc-wrapper=''" --config "build.rustc-workspace-wrapper=''" @CargoArguments
@@ -23,15 +31,40 @@ function Invoke-WindowsReleaseCargo {
       throw "Windows release Cargo command failed (exit $LASTEXITCODE)"
     }
   } finally {
-    foreach ($Name in $SavedWrappers.Keys) {
-      if ($null -eq $SavedWrappers[$Name]) {
+    foreach ($Name in $SavedEnvironment.Keys) {
+      if ($null -eq $SavedEnvironment[$Name]) {
         if (Test-Path -LiteralPath "Env:$Name") {
           Remove-Item -LiteralPath "Env:$Name"
         }
       } else {
-        [Environment]::SetEnvironmentVariable($Name, $SavedWrappers[$Name])
+        [Environment]::SetEnvironmentVariable($Name, $SavedEnvironment[$Name])
       }
     }
+  }
+}
+
+function Assert-BundledAwsLc {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$Lockfile
+  )
+
+  $Pinned = @([regex]::Matches(
+    [System.IO.File]::ReadAllText($Lockfile),
+    '(?m)^name = "aws-lc-sys"\r?\nversion = "([0-9]+\.[0-9]+\.[0-9]+)"'
+  ))
+  if ($Pinned.Count -ne 1) {
+    throw 'Cargo.lock does not pin exactly one aws-lc-sys version'
+  }
+  $Version = $Pinned[0].Groups[1].Value
+
+  # The AWS-LC build script puts its own version in front of every symbol name.
+  # MSVC stores assertion text, which keeps those names, as UTF-16LE. The same
+  # prefix in ASCII can be an import from a DLL, so it is not accepted.
+  $Prefix = "aws_lc_$($Version.Replace('.', '_'))_"
+  $Text = [System.Text.Encoding]::Unicode.GetString([System.IO.File]::ReadAllBytes($Path))
+  if ($Text.IndexOf($Prefix, [System.StringComparison]::Ordinal) -lt 0) {
+    throw "release binary does not contain the bundled AWS-LC from aws-lc-sys $Version"
   }
 }
 

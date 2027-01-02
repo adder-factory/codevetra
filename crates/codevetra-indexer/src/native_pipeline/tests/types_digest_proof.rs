@@ -10,10 +10,11 @@ use super::{
     generation_validation_limits, validate_generation_facts,
 };
 
-// The same independently encoded rows reproduce both the V38 and V39 pins.
+// The same independently encoded rows reproduce both the V38 and V39 pins. V40 changes only
+// the domain: the V39 pin still held with Tree-sitter 0.27.3 before the V40 pin was derived.
 const PREVIOUS_RECEIVER_DIGEST: &str =
-    "dba2c3cea00e6c8a391705c6d7a365728f697ea8d3e4a780bf19592db1478675";
-const BRIDGE_ONLY_DIGEST: &str = "057bfc60297f82ee042748aa85b2d56dbd28328c5d868f15318c311983b5adfe";
+    "510a6928b17db168eb716aa39b3fc04995cd1adf912346e91f77362d3ab7d456";
+const BRIDGE_ONLY_DIGEST: &str = "bc68c85f779f8ca56e508af1744dc68607a4581d7d36923b9530f5c8d65824ad";
 const EXPECTED_RECEIVER_CONFIDENCE: f32 = 0.95;
 const RECEIVER_DELTA: &[(&str, u64, u64, &str)] = &[
     ("generic/fixture.rb", 293, 296, "native-unresolved"),

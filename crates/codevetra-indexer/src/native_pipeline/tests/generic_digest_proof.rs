@@ -5,9 +5,10 @@ use super::{
     validate_generation_facts,
 };
 
-// The same independently encoded rows reproduce both the V38 and V39 pins.
+// The same independently encoded rows reproduce both the V38 and V39 pins. V40 changes only
+// the domain: the V39 pin still held with Tree-sitter 0.27.3 before the V40 pin was derived.
 const PREVIOUS_GENERIC_DIGEST: &str =
-    "7c8453e42e08ebbb2e1c747e6043f9e1f69dd6be1474c483f48b6cb123ba610c";
+    "4e5d82070328d283adefb54b5463e10b639577b14bb826c434da49f3c8880896";
 
 pub(super) fn unordered_copy(facts: &CanonicalGenerationFacts) -> GenerationFacts {
     GenerationFacts {

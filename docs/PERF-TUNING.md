@@ -125,6 +125,14 @@ A retained file hash costs another 192 bytes plus its normalized path. Entries
 outside the budget remain eligible for discovery. Platforms without reliable
 inode and change times use full reads.
 
+A discovery walk keeps at most 10 directories open. In a deeper tree it reads the
+remaining entries of the shallowest open directory into memory, closes it and
+continues, so a deep tree costs memory for those names instead of file
+descriptors. Every file is still found. The number is fixed and needs no tuning.
+The remaining entries are then opened by full path; the
+[dependency audit](v2/DEPENDENCY-UPDATE-2027-01-01.md#directory-traversal) says
+what that means when a directory is replaced during a walk.
+
 Multi-step queries keep a request-local inventory of the directories used by
 the original search. Source capture, layer analysis, navigation and a closing
 drift check revisit those directories with fresh ignore matchers. A newly

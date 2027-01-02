@@ -1779,16 +1779,16 @@ pub enum ProjectError {
         "Another CodeVetra process, often a long-running MCP server started from an older binary, held the project's RocksDB store through the migration deadline. The migration made no changes. Restart or stop that process, then retry"
     )]
     SchemaBusy,
-    /// The database was migrated by a newer CodeVetra binary.
+    /// A newer CodeVetra binary wrote the project's state. Nothing was changed.
     #[error(
-        "The project's RocksDB schema is at version {database_schema_version}. CodeVetra {binary_version} supports up to version {supported_schema_version}. Upgrade the CodeVetra binary and repin the MCP registration before retrying"
+        "The project's RocksDB state was written by a newer CodeVetra (contract V{database_schema_version}). CodeVetra {binary_version} supports contracts up to V{supported_schema_version}. Upgrade, or move this state aside and reindex"
     )]
     SchemaVersionAhead {
         /// Version of the binary that detected the mismatch.
         binary_version: &'static str,
-        /// Newer schema version recorded in the project store.
+        /// Newer generation contract recorded in the project store.
         database_schema_version: i64,
-        /// Highest schema version this binary can safely use.
+        /// Highest generation contract this binary can interpret.
         supported_schema_version: i64,
     },
     /// A project identity could not be registered safely.
@@ -1931,7 +1931,7 @@ mod index_failure;
 mod index_failure_codes;
 pub use index_failure_codes::{
     INDEX_CLEANUP_FAILED_CODE, INDEX_DEADLINE_EXCEEDED_CODE, SCHEMA_BUSY_CODE,
-    index_stage_failure_code,
+    SCHEMA_VERSION_AHEAD_CODE, index_stage_failure_code,
 };
 mod source_runtime;
 mod source_scan;

@@ -99,6 +99,10 @@ write restrictions, request deadlines and concurrent connection limit also
 apply to those endpoints. Each project socket accepts a `projectPath` only
 when it resolves to its own project, including during macro replay.
 
+A project whose state a newer CodeVetra wrote is refused as `not_ready`, and the
+message names the contract. Nothing in that state is changed. See
+[rollback](TROUBLESHOOTING.md#an-older-executable-cannot-open-a-project-after-a-rollback).
+
 A forwarded tool failure carries the same text, error code, and optional
 `structuredContent.error` diagnostic as a direct call. Each received diagnostic
 string (`code`, `stage`, `cause`, and `nextAction`) must contain 1–1,024 UTF-8

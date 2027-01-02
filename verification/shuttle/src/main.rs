@@ -354,6 +354,9 @@ const MAXIMUM_STEPS: usize = 10_000;
 const MAXIMUM_REPLAY_BYTES: usize = 4096;
 const SEED_BASE: u64 = 0x405_2026;
 const PCT_DEPTH: usize = 3;
+// Shuttle 0.9.11 raised its default from this size to 2 MiB per simulated task.
+// Every scenario fits here, and a guard page stops a task that would not.
+const TASK_STACK_BYTES: usize = 60 * 1024;
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -368,6 +371,7 @@ fn main() {
         _ => panic!("expected optional case and replay schedule"),
     };
     let mut config = Config::default();
+    config.stack_size = TASK_STACK_BYTES;
     config.max_steps = MaxSteps::FailAfter(MAXIMUM_STEPS);
     config.max_time = None;
     for (name, case) in &selected {

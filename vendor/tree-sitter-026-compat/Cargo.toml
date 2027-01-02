@@ -2,7 +2,7 @@
 name = "tree-sitter"
 version = "0.26.13"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 publish = false
 license = "MIT"
 description = "CodeVetra's runtime-neutral compatibility facade for ABAP grammar bindings"
@@ -15,7 +15,7 @@ default = ["std"]
 std = ["tree-sitter-runtime/std"]
 
 [dependencies]
-tree-sitter-runtime = { package = "tree-sitter", version = "=0.27.2", default-features = false }
+tree-sitter-runtime = { package = "tree-sitter", version = "=0.27.3", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

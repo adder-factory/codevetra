@@ -19,7 +19,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = 'ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b'
+BASE = 'ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09'
 LABEL = 'org.codevetra.formal.run'
 MEMORY = 4 * 1024**3
 NAME = f'codevetra-formal-{os.getuid()}'

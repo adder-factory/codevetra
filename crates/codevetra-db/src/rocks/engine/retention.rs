@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use super::{
     ACTIVE_KEY, Arc, BoundColumnFamily, CURRENT_KEY, Collection, Direction, Instant, IteratorMode,
     LAST_SEQUENCE_KEY, ProjectStore, ReadBudget, ReadOptions, Result, RevisionState, RocksError,
-    Snapshot, StoredRevision, WriteBatch, decode_value, identity_key, is_published, key, operation,
-    published_key, put_revision, version_count_key,
+    Snapshot, WriteBatch, decode_value, identity_key, is_published, key, operation, published_key,
+    put_revision, version_count_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -482,8 +482,7 @@ impl<'store> RetentionPass<'store, '_> {
                 break;
             }
             self.budget.charge(key.len().saturating_add(bytes.len()))?;
-            let revision: StoredRevision = serde_json::from_slice(&bytes)
-                .map_err(|_| RocksError::Corrupt { field: "revision" })?;
+            let revision = super::decode_revision(&bytes)?;
             let eligible = match revision.state {
                 RevisionState::Current => false,
                 RevisionState::Superseded

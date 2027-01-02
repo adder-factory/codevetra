@@ -4223,10 +4223,13 @@ async fn probe_native_doctor(
             }
             Some(value["capabilities"].clone())
         }
-        _ => {
+        observation => {
+            let cause = observation
+                .err()
+                .map_or_else(String::new, |error| format!(" Cause: {error}."));
             checks.push(doctor_fail(
                 "database-native",
-                "Native project storage could not be opened or read.",
+                format!("Native project storage could not be opened or read.{cause}"),
                 "Inspect the owning CodeVetra process and project state, then retry doctor."
                     .to_owned(),
             ));
@@ -5081,6 +5084,14 @@ fn render_doctor_report(report: &DoctorReport) -> String {
     });
     report.index_diagnostics.write(&mut output);
     output
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DoctorStatus {
+    Pass,
+    Warn,
+    Fail,
 }
 
 #[cfg(test)]
@@ -6182,12 +6193,4 @@ mod tests {
             }
         );
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum DoctorStatus {
-    Pass,
-    Warn,
-    Fail,
 }

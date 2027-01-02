@@ -579,6 +579,33 @@ class LinuxCacheTests(CacheFixture):
         self.assertRegex(output, r'"(?:\./)?fixture\.cpp"')
 
 
+    @unittest.skipIf(os.name == 'nt', 'Unix release build')
+    def test_release_build_ignores_inherited_aws_lc_library_settings(self):
+        fake = self.root / 'bin'
+        fake.mkdir()
+        capture = self.root / 'settings.json'
+        cargo = fake / 'cargo'
+        cargo.write_text(f'#!{sys.executable}\nimport json,os,sys\nfrom pathlib import Path\n'
+                         'Path(os.environ["SETTINGS_CAPTURE"]).write_text(json.dumps({key: value for key, value '
+                         'in os.environ.items() if key.startswith("AWS_LC_SYS_")}))\nsys.exit(42)\n')
+        cargo.chmod(0o755)
+        target = 'aarch64-unknown-linux-gnu'
+        inherited = {}
+        for setting, value in (('USE_SYSTEM', '1'), ('SYSTEM_DIR', '/usr'), ('SYSTEM_BINDINGS', '/usr/bindings.rs'),
+                               ('SYSTEM_SKIP_VERSION_CHECK', '1'), ('STATIC', '0'), ('PREBUILT_NASM', '1'),
+                               ('NO_PREFIX', '1')):
+            inherited[f'AWS_LC_SYS_{setting}'] = value
+            inherited[f'AWS_LC_SYS_{setting}_{target.replace("-", "_")}'] = value
+        clean = {key: value for key, value in os.environ.items() if not key.startswith('AWS_LC_SYS_')}
+        for settings in ({}, inherited):
+            env = dict(clean, PATH=str(fake) + os.pathsep + os.environ['PATH'], SETTINGS_CAPTURE=str(capture),
+                       CARGO_TARGET_DIR=str(self.root / 'target'), **settings)
+            result = subprocess.run(['bash', 'scripts/build-rust-release.sh', target, 'linux-arm64'],
+                                    cwd=tools.ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 42, result.stderr)
+            self.assertEqual(json.loads(capture.read_text()), {'AWS_LC_SYS_USE_SYSTEM': '0'})
+
+
 class CompilerSupervisorTests(CacheFixture):
     def test_windows_cleanup_keeps_taskkill_output_off_cargo_stdout(self):
         runner = self.runner_module()

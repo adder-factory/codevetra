@@ -15274,15 +15274,15 @@ mod tests {
 
     const FULL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::FULL;
     const STRUCTURAL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::STRUCTURAL;
-    // Independently encoded frozen rows reproduce the V38 pins and yield
-    // these V39 pins under the new domain.
+    // Independently encoded frozen rows reproduce the V38 and V39 pins. V40 changes only the
+    // domain: the V39 pins still held with Tree-sitter 0.27.3 before these were derived.
     const PARSER_ONLY_FILE_COUNT: usize = 6;
     const EXPECTED_PARSER_ONLY_DIGEST: &str =
-        "a95efa96765d5aedd79a8082ff2aaba7aecbdd2c16aae4f5661e8a953017f460";
+        "2dc415503636480d0846061c7fe83b04cc06477860c90a49a52969527e365d7a";
     const EXPECTED_PARSER_ONLY_PROJECTION: (usize, usize, usize, usize, usize) = (6, 6, 0, 0, 6);
     const ADMITTED_FAMILY_FILE_COUNT: usize = 14;
     const EXPECTED_ADMITTED_FAMILY_DIGEST: &str =
-        "557258b81e9bbb46e4159cbbfdddac69d3d5dd2dfe24848a38aec32d14b3617e";
+        "edc6ca0e12afd221b52184aa62e7e7a6f20e8ad4613ba6612daa7c37c6f15d68";
     const EXPECTED_ADMITTED_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =
         (14, 33, 19, 6, 33);
     const GENERIC_FAMILY_FILE_COUNT: usize = 28;
@@ -15309,7 +15309,7 @@ mod tests {
     // references and centrality; bridge_digest_proof then removes six alias
     // links to recover 04a9f9b9... exactly under the V23 domain.
     const EXPECTED_GENERIC_FAMILY_DIGEST: &str =
-        "3d17bcc75487502ea7bcc87314ba46b1acd26e64b9477a1c365a785db95d67bf";
+        "2a72994313d3fc5a2e84a6c7f0c4fc9b9c8db42efe6c76b4c3da421547f4c383";
     const EXPECTED_GENERIC_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =
         (28, 260, 292, 135, 260);
     const CUSTOM_FAMILY_FILE_COUNT: usize = 13;
@@ -15320,7 +15320,7 @@ mod tests {
     // frameworks::routes::mybatis_local_sql_roles_preserve_the_frozen_custom_digest
     // regression removes the hint and compares every fact table and digest.
     const EXPECTED_CUSTOM_FAMILY_DIGEST: &str =
-        "b5d12900e205084683a275257748e40fe81bbe461a1074caa4714906b60d0ebe";
+        "7b29ebd486c5505026cdfbbaf74ae183be5dd1330cc59893507ccc00517c8f25";
     // A Liquid `{% render %}` partner is a Component as well as an Import
     // (+1 symbol and its containment).
     const EXPECTED_CUSTOM_FAMILY_PROJECTION: (usize, usize, usize, usize, usize) =

@@ -1,4 +1,4 @@
-nextest-version = "0.9.152"
+nextest-version = "0.9.155"
 
 [profile.default]
 test-threads = 2

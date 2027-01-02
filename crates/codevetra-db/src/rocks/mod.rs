@@ -5,7 +5,7 @@
 //! Blocking operations belong on the runtime's supervised storage worker.
 
 /// Exact native storage engine version reviewed with the Rust adapter.
-pub const ENGINE_VERSION: &str = "11.12.0";
+pub const ENGINE_VERSION: &str = "11.14.0";
 
 mod arithmetic;
 mod engine;
@@ -71,6 +71,15 @@ pub enum RocksError {
     /// A newer binary owns an incompatible durable format.
     #[error("RocksDB storage format is incompatible with this executable")]
     Format,
+    /// A newer binary wrote a generation this executable cannot interpret. The
+    /// store is refused before it is opened for writing, so it stays unchanged.
+    #[error(
+        "this project's RocksDB state was written by a newer CodeVetra (contract V{contract}); upgrade, or move this state aside and reindex"
+    )]
+    NewerContract {
+        /// Number of the unknown generation-digest contract.
+        contract: i16,
+    },
     /// Stored bytes violated their typed contract.
     #[error("RocksDB stored value violates its {field} contract")]
     Corrupt {
