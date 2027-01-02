@@ -14,6 +14,29 @@ use super::{
     RocksQueryResult, RocksStatus,
 };
 
+#[derive(Clone, Default)]
+struct IndexHost {
+    observer: Option<Arc<dyn codevetra_indexer::NativeIndexObserver>>,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+tokio::task_local! {
+    static INDEX_HOST: IndexHost;
+}
+
+/// Observe only index attempts made by this job, including retries and forced imports.
+/// A watcher can withdraw from host admission on shutdown without interrupting
+/// an already admitted publication.
+pub async fn with_index_host<T>(
+    observer: Option<Arc<dyn codevetra_indexer::NativeIndexObserver>>,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    work: impl Future<Output = T>,
+) -> T {
+    INDEX_HOST
+        .scope(IndexHost { observer, shutdown }, work)
+        .await
+}
+
 #[derive(Default)]
 pub(super) struct OperationRegistry {
     closed: bool,
@@ -112,12 +135,21 @@ impl RocksProjectRuntime {
     /// Preserves the previous complete graph on preparation or staging failure.
     pub async fn index(
         self: &Arc<Self>,
-        options: RocksIndexOptions,
+        mut options: RocksIndexOptions,
         request: &StorageRequest,
     ) -> Result<RocksIndexReport, RocksProjectError> {
+        // Capture before crossing the owned task boundary.
+        let host = INDEX_HOST.try_with(Clone::clone).unwrap_or_default();
+        if let Some(observer) = host.observer {
+            options
+                .progress
+                .get_or_insert_default()
+                .set_observer(observer);
+        }
         self.owned_operation(request, move |runtime, control| async move {
             let progress = options.progress.clone();
-            let result = Box::pin(runtime.index_inner(options, &control)).await;
+            let result =
+                Box::pin(runtime.index_inner(options, &control, host.shutdown.as_ref())).await;
             if let Some(progress) = progress {
                 progress
                     .finish(result.is_ok(), control.check().is_err())

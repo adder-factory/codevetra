@@ -55,6 +55,12 @@ control path; a CLI result does not prove an already-open host restarted MCP.
 For SSH registrations, run CLI checks and index operations on the server mirror.
 The client checkout does not need a local database.
 
+After `_meta.ownerChanged`, discard prior job and task IDs, delta cursors and
+source handles. Check `codevetra_status` before starting work again. The
+previous job outcome is unverified. The MCP session stays connected.
+Use a current session job ID to cancel after a handoff. Macro steps use
+the same checks. On `owner_busy`, wait one second and retry the source scan.
+Check `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots` in status.
 `codevetra_node` filters by `kind` (CLI `node --kind`), prefers exact case,
 then uses `scope.changedPaths` to break ties. Inspect ambiguity candidates
 with a listed `symbolId`. Lexical search accepts 1 to 32 distinct terms

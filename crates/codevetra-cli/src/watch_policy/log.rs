@@ -57,6 +57,7 @@ pub(super) fn append(
     root: &Path,
     event: &'static str,
     code: Option<&'static str>,
+    peaks: Option<super::memory::Peaks>,
 ) -> io::Result<()> {
     let root = fs::canonicalize(root)?;
     let state = codevetra_config::project_state_directory(&root).map_err(|_| denied())?;
@@ -77,10 +78,16 @@ pub(super) fn append(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let entry = format!(
-        "{}\n",
-        serde_json::json!({"atUnixMillis":now, "event":event, "code":code})
-    );
+    let mut fields = serde_json::json!({"atUnixMillis":now, "event":event, "code":code});
+    if let Some(peaks) = peaks {
+        fields["operationId"] = serde_json::json!(peaks.id);
+        fields["stage"] = serde_json::json!(peaks.stage);
+        fields["peakRssKiB"] = serde_json::json!(peaks.rss_kib);
+        if !peaks.stages.is_empty() {
+            fields["stagePeakRssKiB"] = serde_json::json!(peaks.stages);
+        }
+    }
+    let entry = format!("{fields}\n");
     let bytes = u64::try_from(entry.len()).map_err(|_| denied())?;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND;
     let mut file = open_log(&dir, CURRENT, flags)?;
@@ -109,7 +116,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let project = tempfile::tempdir()?;
         let root = project.path();
-        append(root, "ready", None)?;
+        append(root, "ready", None, None)?;
         let dir = root.join(".codevetra/logs");
         fs::OpenOptions::new()
             .write(true)
@@ -139,14 +146,14 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let project = tempfile::tempdir()?;
         let root = project.path();
-        append(root, "ready", None)?;
+        append(root, "ready", None, None)?;
         let dir = root.join(".codevetra/logs");
         let log = dir.join(CURRENT);
         fs::OpenOptions::new()
             .write(true)
             .open(&log)?
             .set_len(SEGMENT_BYTES)?;
-        append(root, "index_failure", Some("parse_failed"))?;
+        append(root, "index_failure", Some("parse_failed"), None)?;
         assert_eq!(fs::metadata(dir.join(PREVIOUS))?.len(), SEGMENT_BYTES);
         assert_eq!(fs::metadata(&log)?.mode() & 0o777, 0o600);
         assert!(fs::read_to_string(&log)?.contains("parse_failed"));
@@ -154,7 +161,7 @@ mod tests {
         let foreign = root.join("preserve");
         fs::write(&foreign, b"untouched")?;
         std::os::unix::fs::symlink(&foreign, &log)?;
-        assert!(append(root, "ready", None).is_err());
+        assert!(append(root, "ready", None, None).is_err());
         assert_eq!(fs::read(&foreign)?, b"untouched");
         Ok(())
     }

@@ -380,7 +380,7 @@ async fn restricted_proxy_cannot_run_a_disabled_tool_through_a_full_owners_macro
             .is_some_and(|text| text.contains("authorization ceiling"))
     );
     let owner_permitted = full
-        .call("codevetra_admin", json!({"action":"embedding-status"}))
+        .call("codevetra_admin", json!({"action":"embed"}))
         .await?;
     assert!(
         owner_permitted["error"].is_null() && owner_permitted["result"]["isError"] != true,
@@ -394,6 +394,71 @@ async fn restricted_proxy_cannot_run_a_disabled_tool_through_a_full_owners_macro
         reopened["project"]["snapshot"]["current"]["generation_id"],
         initial
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_recovers_after_watch_restart_with_fresh_jobs_and_handles()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    std::fs::write(root.join("lib.rs"), "pub fn example() {}\n")?;
+    cli(root, &["index", "--format", "json"]).await?;
+    let mut first = super::persistent::start_watch(root).await?;
+    let mut proxy = McpProcess::open(root, &["serve", "--mcp", "--profile", "full"]).await?;
+    let offer = json!({"format":"read","file":"lib.rs","sourceReuse":"offer"});
+    let original = proxy.call("codevetra_files", offer.clone()).await?;
+    let handle = original["result"]["structuredContent"]["evidence"]["source"]["sourceHandle"]
+        .as_str()
+        .ok_or("missing source handle")?;
+    let job = json!({"action":"embed"});
+    let first_job = proxy.call("codevetra_admin", job.clone()).await?;
+    assert_eq!(first_job["result"]["structuredContent"]["jobId"], 1);
+    tokio::time::timeout(Duration::from_secs(20), first.kill()).await??;
+    let mut second = super::persistent::start_watch(root).await?;
+    let recover = json!({"format":"read","sourceHandle":handle});
+    let stale = proxy.call("codevetra_files", recover.clone()).await?;
+    assert_eq!(stale["result"]["_meta"]["code"], "conflict", "{stale}");
+    assert!(stale.to_string().contains("source handle"), "{stale}");
+    let replacement = proxy.call("codevetra_admin", job).await?;
+    assert_eq!(
+        replacement["result"]["_meta"]["ownerChanged"], "true",
+        "{replacement}"
+    );
+    let id = replacement["result"]["structuredContent"]["jobId"]
+        .as_u64()
+        .ok_or("replacement job missing")?;
+    assert_ne!(id, 1);
+    let rejected = proxy
+        .call("codevetra_admin", json!({"action":"cancel","jobId":1}))
+        .await?;
+    assert_eq!(
+        rejected["result"]["_meta"]["code"], "conflict",
+        "{rejected}"
+    );
+    let latest = proxy
+        .call("codevetra_admin", json!({"action":"status","jobId":id}))
+        .await?;
+    assert_eq!(
+        latest["result"]["structuredContent"]["jobId"], id,
+        "{latest}"
+    );
+    let stale = proxy.call("codevetra_files", recover).await?;
+    assert_eq!(stale["result"]["_meta"]["code"], "conflict", "{stale}");
+    let renewed = proxy.call("codevetra_files", offer).await?;
+    let source = &renewed["result"]["structuredContent"]["evidence"]["source"];
+    let read = proxy
+        .call(
+            "codevetra_files",
+            json!({"format":"read","sourceHandle":source["sourceHandle"]}),
+        )
+        .await?;
+    assert_eq!(
+        read["result"]["structuredContent"]["source"]["excerpt"]["text"], "pub fn example() {}\n",
+        "{read}"
+    );
+    proxy.close().await?;
+    tokio::time::timeout(Duration::from_secs(20), second.kill()).await??;
     Ok(())
 }
 

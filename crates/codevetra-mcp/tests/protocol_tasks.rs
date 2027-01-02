@@ -70,8 +70,13 @@ impl ToolHandler for Jobs {
                 return Err(ToolError::safe(ToolErrorCode::NotFound, "no such job")
                     .unwrap_or_else(|error| panic!("fixture error: {error}")));
             }
-            Ok(ToolResult::text(self.get())
-                .with_structured_content(Map::from_iter([("state".to_owned(), json!(self.get()))])))
+            let result = ToolResult::text(self.get())
+                .with_structured_content(Map::from_iter([("state".to_owned(), json!(self.get()))]));
+            Ok(if call.arguments.contains_key("afterHandoff") {
+                result.with_owner_change()
+            } else {
+                result
+            })
         })
     }
 
@@ -252,16 +257,41 @@ async fn cancelling_a_task_cancels_its_job_and_forgotten_jobs_end_it() -> TestRe
     }
 
     jobs.set("forgotten");
+    let mut reasons = Vec::new();
     for _ in 0..2 {
         let unknown = client.request("tasks/get", task.clone()).await?;
         assert_eq!(unknown["error"]["code"], -32_602);
         assert_eq!(unknown["error"]["data"]["code"], "unknown_task");
+        reasons.push(unknown["error"]["message"].clone());
     }
+    assert_eq!(reasons, ["Task not found: no such job", "Task not found"]);
     for method in ["tasks/get", "tasks/cancel", "tasks/update"] {
         for params in [json!({"taskId": "unknown"}), json!({})] {
             let unknown = client.request(method, params).await?;
             assert_eq!(unknown["error"]["code"], -32_602, "{method}");
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_handle_still_says_that_the_owner_changed() -> TestResult {
+    let mut client = Client::open(Jobs::new(), true)?;
+    let plain = client.start().await?["result"].take();
+    let handoff = client
+        .request(
+            "tools/call",
+            json!({"name": "job", "arguments": {"action": "start", "afterHandoff": true}}),
+        )
+        .await?["result"]
+        .take();
+    for (handle, changed) in [(&plain, Value::Null), (&handoff, json!("true"))] {
+        assert_eq!(handle["resultType"], "task");
+        assert_eq!(handle["_meta"]["ownerChanged"], changed, "{handle}");
+        assert!(
+            handle["_meta"]["io.modelcontextprotocol/serverInfo"].is_object(),
+            "{handle}"
+        );
     }
     Ok(())
 }

@@ -33,6 +33,12 @@ struct Handle {
     version: u8,
     source: SourceIdentity,
     issued_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issuer: Option<String>,
+}
+
+pub(super) fn issued_by(token: &str, issuer: &str) -> bool {
+    decode(token).is_some_and(|handle| handle.issuer.as_deref() == Some(issuer))
 }
 
 pub(super) struct Reuse {
@@ -271,6 +277,7 @@ impl Projection<'_> {
                 version: 1,
                 source,
                 issued_at: reuse.now,
+                issuer: super::continuation::issuer(),
             })?
         };
         if counts.offered >= MAX_HANDLES {
@@ -327,8 +334,39 @@ pub(super) fn apply(
     projection.sources(&mut payload, 0)?;
     let Projection { counts, reuse, .. } = projection;
     payload["sourceReuse"] = json!({"mode":Value::String(reuse.mode),"handlesOffered":counts.offered,"references":counts.referenced,"newSourceBytes":counts.source_bytes,"reusedSourceBytes":counts.reused_bytes,"ignoredExpiredOrUnknownHandles":reuse.ignored,"retainedServerHistory":0,"handleLifetimeSeconds":LIFETIME_SECONDS,"baselineResultBytes":baseline,"emittedResultBytes":0,"totalResponseBytesSaved":0,"totalResponseBytesAdded":0,"accounting":"JSON serialized MCP ToolResult including text and structured content; excludes transport envelope. References assert client possession, never inspection or safety."});
+    account(payload, &original, baseline, false)
+}
+
+pub(super) fn owner_changed(original: ToolResult) -> Result<ToolResult, ToolError> {
+    let Some(fields) = original.structured_content() else {
+        return Ok(original.with_owner_change());
+    };
+    let Some(baseline) = fields
+        .get("sourceReuse")
+        .and_then(|reuse| reuse.get("baselineResultBytes"))
+        .and_then(Value::as_u64)
+    else {
+        return Ok(original.with_owner_change());
+    };
+    account(
+        Value::Object(fields.clone()),
+        &original,
+        usize::try_from(baseline).map_err(|_| ToolError::internal())?,
+        true,
+    )
+}
+
+fn account(
+    mut payload: Value,
+    original: &ToolResult,
+    baseline: usize,
+    changed: bool,
+) -> Result<ToolResult, ToolError> {
     for _ in 0..8 {
-        let output = result(&payload)?.with_additional_text_from(&original);
+        let mut output = result(&payload)?.with_additional_text_from(original);
+        if changed {
+            output = output.with_owner_change();
+        }
         let bytes = serde_json::to_vec(&output)
             .map_err(|_| ToolError::internal())?
             .len();
