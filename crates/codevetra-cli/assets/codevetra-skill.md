@@ -48,13 +48,26 @@ remain available during indexing.
 | --- | --- |
 | `codevetra_status` | Current generation, counts, and live-source freshness |
 | `codevetra_context` | Intent-aware exact/BM25/hybrid evidence, graph context, affected tests, and live overlay |
-| `codevetra_find` | Exact name/path/reference, BM25, or hybrid candidates |
-| `codevetra_node` | Exact symbol metadata plus bounded source when line provenance is fresh |
+| `codevetra_find` | Exact name/path/reference, fuzzy name tokens, BM25, or hybrid candidates |
+| `codevetra_node` | Select a declaration by ID or name, with optional `kind` and worktree path preferences |
 | `codevetra_graph` | Bounded callers, callees, or reverse impact |
 | `codevetra_affected` | Tests reachable through bounded reverse impact |
 | `codevetra_numerical` | Generation-scoped static numerical evidence, coverage, explanation, and non-executing probe plans |
 | `codevetra_review` | Git-ref plus staged/unstaged/untracked review evidence |
 | `codevetra_admin` | Explicit index/sync/embed job start, status, and cancellation |
+
+For single or batch names, `codevetra_node` filters by `kind`, prefers
+exact case, then breaks ties with `scope.changedPaths`. For example, use
+`codevetra node gate --kind function`. A single missing or ambiguous name
+exits with status 1 on the CLI. Inspect an ambiguous candidate from any
+symbol tool using `codevetra_node` with its listed `symbolId`.
+
+Lexical search accepts 1 to 32 distinct terms, including identifier parts.
+Shorten the query on `lexical_query_terms`. For `read_bytes`, `read_rows`
+or `lexical_workspace_bytes`, try fewer or rarer search terms or exact
+name lookup. For graph reads reduce depth or roots. Follow `nextAction`
+on native limit diagnostics. Retry `finding_computation` after the active
+computation finishes.
 
 The MCP profiles are `coding`, `core`, `full`, `read-only`, and `review`. Use the
 narrowest profile that supports the task. MCP requests have hard input/output

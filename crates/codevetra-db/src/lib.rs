@@ -140,5 +140,5 @@ pub use summary_priority::{
     SummaryPriorityEnqueueReport, SummaryPriorityFailure, SummaryPriorityQueueStats,
 };
 
-pub use database::StorageError;
+pub use database::{NativeBudgetError, StorageError};
 pub use native_database::NativeDatabase as CodeVetraDatabase;

@@ -12,9 +12,9 @@ const INFERRED_RESOURCE_CONFIDENCE: f32 = 0.70;
 const DIRECTORY_ROUTE_CONFIDENCE: f32 = 0.80;
 const UNSUPPORTED_NAMESPACE_BYTES: usize = 1_025;
 const RESOURCE_LIMIT: usize = 256;
-// The same independently encoded rows reproduce both the V38 and V39 pins.
+// The same independently encoded rows reproduce both the V39 and V40 pins.
 const PREVIOUS_CUSTOM_FAMILY_DIGEST: &str =
-    "b5d12900e205084683a275257748e40fe81bbe461a1074caa4714906b60d0ebe";
+    "7b29ebd486c5505026cdfbbaf74ae183be5dd1330cc59893507ccc00517c8f25";
 
 #[test]
 fn flutter_route_widgets_bind_to_the_explicit_import_and_keep_ambiguity() {

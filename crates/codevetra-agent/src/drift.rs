@@ -93,6 +93,9 @@ pub struct FileDriftReport {
 /// Credential- and path-safe file-drift failure.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum FileDriftError {
+    /// A native evidence request exceeded a named allowance or deadline.
+    #[error(transparent)]
+    Budget(codevetra_db::NativeBudgetError),
     /// Live discovery found an oversized marker.
     #[error(transparent)]
     IgnoreMarkerTooLarge(crate::IgnoreMarkerLimit),
@@ -116,6 +119,17 @@ pub enum FileDriftError {
     Cancelled,
 }
 
+impl From<StorageError> for FileDriftError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::CurrentGenerationChanged => Self::GenerationChanged,
+            _ => error
+                .native_budget()
+                .map_or(Self::StorageUnavailable, Self::Budget),
+        }
+    }
+}
+
 impl ProjectRuntime {
     /// Compare supported live source with the current PostgreSQL manifest.
     /// Without a threshold, modified means an exact digest mismatch; with a
@@ -133,15 +147,13 @@ impl ProjectRuntime {
         let before = self
             .database()
             .project_snapshot_by_root(self.root_identity())
-            .await
-            .map_err(|_| FileDriftError::StorageUnavailable)?
+            .await?
             .ok_or(FileDriftError::NotIndexed)?;
         let current = before.current.as_ref().ok_or(FileDriftError::NotIndexed)?;
         let fingerprints = self
             .database()
             .current_file_fingerprints(&before.project_id)
-            .await
-            .map_err(|error| map_storage_error(&error))?;
+            .await?;
         let permit = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(FileDriftError::Cancelled),
@@ -177,8 +189,7 @@ impl ProjectRuntime {
         let after = self
             .database()
             .project_snapshot_by_root(self.root_identity())
-            .await
-            .map_err(|_| FileDriftError::StorageUnavailable)?;
+            .await?;
         let unchanged = after.as_ref().is_some_and(|snapshot| {
             snapshot.project_id == before.project_id
                 && snapshot.current.as_ref().is_some_and(|observed| {
@@ -352,13 +363,6 @@ fn modification_milliseconds(metadata: &std::fs::Metadata) -> u64 {
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .and_then(|duration| u64::try_from(duration.as_millis()).ok())
         .unwrap_or(0)
-}
-
-fn map_storage_error(error: &StorageError) -> FileDriftError {
-    match error {
-        StorageError::CurrentGenerationChanged => FileDriftError::GenerationChanged,
-        _ => FileDriftError::StorageUnavailable,
-    }
 }
 
 #[cfg(test)]

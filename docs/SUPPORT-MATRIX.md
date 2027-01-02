@@ -467,9 +467,20 @@ emits and where it deliberately stops.
   (`#[derive(..)]`) as `decorates` references owned by the item they precede.
   A `macro_rules!` defined in the same file whose rules bind only expression
   or literal fragments reads constants in its arguments.
-- These enrichment facts are optional: a dense generated file whose output
-  would exceed its per-file limit with them is extracted again without them
-  and carries the non-degrading `optional_facts_omitted` diagnostic; see
+- In Rust, local values shadow bare calls within their lexical scope.
+  Destructuring binds the payload names and leaves the constructor visible.
+  A tuple-variant call targets the variant under its visible enum. Static
+  Cargo lookup follows local path dependencies in unconditional
+  `[dependencies]` only, including inherited workspace entries. The
+  library name comes from `[lib] name` or the package
+  default. An explicit `package` selects the dependency key as the alias.
+  Trait impls use the declaring module's imports, including nested groups
+  inside inline and test modules. An `implements` edge starts at the proven
+  implementing type. A type brought into scope only by `use` can still leave
+  the file as the source. See [Rust resolution](v2/EXTRACTION.md#resolution).
+- If optional syntax enrichment would push a file past its output limit,
+  the extractor retries without that enrichment and records the non-degrading
+  `optional_facts_omitted` diagnostic. See
   [native extraction](v2/EXTRACTION.md#parsing-and-facts).
 
 </details>

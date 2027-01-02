@@ -57,6 +57,12 @@ job outcome is unverified. The MCP session stays connected.
 Use a current session job ID to cancel after a handoff. Macro steps use
 the same checks. On `owner_busy`, wait one second and retry the source scan.
 Check `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots` in status.
+`codevetra_node` filters by `kind` (CLI `node --kind`), prefers exact case,
+then uses `scope.changedPaths` to break ties. Inspect ambiguity candidates
+with a listed `symbolId`. Lexical search accepts 1 to 32 distinct terms
+including identifier parts. Follow named budget guidance. Try fewer or
+rarer terms for search and reduce depth or roots for graph traversals.
+Retry `finding_computation` once the active computation finishes.
 
 If legacy `.cartograph/` state exists, stop its host and run
 `codevetra migrate-name --project-path <project>` before indexing. Preserve the

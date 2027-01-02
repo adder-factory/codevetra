@@ -950,6 +950,18 @@ fn invocation_from_matches(
             },
         )?;
     }
+    // A single positional node name has the same failure semantics as
+    // --symbol. Keep the explicit MCP symbols array a partial-result batch.
+    if spec.command_name == "node"
+        && !arguments.contains_key("symbol")
+        && let Some([name]) = arguments
+            .get("symbols")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+    {
+        arguments.insert("symbol".to_owned(), name.clone());
+        arguments.remove("symbols");
+    }
     let render_mode = apply_compatibility_matches(CompatibilityContext {
         stdin: StdinOwner::from_matches(matches),
         spec,

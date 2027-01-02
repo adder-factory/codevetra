@@ -22,6 +22,12 @@ const NAMESPACE: StateNamespace = StateNamespace::Embeddings;
 
 pub(crate) fn feature_error(error: SemanticStorageError) -> StorageError {
     match error {
+        SemanticStorageError::NativeCapacityExceeded { resource } => {
+            StorageError::NativeCapacityExceeded { resource }
+        }
+        SemanticStorageError::StatementTimeout { operation } => {
+            StorageError::StatementTimeout { operation }
+        }
         SemanticStorageError::InvalidInput { field } => StorageError::InvalidInput { field },
         SemanticStorageError::CorruptStoredValue { field } => {
             StorageError::CorruptStoredValue { field }
@@ -186,6 +192,10 @@ impl From<RocksError> for SemanticStorageError {
 impl From<StorageError> for SemanticStorageError {
     fn from(error: StorageError) -> Self {
         match error {
+            StorageError::NativeCapacityExceeded { resource } => {
+                Self::NativeCapacityExceeded { resource }
+            }
+            StorageError::StatementTimeout { operation } => Self::StatementTimeout { operation },
             StorageError::InvalidInput { field } => Self::InvalidInput { field },
             StorageError::CurrentGenerationChanged => Self::CurrentGenerationChanged,
             StorageError::GenerationNotFound => Self::CurrentGenerationUnavailable,

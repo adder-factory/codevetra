@@ -681,6 +681,7 @@ fn map_git_error(error: ReviewError) -> HistoryIndexError {
             HistoryIndexError::GitOutputInvalid
         }
         ReviewError::GitUnavailable
+        | ReviewError::Budget(_)
         | ReviewError::GitDeadlineExceeded
         | ReviewError::GitCommandFailed
         | ReviewError::ProjectRootUnavailable

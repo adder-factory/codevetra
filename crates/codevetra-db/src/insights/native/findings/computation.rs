@@ -18,7 +18,9 @@ pub(super) async fn prepare(
         .finding_computation
         .clone()
         .try_lock_owned()
-        .map_err(|_| StorageError::NativeCapacityExceeded)?;
+        .map_err(|_| StorageError::NativeCapacityExceeded {
+            resource: "finding_computation",
+        })?;
     let initial = database
         .state_with_request(
             crate::rocks::StateAccess::read_only(None),

@@ -192,6 +192,55 @@ impl NativeDatabase {
         .await
     }
 
+    /// Resolve a simple or qualified name, applying kind, exact case and
+    /// preferred paths before retaining a bounded prefix in source order. An empty
+    /// or unrelated path selection leaves the global matches available.
+    /// # Errors
+    /// Rejects invalid input, changed publication and exhausted read budgets.
+    pub async fn resolve_current_symbols_by_name(
+        &self,
+        request: ExactTextLookup<'_>,
+        kind: Option<codevetra_domain::SymbolKind>,
+        preferred: impl Fn(&NormalizedPath) -> bool + Send + 'static,
+    ) -> Result<Vec<CurrentSymbolRecord>, StorageError> {
+        self.require_project(request.project_id)?;
+        validate_limit(request.limit, MAX_LOOKUP_LIMIT)?;
+        let name = validate_exact_text(request.text, "name")?.to_owned();
+        self.graph(
+            request.expected_generation_id,
+            DEFAULT_INTERACTIVE_READ_TIMEOUT,
+            move |graph, budget| {
+                let folded = name.to_lowercase();
+                let mut best = (false, false);
+                let mut rows = RankedRows::new(usize::from(request.limit), symbol_order);
+                graph.visit_symbols_named(budget, Some(&name), |symbol, budget| {
+                    if kind.is_some_and(|kind| kind.as_str() != symbol.symbol_kind) {
+                        return Ok(());
+                    }
+                    let full = &symbol.qualified_name;
+                    let simple = simple_name(full);
+                    let exact = full == &name || simple == name;
+                    // A generation without name postings visits every symbol.
+                    if !exact && full.to_lowercase() != folded && simple.to_lowercase() != folded {
+                        return Ok(());
+                    }
+                    let record = symbol_record(symbol, graph, budget)?;
+                    let priority = (exact, preferred(record.path()));
+                    if priority > best {
+                        rows.truncate(0);
+                        best = priority;
+                    }
+                    if priority == best {
+                        rows.insert(record);
+                    }
+                    Ok(())
+                })?;
+                Ok(rows.into_vec())
+            },
+        )
+        .await
+    }
+
     /// Resolve declarations owned by one indexed file.
     /// # Errors
     /// Rejects invalid bounds, project identity, or a changed publication.
