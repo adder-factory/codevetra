@@ -242,6 +242,11 @@ they never run the historical binary.
 
 ## Validation evidence
 
+The [Rust workspace tests](../crates/codevetra-indexer/src/native_pipeline/tests/rust_workspace.rs)
+check local call shadowing, constructor and variant targets, Cargo library names
+and aliases, and trait implementations in inline modules against V40. The
+published fixture exercises incoming `calls` and `implements` queries.
+
 Rust test surfaces include the focused extractor family suites under
 `crates/codevetra-extract/tests/`, the frozen v1.1.33 oracle for TypeScript,
 JavaScript, TSX, JSX, C, C++, Java, and C# (`tests/v1_oracle.rs`), the

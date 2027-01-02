@@ -29,10 +29,10 @@ use std::{
 };
 
 type BenchResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
-// Independent encoding of the TypeScript fixture reproduces its V38 digest
-// and yields this V39 identity with identical rows.
+// Independent encoding of the TypeScript fixture reproduces its V39 digest
+// and yields this V40 identity with identical rows.
 const EXPECTED_LOGICAL_DIGEST: &str =
-    "b039cad68c1ec0de5f53736c9a3bd64acc5989d85033be93797fd6a21b687d42";
+    "503a522ad582473686e23620c6f0ab984fa5b9e797f991b61b2e40fd19b39f22";
 const NATIVE_WORKER_POLICY: WorkerPolicy = WorkerPolicy {
     threads: 2,
     pending_jobs: 32,

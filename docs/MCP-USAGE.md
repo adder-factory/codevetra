@@ -1153,6 +1153,13 @@ identify a cursor token by containment alone. Ambiguous resolution returns its
 candidate definitions without starting a reference query. Whitespace/comments
 have no exact occurrence; an enclosing function is never a replacement target.
 
+For Rust, `native-rust-local-call` in an occurrence's `resolution_provenance`
+means a local value such as a closure shadows an item with the same name.
+The occurrence has no declaration target, so a callers query on that item
+omits the local call. For a resolved `Anchor::Symbol(id)` constructor, query
+the `Symbol` variant for callers. See [Rust resolution](v2/EXTRACTION.md#resolution)
+for Cargo names and trait implementation ownership.
+
 `navigate implementation` follows indexed `implements` and `overrides`
 relationships, preserving confidence and provenance. Without those relationships
 the result explicitly reports unsupported evidence, not proof that no
