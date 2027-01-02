@@ -4,7 +4,7 @@
 [Coverage report](LANGUAGE-COVERAGE-REPORT.md) ·
 [Extension guide](EXTENDING-EXTRACTORS-RESOLVERS.md)
 
-CodeVetra v2 links pinned Rust tree-sitter grammar crates. It does not ship or
+CodeVetra links pinned Rust tree-sitter grammar crates. It does not ship or
 load the v1 WebAssembly grammar directory.
 
 ## Release inventory
@@ -41,7 +41,7 @@ Adding or upgrading a grammar requires more than a successful parser load:
 4. test declarations, references, malformed syntax, cancellation, bounds, and
    literal safety;
 5. prove deterministic output under every supported worker count;
-6. publish the language corpus to live PostgreSQL/ParadeDB and verify BM25;
+6. publish the language corpus to RocksDB and verify BM25 search;
 7. run `cargo deny --all-features check` and the complete release gates.
 
 See [the native extension guide](EXTENDING-EXTRACTORS-RESOLVERS.md) for the

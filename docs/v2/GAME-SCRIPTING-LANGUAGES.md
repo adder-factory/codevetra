@@ -7,12 +7,12 @@ Last implementation audit: 2026-12-03 (`v4.0.16`).
 
 Research inventory last reviewed: 2026-08-02 (`v2.1.7`).
 
-CodeVetra v2.1.42 recognizes 132 native source-language modes. Seventy-three
+CodeVetra recognizes 134 native source-language modes. Seventy-three
 remain the byte-for-byte v1.1.33 parity floor, TOML remains an additive v2 mode,
 52 dedicated game, modding, and interactive-fiction scripting modes were
 introduced in v2.1.7, WGSL and Metal were added in v2.1.12, Slang and WESL
-were added in v2.1.15, and Ada/SPARK and VHDL were added in v2.1.27. Rhai is
-included in the 52.
+were added in v2.1.15, Ada/SPARK and VHDL were added in v2.1.27, and Kamailio and
+rtpengine were added in v3.0.5. Rhai is included in the 52.
 
 This page defines what “all game scripting languages” means for the release. It
 is a researched and testable support boundary, not a claim that every private
@@ -130,7 +130,7 @@ so would replace an existing v1 result:
 | `.txt` | unsupported outside existing v1 path rules | ChoiceScript `scenes/` commands, Paradox script directory plus executable block markers, `DECORATE`, or `zscript.txt` |
 
 `for_v1_normalized_path_with_source` uses a separate frozen classifier, so an
-Enforce `.c` remains C and a Torque `.cs` remains C# for v1 import parity.
+Enforce `.c` remains C and a Torque `.cs` remains C# for v1 parity.
 
 ## Research trail
 

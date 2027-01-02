@@ -349,7 +349,7 @@ RocksDB generations carry this contract directly:
 
 Framework extraction runs only after an explicit, deterministic detection
 signal. It must have hard file/node/byte limits and emit ordinary typed facts so
-the same canonical reducer, digest, COPY, validation, and publication rules
+the same canonical reducer, digest, validation, and publication rules
 apply.
 
 A cross-language bridge consumes existing facts from both languages. It must:

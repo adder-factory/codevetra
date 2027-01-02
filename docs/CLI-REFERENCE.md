@@ -18,9 +18,9 @@ subcommand help remains the authority for every option and default.
 [Shell setup and manual](#command-help-and-shell-setup) ·
 [MCP equivalents](#mcp-tools-and-cli-equivalents) ·
 [MCP and agent configuration](#mcp-and-agent-configuration) ·
-[Upgrade](#upgrade) · [Database lifecycle](#database-lifecycle) ·
+[Upgrade](#upgrade) · [Database operations](#native-database-operations) ·
 [LLM credentials](#llm-credentials-and-local-backend-state) ·
-[Database selection](#database-selection) ·
+[Storage selection](#native-storage-selection) ·
 [Exit and error behavior](#exit-and-error-behavior)
 
 ## Find the right surface

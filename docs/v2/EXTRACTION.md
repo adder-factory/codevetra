@@ -4,10 +4,17 @@
 [Language matrix](../SUPPORT-MATRIX.md) ·
 [Extension guide](../EXTENDING-EXTRACTORS-RESOLVERS.md)
 
-CodeVetra v2 extracts every v1.1.33 language mode in Rust. The extractor owns
+CodeVetra extracts every v1.1.33 language mode in Rust. The native pipeline owns
 bounded project discovery, exact source snapshots, grammar or custom structural
 parsing, structural facts, deterministic resolution, and canonical generation
-input. It does not depend on PostgreSQL, MCP, or an LLM.
+input. Its facts do not depend on MCP or an LLM. Each project stores the result in
+its own [RocksDB database](../STORAGE-BACKENDS.md).
+
+> [!NOTE]
+> **History.** In v2, PostgreSQL stored each generation and could reduce large
+> ones, and ParadeDB ranked search results. Cartograph v3.0.0 replaced both with
+> the native pipeline on this page. The v2 measurements are kept as
+> [historical benchmarks](benchmarks/README.md).
 
 **On this page:** [Language families](#supported-language-families) ·
 [Source boundary](#source-boundary) ·
@@ -35,7 +42,7 @@ implementation is divided into:
 | Conservative grammar-backed structural walker | ABAP, GraphQL, HTML, Prisma, SQL, and YAML (GraphQL, Prisma, and SQL have schema-aware slices) |
 | Parser-only structural file documents | CSS, embedded templates, JSDoc, JSON/Jupyter, and regex sources |
 | Custom host + embedded JavaScript-family walker | Svelte and Vue: the host scans markup; `<script>` blocks and template expressions run through the JavaScript/TypeScript walker |
-| Bounded custom scanners | Aura, BG3 Anubis/resources/stats, Liquid, Osiris, properties, TOML, VB6, Visualforce, MyBatis XML, Delphi `.dfm`/`.fmx` form files (inside the Pascal mode), and the [researched game-scripting inventory](GAME-SCRIPTING-LANGUAGES.md) |
+| Bounded custom scanners | Aura, BG3 Anubis/resources/stats, Liquid, Osiris, properties, TOML, VB6, Visualforce, MyBatis XML, Delphi `.dfm`/`.fmx` form files (inside the Pascal mode), Kamailio and rtpengine configuration, and the [researched game-scripting inventory](GAME-SCRIPTING-LANGUAGES.md) |
 
 The strategy for every mode is listed in the
 [coverage report](../LANGUAGE-COVERAGE-REPORT.md#strategy-families), and what
@@ -105,8 +112,7 @@ Two boundaries are explicit rather than silently absent:
   a structured channel and is not yet implemented.
 
 Unknown extensions are excluded by discovery and rejected when explicitly read.
-They do not produce a misleading “successful empty graph.” The v1 PostgreSQL
-importer applies the same language boundary.
+They do not produce a misleading “successful empty graph.”
 
 ## Source boundary
 
@@ -142,7 +148,7 @@ guide](../PERF-TUNING.md) gives the stamp and memory bounds.
 Freshness is the digest of an exact file count followed by normalized
 path/content-digest pairs in deterministic order. The encoding lives in
 `codevetra-domain::SourceManifestDigestBuilder` and is shared by agent status,
-source context, indexing, and v1 import. An exact set mismatch fails closed.
+source context, and indexing. An exact set mismatch fails closed.
 
 Generation freshness additionally requires the current native generation-digest
 contract. V40 has two causes. It accounts for Rust local call targets, Cargo library
@@ -196,8 +202,8 @@ project reports stale once and publishes current-contract facts.
 
 After an upgrade from an older contract, unchanged source remains stale until a
 normal index publishes current-contract facts. This contract check stays
-separate from the source-manifest digest so v1 import still compares exact
-checkout bytes rather than a binary-specific identity.
+separate from the source-manifest digest, which identifies exact checkout bytes
+and not the binary that read them.
 
 <details>
 <summary>Details: generation-digest contract history (V5–V40)</summary>
@@ -400,8 +406,9 @@ Structural-health extraction also retains bounded context, not raw literals:
 - returned-object facade factories retain their delegate count;
 - clone profiles retain domain-separated identifier fingerprints only.
 
-These V8 facts let PostgreSQL findings explain why a site was actionable or
-abstained without persisting a URL, identifier, or source expression.
+These facts, added in V8, let structural-health findings explain why a site was
+actionable or abstained without persisting a URL, identifier, or source
+expression.
 
 ## Resolution
 
@@ -611,7 +618,7 @@ Implemented language-level behavior includes:
 > parity remains a separate release gate; a language being native never implies
 > that every framework hook for that language is complete. Expansion follows the
 > [native extension guide](../EXTENDING-EXTRACTORS-RESOLVERS.md) and must add the
-> complete discovery/parser/resolution/search/import/freshness contract.
+> complete discovery/parser/resolution/search/freshness contract.
 
 ## Deterministic canonical generation
 
@@ -623,31 +630,33 @@ The indexer converts extracted files into canonical facts:
 - deterministic row ordering and logical digest;
 - literal row/count/byte admission reports.
 
-Resolution output has one stable logical reduction contract and two physical
-paths. The memory path reduces in Rust before bounded COPY. The PostgreSQL path
-lazily forms parse work as it enters the bounded scheduler, admitting at most
-64 files and 64 MiB of combined source per item. Parallel worker completion
+Resolution output has one stable logical reduction contract. The reducer sorts
+the six canonical tables in Rust memory, validates their rows and
+cross-references, and computes the logical digest. Parallel worker completion
 order cannot affect IDs, rows, digest, or BM25 document identity.
 
 <details>
-<summary>Details: PostgreSQL reduction path, replay identity, and parser reuse</summary>
+<summary>Details: memory ceilings, work items, and publication</summary>
 
-A file is never split across items (the 32 MiB per-file ceiling keeps every
-file below the item bound), and queued work receives its deadline only when
-admitted. The path references immutable cached payloads
-when possible, validates file-local output, and COPY-publishes typed unordered
-facts behind the exact staging/lease fence. It reduces 64 deterministic UUID
-partitions for each of the six canonical relations in four-partition
-transaction groups. Each group proves conflicts and cross-relations before
-atomically replacing raw evidence with canonical rows. Extracted batch identity
-and file/byte windows use logical payload digests rather than inline-versus-cache
-storage, so either representation replays idempotently; different bytes for an
-existing sequence fail closed.
+The complete generation must fit `maxGenerationBytes`: 1 GiB by default, 8 GiB
+at most. Resolution and validation each have their own working limit of four
+times that ceiling. A generation over a limit fails before publication, and the
+last complete generation stays current.
 
-One spill parse item reuses one `NativeExtractor` per encountered language,
-matching the extractor's reusable-parser contract while keeping the item and
-payload bounds unchanged. Hot AST cancellation polls read monotonic watch
+Each read or parse item holds one file, and a file is never split. The default
+per-file ceiling is 32 MiB. An item receives its deadline when it enters the
+bounded scheduling window. Hot AST cancellation polls read monotonic watch
 versions atomically and retain exact parent/stage/deadline behavior.
+
+Canonical facts that fit the 128 MiB storage input allowance go to the publisher
+as they are. Larger facts are first packed into lossless, checksummed blocks of
+up to 64 KiB. Packing does not change the logical digest.
+
+The publisher checks the base generation, reserves the writer, and writes only
+records that differ from the base, plus tombstones, in bounded batches. It then
+builds the adjacency, name, and lexical indexes. One synced atomic batch makes
+the sealed generation current. Readers keep the previous snapshot until then. A
+failed or cancelled attempt never becomes current.
 
 </details>
 
@@ -655,58 +664,71 @@ versions atomically and retain exact parent/stage/deadline behavior.
 
 ```text
 discover
-  -> bounded read/hash
-  -> bounded tree-sitter parse/extract batches -> cache-backed spill
-  -> compact resolution preparation -> parallel per-file resolve -> typed COPY
-  -> memory canonical reduce, or PostgreSQL partitioned reduce
-  -> exact streamed digest / publish
+  -> parallel bounded read/hash
+  -> parallel bounded parse/extract, with parse-cache reuse
+  -> ordered cross-file resolve and derived evidence
+  -> optional SCIP overlay
+  -> canonical reduce / validate / digest
+  -> prepare storage input -> atomic RocksDB publish
 ```
 
-The supervisor and stage runner enforce:
+The supervisor, stage runner, and storage workers enforce:
 
 - file-count- and source-byte-aware 1/2/4/8/16 worker selection with
-  caller/hardware caps;
+  caller/hardware caps, for the read and parse stages;
 - bounded queues, tasks, per-item bytes, retained output, and total operation
   memory model;
 - distinct per-file extraction limits: completed retained output is capped at
   32 times source bytes plus a fixed allowance, while transient parser/fact
   construction is reserved at 64 times source bytes plus its fixed allowance;
 - input sequence numbers and ordered reduction;
-- item/stage/operation/COPY/heartbeat/cancellation deadlines;
+- item/stage/operation/storage-call/no-progress/cancellation deadlines;
 - cancellation polling inside discovery, reads, parser callbacks, resolution,
-  reduction, and database work;
+  reduction, and storage work;
 - abort/reap/poison behavior when a worker panics, hangs, times out, or its
   caller future is dropped;
-- exact lease ownership and rollback before publication.
+- exact writer ownership and base-generation checks before publication.
 
-`generationStorage: "auto"` keeps small projects on the memory path and selects
-PostgreSQL for a large file count, indexed-source size, or conservative
-source-to-generation expansion estimate. PostgreSQL spill removes the complete
-extraction/resolver/canonical payload from Rust memory and applies independent
-logical byte/row quotas.
+Worker selection takes the larger of two counts, then applies the caller and
+hardware caps. Automatic reconciliation uses at most four workers.
+
+| Workers | Files, up to | Source bytes, up to |
+| ---: | ---: | ---: |
+| 1 | 8 | 128 KiB |
+| 2 | 16 | 512 KiB |
+| 4 | 32 | 1 MiB |
+| 8 | 128 | 4 MiB |
+| 16 | more | more |
+
+The default deadlines are 5 minutes per item, 90 minutes per stage, and 2 hours
+for the complete index operation. The resolve item can use its whole stage
+deadline. A run that reports no finished work for 10 minutes fails as stalled.
+One storage call can take at most 5 minutes, and cancelled work has 10 seconds to
+stop.
+
+Existing project files can still contain the retired
+[generation storage settings](../CONFIGURATION.md#generation-storage). They have
+no effect.
 
 <details>
-<summary>Details: spill progress, compact native structures, and SCIP overlays</summary>
+<summary>Details: resolve progress, compact native structures, and SCIP overlays</summary>
 
-Parsing, fact publication, canonical reduction, and digesting all make durable
-bounded progress rather than retaining a generation payload. Resolve also
-advances supervision only after exact pages, committed fact/score batches, and
-completed deterministic derived work, so one large outer work item cannot hide
-healthy progress. The project-wide resolution lookup, clone profile, and
-centrality graph remain explicitly bounded compact native structures because
-exact cross-file resolution needs the full declaration domain; an extreme graph
-can still be rejected before unsafe allocation or publication.
+Resolve is one work item that appends files in order. It reports progress after
+finished files, each derived-evidence pass, and the centrality iterations, so
+one large item cannot hide healthy progress. The project-wide resolution lookup,
+clone profile, and centrality graph are explicitly bounded compact native
+structures, because exact cross-file resolution needs the full declaration
+domain. An extreme graph can still be rejected before unsafe allocation or
+publication.
 
-Persistent SCIP overlays use the same source-verified replacement plan in both
-strategies. The spill path loads a bounded basis for covered files, filters
-each native file and derived batch, then appends compiler facts in bounded
-batches before centrality and canonical reduction. Uncovered facts, unambiguous
-native IDs, edge multiplicity, numerical sites, and explicit unresolved targets
-follow the same replacement rules as memory. Overlay source bytes, replacement
-rules, and imported facts still have native working bounds; spill does not
-imply an unbounded compiler artifact. Ordinary spill quotas, batch replay
-checks, cancellation, relation validation, and publication fencing also apply
-to compiler facts.
+A persistent SCIP overlay runs as its own stage after resolve. It reads the
+covered files again and checks them against the imported source, replaces native
+facts with compiler facts under one replacement plan, and then computes
+centrality again. Uncovered facts, unambiguous native IDs, edge multiplicity,
+numerical sites, and explicit unresolved targets follow that plan. An overlay is
+limited to 256 MiB and 10,000,000 rows, and its imported facts count toward the
+generation ceiling. Cancellation, relation validation, and publication fencing
+also apply to compiler facts.
 
 </details>
 
@@ -733,9 +755,12 @@ Each published file/symbol can produce a stable search document containing:
 - natural documentation text;
 - file/symbol/generation/project identity.
 
-ParadeDB indexes qualified name and code with `pdb.source_code`; natural text
-uses its text tokenizer. A language slice is not complete until a live
-PostgreSQL corpus test proves the expected current-generation BM25 hit.
+Native BM25 uses one code-aware tokenizer for the name, code, and natural-text
+fields. It lowercases each word and indexes both the whole identifier and its
+`snake_case` or `camelCase` parts. Name matches weigh 4, natural text 2, and
+code 1. The postings are published with their generation. A language slice is not
+complete until a test publishes it to RocksDB and proves the expected
+current-generation BM25 hit.
 
 ## Test routing
 
@@ -757,18 +782,21 @@ have a unique exact per-file identity, committed exact alignment pins, or a
 pending/intentional ledger entry. Ambiguous identities never match, and stale
 rows fail; the linked report owns the table formats and current counts.
 
-The Rust-owned live corpus then proves discovery through PostgreSQL publication
-and ParadeDB search at 1, 2, 4, 8, and 16 workers. Every run must retain:
+The [frozen native corpus](../../crates/codevetra-indexer/tests/live_supervisor/native_corpus.rs)
+then proves discovery through RocksDB publication and BM25 search at 1, 2, 4, 8,
+and 16 workers. Every run must retain:
 
-- identical logical digest;
-- literal file/symbol/edge/reference/document rows;
-- identical edge-kind and diagnostic sets;
+- identical logical digest and digest version;
+- literal file/symbol/edge/reference/numerical-site/document row counts;
+- the identical edge-kind set and no diagnostics;
 - identical ordered BM25 IDs;
-- completed task/publication state;
-- released leases and zero staged residue;
-- bounded task/RSS measurements.
+- exact modeled generation, resolve, and validation memory;
+- no secret literal in the stored graph;
+- a clean storage shutdown.
 
-Committed reports:
+Its timings are printed and are not gates.
+
+Historical v2 reports, measured with PostgreSQL:
 
 - [synthetic COPY/index scaling](benchmarks/INDEX-SCALING.md)
 - [native corpus scaling](benchmarks/NATIVE-CORPUS-SCALING.md)

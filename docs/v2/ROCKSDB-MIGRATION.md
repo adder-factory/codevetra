@@ -1,8 +1,10 @@
 # PostgreSQL to RocksDB cutover
 
-CodeVetra `v3.0.3` replaces PostgreSQL with native RocksDB. Install the v3
-release first; earlier v2 binaries and already attached MCP children continue
-to use PostgreSQL until explicitly replaced.
+Cartograph `v3.0.0` replaced PostgreSQL with native RocksDB, and CodeVetra v4
+continues it. Install the current v4 release first; earlier v2 binaries and
+already attached MCP children continue to use PostgreSQL until explicitly
+replaced. A v2 project also needs the
+[name migration](../CODEVETRA-MIGRATION.md) before the commands below.
 
 The Rust runtime now uses per-project RocksDB 11.14.0 exclusively. The old SQL
 facade, managed database lifecycle, SQLX runtime dependencies, SQL query tool,
@@ -11,7 +13,7 @@ agent services use the native owner: context, exact/BM25/hybrid retrieval,
 graph traversal, review, coverage, numerical evidence, artifacts, history,
 SCIP, embeddings, and sessions retain their public evidence boundaries.
 
-Run the installed v3 executable:
+Run the installed v4 executable:
 
 ```sh
 codevetra --version
