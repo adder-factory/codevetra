@@ -21,7 +21,10 @@ use codevetra_agent::{
     RetrievalOptions, RetrievalRequest, ReviewOptions, ReviewReport, SourceContextOptions,
     SourceContextRequest, WorkingTreeOverlayRequest, semantic_readiness_from_database,
 };
-use codevetra_db::{GenerationStorageSummary, SemanticReadinessReport, SemanticReadinessState};
+use codevetra_db::{
+    GenerationStorageSummary, SemanticReadinessReport, SemanticReadinessState,
+    rocks::{StorageRequest, StoreCreation},
+};
 use codevetra_domain::{EdgeKind, ModelId, NormalizedPath, ProjectId, SourceLanguage, SymbolId};
 use codevetra_llm::{
     CredentialCommand, CredentialCommandError, JevError, JevSettings, ProjectLlmConfigError,
@@ -59,6 +62,7 @@ mod install;
 mod llm_commands;
 mod mcp_budget;
 mod mcp_handler;
+mod project_admission;
 mod rocks_cli;
 mod supervised_index;
 mod upgrade;
@@ -66,6 +70,7 @@ mod watch_policy;
 
 use byte_format::format_binary_bytes;
 use graph_export::{DEFAULT_NODE_LIMIT, GraphExportFormat};
+use project_admission::SyncAdmission;
 use supervised_index::{CancellableIndex, IndexSupervision, InterruptForwarding};
 
 const RETENTION_CONFIRMATION: &str = "prune-old-generations";
@@ -78,6 +83,8 @@ const REMOTE_INDEX_WAIT: Duration =
     codevetra_agent::INDEX_OPERATION_TIMEOUT.saturating_add(Duration::from_mins(5));
 /// Bound on the post-failure lookup of whether a generation is still current.
 const FAILURE_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest a direct command waits for its project's native storage to open.
+const PROJECT_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAXIMUM_TRANSIENT_FILE_BYTES: usize = 10 * 1024 * 1024;
 const KIBIBYTE: usize = 1_024;
 const MEBIBYTE: usize = KIBIBYTE * KIBIBYTE;
@@ -173,6 +180,9 @@ enum Command {
         /// Existing project root, as an alternative to the positional path.
         #[arg(short = 'p', long = "project-path", conflicts_with = "project_path")]
         project_path_flag: Option<PathBuf>,
+        /// Also report a linked Git worktree of this project, read live next to its index.
+        #[arg(long)]
+        overlay_path: Option<PathBuf>,
         /// Output the complete structured status as JSON.
         #[arg(short = 'j', long)]
         json: bool,
@@ -1076,6 +1086,10 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let parsed = match project_admission::inspect(move || admit(parsed)).await {
+        Ok(parsed) => parsed,
+        Err(refusal) => return refusal.report(),
+    };
     let result = match parsed {
         generated_cli::ParsedCli::Static(cli) => run(cli).await,
         generated_cli::ParsedCli::Tool(invocation) => generated_cli::run(invocation).await,
@@ -1087,6 +1101,19 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Resolve the command's project before anything can open or create its storage.
+fn admit(
+    mut parsed: generated_cli::ParsedCli,
+) -> Result<generated_cli::ParsedCli, project_admission::Refusal> {
+    match &mut parsed {
+        generated_cli::ParsedCli::Static(cli) => {
+            project_admission::admit_command(&mut cli.command)?;
+        }
+        generated_cli::ParsedCli::Tool(invocation) => invocation.admit()?,
+    }
+    Ok(parsed)
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, String> {
@@ -1158,6 +1185,7 @@ async fn run_index_command(command: Command) -> Result<ExitCode, String> {
         Command::Status {
             project_path,
             project_path_flag,
+            overlay_path,
             json,
             verbose,
             top_hotspots,
@@ -1167,6 +1195,7 @@ async fn run_index_command(command: Command) -> Result<ExitCode, String> {
         } => {
             run_status(StatusRunInput {
                 project_path: project_path_flag.unwrap_or(project_path),
+                overlay_path,
                 json: json || matches!(format, OutputFormat::Json),
                 verbose,
                 top_hotspots,
@@ -2297,8 +2326,18 @@ async fn run_review(arguments: ReviewArguments) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn open_runtime(project_path: &PathBuf) -> Result<ProjectRuntime, String> {
-    ProjectRuntime::open(project_path)
+/// Open an existing project for a command that reads or maintains it. Storage that is
+/// missing, or that disappeared since the command was admitted, is never created.
+async fn open_runtime(project_path: &Path) -> Result<ProjectRuntime, String> {
+    open_runtime_with(project_path, StoreCreation::Never).await
+}
+
+async fn open_runtime_with(
+    project_path: &Path,
+    creation: StoreCreation,
+) -> Result<ProjectRuntime, String> {
+    let request = StorageRequest::new(PROJECT_OPEN_TIMEOUT).map_err(|error| error.to_string())?;
+    ProjectRuntime::open_with_creation(project_path, creation, &request)
         .await
         .map_err(|error| error.to_string())
 }
@@ -3058,13 +3097,26 @@ async fn run_sync_if_dirty(
     max_file_size: Option<&str>,
 ) -> Result<ExitCode, String> {
     let maximum_source_bytes = max_file_size.map(parse_max_file_size).transpose()?;
+    // Git runs the repository's hooks in every linked worktree, so a worktree without
+    // its own index never gets one here.
+    let path = project_path.clone();
+    match project_admission::inspect(move || project_admission::admit_sync(&path)).await {
+        Ok(SyncAdmission::Proceed) => {}
+        Ok(SyncAdmission::SharedIndex) => {
+            if !quiet {
+                println!("Linked worktree uses the index of its main checkout; skipping sync");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Err(refusal) => return Ok(refusal.report()),
+    }
     if rocks_cli::owner::OwnerClient::connect(&project_path)
         .await?
         .is_some()
     {
         return run_owner_sync_if_dirty(&project_path, quiet, maximum_source_bytes).await;
     }
-    let runtime = open_runtime(&project_path).await?;
+    let runtime = open_runtime_with(&project_path, StoreCreation::IfMissing).await?;
     let status = runtime.status().await.map_err(|error| error.to_string())?;
     let dirty = runtime.git_worktree_is_dirty().await;
     if !dirty && status.fresh {
@@ -3237,6 +3289,7 @@ fn max_file_size_error(raw: &str) -> String {
 
 struct StatusRunInput {
     project_path: PathBuf,
+    overlay_path: Option<PathBuf>,
     json: bool,
     verbose: bool,
     top_hotspots: Option<String>,
@@ -3257,6 +3310,16 @@ async fn run_status(input: StatusRunInput) -> Result<ExitCode, String> {
     }
     if let Some(value) = normalize_status_rollup(input.top_biomarkers.as_deref()) {
         arguments.insert("topBiomarkers".to_owned(), Value::from(value));
+    }
+    if let Some(path) = input.overlay_path {
+        let path = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "linked worktree path is not valid UTF-8".to_owned())?;
+        arguments.insert(
+            mcp_handler::worktree_overlay::ARGUMENT.to_owned(),
+            Value::String(path),
+        );
     }
     let (result, owner) = generated_cli::run_direct_result_with_owner(
         "codevetra_status",
@@ -3281,8 +3344,11 @@ async fn run_status(input: StatusRunInput) -> Result<ExitCode, String> {
         );
         print_serialized(&value, OutputFormat::Json)?;
     } else {
-        let value = Value::Object(value);
-        render_status_text(&value);
+        let worktree = mcp_handler::worktree_overlay::reply_text(&value);
+        render_status_text(&Value::Object(value));
+        if let Some(worktree) = worktree {
+            println!("{worktree}");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -4075,7 +4141,7 @@ async fn run_doctor(input: DoctorRunInput) -> Result<ExitCode, String> {
     Ok(if report.ready {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(2)
+        ExitCode::from(error_codes::EXIT_NOT_READY)
     })
 }
 
@@ -4143,7 +4209,13 @@ async fn build_doctor_report_with_settings(
         project_index,
         semantic,
         embedding,
-    } = probe_native_doctor(&project_path, input.skip_project_checks, &mut checks).await?;
+    } = if codevetra_config::has_project_storage(&project_path)
+        .map_err(|error| error.to_string())?
+    {
+        probe_native_doctor(&project_path, input.skip_project_checks, &mut checks).await?
+    } else {
+        observe_missing_storage(&project_path, input.skip_project_checks, &mut checks).await
+    };
     if !input.skip_project_checks {
         check_llm_configuration(&project_path, &mut checks).await;
     }
@@ -4239,6 +4311,35 @@ async fn probe_native_doctor(
     Ok(native)
 }
 
+/// Diagnosing and repairing a project never creates its index, so report its absence.
+async fn observe_missing_storage(
+    project_path: &Path,
+    skip_project_checks: bool,
+    checks: &mut Vec<DoctorCheck>,
+) -> NativeDoctorObservation {
+    let mut native = NativeDoctorObservation::unprobed(skip_project_checks);
+    native.database = Some(mcp_handler::native_capabilities());
+    checks.push(doctor_warn(
+        "database-native",
+        "RocksDB is available. This project has no native storage yet.",
+        "Run codevetra index <project>.".to_owned(),
+    ));
+    if !skip_project_checks {
+        native.project_index = project_index_observation(&Value::Null);
+        checks.push(project_not_indexed());
+        native.watcher_service = Some(rocks_cli::service::observation(project_path).await);
+    }
+    native
+}
+
+fn project_not_indexed() -> DoctorCheck {
+    doctor_warn(
+        "project-index",
+        "No complete native generation is published.",
+        "Run codevetra index <project>.".to_owned(),
+    )
+}
+
 impl NativeDoctorObservation {
     /// The observation before the native report is read: skipped project checks
     /// are not checked, and requested ones stay unavailable until observed.
@@ -4310,11 +4411,7 @@ fn observe_native_doctor_project(
         .ok_or_else(|| "native doctor project status is malformed".to_owned())?;
     let project_index = project_index_observation(status);
     checks.push(if project_index.index == IndexReadinessState::NotIndexed {
-        doctor_warn(
-            "project-index",
-            "No complete native generation is published.",
-            "Run codevetra index <project>.".to_owned(),
-        )
+        project_not_indexed()
     } else if status["freshness_state"] == "unavailable" {
         doctor_warn("project-index", "The published graph is available, but the source scan could not complete.",
             "Inspect the source path and project indexing configuration, then run codevetra status.".to_owned())

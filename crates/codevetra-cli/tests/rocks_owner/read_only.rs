@@ -392,3 +392,97 @@ async fn a_long_lived_proxy_rejects_reused_job_ids_after_owner_replacement()
     second.close().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_call_for_an_uninitialized_path_creates_no_state() -> Result<(), Box<dyn Error>>
+{
+    let primary = tempfile::tempdir()?;
+    std::fs::write(primary.path().join("lib.rs"), "pub fn target() {}\n")?;
+    let fresh = tempfile::tempdir()?;
+    let configured = tempfile::tempdir()?;
+    std::fs::create_dir(configured.path().join(".codevetra"))?;
+    let args = &["serve", "--mcp", "--profile", "full", "--no-auto-sync"];
+    let mut host = McpProcess::open(primary.path(), args).await?;
+    for root in [fresh.path(), configured.path()] {
+        for (tool, mut arguments) in [
+            ("codevetra_status", json!({})),
+            ("codevetra_find", json!({"by":"name","query":"target"})),
+        ] {
+            arguments["projectPath"] = json!(root);
+            let reply = host.call(tool, arguments).await?;
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert_eq!(reply["result"]["_meta"]["code"], "not_found", "{reply}");
+            assert!(reply.to_string().contains("not initialized"), "{reply}");
+        }
+        assert!(!root.join(".codevetra/data").exists());
+    }
+    assert!(!fresh.path().join(".codevetra").exists());
+    host.close().await
+}
+
+/// Every path below a directory, with the content of each file.
+type Contents = std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>;
+
+fn contents(root: &Path) -> Result<Contents, Box<dyn Error>> {
+    let mut found = Contents::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let path = entry?.path();
+            let content = if path.is_dir() {
+                pending.push(path.clone());
+                None
+            } else {
+                Some(std::fs::read(&path)?)
+            };
+            found.insert(path, content);
+        }
+    }
+    Ok(found)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_admin_init_leaves_the_filesystem_untouched() -> Result<(), Box<dyn Error>> {
+    let parent = tempfile::tempdir()?;
+    let parent = parent.path().canonicalize()?;
+    let (allowed, foreign) = (parent.join("app"), parent.join("foreign"));
+    std::fs::create_dir(&allowed)?;
+    std::fs::create_dir_all(foreign.join("configured/.codevetra"))?;
+    std::fs::write(foreign.join("configured/.codevetra/config.json"), "{}")?;
+    std::fs::create_dir(foreign.join("empty"))?;
+    let child = command(
+        &allowed,
+        &["serve", "--mcp", "--profile", "full", "--no-auto-sync"],
+    )
+    .env("CODEVETRA_ALLOWED_PROJECTS", &allowed)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()?;
+    let mut server = McpProcess::from_child(child)?;
+    let before = contents(&foreign)?;
+    for name in ["configured", "empty", "missing/project"] {
+        let refused = server
+            .call(
+                "codevetra_admin",
+                json!({"action":"init","path":foreign.join(name),"maxFileSize":"2MB"}),
+            )
+            .await?;
+        assert_eq!(refused["result"]["isError"], true, "{name}: {refused}");
+        assert!(
+            refused.to_string().contains("CODEVETRA_ALLOWED_PROJECTS"),
+            "{name}: {refused}"
+        );
+        assert_eq!(contents(&foreign)?, before, "{name}");
+    }
+    // The arguments are checked before the first directory as well.
+    let invalid = server
+        .call(
+            "codevetra_admin",
+            json!({"action":"init","path":allowed.join("nested"),"maxFileSize":"many"}),
+        )
+        .await?;
+    assert_eq!(invalid["result"]["isError"], true, "{invalid}");
+    assert!(!allowed.join("nested").exists());
+    server.close().await
+}

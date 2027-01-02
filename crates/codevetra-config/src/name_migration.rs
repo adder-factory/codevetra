@@ -9,8 +9,8 @@ use thiserror::Error;
 
 const IGNORE_FILE_BYTES: u64 = 1024 * 1024;
 
-const CANONICAL: &str = ".codevetra";
-const LEGACY: &str = ".cartograph";
+pub(super) const CANONICAL: &str = ".codevetra";
+pub(super) const LEGACY: &str = ".cartograph";
 const TOMBSTONE: &[u8] =
     b"CodeVetra state is in .codevetra; use codevetra instead of legacy Cartograph.\n";
 

@@ -5,11 +5,14 @@ use std::{path::Path, process::ExitCode, sync::Arc, time::Duration};
 use clap::{Args, ValueEnum};
 use codevetra_agent::{RocksIndexOptions, RocksProjectError, RocksProjectRuntime};
 use codevetra_config::{record_rocksdb_migration, storage_migration_guard};
-use codevetra_db::rocks::{RocksError, StorageRequest};
-use codevetra_mcp::ProtocolServer;
+use codevetra_db::rocks::{RocksError, StorageRequest, StoreCreation};
+use codevetra_mcp::{ProtocolServer, ToolHandler};
 use serde_json::json;
 
-use crate::{McpServeArguments, OutputFormat, print_serialized};
+use crate::{
+    McpServeArguments, OutputFormat, mcp_handler::worktree_overlay::WorktreeTools,
+    print_serialized, project_admission,
+};
 
 pub(super) mod owner;
 pub(crate) mod remote_job;
@@ -140,6 +143,18 @@ pub(super) async fn migrate(arguments: MigrationArguments) -> Result<ExitCode, S
     }
 }
 
+/// Create this project's native storage for an explicit setup command.
+pub(super) async fn ensure_storage(root: &Path) -> Result<(), String> {
+    if codevetra_config::has_project_storage(root).map_err(|error| error.to_string())? {
+        return Ok(());
+    }
+    let request = StorageRequest::new(crate::PROJECT_OPEN_TIMEOUT).map_err(|e| e.to_string())?;
+    let runtime = RocksProjectRuntime::open(root, &request)
+        .await
+        .map_err(|error| error.to_string())?;
+    runtime.shutdown().await.map_err(|error| error.to_string())
+}
+
 pub(super) async fn initialize_project(
     root: &Path,
     format: OutputFormat,
@@ -176,16 +191,29 @@ pub(super) async fn serve(mut arguments: McpServeArguments) -> Result<ExitCode, 
     let read_only = arguments.no_write_tools || arguments.profile == crate::McpProfile::ReadOnly;
     arguments.disable_tool = crate::canonical_disabled_tools(&arguments.disable_tool);
     let config = crate::mcp_server_config(arguments.profile, &arguments.disable_tool, read_only)?;
+    let requested = arguments.project_path.clone();
+    let never_writes = read_only && matches!(arguments.sync, crate::McpServeSync::Disabled);
+    let host = match project_admission::inspect(move || {
+        project_admission::admit_host(requested, never_writes)
+    })
+    .await
+    {
+        Ok(host) => host,
+        Err(refusal) => return Ok(refusal.report()),
+    };
+    arguments.project_path = host.root;
+    let worktree = host.worktree;
     let mut wait = StdioWait::default();
     let admission = admit_owner(
         &arguments.project_path,
+        host.creation,
         OWNER_STARTUP_TIMEOUT,
         OwnerWait::Stdio(&mut wait),
         owner::existing_session,
     )
     .await
     .map_err(|(_, error)| error)?;
-    let serving = serve_admitted(arguments, config, read_only, admission);
+    let serving = serve_admitted(arguments, worktree.as_deref(), config, read_only, admission);
     #[cfg(unix)]
     if let Some((mut terminate, use_default)) = wait.termination {
         // Cover a queued SIGTERM and teardown that is still blocked reading stdin.
@@ -201,6 +229,7 @@ pub(super) async fn serve(mut arguments: McpServeArguments) -> Result<ExitCode, 
 
 async fn serve_admitted(
     arguments: McpServeArguments,
+    worktree: Option<&Path>,
     config: codevetra_mcp::ServerConfig,
     read_only: bool,
     admission: OwnerAdmission<std::fs::File>,
@@ -219,7 +248,7 @@ async fn serve_admitted(
                         .any(|name| name == tool.name())
             });
             let proxy = owner::OwnerProxy::new(&arguments.project_path, definitions, read_only);
-            ProtocolServer::new(config, proxy)
+            ProtocolServer::from_shared(config, stdio_tools(Arc::new(proxy), worktree)?)
                 .map_err(|error| error.to_string())?
                 .serve_stdio()
                 .await
@@ -241,11 +270,29 @@ async fn serve_admitted(
         handler = handler.with_synchronization(startup_reconciliation).await?;
     }
     let handler = Arc::new(handler);
-    let result = owner::serve(&arguments.project_path, handler.clone(), config).await;
+    let protocol = stdio_tools(handler.clone(), worktree).and_then(|tools| {
+        ProtocolServer::from_shared(config, tools).map_err(|error| error.to_string())
+    });
+    let result = match protocol {
+        Ok(protocol) => owner::serve(&arguments.project_path, &handler, protocol).await,
+        Err(error) => Err(error),
+    };
     let shutdown = handler.close().await.map_err(|error| error.to_string());
     result?;
     shutdown?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Tools for this process's own client, who may work in a linked worktree.
+/// Clients that connect through the project socket keep addressing the project itself.
+fn stdio_tools(
+    tools: Arc<dyn ToolHandler>,
+    worktree: Option<&Path>,
+) -> Result<Arc<dyn ToolHandler>, String> {
+    Ok(match worktree {
+        Some(worktree) => Arc::new(WorktreeTools::new(tools, worktree)?),
+        None => tools,
+    })
 }
 
 pub(super) async fn watch(
@@ -273,6 +320,7 @@ async fn run_watch(
     let mut shutdown = owner::Shutdown::new().map_err(|error| ("signal_setup_failed", error))?;
     let runtime = match admit_owner(
         root,
+        StoreCreation::IfMissing,
         timeout,
         OwnerWait::Watch(&mut shutdown),
         owner::OwnerClient::connect_for_startup,
@@ -354,6 +402,7 @@ type AdmissionResult<T> = Result<OwnerAdmission<T>, (&'static str, String)>;
 /// A primary may hold storage before binding its socket or after removing it to drain.
 async fn admit_owner<T>(
     root: &Path,
+    creation: StoreCreation,
     timeout: Duration,
     wait: OwnerWait<'_>,
     probe: impl AsyncFn(&Path, &StorageRequest) -> Result<Option<T>, OwnerStartupError>,
@@ -364,7 +413,7 @@ async fn admit_owner<T>(
         if let Some(serving) = probe(root, &request).await? {
             return Ok(Some(OwnerAdmission::Serving(serving)));
         }
-        match RocksProjectRuntime::open(root, &request).await {
+        match RocksProjectRuntime::open_with_creation(root, creation, &request).await {
             Ok(runtime) => Ok(Some(OwnerAdmission::Primary(runtime))),
             Err(RocksProjectError::Storage(RocksError::WriterBusy)) if cfg!(unix) => Ok(None),
             Err(error) => Err(OwnerStartupError::Open(error)),
@@ -585,6 +634,7 @@ mod tests {
         let mut shutdown = owner::Shutdown::new()?;
         let result = admit_owner(
             project.path(),
+            StoreCreation::IfMissing,
             Duration::from_secs(2),
             OwnerWait::Watch(&mut shutdown),
             async |_, request| {

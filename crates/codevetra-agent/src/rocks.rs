@@ -10,8 +10,8 @@ use std::{
 use codevetra_db::rocks::{
     AsyncProjectStore, GraphBase, GraphInfo, GraphPolicy, GraphPreparation, GraphPublicationError,
     GraphPublicationInput, GraphRetention, GraphRevision, GraphWriteReport, PruneReport,
-    ReadBudget, RocksError, StorageRequest, StorageRuntime, StorePolicy, StoredRevision,
-    WorkerPolicy,
+    ReadBudget, RocksError, StorageRequest, StorageRuntime, StoreCreation, StorePolicy,
+    StoredRevision, WorkerPolicy,
 };
 use codevetra_domain::{ContentDigest, GenerationDigestVersion, GenerationId, NormalizedPath};
 use codevetra_extract::SourceRoot;
@@ -37,6 +37,7 @@ const CURRENT_GRAPH_READ_TIMEOUT: Duration = Duration::from_secs(30);
 mod admission;
 #[cfg(test)]
 mod cache_tests;
+mod checkout;
 use admission::SourceAdmission;
 mod failure_stage;
 pub use failure_stage::IndexStopBound;
@@ -334,6 +335,18 @@ impl RocksProjectRuntime {
         root: impl AsRef<Path>,
         request: &StorageRequest,
     ) -> Result<Arc<Self>, RocksProjectError> {
+        Self::open_with_creation(root, StoreCreation::IfMissing, request).await
+    }
+
+    /// Open this project's native database, creating it only when `creation` allows that.
+    ///
+    /// # Errors
+    /// Reports missing storage that must not be created, and every error of [`Self::open`].
+    pub async fn open_with_creation(
+        root: impl AsRef<Path>,
+        creation: StoreCreation,
+        request: &StorageRequest,
+    ) -> Result<Arc<Self>, RocksProjectError> {
         request.check()?;
         let root = root.as_ref().to_path_buf();
         let (root, identity) = run_source_worker(move || {
@@ -346,12 +359,13 @@ impl RocksProjectRuntime {
             Ok((root, identity))
         })
         .await?;
-        Self::open_with_identity(root, identity, request).await
+        Self::open_with_identity(root, identity, creation, request).await
     }
 
     pub(crate) async fn open_with_identity(
         root: PathBuf,
         identity: ContentDigest,
+        creation: StoreCreation,
         request: &StorageRequest,
     ) -> Result<Arc<Self>, RocksProjectError> {
         // The CLI owns at most one complete build. Its measured canonical input
@@ -367,7 +381,8 @@ impl RocksProjectRuntime {
                 root.clone(),
                 identity.clone(),
                 StorePolicy::default(),
-            ),
+            )
+            .with_creation(creation),
             request,
         )
         .await?;

@@ -6,7 +6,7 @@ use std::{
 };
 
 use codevetra_config::{ProjectConfigError, read_project_config, update_project_config};
-use codevetra_db::rocks::StorageRequest;
+use codevetra_db::rocks::{StorageRequest, StoreCreation};
 use codevetra_domain::ContentDigest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -179,6 +179,7 @@ async fn apply(
     let runtime = RocksProjectRuntime::open_with_identity(
         plan.root.clone(),
         plan.binding.storage.clone(),
+        StoreCreation::Never,
         &request,
     )
     .await?;

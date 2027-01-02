@@ -73,6 +73,17 @@ with the affected step, including when the step's output preview is truncated.
 
 ## Querying from another worktree
 
+A server that can read the worktree's files answers for a linked Git worktree
+directly, see
+[linked Git worktrees](MCP-USAGE.md#querying-a-linked-git-worktree). This
+requires that the worktree exists on the server as a linked worktree of the
+indexed repository. A central server cannot read a worktree that exists only on
+the client's machine. Mirroring only the worktree's files is not enough either,
+because Git registers a worktree by its absolute path in both directions: the
+worktree names its directory below `worktrees/` in the repository, and that
+directory names the worktree. Remote clients declare
+their changes with `scope.changedPaths` instead, as follows.
+
 Use the commit represented by the indexed checkout as the comparison base.
 In the caller's worktree, a thin client can collect tracked differences and
 untracked, nonignored files. Disabling rename detection includes both the old

@@ -8,6 +8,9 @@ use serde_json::{Map, Value, json};
 use std::{error::Error, fmt::Write as _, time::Duration};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
+#[path = "worktree_overlay/tests.rs"]
+mod linked_worktree;
+
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -99,7 +102,7 @@ async fn codevetra_name_migration_reopens_the_original_database_and_preserves_po
     let migration_root = root.path().to_path_buf();
     tokio::task::spawn_blocking(move || codevetra_config::migrate_project_name(&migration_root))
         .await??;
-    assert!(super::super::has_project_marker(root.path()).is_ok_and(|present| present));
+    assert!(codevetra_config::has_project_storage(root.path()).is_ok_and(|present| present));
     assert_eq!(
         std::fs::read(root.path().join(".codevetra/config.json"))?,
         config
@@ -1602,11 +1605,19 @@ async fn production_wrapper_cancelled_cold_admission_keeps_cached_project_respon
 {
     let root = tempfile::tempdir()?;
     let other = tempfile::tempdir()?;
-    std::fs::create_dir(other.path().join(".codevetra"))?;
-    let native =
-        RocksProjectRuntime::open(root.path(), &StorageRequest::new(Duration::from_secs(30))?)
-            .await?;
+    let request = StorageRequest::new(Duration::from_secs(30))?;
+    // A read-only call is only routed to a project that already has storage.
+    RocksProjectRuntime::open(other.path(), &request)
+        .await?
+        .shutdown()
+        .await?;
+    let other_root = other.path().canonicalize()?;
+    let native = RocksProjectRuntime::open(root.path(), &request).await?;
     let handler = Arc::new(RocksHandler::new(native, false)?);
+    let admitted = async || {
+        let state = handler.handler.project_cache.state.lock().await;
+        state.runtimes.contains_key(&other_root)
+    };
     let opening = handler.handler.project_cache.opening.lock().await;
     let context = ToolCallContext::local(Duration::from_secs(5));
     let cancelled = context.clone();
@@ -1646,7 +1657,7 @@ async fn production_wrapper_cancelled_cold_admission_keeps_cached_project_respon
             .await??
             .is_err()
     );
-    assert!(!other.path().join(".codevetra/data/CURRENT").exists());
+    assert!(!admitted().await);
     drop(opening);
     let expired = ToolCallContext::local(Duration::from_nanos(1));
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1663,7 +1674,46 @@ async fn production_wrapper_cancelled_cold_admission_keeps_cached_project_respon
         )
         .await;
     assert!(rejected.is_err());
-    assert!(!other.path().join(".codevetra/data/CURRENT").exists());
+    assert!(!admitted().await);
+    handler.close().await?;
+    Ok(())
+}
+
+/// Admission and opening are two steps, and another process can remove storage in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_removed_after_admission_is_not_created_again_by_a_reader() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let request = StorageRequest::new(Duration::from_secs(30))?;
+    RocksProjectRuntime::open(other.path(), &request)
+        .await?
+        .shutdown()
+        .await?;
+    let other_root = other.path().canonicalize()?;
+    let native = RocksProjectRuntime::open(root.path(), &request).await?;
+    let handler = RocksHandler::new(native, false)?;
+    let context = ToolCallContext::local(Duration::from_secs(30));
+    let route = handler
+        .handler
+        .project_cache
+        .resolve_route(
+            other_root.to_str().ok_or("other path")?,
+            crate::mcp_handler::ProjectNeed::Read,
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let storage = other_root.join(".codevetra/data");
+    std::fs::remove_dir_all(&storage)?;
+    let opened = handler
+        .handler
+        .project_cache
+        .runtime_at(&route.root, route.creation, &context)
+        .await;
+    assert_eq!(
+        opened.err(),
+        Some(crate::mcp_handler::ProjectRouteError::NotInitialized)
+    );
+    assert!(!storage.exists(), "a read created storage again");
     handler.close().await?;
     Ok(())
 }
@@ -2144,6 +2194,64 @@ async fn mapped_checkout_routes_clients_and_projects_every_discovery_path() -> T
         read.primary_text()
             .is_some_and(|text| text.contains(server.to_string_lossy().as_ref()))
     );
+    handler.close().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mapped_clients_name_a_linked_worktree_in_their_own_paths() -> TestResult {
+    let (mirror, handler) = mapped_checkout().await?;
+    let server = mirror.path().canonicalize()?;
+    let project = server.join("app");
+    // The worktree checks out the project configuration but has no index of its own.
+    for arguments in [
+        &["init", "--quiet"][..],
+        &["add", "src", ".codevetra/config.json"],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ],
+        &["worktree", "add", "--quiet", "-b", "topic", "../topic"],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(&project)
+            .args(arguments)
+            .status()?;
+        assert!(status.success(), "git {arguments:?}");
+    }
+    std::fs::write(server.join("topic/src/added.rs"), "pub fn added() {}\n")?;
+    for argument in ["overlayPath", "projectPath"] {
+        let mut arguments = json!({"by":"name","query":"added"});
+        arguments[argument] = json!("/workspace/example/topic");
+        let found = mapped_tool(&handler, "codevetra_find", arguments).await?;
+        let reply = found.structured_content().ok_or("missing find result")?;
+        let overlay = &reply["worktreeOverlay"];
+        assert_eq!(
+            overlay["relation"]["worktree"], "/workspace/example/topic",
+            "{argument}"
+        );
+        assert_eq!(
+            overlay["relation"]["indexedCheckout"],
+            "/workspace/example/app"
+        );
+        assert_eq!(overlay["evidence"]["symbols"][0]["path"], "src/added.rs");
+        assert!(
+            !serde_json::to_string(&found)?.contains(server.to_str().ok_or("fixture path")?),
+            "{argument}"
+        );
+    }
+    assert!(!server.join("topic/.codevetra/data").exists());
     handler.close().await?;
     Ok(())
 }

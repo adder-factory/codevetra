@@ -168,6 +168,45 @@ answer. For `node`, changed paths also break name ties after kind and
 exact case. The request limits, tool coverage and JSON summary are documented
 in [MCP usage](MCP-USAGE.md#querying-an-indexed-checkout-from-a-different-worktree).
 
+### Linked Git worktrees
+
+Inside a linked Git worktree without its own index, the query commands and
+`status` read the index of the main checkout and never change it. Files the
+worktree changed since it diverged from the indexed commit, plus its untracked
+files that Git does not ignore, are parsed for that one command. Their evidence
+appears in
+`worktreeOverlay`, separate from the indexed results, and indexed results from
+changed files are marked `changed`. Nothing is written in the worktree.
+
+```sh
+cd /srv/projects/app-topic
+codevetra node new_function
+codevetra find new_function --by name --overlay-path /srv/projects/app-topic --project-path /srv/projects/app
+```
+
+The second form names the worktree explicitly while you work in the indexed
+project. `--overlay-path` accepts only a linked worktree of the same repository.
+It can be spelled through a symbolic link, because the path is resolved before the
+worktree's registration is checked. `affected` without files and `review` without
+`--ref` start from the worktree's changes. `affected` also lists direct tests of
+changed files in `worktreeOverlay.affectedTests`, or says that it found none.
+
+Commands that change project state, such as `embed`, `db prune` and
+`admin sync`, and the watcher are refused there with status 1; run them in the
+main checkout. `sync-if-dirty` skips such a worktree, because Git runs shared
+hooks in every worktree. `doctor` and `db usage` describe the main checkout.
+`index` and `admin init` still give the named directory its own index.
+
+If the main checkout has no index either, query commands, `serve --mcp`, `watch`
+and `sync-if-dirty` exit with status 3 in the worktree and create nothing. Index
+the main checkout, which then answers for all of its worktrees, or run
+`codevetra index` in the worktree to give it its own index. A worktree is
+recognised by its Git registration, so a committed `.codevetra/config.json` does
+not count as an index.
+
+Limits and the reply format are in
+[MCP usage](MCP-USAGE.md#querying-a-linked-git-worktree).
+
 ### Index failure reporting
 
 A successful index lists omitted canonical source items in `skipped_items`.
@@ -360,6 +399,10 @@ exists; otherwise it opens the native project itself. A competing writer is
 never stolen. After contention, it checks whether the other writer already
 published the exact current source before retrying its own index. SIGINT and
 SIGTERM cancel an owner-routed job and wait for its actual terminal report.
+
+In a [linked Git worktree](#linked-git-worktrees) without its own index it never
+creates one: it succeeds without work when the main checkout is indexed, and exits
+with status 3 otherwise.
 
 Like `index`, a failure preserves the primary category and independent cleanup
 diagnostics. `--quiet` suppresses successful hook output, not failures.
@@ -757,6 +800,30 @@ Windows currently requires closing the other primary before a new process opens
 that project. Never delete locks or state to bypass ownership.
 
 ## Exit and error behavior
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | The command succeeded |
+| 1 | The command line or input was rejected, or the operation failed |
+| 2 | The report of `doctor`, `setup` or `llm install` is not ready |
+| 3 | The command needs an existing index, found none for its path and created nothing |
+
+Read-only commands such as `status`, `context`, `find`, `node`, `graph`, `files`,
+`affected` and `review` use the nearest initialized project at or above their
+path. If there is none, they exit with status 3, point to
+`codevetra admin init -i` and create nothing. Commands that maintain an index do
+the same: `embed`, `db prune`, `admin sync`, `admin llm-apply` and
+`admin install-models`. So does `serve --mcp` when it can only read, which is
+`--no-auto-sync` together with `--profile read-only` or `--no-write-tools`.
+`doctor` and `db usage` report the missing index instead, and `doctor --fix`
+prepares the state directory without creating an index. `admin init`, `index`,
+`watch`, `install` and any other `serve --mcp` create project state as before.
+
+**Scripting change.** `codevetra status --format json` in a directory without an
+index used to create an empty index, print a report and exit with status 0. It now
+prints nothing on standard output and exits with status 3. Check for status 3, or
+use `codevetra doctor --format json`, whose `projectReadiness.index` is
+`not_indexed` in that case. `embed` and `db prune` changed in the same way.
 
 Invalid inputs, missing capabilities, stale revision or ownership fences, unavailable
 database/source/Git state, and operation failures return nonzero. Public errors

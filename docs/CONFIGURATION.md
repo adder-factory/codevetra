@@ -176,7 +176,8 @@ otherwise hide v2's additive coverage. New configuration should use version 2.
 Discovery follows Git-compatible ignore behavior, then applies explicit
 CodeVetra policy. There are three ways to exclude a path, and all of them apply
 to `sync-if-dirty` and the managed Git hooks, because an exclusion that stops
-holding the moment the index refreshes is not an exclusion.
+holding the moment the index refreshes is not an exclusion. A linked Git worktree
+without its own index is read with the exclusions of its main checkout's index.
 
 | Form | Scope | Semantics |
 | --- | --- | --- |
@@ -300,7 +301,7 @@ retain one previous file beside `.codevetra/logs/watch.log`.
 | Variable | Effect |
 | --- | --- |
 | `CODEVETRA_WATCH_DEBOUNCE_MS` | MCP auto-sync quiet window, 50 through 60,000 ms; an unset, unparsable, or out-of-range value uses the 150 ms default. See [Performance tuning](PERF-TUNING.md#auto-sync-watcher) for the coalescing deadline |
-| `CODEVETRA_ALLOWED_PROJECTS` | Restricts the MCP `projectPath` argument. When set, it is an OS path list (`:`-separated on Unix, `;` on Windows) of directories; a routed project must be the server's own project, a directory below it, or one of the listed directories or below it. Entries that do not resolve to an existing directory are ignored. Other projects fail with `projectPath is outside CODEVETRA_ALLOWED_PROJECTS`. When unset, any initialized project can be routed |
+| `CODEVETRA_ALLOWED_PROJECTS` | Restricts the MCP `projectPath` argument. When set, it is an OS path list (`:`-separated on Unix, `;` on Windows) of directories; a routed project must be the server's own project, a directory below it, or one of the listed directories or below it. Entries that do not resolve to an existing directory are ignored. Other projects fail with `projectPath is outside CODEVETRA_ALLOWED_PROJECTS`. `codevetra_admin` `init` is checked before it creates a directory or changes a setting. A linked Git worktree without its own index is allowed when the project of its main checkout is. When unset, any initialized project can be routed |
 
 ## Optional LLM tiers
 

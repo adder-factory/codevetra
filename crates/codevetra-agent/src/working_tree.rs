@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use codevetra_domain::NormalizedPath;
+use codevetra_domain::{ContentDigest, NormalizedPath};
 use codevetra_extract::{SourceLimits, SourceReadOptions, SourceRoot};
 use codevetra_search::{
     CONTEXT_QUERY_MAXIMUM_BYTES, WORKING_TREE_OVERLAY_MAXIMUM_EXCERPT_BYTES,
@@ -11,7 +11,8 @@ use codevetra_search::{
 
 use crate::{
     GitChangeKind, ProjectCancellation, ProjectError, ProjectRuntime, RetrievalFailureCause,
-    RetrievalFailureStage, ReviewOptions, discover_git_comparison,
+    RetrievalFailureStage, ReviewOptions, WorktreeFileState, WorktreeOverlay,
+    discover_git_comparison,
 };
 
 const OVERLAY_MAXIMUM_FILE_BYTES: usize = 512 * 1_024;
@@ -92,13 +93,19 @@ impl ProjectRuntime {
         {
             return Err(ProjectError::InvalidOptions);
         }
-        let options = ReviewOptions::new("HEAD")
+        let terms = task_terms(&request.task);
+        if let Some(capture) = self.captured_changes().cloned() {
+            return tokio::task::spawn_blocking(move || captured_overlay(&capture, &terms))
+                .await
+                .map_err(|_| overlay_evidence_error())?;
+        }
+        let options = ReviewOptions::new(self.change_base())
             .and_then(|value| value.with_max_changed_files(WORKING_TREE_OVERLAY_MAXIMUM_FILES))
             .map_err(|_| ProjectError::InvalidOptions)?;
         let comparison = tokio::select! {
             biased;
             () = request.cancellation.cancelled() => return Err(ProjectError::RequestCancelled),
-            result = discover_git_comparison(&self.root, &options) => match result {
+            result = discover_git_comparison(self.change_root(), &options) => match result {
                 Ok(comparison) => comparison,
                 Err(_) => return Ok(WorkingTreeOverlay::unavailable()),
             },
@@ -111,8 +118,7 @@ impl ProjectRuntime {
             .iter()
             .filter_map(overlay_candidate)
             .collect::<Vec<_>>();
-        let root = self.root.clone();
-        let terms = task_terms(&request.task);
+        let root = self.change_root().to_path_buf();
         let changed_file_count = comparison.files().len();
         let comparison_truncated = comparison.truncated();
         if terms.is_empty() {
@@ -152,6 +158,58 @@ impl ProjectRuntime {
     }
 }
 
+/// Search the linked worktree's files that this request has already read, so the answer
+/// describes the same content as the rest of the reply.
+fn captured_overlay(
+    capture: &WorktreeOverlay,
+    terms: &[String],
+) -> Result<WorkingTreeOverlay, ProjectError> {
+    if !capture.listed {
+        return Ok(WorkingTreeOverlay::unavailable());
+    }
+    if capture.files.is_empty() {
+        return Ok(WorkingTreeOverlay::clean());
+    }
+    let mut matches = Vec::new();
+    for file in &capture.files {
+        let (Some(source), Some(content_digest), Some(change_kind)) = (
+            &file.source,
+            &file.content_hash,
+            overlay_change_kind(file.change),
+        ) else {
+            continue;
+        };
+        matches.extend(match_source(
+            &LiveSource {
+                path: &file.path,
+                content_digest,
+                text: &source.text,
+            },
+            change_kind,
+            terms,
+        )?);
+    }
+    let count = |state| {
+        capture
+            .files
+            .iter()
+            .filter(|file| file.state == state)
+            .count()
+    };
+    let unreadable_file_count = count(WorktreeFileState::Unreadable);
+    let truncated = retain_best_matches(&mut matches) || count(WorktreeFileState::NotRead) > 0;
+    WorkingTreeOverlay::completed(WorkingTreeOverlayInput {
+        changed_file_count: capture.files.len(),
+        considered_file_count: unreadable_file_count
+            + count(WorktreeFileState::Fresh)
+            + count(WorktreeFileState::SameAsIndex),
+        unreadable_file_count,
+        files: matches,
+        truncated,
+    })
+    .map_err(|_| overlay_evidence_error())
+}
+
 fn overlay_evidence_error() -> ProjectError {
     ProjectError::RetrievalFailed {
         stage: RetrievalFailureStage::WorkingTreeOverlay,
@@ -181,17 +239,20 @@ struct OverlayScanRequest {
 }
 
 fn overlay_candidate(file: &crate::GitChangedFile) -> Option<OverlayCandidate> {
-    let change_kind = match file.kind() {
-        GitChangeKind::Added => WorkingTreeChangeKind::Added,
-        GitChangeKind::Modified => WorkingTreeChangeKind::Modified,
-        GitChangeKind::TypeChanged => WorkingTreeChangeKind::TypeChanged,
-        GitChangeKind::Untracked => WorkingTreeChangeKind::Untracked,
-        GitChangeKind::Deleted | GitChangeKind::Unmerged => return None,
-    };
-    Some(OverlayCandidate {
+    overlay_change_kind(file.kind()).map(|change_kind| OverlayCandidate {
         path: file.path().clone(),
         change_kind,
     })
+}
+
+const fn overlay_change_kind(change: GitChangeKind) -> Option<WorkingTreeChangeKind> {
+    match change {
+        GitChangeKind::Added => Some(WorkingTreeChangeKind::Added),
+        GitChangeKind::Modified => Some(WorkingTreeChangeKind::Modified),
+        GitChangeKind::TypeChanged => Some(WorkingTreeChangeKind::TypeChanged),
+        GitChangeKind::Untracked => Some(WorkingTreeChangeKind::Untracked),
+        GitChangeKind::Deleted | GitChangeKind::Unmerged => None,
+    }
 }
 
 fn task_terms(task: &str) -> Vec<String> {
@@ -246,20 +307,14 @@ fn scan_live_sources(input: OverlayScanRequest) -> Result<OverlayScan, ProjectEr
             continue;
         };
         retained_bytes = retained_bytes.saturating_add(snapshot.source().len());
-        if let Some(evidence) = match_source(&snapshot, candidate.change_kind, &terms)? {
-            matches.push(evidence);
-        }
+        let source = LiveSource {
+            path: snapshot.path(),
+            content_digest: snapshot.content_hash(),
+            text: snapshot.source(),
+        };
+        matches.extend(match_source(&source, candidate.change_kind, &terms)?);
     }
-    matches.sort_by(|left, right| {
-        right
-            .match_count()
-            .cmp(&left.match_count())
-            .then_with(|| left.path().cmp(right.path()))
-    });
-    if matches.len() > WORKING_TREE_OVERLAY_MAXIMUM_RESULTS {
-        matches.truncate(WORKING_TREE_OVERLAY_MAXIMUM_RESULTS);
-        truncated = true;
-    }
+    truncated |= retain_best_matches(&mut matches);
     Ok(OverlayScan {
         considered_file_count,
         unreadable_file_count,
@@ -268,15 +323,36 @@ fn scan_live_sources(input: OverlayScanRequest) -> Result<OverlayScan, ProjectEr
     })
 }
 
+/// Order matches by relevance and keep the ones one reply holds.
+/// Returns whether any were dropped.
+fn retain_best_matches(matches: &mut Vec<WorkingTreeEvidence>) -> bool {
+    matches.sort_by(|left, right| {
+        right
+            .match_count()
+            .cmp(&left.match_count())
+            .then_with(|| left.path().cmp(right.path()))
+    });
+    let dropped = matches.len() > WORKING_TREE_OVERLAY_MAXIMUM_RESULTS;
+    matches.truncate(WORKING_TREE_OVERLAY_MAXIMUM_RESULTS);
+    dropped
+}
+
+/// Content of one changed file as it was read for this request.
+struct LiveSource<'source> {
+    path: &'source NormalizedPath,
+    content_digest: &'source ContentDigest,
+    text: &'source str,
+}
+
 fn match_source(
-    snapshot: &codevetra_extract::SourceSnapshot,
+    file: &LiveSource<'_>,
     change_kind: WorkingTreeChangeKind,
     terms: &[String],
 ) -> Result<Option<WorkingTreeEvidence>, ProjectError> {
     if terms.is_empty() {
         return Ok(None);
     }
-    let source = snapshot.source();
+    let source = file.text;
     let lowercase = source.to_ascii_lowercase();
     let matched_terms = terms
         .iter()
@@ -295,9 +371,9 @@ fn match_source(
         .unwrap_or_default();
     let excerpt = live_excerpt(source, first_line);
     WorkingTreeEvidence::new(WorkingTreeEvidenceInput {
-        path: snapshot.path().clone(),
+        path: file.path.clone(),
         change_kind,
-        content_digest: snapshot.content_hash().clone(),
+        content_digest: file.content_digest.clone(),
         start_line: excerpt.start_line,
         end_line: excerpt.end_line,
         excerpt: excerpt.text,

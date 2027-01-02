@@ -11,6 +11,8 @@ mod unix {
     mod admin_status;
     #[path = "freshness.rs"]
     mod freshness;
+    #[path = "linked_worktree.rs"]
+    mod linked_worktree;
     #[path = "mixed_soak.rs"]
     mod mixed_soak;
     #[path = "persistent.rs"]

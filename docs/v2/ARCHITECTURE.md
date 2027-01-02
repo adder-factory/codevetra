@@ -514,6 +514,31 @@ line-bounded UTF-8 excerpt, matched terms, and truncation. Overlay states are
 remain separate from immutable graph evidence and do not upgrade stale
 confidence.
 
+A linked Git worktree without its own index uses the generation of its main
+checkout. `codevetra_config::locate_project` finds that checkout by reading Git's
+worktree registration files and requires both directions to agree: the worktree's
+`.git` file and the `gitdir` file below the repository's `worktrees/` directory.
+Pointer files are small regular files that are read on blocking workers. A worktree
+is recognised even when its main checkout has no index, so no host starts there
+implicitly.
+
+After a publication the indexer records the commit and uncommitted paths of the
+indexed checkout under the generation (`NativeDatabase::record_indexed_checkout`).
+`ProjectRuntime::linked_worktree_overlay` takes that commit as its baseline, lists
+the files changed since the merge base and parses them for one request with the
+normal extractors. Hashes, names and rows are read from that one generation, and a
+newer publication ends the request with a retryable conflict. One deadline and one
+cancellation cover the Git commands, which are killed and reaped, and the reads and
+parses. File count and sizes are checked first. The MCP layer marks indexed rows of
+those files through the worktree scope and returns the parsed evidence separately.
+Marking states when it cannot name every changed file. Derived paths never
+influence name resolution. No worktree state, generation or watcher is created.
+
+`StoreCreation` decides what opening a project does when its storage is missing.
+Only explicit initialization, indexing and hosts that keep an index current pass
+`IfMissing`. Every reader and every maintenance command passes `Never`, which is
+checked again under the primary lock.
+
 `review --ref` separately resolves an immutable base commit and combines
 committed/staged/unstaged/untracked paths with current-generation exact file,
 reverse-impact, and affected-test evidence. It reports dirty state, freshness,

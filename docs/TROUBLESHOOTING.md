@@ -1,10 +1,10 @@
-# Troubleshooting CodeVetra v3
+# Troubleshooting CodeVetra v4
 
 [Documentation home](README.md) · [CLI reference](CLI-REFERENCE.md) ·
 [Native storage](STORAGE-BACKENDS.md)
 
-These commands describe the RocksDB backend in `v3.0.3`. Earlier v2 binaries
-use PostgreSQL. Install v3 and rebuild the graph from source before using
+These commands describe the RocksDB backend of v4. Earlier v2 binaries
+use PostgreSQL. Install v4 and rebuild the graph from source before using
 the native commands below.
 
 ## Fast diagnosis
@@ -26,6 +26,11 @@ failure, generation, freshness, truncation, and cleanup fields.
 | --- | --- |
 | `db start`, SQL, or managed-port options are unknown | Use the native CLI built from this checkout; server/container/SQL commands are retired |
 | Native primary is occupied | On Unix CLI routes to the same-user project owner; otherwise wait for that process to close. Windows currently supports one process per project |
+| A command exits with status 3 and says the project is not initialized | Run it in an indexed project, or ask the owner of the checkout and run `codevetra admin init -i` in its root. In a linked Git worktree, index the main checkout. Queries and maintenance commands such as `embed` and `db prune` create nothing. See [exit statuses](CLI-REFERENCE.md#exit-and-error-behavior) for scripts |
+| A linked worktree refuses a command | It uses the main checkout's index read-only. Run `index`, `embed`, `watch` and other changes in the main checkout |
+| `worktreeOverlay.state` is `scope_only` | The worktree changes more than one request reads, or Git was too slow. Read files marked `changed` in the worktree, or give a long-lived worktree its own index with `codevetra index` |
+| `worktreeOverlay.differencesComplete` is `false` | Other files can differ from the index too. For `indexed_commit_unknown`, run `codevetra index` in the main checkout once. For `changes_not_listed`, repeat the query or read the worktree |
+| `Index generation changed` in a worktree query | A new index was published during the call. Repeat it |
 | Status is stale | Run a bounded index or inspect the owning MCP server's `autoSync` failure and retry counters |
 | `lease_busy` | Another native writer is admitted; wait or cancel that exact job |
 | Cancelled job remains `cancelling` | Actual native/source work is still draining; the owner retains admission |
@@ -50,7 +55,7 @@ this source cutover.
 
 Native projects do not use database URLs or managed ports. Old environment
 variables cannot select the PostgreSQL backend because that runtime is removed.
-Install v3 with the release installer before migrating a v2 project. The
+Install v4 with the release installer before migrating a v2 project. The
 `upgrade --apply` command then reconciles native state and recognized host pins.
 
 ## Index is stale
