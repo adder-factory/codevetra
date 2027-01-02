@@ -133,7 +133,7 @@ enum Command {
     /// Atomically publish a native source generation and report skipped canonical items.
     ///
     /// If another process holds the project store, retry for up to five minutes.
-    /// Automatic and explicit indexing share `CODEVETRA_HOST_INDEX_SLOTS`
+    /// Indexing and automatic biomarker refreshes share `CODEVETRA_HOST_INDEX_SLOTS`
     /// across processes using the same home (1 to 4, default 1). Waiting
     /// consumes the index deadline and leaves snapshot reads available.
     #[command(alias = "quickstart")]
@@ -177,7 +177,7 @@ enum Command {
         /// Existing project root, as an alternative to the positional path.
         #[arg(short = 'p', long = "project-path", conflicts_with = "project_path")]
         project_path_flag: Option<PathBuf>,
-        /// Output the complete structured status as JSON.
+        /// Output structured status including autoSync.recentFailures, transientReadFailures (in-scan or within 60 seconds) and recoveredSourceChanges.
         #[arg(short = 'j', long)]
         json: bool,
         /// Include default hotspot, biomarker, and summary-provenance rollups.
@@ -186,7 +186,7 @@ enum Command {
         /// Inline the top-N hotspots; invalid or sub-one values suppress the rollup.
         #[arg(long)]
         top_hotspots: Option<String>,
-        /// Inline the top-N warning-or-worse biomarker findings.
+        /// Inline the top-N warning-or-worse biomarker findings. Stale computations include the reason, generation and changed files, even after an input change on the same graph.
         #[arg(long)]
         top_biomarkers: Option<String>,
         /// Include summary coverage grouped by durable model provenance.
@@ -622,7 +622,8 @@ enum Command {
     ///
     /// During an ownership transition, wait for the owner to serve or release storage.
     /// `CODEVETRA_OWNER_HEAVY_READS` limits source scans per owner (1 to 4, default 1).
-    /// `CODEVETRA_HOST_INDEX_SLOTS` limits index jobs sharing a home (1 to 4, default 1).
+    /// `CODEVETRA_HOST_INDEX_SLOTS` limits index jobs and automatic biomarker refreshes sharing a home (1 to 4, default 1).
+    /// Optional biomarkerAutoRefresh waits for two quiet seconds and embedding catch-up.
     Watch {
         /// Existing project root owned by this foreground process.
         #[arg(short = 'p', long, default_value = ".")]
@@ -643,7 +644,7 @@ enum Command {
     /// delta cursors and source handles when _meta.ownerChanged is "true".
     /// After a handoff, cancel by current job ID only, including in macros.
     /// Set `CODEVETRA_OWNER_HEAVY_READS` for scans and `CODEVETRA_HOST_INDEX_SLOTS`
-    /// for index jobs sharing the same home (each 1 to 4, default 1).
+    /// for index jobs and automatic biomarker refreshes sharing the same home (each 1 to 4, default 1).
     /// After admission, resume ignoring SIGINT if the launching process ignored it.
     Serve {
         /// Use the CodeVetra v4 stdio MCP transport.
@@ -3342,6 +3343,7 @@ fn render_status_text(value: &Value) {
         }
         Err(error) => println!("{error}"),
     }
+    render_watcher_and_biomarkers(value);
     render_database_storage(value);
     let current = value
         .pointer("/project/snapshot/current")
@@ -3401,6 +3403,32 @@ fn render_status_text(value: &Value) {
         println!("Inline rollups: {hotspots} hotspots, {biomarkers} biomarkers");
     }
     println!("Graph queries: retained; browser visualizer: intentionally removed");
+}
+
+fn render_watcher_and_biomarkers(value: &Value) {
+    let watcher = &value["autoSync"];
+    if watcher["active"] == true {
+        println!(
+            "Auto-sync errors {} · recovered reads {} · recovered source changes {}",
+            watcher["errors"], watcher["transientReadFailures"], watcher["recoveredSourceChanges"]
+        );
+        if let Some(last) = watcher["recentFailures"]
+            .as_array()
+            .and_then(|events| events.last())
+        {
+            println!("Latest auto-sync failure {last}");
+        }
+    }
+    let biomarkers = &value["featureReadiness"]["biomarkers"];
+    if biomarkers["stale"] == true {
+        println!(
+            "Stale biomarkers from {} · reason {} · changed files {} · truncated {}",
+            biomarkers["generationId"],
+            biomarkers["reason"],
+            biomarkers["changedFiles"],
+            biomarkers["changedFilesTruncated"]
+        );
+    }
 }
 
 fn render_database_storage(value: &Value) {

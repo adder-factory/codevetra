@@ -57,6 +57,19 @@ job outcome is unverified. The MCP session stays connected.
 Use a current session job ID to cancel after a handoff. Macro steps use
 the same checks. On `owner_busy`, wait one second and retry the source scan.
 Check `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots` in status.
+Inspect `autoSync.recentFailures` for `stage`, relative `path`, `errorClass` and
+`retrySucceeded`. `transientReadFailures` counts reads recovered in a scan
+or within 60 seconds of the first interrupted read. Later recoveries stay in `errors`.
+`recoveredSourceChanges` counts verification drift resolved on retry.
+For stale biomarkers, check `reason`, `generationId`, `changedFiles` and
+`changedFilesTruncated`. With `inputs_changed` the graph can be unchanged.
+Refresh before using findings as current evidence. Opt-in `biomarkerAutoRefresh`
+waits for two quiet seconds and embedding catch-up, then shares a host index slot.
+A successful input retry reports `recomputedAfterRetry`. On `alreadyRunning`,
+wait for completion and recheck status. Automatic counts are
+`biomarkerRefreshRetries` and `biomarkerRefreshAlreadyRunning`.
+On failure check `lastEmbeddingErrorClass` or `lastBiomarkerErrorClass`
+under `autoSync`. A new publication cancels an unfinished detector refresh.
 
 If legacy `.cartograph/` state exists, stop its host and run
 `codevetra migrate-name --project-path <project>` before indexing. Preserve the

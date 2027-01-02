@@ -4,7 +4,9 @@ use std::{path::PathBuf, str::FromStr, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
 mod memory;
-pub(crate) use memory::{IndexJob, measure_index, measure_read};
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use memory::resident_kib;
+pub(crate) use memory::{IndexJob, Observation, measure_index, measure_read, measure_sync};
 
 pub(crate) const LOG_PATH: &str = ".codevetra/logs/watch.log";
 const MAX_IDLE_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -104,6 +106,16 @@ impl WatchPolicy {
         code: Option<&'static str>,
         peaks: Option<memory::Peaks>,
     ) {
+        self.write_record(event, code, peaks.map(Detail::Sample))
+            .await;
+    }
+
+    async fn write_record(
+        &self,
+        event: &'static str,
+        code: Option<&'static str>,
+        detail: Option<Detail>,
+    ) {
         let Some(root) = self.log_root.clone() else {
             return;
         };
@@ -112,12 +124,17 @@ impl WatchPolicy {
             return;
         }
         #[cfg(unix)]
-        let recorded = tokio::task::spawn_blocking(move || log::append(&root, event, code, peaks))
+        let recorded = tokio::task::spawn_blocking(move || log::append(&root, event, code, detail))
             .await
             .is_ok_and(|result| result.is_ok());
         #[cfg(not(unix))]
         let recorded = {
-            let _ = (root, event, code, peaks);
+            let _ = (root, event, code);
+            match detail {
+                Some(Detail::Sample(peaks)) => drop(peaks),
+                Some(Detail::Warning(fields)) => drop(fields),
+                None => {}
+            }
             false
         };
         if !recorded {
@@ -153,6 +170,30 @@ impl WatchPolicy {
 
     pub(crate) const fn idle_seconds(&self) -> u64 {
         self.idle.seconds()
+    }
+}
+
+enum Detail {
+    Sample(memory::Peaks),
+    Warning(serde_json::Value),
+}
+
+/// Emit exactly one structured warning, including for unmanaged stdio watchers.
+pub(crate) async fn warn(
+    policy: Option<&WatchPolicy>,
+    event: &'static str,
+    failure: &crate::auto_sync::AutoSyncFailureEvent,
+) {
+    let mut fields = serde_json::json!(failure);
+    fields["level"] = serde_json::json!("warn");
+    fields["event"] = serde_json::json!(event);
+    if let Some(policy) = policy.filter(|policy| policy.log_root.is_some()) {
+        policy
+            .write_record(event, None, Some(Detail::Warning(fields)))
+            .await;
+    } else {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), "{fields}");
     }
 }
 

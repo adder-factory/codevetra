@@ -20,9 +20,10 @@ pub use numeric::{BoundedU64Field, optional_bounded_u64};
 pub use path_map::ProjectPathMap;
 
 pub use project::{
-    ProjectConfigError, ProjectConfigSnapshot, ProjectGenerationStorage, ProjectSourceSettings,
-    load_project_source_settings, read_project_config, read_project_config_snapshot,
-    update_project_config, write_project_config_if_unchanged, write_project_max_file_size,
+    BiomarkerRefreshPolicy, ProjectConfigError, ProjectConfigSnapshot, ProjectGenerationStorage,
+    ProjectSourceSettings, load_project_source_settings, read_project_config,
+    read_project_config_snapshot, update_project_config, write_project_config_if_unchanged,
+    write_project_max_file_size,
 };
 
 /// Read a canonical product environment variable, falling back to its legacy name

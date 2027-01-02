@@ -43,10 +43,24 @@ continuations after substitution. Check `failedSteps` before using results.
 On `owner_busy`, wait one second and retry the source scan. Check status for
 freshness, `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`. Lookups
 remain available during indexing.
+Inspect `autoSync.recentFailures` for `stage`, relative `path`, `errorClass` and
+`retrySucceeded`. `transientReadFailures` counts reads recovered in a scan
+or within 60 seconds of the first interrupted read. Later recoveries stay in `errors`.
+`recoveredSourceChanges` counts verification drift resolved on retry.
+For stale biomarkers, check `reason`, `generationId`, `changedFiles` and
+`changedFilesTruncated`. With `inputs_changed` the graph can be unchanged.
+Refresh before using findings as current evidence. Opt-in `biomarkerAutoRefresh`
+waits for two quiet seconds and embedding catch-up, then shares a host index slot.
+A successful input retry reports `recomputedAfterRetry`. On `alreadyRunning`,
+wait for completion and recheck status. Automatic counts are
+`biomarkerRefreshRetries` and `biomarkerRefreshAlreadyRunning`.
+On failure check `lastEmbeddingErrorClass` or `lastBiomarkerErrorClass`
+under `autoSync`. A new publication cancels an unfinished detector refresh.
 
 | Tool | Use |
 | --- | --- |
 | `codevetra_status` | Current generation, counts, and live-source freshness |
+| `codevetra_biomarkers` | Current or explicitly stale structural findings and their generation |
 | `codevetra_context` | Intent-aware exact/BM25/hybrid evidence, graph context, affected tests, and live overlay |
 | `codevetra_find` | Exact name/path/reference, BM25, or hybrid candidates |
 | `codevetra_node` | Exact symbol metadata plus bounded source when line provenance is fresh |

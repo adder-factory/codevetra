@@ -1568,32 +1568,38 @@ impl BiomarkerCliHints {
         }
     }
 
-    fn render(&self, output: ToolResult) -> Result<ToolResult, String> {
-        let Some(report) = output.structured_content().filter(|report| {
-            report
-                .get(self.report_field)
-                .and_then(|root| root.pointer(self.pending_path))
-                .is_some_and(|record| {
-                    matches!(
-                        record.get("state").and_then(Value::as_str),
-                        Some("not_computed" | "pending")
-                    ) && record.get("nextAction").is_some()
-                })
-        }) else {
+    fn render(&self, mut output: ToolResult) -> Result<ToolResult, String> {
+        let Some(report) = output.structured_content_mut() else {
             return Ok(output);
         };
+        let Some(evidence) = report
+            .get_mut(self.report_field)
+            .and_then(|root| root.pointer_mut(self.pending_path))
+            .and_then(Value::as_object_mut)
+        else {
+            return Ok(output);
+        };
+        let stale = evidence.get("stale") == Some(&Value::Bool(true));
+        let pending = matches!(
+            evidence.get("state").and_then(Value::as_str),
+            Some("not_computed" | "pending")
+        );
+        if !evidence.contains_key("nextAction") || !(stale || pending) {
+            return Ok(output);
+        }
         let command = format!(
             "codevetra admin biomarkers-refresh {} --no-dry-run --confirm",
             self.project_option
         );
-        let mut report = report.clone();
-        if let Some(evidence) = report
-            .get_mut(self.report_field)
-            .and_then(|root| root.pointer_mut(self.pending_path))
-            .and_then(Value::as_object_mut)
-        {
-            evidence.insert("nextAction".to_owned(), Value::from(command.as_str()));
+        evidence.insert("nextAction".to_owned(), Value::from(command.as_str()));
+        if stale && let Some(stats) = evidence.get_mut("stats").and_then(Value::as_object_mut) {
+            stats.insert("nextAction".to_owned(), Value::from(command.as_str()));
         }
+        if stale && !matches!(self.presentation, BiomarkerCliPresentation::Json) {
+            // Keep the original stale warning and actual historical rows.
+            return Ok(output.with_additional_text(command));
+        }
+        let report = std::mem::take(report);
         let text = match self.presentation {
             BiomarkerCliPresentation::Json => serde_json::to_string_pretty(&report)
                 .map_err(|_| "could not render biomarker evidence".to_owned())?,

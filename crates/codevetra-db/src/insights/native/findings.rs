@@ -7,6 +7,7 @@ mod documents;
 mod file_counts;
 mod framework;
 mod inventory;
+mod previous;
 mod rules;
 
 use super::{corrupt, workspace};
@@ -42,12 +43,18 @@ const INPUTS: &[&[u8]] = &[
 
 struct Fingerprint {
     generation: GenerationId,
+    publication: u64,
+    publication_origin: u64,
     previous: Option<StoredRevision>,
     digest: ContentDigest,
     guard: CommitGuard,
 }
 #[derive(Serialize, Deserialize)]
 struct Run {
+    #[serde(default)]
+    publication: Option<u64>,
+    #[serde(default)]
+    publication_origin: u64,
     fingerprint: ContentDigest,
     stats: StructuralFindingStats,
 }
@@ -68,34 +75,61 @@ impl NativeDatabase {
         timeout: Duration,
     ) -> Result<StructuralFindingRefresh, StorageError> {
         self.require_project(project)?;
-        Self::with_preparation_deadline(timeout, self.refresh_findings(timeout)).await
+        Self::with_preparation_deadline(timeout, self.refresh_findings(timeout, None)).await
     }
 
     async fn refresh_findings(
         &self,
         timeout: Duration,
+        expected: Option<GenerationId>,
     ) -> Result<StructuralFindingRefresh, StorageError> {
         let current = self
             .state_with_timeout(
-                crate::rocks::StateAccess::read_only(None),
+                crate::rocks::StateAccess::read_only(expected),
                 timeout,
                 |transaction, budget| {
                     let Some(fingerprint) = fingerprint(transaction, budget)? else {
                         return Ok(None);
                     };
-                    Ok(Some(cached(transaction, budget, &fingerprint)?.is_some()))
+                    let ready = cached(transaction, budget, &fingerprint)?.is_some();
+                    Ok(Some((fingerprint.generation, ready)))
                 },
             )
             .await?;
-        match current {
+        let generation = match current {
             None => return Ok(StructuralFindingRefresh::NoCurrentGeneration),
-            Some(true) => return Ok(StructuralFindingRefresh::Current),
-            Some(false) => {}
+            Some((_, true)) => return Ok(StructuralFindingRefresh::Current),
+            Some((generation, false)) => generation,
+        };
+        match self.compute_findings(timeout, generation.clone()).await {
+            // Retry a lost auxiliary fence once, under the original deadline.
+            // A newer graph fails the very first read of the retry.
+            Err(StorageError::CurrentGenerationChanged) => {
+                match self.compute_findings(timeout, generation).await? {
+                    StructuralFindingRefresh::Recomputed => {
+                        Ok(StructuralFindingRefresh::RecomputedAfterRetry)
+                    }
+                    outcome => Ok(outcome),
+                }
+            }
+            result => result,
         }
-        let prepared = computation::prepare(self, timeout)
+    }
+
+    async fn compute_findings(
+        &self,
+        timeout: Duration,
+        generation: GenerationId,
+    ) -> Result<StructuralFindingRefresh, StorageError> {
+        let Ok(admission) = self.finding_computation.clone().try_lock_owned() else {
+            return Ok(StructuralFindingRefresh::AlreadyRunning);
+        };
+        let prepared = computation::prepare_admitted(self, timeout, Some(generation), admission)
             .await?
             .ok_or(StorageError::CurrentGenerationChanged)?;
         let run = Run {
+            publication: Some(prepared.fingerprint.publication),
+            publication_origin: prepared.fingerprint.publication_origin,
             fingerprint: prepared.fingerprint.digest,
             stats: prepared.stats,
         };
@@ -210,18 +244,14 @@ impl NativeDatabase {
         self.state(
             crate::rocks::StateAccess::read_only(None),
             move |transaction, budget| {
-                let mut output =
-                    crate::retrieval::native::RankedRows::new(usize::from(request.limit), order);
-                let computed = visit_current(transaction, budget, |row, _| {
-                    if matches(&row, &request)? {
-                        output.insert(row);
-                    }
-                    if output.iter().map(row_bytes).sum::<usize>() > 32 * 1_048_576 {
-                        return Err(workspace());
-                    }
-                    Ok(())
-                })?;
-                Ok(computed.map(|run| (run.stats, output.into_vec())))
+                let Some(input) = fingerprint(transaction, budget)? else {
+                    return Ok(None);
+                };
+                let Some((manifest, run)) = cached(transaction, budget, &input)? else {
+                    return Ok(None);
+                };
+                let (rows, _) = previous::page(transaction, budget, &manifest, &request, &[])?;
+                Ok(Some((run.stats, rows)))
             },
         )
         .await
@@ -374,8 +404,11 @@ fn fingerprint(
     ] {
         hash.update(contract.as_bytes());
     }
+    let history = transaction.publications(budget)?;
     Ok(Some(Fingerprint {
         generation: current.generation_id,
+        publication: history.count,
+        publication_origin: history.origin,
         previous,
         digest: ContentDigest::from_bytes(*hash.finalize().as_bytes()),
         guard,
@@ -395,10 +428,15 @@ fn cached(
     if manifest.generation.as_ref() != Some(&fingerprint.generation) {
         return Ok(None);
     }
-    let run: Run = serde_json::from_value(manifest.metadata.clone()).map_err(|_| corrupt())?;
+    let run = validated_run(&manifest)?;
     if run.fingerprint != fingerprint.digest {
         return Ok(None);
     }
+    Ok(Some((manifest, run)))
+}
+
+fn validated_run(manifest: &Manifest) -> Result<Run, RocksError> {
+    let run: Run = serde_json::from_value(manifest.metadata.clone()).map_err(|_| corrupt())?;
     if run.stats.state != Computation::Ready
         || !run.stats.code_health_score.is_finite()
         || !(0.0..=100.0).contains(&run.stats.code_health_score)
@@ -417,22 +455,19 @@ fn cached(
     {
         return Err(corrupt());
     }
-    Ok(Some((manifest, run)))
+    Ok(run)
 }
-fn visit_current(
+
+fn visit_rows(
     transaction: &StateTransaction<'_>,
     budget: &mut ReadBudget,
+    manifest: &Manifest,
     mut visit: impl FnMut(StructuralFinding, &mut ReadBudget) -> Result<(), RocksError>,
-) -> Result<Option<StructuralFindingComputation>, RocksError> {
-    let Some(fingerprint) = fingerprint(transaction, budget)? else {
-        return Ok(None);
-    };
-    let Some((manifest, run)) = cached(transaction, budget, &fingerprint)? else {
-        return Ok(None);
-    };
-    dataset::Reader::new(transaction, NAMESPACE)
-        .at(NAME)
-        .visit(&manifest, budget, |row: StructuralFinding, budget| {
+) -> Result<(), RocksError> {
+    dataset::Reader::new(transaction, NAMESPACE).at(NAME).visit(
+        manifest,
+        budget,
+        |row: StructuralFinding, budget| {
             if !row.metric.is_finite()
                 || !row.degree_centrality.is_finite()
                 || !(0.0..=1.0).contains(&row.degree_centrality)
@@ -443,7 +478,22 @@ fn visit_current(
             }
             rank(&row.severity)?;
             visit(row, budget)
-        })?;
+        },
+    )
+}
+
+fn visit_current(
+    transaction: &StateTransaction<'_>,
+    budget: &mut ReadBudget,
+    visit: impl FnMut(StructuralFinding, &mut ReadBudget) -> Result<(), RocksError>,
+) -> Result<Option<StructuralFindingComputation>, RocksError> {
+    let Some(fingerprint) = fingerprint(transaction, budget)? else {
+        return Ok(None);
+    };
+    let Some((manifest, run)) = cached(transaction, budget, &fingerprint)? else {
+        return Ok(None);
+    };
+    visit_rows(transaction, budget, &manifest, visit)?;
     Ok(Some(StructuralFindingComputation {
         generation_id: fingerprint.generation,
         input_fingerprint: fingerprint.digest,

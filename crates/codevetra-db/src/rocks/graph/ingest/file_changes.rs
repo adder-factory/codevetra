@@ -110,7 +110,7 @@ impl FileChanges {
                 delta.push(*collection, key.clone(), Some(value.clone()))?;
                 delta.report.written_records += 1;
             } else {
-                delta.remove(*collection, key.clone())?;
+                delta.remove(*collection, key.clone(), None)?;
             }
         }
         Ok(())

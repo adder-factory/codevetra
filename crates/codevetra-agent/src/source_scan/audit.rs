@@ -110,6 +110,7 @@ impl<'a> AuditCorpus<'a> {
                 crate::oversized_source_digest(file)
             } else {
                 let Some(snapshot) = super::listed_source(
+                    file.path(),
                     self.root.read_listed_with_cancellation(
                         file.path(),
                         SourceReadOptions::new(self.limits, &mut cancelled),

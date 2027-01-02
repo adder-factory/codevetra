@@ -18,6 +18,10 @@ pub enum StructuralFindingRefresh {
     Current,
     /// The complete detector relation was recomputed and replaced.
     Recomputed,
+    /// An input changed during the first attempt. A fenced retry succeeded.
+    RecomputedAfterRetry,
+    /// Another computation holds this project's detector admission.
+    AlreadyRunning,
     /// The project has no published generation to analyse.
     NoCurrentGeneration,
 }

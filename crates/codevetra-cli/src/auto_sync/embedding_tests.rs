@@ -255,6 +255,170 @@ async fn wait_for_status(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saved_biomarkers_remain_stale_after_same_generation_embedding() -> TestResult {
+    let endpoint = FakeEmbeddingEndpoint::start()?;
+    let project = configured_project(&endpoint)?;
+    std::fs::write(
+        project.path().join("engine.ts"),
+        "export function engine(input: string) { return eval(input); }",
+    )?;
+    let runtime = indexed_runtime(&project).await?;
+    let database = runtime.database();
+    let id = database.project_id();
+    database
+        .refresh_current_structural_findings(id, WAIT)
+        .await?;
+    let ready = runtime.embed_current(EmbeddingOptions::default()).await?;
+    let generation = ready
+        .readiness()
+        .generation_id()
+        .ok_or("missing generation")?;
+    assert!(
+        database
+            .cached_current_structural_finding_stats(id)
+            .await?
+            .is_none()
+    );
+    let query = codevetra_db::StructuralFindingQuery::new(10)?;
+    let page = database
+        .latest_finding_page(id, generation, Some(&query), &[])
+        .await?
+        .ok_or("the vector epoch hid the saved run")?;
+    let source = page.superseded.ok_or("missing stale label")?;
+    assert_eq!(source.generation_id, *generation);
+    assert_eq!(source.current_generation_id, *generation);
+    assert_eq!(source.changed_files, Vec::new());
+    assert!(!source.changed_files_truncated);
+    assert_eq!(serde_json::to_value(source)?["reason"], "inputs_changed");
+    assert!(page.rows.iter().any(|row| row.finding() == "dynamic_eval"));
+    let handler = crate::mcp_handler::CodeVetraMcpHandler::new(runtime.clone())?;
+    let status = biomarker_tool(
+        &handler,
+        "codevetra_status",
+        serde_json::json!({"topBiomarkers":5}),
+    )
+    .await?;
+    let evidence = &status["featureReadiness"]["biomarkers"];
+    assert_eq!(evidence["state"], "stale");
+    assert_eq!(evidence["reason"], "inputs_changed");
+    assert_eq!(evidence["projectLayerAnalysis"]["state"], "not_included");
+    let result = biomarker_tool(
+        &handler,
+        "codevetra_biomarkers",
+        serde_json::json!({"mode":"stats","format":"json"}),
+    )
+    .await?;
+    assert_eq!(result["freshness"], "stale");
+    assert_eq!(result["evidence"]["reason"], "inputs_changed");
+    handler.close_native().await?;
+    Ok(())
+}
+
+async fn biomarker_tool(
+    handler: &crate::mcp_handler::CodeVetraMcpHandler,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use codevetra_mcp::{ToolCall, ToolCallContext, ToolHandler as _};
+    let response = handler
+        .call(
+            ToolCall {
+                name: name.to_owned(),
+                arguments: serde_json::from_value(arguments)?,
+            },
+            ToolCallContext::local(WAIT),
+        )
+        .await?;
+    response
+        .structured_content()
+        .cloned()
+        .map(serde_json::Value::Object)
+        .ok_or_else(|| "missing structured response".into())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_biomarker_refresh_waits_for_the_watchers_embedding_catch_up() -> TestResult {
+    let endpoint = FakeEmbeddingEndpoint::start()?;
+    let project = configured_project(&endpoint)?;
+    let runtime = indexed_runtime(&project).await?;
+    runtime.embed_current(EmbeddingOptions::default()).await?;
+    let handler = crate::mcp_handler::CodeVetraMcpHandler::new(runtime.clone())?;
+    crate::mcp_handler::enable_handler_auto_sync(&handler, false).await?;
+    let mut updates = runtime.biomarker_publications();
+    std::fs::write(
+        project.path().join("service.rs"),
+        "pub fn changed_rate() -> u32 { 4 }",
+    )?;
+    tokio::time::timeout(WAIT, updates.changed()).await??;
+    let outcome = biomarker_tool(
+        &handler,
+        "codevetra_admin",
+        serde_json::json!({
+            "action":"biomarkers-refresh", "dryRun":false, "confirm":true
+        }),
+    )
+    .await?;
+    assert_eq!(outcome["evidence"]["refreshOutcome"], "recomputed");
+    assert!(
+        runtime.embedding_status().await?.readiness().ready(),
+        "manual refresh returned before the watcher finished embedding"
+    );
+    let database = runtime.database();
+    assert!(
+        database
+            .cached_current_structural_finding_stats(database.project_id())
+            .await?
+            .is_some()
+    );
+    handler.close_native().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_biomarkers_follow_the_completed_embedding_catch_up() -> TestResult {
+    let endpoint = FakeEmbeddingEndpoint::start()?;
+    let project = configured_project(&endpoint)?;
+    let path = project.path().join(CONFIG_RELATIVE_PATH);
+    let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    config["biomarkerAutoRefresh"] = serde_json::json!({"publications":1});
+    std::fs::write(path, serde_json::to_vec(&config)?)?;
+    let runtime = indexed_runtime(&project).await?;
+    assert!(
+        runtime
+            .embed_current(EmbeddingOptions::default())
+            .await?
+            .readiness()
+            .ready()
+    );
+    let watcher = ProjectAutoSync::start(runtime.clone(), false)?;
+    std::fs::write(
+        project.path().join("service.rs"),
+        "pub fn new_rate() -> u32 { 2 }\n",
+    )?;
+    let status = wait_for_status(&watcher, |status| {
+        status.publications > 0
+            && status.embedding.last_embedding_endpoint_documents.is_some()
+            && status.biomarkers.biomarker_refreshes > 0
+    })
+    .await?;
+    watcher.shutdown().await;
+    assert_eq!(status.biomarkers.biomarker_refreshes, 1);
+    assert_eq!(status.biomarkers.biomarker_refresh_failures, 0);
+    assert_eq!(status.biomarkers.biomarker_refresh_cancellations, 0);
+    assert!(runtime.embedding_status().await?.readiness().ready());
+    let database = runtime.database();
+    assert!(
+        database
+            .cached_current_structural_finding_stats(database.project_id())
+            .await?
+            .is_some(),
+        "automatic embedding invalidated the automatic refresh"
+    );
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn opted_in_watcher_embeds_only_the_documents_of_a_new_publication() -> TestResult {
     let endpoint = FakeEmbeddingEndpoint::start()?;
     let project = configured_project(&endpoint)?;
@@ -378,6 +542,10 @@ async fn endpoint_failure_is_recorded_apart_from_a_successful_sync() -> TestResu
     let wire = serde_json::to_value(&status)?;
     assert_eq!(wire["embeddingFailures"], 1);
     assert_eq!(wire["lastEmbeddingErrorCode"], "embedding_operation_failed");
+    assert_eq!(
+        wire["lastEmbeddingErrorClass"],
+        "embedding_operation_failed"
+    );
     assert!(wire["nextEmbeddingAt"].is_u64());
     watcher.shutdown().await;
     runtime.shutdown().await?;
@@ -477,8 +645,16 @@ async fn a_publication_burst_shares_one_catch_up_and_one_follow_up() {
         for _ in 0..10 {
             state.embedding.request();
         }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), state.embedding.settled())
+                .await
+                .is_err()
+        );
         project.release.notify_one();
-        wait_for_calls(&project, 2).await;
+        tokio::time::timeout(WAIT, state.embedding.settled())
+            .await
+            .unwrap_or_else(|_| panic!("both sweeps must settle"));
+        assert_eq!(project.calls(), 2);
         // Well past every settle and retry window: no further catch-up may start.
         tokio::time::sleep(Duration::from_mins(20)).await;
         stop.send_replace(true);
@@ -563,12 +739,20 @@ fn consecutive_failures_back_off_then_wait_for_the_next_sync() {
     let follower = embedding::EmbeddingFollower::default();
     let now = 1_000_u64;
     for (failures, delay) in [(1, 30_000), (2, 60_000), (3, 120_000), (4, 240_000)] {
-        follower.record_failure("embedding_operation_failed", now);
+        follower.record_failure(
+            "embedding_operation_failed",
+            "embedding_operation_failed",
+            now,
+        );
         let status = follower.status();
         assert_eq!(status.embedding_failures, failures);
         assert_eq!(status.next_embedding_at, Some(now + delay));
     }
-    follower.record_failure("embedding_deadline_exceeded", now);
+    follower.record_failure(
+        "embedding_deadline_exceeded",
+        "embedding_deadline_exceeded",
+        now,
+    );
     let exhausted = follower.status();
     assert_eq!(exhausted.embedding_failures, 5);
     assert_eq!(

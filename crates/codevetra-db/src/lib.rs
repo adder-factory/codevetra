@@ -71,13 +71,14 @@ pub use ingest::{
 };
 pub use insights::{
     DEFAULT_INSIGHT_TIMEOUT, DeadCodeCandidate, DeadCodeQuery, DependencyCoverageRow,
-    ExternalImportRecord, FileTestImpact, FileTestImpactQuery, FileTestImpactResult,
-    GroupedPathInput, GroupedSymbolPeer, GroupedSymbolPeers, GroupedSymbolQuery, ImportInsight,
-    IndexedFileFingerprint, RenameReferenceSite, StructuralCoverageRow, StructuralFinding,
-    StructuralFindingComputation, StructuralFindingComputationState, StructuralFindingGroup,
-    StructuralFindingGroupQuery, StructuralFindingQuery, StructuralFindingSeverity,
-    StructuralFindingStats, StructuralHotspot, StructuralHotspotCategory, StructuralHotspotQuery,
-    StructuralHotspotReport, StructuralHotspotSort,
+    ExternalImportRecord, FileTestImpact, FileTestImpactQuery, FileTestImpactResult, FindingPage,
+    FindingStaleReason, GroupedPathInput, GroupedSymbolPeer, GroupedSymbolPeers,
+    GroupedSymbolQuery, ImportInsight, IndexedFileFingerprint, RenameReferenceSite,
+    StructuralCoverageRow, StructuralFinding, StructuralFindingComputation,
+    StructuralFindingComputationState, StructuralFindingGroup, StructuralFindingGroupQuery,
+    StructuralFindingQuery, StructuralFindingSeverity, StructuralFindingStats, StructuralHotspot,
+    StructuralHotspotCategory, StructuralHotspotQuery, StructuralHotspotReport,
+    StructuralHotspotSort, SupersededFindings,
 };
 pub use interchange::{
     InterchangeEdge, InterchangeFile, InterchangeReference, InterchangeSnapshot,

@@ -61,7 +61,22 @@ Status counts each declaration once for file inventory, summary coverage and
 roles. An empty artifact scope index proves that every candidate role and
 summary lookup would miss in that snapshot. Numerical readiness uses the Rust
 parse counts collected during the project file summary. Requested biomarker
-rows and their full totals come from the same stored relation.
+rows and their full totals come from the same stored relation. Only status
+and dedicated biomarker reads may use a superseded head. They return its
+original generation and explicit stale provenance even if only an auxiliary
+input changed. Current-only consumers continue checking the full input fingerprint.
+
+Each publication commits a bounded metadata record with the current pointer.
+It counts successful publications and records the last change to each of up
+to 64 indexed paths (8 KiB of names). The detector head records its publication
+count and the sequence at which that counter began. This lets changed-file evidence survive normal graph pruning without
+pinning historical graphs. Older stores need no rebuild. A missing baseline
+or evicted path makes the history explicitly partial. If an older writer
+skipped recording a publication, the next writer preserves the known count
+and starts a partial path list. An undecodable history record starts a new
+counter. This leaves publication and findings available and prevents counts
+from different windows being compared. Both gaps set `changedFilesTruncated`
+for older findings. The next completed refresh sets a new baseline.
 
 The concurrent inventory and readiness workers can retain both per-file maps
 until their results are joined. Per status request, the file inventory charges

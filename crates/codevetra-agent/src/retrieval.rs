@@ -1049,7 +1049,7 @@ fn storage_stage_error(error: &StorageError) -> RetrievalStageError {
     stage_error_for_cause(storage_failure_cause(error))
 }
 
-fn storage_failure_cause(error: &StorageError) -> RetrievalFailureCause {
+pub(crate) fn storage_failure_cause(error: &StorageError) -> RetrievalFailureCause {
     match error {
         StorageError::CurrentGenerationChanged => RetrievalFailureCause::GenerationChanged,
         StorageError::StatementTimeout { .. } => RetrievalFailureCause::StorageTimeout,

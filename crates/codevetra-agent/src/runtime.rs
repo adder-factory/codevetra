@@ -17,6 +17,47 @@ use super::{
 };
 use codevetra_db::rocks::{RocksError, StorageRequest};
 
+impl ProjectError {
+    /// Retain only the stable storage category at a status boundary.
+    #[must_use]
+    pub fn status_read_error(error: &codevetra_db::StorageError) -> Self {
+        Self::StatusReadFailed(crate::retrieval::storage_failure_cause(error))
+    }
+}
+
+impl RocksProjectError {
+    /// Preserve the pipeline cause, cleanup result and failure receipt of a native attempt.
+    #[must_use]
+    pub fn into_index_failure(self) -> IndexFailure {
+        index_error(self)
+    }
+
+    /// A status probe has no index stage. Preserve its storage or source cause.
+    #[must_use]
+    pub fn status_error(&self) -> ProjectError {
+        use crate::RetrievalFailureCause as Cause;
+        let cause = match self {
+            Self::Storage(RocksError::GenerationChanged) => return query_publication_changed(),
+            Self::Storage(RocksError::Cancelled) => return ProjectError::RequestCancelled,
+            Self::Storage(
+                RocksError::Limit {
+                    resource: "operation_deadline" | "deadline" | "read_deadline",
+                }
+                | RocksError::Operation {
+                    operation: "operation_deadline",
+                },
+            ) => Cause::StorageTimeout,
+            Self::Storage(RocksError::Limit { .. }) => Cause::NativeCapacityExceeded,
+            Self::Storage(RocksError::Corrupt { .. } | RocksError::Format) => {
+                Cause::NativeRecordInvalid
+            }
+            Self::Storage(_) => Cause::StorageUnavailable,
+            other => return classify_native_error(other),
+        };
+        ProjectError::StatusReadFailed(cause)
+    }
+}
+
 fn query_publication_changed() -> ProjectError {
     ProjectError::RetrievalFailed {
         stage: crate::RetrievalFailureStage::Retrieval,
@@ -138,6 +179,14 @@ impl ProjectRuntime {
         )
     }
 
+    /// Subscribe to the native owner's publications for optional detector work.
+    #[must_use]
+    pub fn biomarker_publications(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::BiomarkerPublication>> {
+        self.native.biomarker_publications()
+    }
+
     /// Compare the complete current publication with live source bytes.
     /// # Errors
     /// Rejects failed native reads, source scans or cancellation.
@@ -197,7 +246,7 @@ impl ProjectRuntime {
             self.database
                 .project_snapshot_by_root(&self.root_identity)
                 .await
-                .map_err(|_| ProjectError::StatusFailed)
+                .map_err(|error| ProjectError::status_read_error(&error))
         })
         .await?;
         if snapshot
@@ -221,7 +270,7 @@ impl ProjectRuntime {
         reuse: bool,
     ) -> Result<ProjectStatus, ProjectError> {
         let request = CodeVetraDatabase::request_control(Duration::from_secs(30))
-            .map_err(|_| ProjectError::StatusFailed)?;
+            .map_err(|error| ProjectError::status_read_error(&error))?;
         let operation =
             self.native
                 .status_in_scope(&request, reuse, cancellation.query_scope.clone());
@@ -234,17 +283,12 @@ impl ProjectRuntime {
             },
             result = &mut operation => result,
         }
-        .map_err(|error| match error {
-            RocksProjectError::Storage(RocksError::GenerationChanged) => {
-                query_publication_changed()
-            }
-            other => classify_native_error(&other),
-        })?;
+        .map_err(|error| error.status_error())?;
         let snapshot = self
             .database
             .project_snapshot_by_root(&self.root_identity)
             .await
-            .map_err(|_| ProjectError::StatusFailed)?;
+            .map_err(|error| ProjectError::status_read_error(&error))?;
         if cancellation.is_cancelled() {
             return Err(ProjectError::RequestCancelled);
         }
@@ -446,7 +490,7 @@ impl ProjectRuntime {
         if output.live_source != IndexLiveSource::Matched
             && options.source_drift == SourceDriftPolicy::Rebuild
         {
-            return Err(ProjectError::SourceChangedDuringIndex.into());
+            return Err(IndexFailure::source_drift(report.verification_cause));
         }
         Ok(output)
     }

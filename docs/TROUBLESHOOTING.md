@@ -67,6 +67,51 @@ and capacity suppression. Five repeated failures may suppress automatic work;
 correct the reported condition and run one explicit index. `--no-auto-sync`
 disables the watcher; `--no-startup-sync` disables the startup reconciliation.
 
+## A watcher reports `status_failed` while the index is fresh
+
+Check `autoSync.recentFailures` in `codevetra status --json`. A watcher
+can fail before an index attempt if it reads a partially written file.
+A later check can find the complete published bytes again. Discovery uses
+live files, skips missing tracked entries and reapplies ignore rules.
+A dirty Git checkout alone does not indicate a scan failure.
+
+For `status_failed` and `parse_source_read_failed`, inspect `stage`,
+`errorClass` and `path`. Check encoding for persistent `invalid_snapshot`,
+access for `file_unavailable`, and owner load for `storage_timeout`.
+For `file_missing`, check whether a writer is replacing the file. If possible,
+publish complete files by atomic rename. Check `retrySucceeded` and
+`autoSync.transientReadFailures` before intervening. Each failure emits one
+JSON warning with the outcome known at that point. Later recovery appears
+in status. A successful retry after 60 seconds leaves the interrupted reads
+in `errors`. Check for a persistent file or encoding problem. Paths are
+project-relative and can be null for a project-wide error.
+For `verify_source`, `recoveredSourceChanges` counts changes that settled on
+retry. Check the error class for a failed verification read, which can have
+a different cause even with the same retry code.
+
+## Biomarkers show stale findings
+
+Check `reason`, the two generation IDs and `changedFilesTruncated`. When
+`reason` is `inputs_changed`, the files can be unchanged while vectors,
+coverage or other detector inputs have changed. Wait for an active embedding
+sweep to finish. For `generation_changed`, an incomplete path list can
+indicate pruning of old paths or a gap after a rollback. Refresh with
+`codevetra admin biomarkers-refresh --no-dry-run --confirm` before acting
+on current code. Automatic refresh defaults off. If enabled, check
+`featureReadiness.biomarkerAutoRefresh`, `autoSync.biomarkerRefreshFailures`
+and `autoSync.biomarkerRefreshCancellations`. Check `lastBiomarkerErrorClass`
+and the `biomarker_failure` warning for storage or admission issues.
+`biomarkerRefreshAlreadyRunning` or a manual `refreshOutcome: alreadyRunning`
+means another computation has the per-project slot. Check status again
+after that run finishes. A manual refresh waits for watcher catch-up. If
+it times out, inspect `nextEmbeddingAt` and `lastEmbeddingErrorClass`,
+resolve any provider failure and retry after the sweep. A changed input triggers one retry under the
+original deadline. If inputs change again, wait for catch-up to settle
+and refresh. A new publication cancels work for the earlier generation.
+During continuous edits, a manual refresh after
+writes settle can complete the analysis. Detector failures leave the published
+graph and last complete findings intact.
+
 ## Index reports `lease_busy` or `index_cleanup_failed`
 
 `lease_busy` is the retained public category for another admitted native writer.

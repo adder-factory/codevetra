@@ -356,6 +356,9 @@ pub enum SourceReadError {
     /// A built-in or project exclusion policy could not be compiled.
     #[error("native source discovery policy is invalid")]
     InvalidPolicy,
+    /// A file listed by discovery vanished before or during the read.
+    #[error("listed source is missing")]
+    Missing,
     /// The requested source could not be opened as a canonical path.
     #[error("native source file is unavailable")]
     FileUnavailable,
@@ -381,6 +384,40 @@ pub enum SourceReadError {
     /// The bounded bytes failed path or UTF-8 snapshot validation.
     #[error("native source snapshot is invalid")]
     InvalidSnapshot,
+}
+
+impl SourceReadError {
+    /// Credential-safe class for a failed bounded source read.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Missing => "file_missing",
+            Self::RootUnavailable => "root_unavailable",
+            Self::InvalidPolicy => "invalid_policy",
+            Self::FileUnavailable => "file_unavailable",
+            Self::OutsideRoot => "outside_root",
+            Self::NotRegularFile => "not_regular_file",
+            Self::SourceTooLarge => "source_too_large",
+            Self::Cancelled => "cancelled",
+            Self::ResourceLimit => "resource_limit",
+            Self::UnsupportedLanguage => "unsupported_language",
+            Self::InvalidSnapshot => "invalid_snapshot",
+        }
+    }
+
+    /// For a previously admitted file, a replacement or partial write can
+    /// cause these errors. Only a successful recheck establishes recovery.
+    #[must_use]
+    pub const fn may_be_edit(self) -> bool {
+        matches!(
+            self,
+            Self::Missing
+                | Self::NotRegularFile
+                | Self::SourceTooLarge
+                | Self::InvalidSnapshot
+                | Self::UnsupportedLanguage
+        )
+    }
 }
 
 fn existing_source<T>(result: std::io::Result<T>) -> Result<Option<T>, SourceReadError> {

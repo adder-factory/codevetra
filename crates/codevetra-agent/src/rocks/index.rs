@@ -66,6 +66,7 @@ impl<'a> IndexRun<'a> {
         });
         let pipeline_started = std::time::Instant::now();
         let index_policy = policy.index;
+        let refresh = policy.origin.0.biomarker_refresh();
         let scip_overlay = source.scip_overlay.is_some();
         let observed_source = source.native_manifest.is_some();
         let PreparedGraph {
@@ -99,6 +100,12 @@ impl<'a> IndexRun<'a> {
         }
         let publication_store = runtime.store.with_request(request);
         let publication = publication_store.publish_graph(input).await?;
+        runtime
+            .publications
+            .send_replace(Some(super::BiomarkerPublication {
+                generation: publication.revision.generation_id.clone(),
+                policy: refresh,
+            }));
         *warm = retained_facts.map(|facts| incremental::WarmGraph {
             generation: publication.revision.generation_id.clone(),
             policy: index_policy,
@@ -149,7 +156,7 @@ impl<'a> IndexRun<'a> {
         ) = Maintenance::new(self.runtime, request)
             .auxiliary(&cache_contract)
             .await;
-        let (fresh, source_verification_error) = self
+        let (fresh, verification_cause) = self
             .runtime
             .verify_publication(&publication.revision.generation_id, request)
             .await;
@@ -174,7 +181,17 @@ impl<'a> IndexRun<'a> {
             retention_completed: Some(retention_progress.is_some_and(|report| report.complete)),
             retention_progress,
             retention_error,
-            source_verification_error,
+            source_verification_error: verification_cause.as_ref().map(|error| {
+                match error {
+                    crate::ProjectError::StatusReadFailed(cause)
+                    | crate::ProjectError::RetrievalFailed { cause, .. } => cause.as_str(),
+                    crate::ProjectError::SourceReadFailed { cause, .. } => cause.code(),
+                    other => crate::index_stage_failure_code(other)
+                        .unwrap_or("source_verification_failed"),
+                }
+                .to_owned()
+            }),
+            verification_cause,
         })
     }
 
@@ -222,6 +239,7 @@ impl<'a> IndexRun<'a> {
             retention_progress,
             retention_error,
             source_verification_error: None,
+            verification_cause: None,
         })
     }
 }

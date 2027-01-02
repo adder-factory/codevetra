@@ -11,7 +11,6 @@ pub(super) async fn prepare(
     database: &NativeDatabase,
     timeout: Duration,
 ) -> Result<Option<Prepared>, StorageError> {
-    let request = request_for(timeout).map_err(storage_error)?;
     // Retained stage inputs share one admission through publication, so
     // concurrent refreshes cannot accumulate inventories between worker jobs.
     let admission = database
@@ -19,9 +18,19 @@ pub(super) async fn prepare(
         .clone()
         .try_lock_owned()
         .map_err(|_| StorageError::NativeCapacityExceeded)?;
+    prepare_admitted(database, timeout, None, admission).await
+}
+
+pub(super) async fn prepare_admitted(
+    database: &NativeDatabase,
+    timeout: Duration,
+    expected: Option<GenerationId>,
+    admission: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<Option<Prepared>, StorageError> {
+    let request = request_for(timeout).map_err(storage_error)?;
     let initial = database
         .state_with_request(
-            crate::rocks::StateAccess::read_only(None),
+            crate::rocks::StateAccess::read_only(expected),
             &request,
             |transaction, budget| {
                 fingerprint(transaction, budget)?

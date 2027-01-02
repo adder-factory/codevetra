@@ -1591,14 +1591,14 @@ struct ParseManifestRequest<'input> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ParseManifestFailure {
     reason: Option<PipelineFailureReason>,
-    path: Option<NormalizedPath>,
+    file: Option<PipelineFileFailure>,
 }
 
 impl ParseManifestFailure {
     const fn unclassified() -> Self {
         Self {
             reason: None,
-            path: None,
+            file: None,
         }
     }
 
@@ -1624,40 +1624,29 @@ impl ParseManifestFailure {
             }
             ExtractError::OutputLimit => Some(PipelineFailureReason::ExtractionOutputLimitExceeded),
         };
-        Self { reason, path: None }
+        Self { reason, file: None }
     }
 
-    const fn from_source_read(error: SourceReadError) -> Self {
-        let reason = match error {
-            SourceReadError::Cancelled => PipelineFailureReason::ExtractionCancelled,
-            SourceReadError::RootUnavailable
-            | SourceReadError::InvalidPolicy
-            | SourceReadError::FileUnavailable
-            | SourceReadError::OutsideRoot
-            | SourceReadError::NotRegularFile
-            | SourceReadError::SourceTooLarge
-            | SourceReadError::ResourceLimit
-            | SourceReadError::UnsupportedLanguage
-            | SourceReadError::InvalidSnapshot => PipelineFailureReason::SourceReadFailed,
-        };
+    const fn from_source_read(path: NormalizedPath, error: SourceReadError) -> Self {
+        let file = PipelineFileFailure::from_read(path, error);
         Self {
-            reason: Some(reason),
-            path: None,
+            reason: Some(file.reason()),
+            file: Some(file),
         }
     }
 
     const fn source_changed() -> Self {
         Self {
             reason: Some(PipelineFailureReason::SourceChangedDuringParse),
-            path: None,
+            file: None,
         }
     }
 
     fn with_path(mut self, path: NormalizedPath) -> Self {
-        self.path = Some(path);
-        if self.reason.is_none() {
-            self.reason = Some(PipelineFailureReason::FileProcessingFailed);
-        }
+        let reason = *self
+            .reason
+            .get_or_insert(PipelineFailureReason::FileProcessingFailed);
+        self.file = Some(PipelineFileFailure::new(path, reason));
         self
     }
 
@@ -1666,7 +1655,7 @@ impl ParseManifestFailure {
     }
 
     fn file_failure(&self) -> Option<PipelineFileFailure> {
-        Some(PipelineFileFailure::new(self.path.clone()?, self.reason?))
+        self.file.clone()
     }
 }
 
@@ -2389,11 +2378,12 @@ where
     let exact_limits = exact_source_limits(manifest.byte_size, ceiling)
         .map_err(|_| ParseManifestFailure::unclassified().with_path(path.clone()))?;
     let snapshot = source_root
-        .read_with_cancellation(
+        .read_listed_with_cancellation(
             &manifest.path,
             SourceReadOptions::new(exact_limits, cancelled),
         )
-        .map_err(|error| ParseManifestFailure::from_source_read(error).with_path(path.clone()))?;
+        .and_then(|source| source.ok_or(SourceReadError::Missing))
+        .map_err(|error| ParseManifestFailure::from_source_read(path.clone(), error))?;
     if snapshot.byte_size() != manifest.byte_size
         || snapshot.content_hash() != &manifest.content_hash
         || snapshot.file_id() != &manifest.file_id
@@ -22419,6 +22409,9 @@ export function secondClone(value: number) {
             .unwrap_or_else(|| panic!("cache revalidation omitted its file diagnostic"));
         assert_eq!(file.path().as_str(), "cached.rs");
         assert_eq!(file.reason(), expected);
+        if expected == PipelineFailureReason::SourceReadFailed {
+            assert_eq!(file.read_error(), Some(SourceReadError::Missing));
+        }
     }
 
     #[test]

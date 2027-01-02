@@ -75,7 +75,7 @@ pub async fn run_structural_summary_sweep(
         .database()
         .project_snapshot_by_root(runtime.root_identity())
         .await
-        .map_err(|_| ProjectError::StatusFailed)?
+        .map_err(|error| ProjectError::status_read_error(&error))?
         .ok_or(ProjectError::StatusFailed)?;
     let context = StructuralSummaryContext {
         expected_generation: snapshot
@@ -178,7 +178,7 @@ async fn finish_structural_summary_sweep(
         .database()
         .project_snapshot_by_root(context.runtime.root_identity())
         .await
-        .map_err(|_| ProjectError::StatusFailed)?
+        .map_err(|error| ProjectError::status_read_error(&error))?
         .and_then(|snapshot| snapshot.current)
         .map(|current| current.generation_id.clone());
     stats.source_changed |= latest.as_ref() != Some(&context.expected_generation);

@@ -257,6 +257,7 @@ impl<'a, 'store> Publication<'a, 'store> {
             pending: Vec::new(),
             pending_bytes: 0,
             report: GraphWriteReport::default(),
+            edits: crate::rocks::engine::FileEdits::default(),
             lexical_bootstrap: lexical.is_none(),
             lexical_statistics: lexical.unwrap_or_default(),
             lexical_working_bytes: input.policy.maximum_working_bytes,
@@ -289,7 +290,7 @@ impl<'a, 'store> Publication<'a, 'store> {
             input.seal_metadata(info.content_digest, digest_version),
         )?;
         request.check()?;
-        let revision = store.publish(writer)?;
+        let revision = writer.publish(store, delta.edits)?;
         Ok((revision, delta.report))
     }
 
@@ -596,6 +597,7 @@ struct Delta<'a, 'store> {
     pending: Vec<RecordChange>,
     pending_bytes: usize,
     report: GraphWriteReport,
+    edits: crate::rocks::engine::FileEdits,
     lexical_bootstrap: bool,
     lexical_statistics: super::lexical::LexicalStatistics,
     lexical_working_bytes: usize,
@@ -651,8 +653,8 @@ impl Delta<'_, '_> {
         self.publication.request.check()?;
         self.report.candidate_records += 1;
         while old.peek()?.is_some_and(|row| row.0 < key) {
-            let (old_key, _) = old.pop()?.ok_or_else(codec::corrupt)?;
-            self.remove(old.collection, old_key)?;
+            let (old_key, old_value) = old.pop()?.ok_or_else(codec::corrupt)?;
+            self.remove(old.collection, old_key, Some(&old_value))?;
         }
         if old.peek()?.is_some_and(|row| row.0 == key) {
             let (_, old_value) = old.pop()?.ok_or_else(codec::corrupt)?;
@@ -673,13 +675,46 @@ impl Delta<'_, '_> {
     }
 
     fn finish_rows(&mut self, old: &mut PreviousRows<'_, '_>) -> Result<()> {
-        while let Some((key, _)) = old.pop()? {
-            self.remove(old.collection, key)?;
+        while let Some((key, value)) = old.pop()? {
+            self.remove(old.collection, key, Some(&value))?;
         }
         Ok(())
     }
 
-    fn remove(&mut self, collection: Collection, key: RecordKey) -> Result<()> {
+    fn track_file(&mut self, key: &RecordKey, value: Option<&[u8]>) -> Result<()> {
+        let Some(previous) = self.publication.previous else {
+            return Ok(());
+        };
+        if !key.as_bytes().starts_with(FILE) || self.edits.full() {
+            return Ok(());
+        }
+        // A sparse deletion carries just its key. Full and packed builds
+        // already have the old file value in their merge cursor.
+        let prior;
+        let bytes = if let Some(value) = value {
+            value
+        } else {
+            prior = previous
+                .get(
+                    Collection::Graph,
+                    key,
+                    &mut read_budget(self.publication.request)?,
+                )?
+                .ok_or_else(codec::corrupt)?;
+            &prior
+        };
+        let file: FileInput = codec::decode(bytes)?;
+        self.edits.push(
+            codevetra_domain::NormalizedPath::parse(&file.normalized_path)
+                .map_err(|_| codec::corrupt())?,
+        );
+        Ok(())
+    }
+
+    fn remove(&mut self, collection: Collection, key: RecordKey, old: Option<&[u8]>) -> Result<()> {
+        if collection == Collection::Graph {
+            self.track_file(&key, old)?;
+        }
         self.push(collection, key, None)?;
         self.report.deleted_records += 1;
         Ok(())
@@ -691,6 +726,11 @@ impl Delta<'_, '_> {
         key: RecordKey,
         value: Option<Vec<u8>>,
     ) -> Result<()> {
+        if collection == Collection::Graph
+            && let Some(bytes) = &value
+        {
+            self.track_file(&key, Some(bytes))?;
+        }
         if collection == Collection::Search && key.as_bytes().starts_with(DOCUMENT) {
             self.update_lexical(&key, value.as_deref())?;
         }

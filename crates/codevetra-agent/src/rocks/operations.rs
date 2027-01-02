@@ -24,6 +24,13 @@ tokio::task_local! {
     static INDEX_HOST: IndexHost;
 }
 
+pub(super) fn observer() -> Option<Arc<dyn codevetra_indexer::NativeIndexObserver>> {
+    INDEX_HOST
+        .try_with(|host| host.observer.clone())
+        .ok()
+        .flatten()
+}
+
 /// Observe only index attempts made by this job, including retries and forced imports.
 /// A watcher can withdraw from host admission on shutdown without interrupting
 /// an already admitted publication.
@@ -204,8 +211,11 @@ impl RocksProjectRuntime {
             let completion_owner = Arc::clone(self);
             let control = request.clone();
             let token = control.clone();
+            // Source rediscovery runs inside the owned operation, beyond the
+            // caller's task-local observer boundary.
+            let host = INDEX_HOST.try_with(Clone::clone).unwrap_or_default();
             let handle = registry.tasks.spawn(async move {
-                let result = work(runtime, control).await;
+                let result = INDEX_HOST.scope(host, work(runtime, control)).await;
                 // A delivered result has no admitted work left to cancel.
                 // Remove its control before waking the caller, which may reuse
                 // its request while closing and reopening this project.

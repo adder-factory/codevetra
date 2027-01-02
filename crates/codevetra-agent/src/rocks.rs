@@ -52,6 +52,28 @@ mod operations;
 mod query;
 pub use query::{RocksQuery, RocksQueryResult};
 
+/// Host admission shared with native index jobs. Keep it until the detector
+/// operation has drained, including after cancellation.
+#[must_use]
+pub struct HostIndexSlot {
+    _lock: std::fs::File,
+}
+
+/// Wait for the same per-user capacity as an index job.
+/// # Errors
+/// Returns an error on shutdown, cancellation, deadline or lock failure.
+pub async fn acquire_host_index_slot(
+    request: &StorageRequest,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> Result<HostIndexSlot, RocksError> {
+    let mut progress = NativeBuildProgress::default();
+    if let Some(observer) = operations::observer() {
+        progress.set_observer(observer);
+    }
+    let lock = index_slots::acquire(request, &progress, Some(shutdown)).await?;
+    Ok(HostIndexSlot { _lock: lock })
+}
+
 /// Public failures preserve native errors without source, credentials, or paths.
 #[derive(Debug, thiserror::Error)]
 pub enum RocksProjectError {
@@ -206,6 +228,16 @@ pub struct RocksIndexReport {
     pub retention_error: Option<String>,
     /// Source verification may fail after a successful durable publication.
     pub source_verification_error: Option<String>,
+    #[serde(skip)]
+    pub(crate) verification_cause: Option<ProjectError>,
+}
+
+impl RocksIndexReport {
+    /// Distinguish drift observed by a complete read from an unreadable checkout.
+    #[must_use]
+    pub fn verification_failure(&self) -> Option<crate::IndexFailure> {
+        (!self.fresh).then(|| crate::IndexFailure::source_drift(self.verification_cause.clone()))
+    }
 }
 
 /// Independent native maintenance outcomes; a partial success remains explicit.
@@ -296,6 +328,15 @@ impl SourceScanPause {
     }
 }
 
+/// One published graph and the opt-in detector policy read for this build.
+#[derive(Clone)]
+pub struct BiomarkerPublication {
+    /// Generation to which the refresh must remain bound.
+    pub generation: GenerationId,
+    /// Absent when automatic computation is disabled.
+    pub policy: Option<codevetra_config::BiomarkerRefreshPolicy>,
+}
+
 /// Project lifetime owns one bounded storage runtime; adapters explicitly drain it.
 pub struct RocksProjectRuntime {
     root: PathBuf,
@@ -304,6 +345,7 @@ pub struct RocksProjectRuntime {
     store: AsyncProjectStore,
     database: codevetra_db::NativeDatabase,
     scans: Arc<Semaphore>,
+    publications: tokio::sync::watch::Sender<Option<BiomarkerPublication>>,
     #[cfg(test)]
     source_pause: std::sync::Mutex<Option<Arc<SourceScanPause>>>,
     indexing: Mutex<Option<incremental::WarmGraph>>,
@@ -315,6 +357,14 @@ pub struct RocksProjectRuntime {
 impl RocksProjectRuntime {
     pub(super) const fn identity(&self) -> &ContentDigest {
         &self.identity
+    }
+
+    /// Subscribe to subsequent publications, coalescing bursts to the latest graph.
+    #[must_use]
+    pub fn biomarker_publications(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<BiomarkerPublication>> {
+        self.publications.subscribe()
     }
 
     /// Typed services sharing this project's existing native storage owner.
@@ -382,6 +432,7 @@ impl RocksProjectRuntime {
             store,
             database,
             scans: Arc::new(Semaphore::new(1)),
+            publications: tokio::sync::watch::Sender::new(None),
             #[cfg(test)]
             source_pause: std::sync::Mutex::new(None),
             indexing: Mutex::new(None),
@@ -454,6 +505,7 @@ impl RocksProjectRuntime {
             .map_err(|_| ProjectError::SourceScanFailed)?
             .clone();
         let cache = reuse.then(|| self.observations.clone());
+        let diagnostics = operations::observer();
         run_source_worker(move || {
             let _permit = permit;
             #[cfg(test)]
@@ -468,30 +520,31 @@ impl RocksProjectRuntime {
                     observation_policy,
                 )
             });
-            let (source, observed) = crate::source_scan::retry_complete_scan(|| {
-                if control.check().is_err() {
-                    return Err(ProjectError::RequestCancelled);
-                }
-                // A restarted attempt discards every observation of the incomplete one.
-                let observations = observation_policy.as_ref().map(|(previous, policy)| {
-                    (previous.as_deref(), ObservedSources::new(policy.clone()))
-                });
-                source_revision_observing(
-                    SourceRevisionRequest {
-                        scope: scope.as_deref(),
-                        root: &root,
-                        capture_paths: &BTreeSet::new(),
-                        retain_scip_overlay: retain_overlay,
-                        max_source_bytes: policy
-                            .maximum_file_bytes
-                            .unwrap_or(DEFAULT_MAX_SOURCE_BYTES),
-                        discovery_policy: policy.discovery.clone(),
-                        index_policy: policy.index,
-                    },
-                    observations,
-                    || control.check().is_err(),
-                )
-            })?;
+            let (source, observed) =
+                crate::source_scan::observed_scan(diagnostics.as_deref(), || {
+                    if control.check().is_err() {
+                        return Err(ProjectError::RequestCancelled);
+                    }
+                    // A restarted attempt discards every observation of the incomplete one.
+                    let observations = observation_policy.as_ref().map(|(previous, policy)| {
+                        (previous.as_deref(), ObservedSources::new(policy.clone()))
+                    });
+                    source_revision_observing(
+                        SourceRevisionRequest {
+                            scope: scope.as_deref(),
+                            root: &root,
+                            capture_paths: &BTreeSet::new(),
+                            retain_scip_overlay: retain_overlay,
+                            max_source_bytes: policy
+                                .maximum_file_bytes
+                                .unwrap_or(DEFAULT_MAX_SOURCE_BYTES),
+                            discovery_policy: policy.discovery.clone(),
+                            index_policy: policy.index,
+                        },
+                        observations,
+                        || control.check().is_err(),
+                    )
+                })?;
             if let (Some(cache), Some(observed)) = (cache, observed) {
                 cache.replace(observed);
             }
@@ -654,7 +707,10 @@ impl RocksProjectRuntime {
                     ProjectError::IgnoreMarkerTooLarge(marker) => {
                         ("discover", marker.project_path().cloned())
                     }
-                    ProjectError::SourceScanFailed => ("discover", None),
+                    ProjectError::SourceScanFailed | ProjectError::SourceDiscoveryFailed(_) => {
+                        ("discover", None)
+                    }
+                    ProjectError::SourceReadFailed { path, .. } => ("read", Some(path.clone())),
                     ProjectError::SourceChangedDuringIndex => ("verify_source", None),
                     ProjectError::IndexPublicationFailed => ("publish", None),
                     _ => ("index", None),
@@ -677,7 +733,7 @@ impl RocksProjectRuntime {
         &self,
         generation: &GenerationId,
         request: &StorageRequest,
-    ) -> (bool, Option<String>) {
+    ) -> (bool, Option<ProjectError>) {
         match self.status_inner(request).await {
             Ok(status) => (
                 status.fresh
@@ -687,7 +743,7 @@ impl RocksProjectRuntime {
                         .is_some_and(|revision| &revision.generation_id == generation),
                 None,
             ),
-            Err(error) => (false, Some(error.to_string())),
+            Err(error) => (false, Some(error.status_error())),
         }
     }
 
@@ -943,6 +999,34 @@ mod tests {
             assert_eq!(project["skipped_item_count"], 0);
         }
         native.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_publication_probe_preserves_the_failed_read_under_the_drift_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("engine.rs");
+        std::fs::write(&file, "pub fn entry() {}")?;
+        let request = StorageRequest::new(Duration::from_secs(30))?;
+        let native = RocksProjectRuntime::open(root.path(), &request).await?;
+        let indexed = native.index(RocksIndexOptions::default(), &request).await?;
+        assert_eq!(indexed.verification_failure(), None);
+        std::fs::write(file, [0xff])?;
+        let (fresh, cause) = native
+            .verify_publication(&indexed.revision.generation_id, &request)
+            .await;
+        native.shutdown().await?;
+        assert!(!fresh);
+        let failure = crate::IndexFailure::source_drift(cause);
+        assert_eq!(failure.error(), &ProjectError::SourceChangedDuringIndex);
+        assert_eq!(
+            failure.verification_error(),
+            Some(&ProjectError::SourceReadFailed {
+                path: NormalizedPath::parse("engine.rs")?,
+                cause: crate::SourceReadError::InvalidSnapshot,
+            })
+        );
         Ok(())
     }
 

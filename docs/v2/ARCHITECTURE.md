@@ -303,7 +303,14 @@ while current publication proceeds.
 
 Source verification before/after publication detects concurrent edits. Watcher
 retries are bounded and report capacity suppression separately from ordinary
-source changes. Native async scheduling does not enable engine AsyncIO or
+source changes. File-local diagnostics retain a normalized path and the typed
+read cause through hashing and parse revalidation. The host stage observer
+counts reads recovered within a complete scan and correlates failed index
+attempts with their managed log records. The native report's
+`source_verification_error` carries a stable code. Post-publication probe
+failures retain their typed cause separately from the source-drift retry
+policy. Verified drift that resolves on retry has an independent counter.
+Native async scheduling does not enable engine AsyncIO or
 io_uring automatically.
 
 ## SCIP interchange without a visual viewer
@@ -526,6 +533,22 @@ partial stage results never become a visible relation. One computation admission
 is retained through publication, while ordinary cached reads remain available.
 The 24 MiB document inventory, 8 MiB reference aggregate, 16 MiB clone/finding
 workspaces, and native per-request read limits remain bounded independently.
+
+The detector head survives graph pruning. Status and dedicated biomarker
+reads label a superseded head with its generation, stale reason and changed
+paths. An auxiliary input change on the same graph leaves the saved run
+visible with an empty change list. The native writer commits a bounded path
+history and publication count with the graph pointer. A gap marks the path
+list partial. A lost counter starts a distinct window. Every other consumer
+retains the exact current fingerprint check.
+
+The optional watcher refresh follows a coalescing publication channel.
+After two seconds without another publication and once embedding catch-up
+settles, it acquires a host index slot under the original request deadline.
+Cancellation drains work before releasing the slot. A newer publication
+supersedes the old request. Manual and automatic refreshes retry a changed
+input fence once on the original generation and deadline. The generation and
+input fences still guard publication of each complete dataset.
 
 ## MCP and CLI boundary
 

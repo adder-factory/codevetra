@@ -128,7 +128,8 @@ runs out in that queue, `result._meta.code` is `unavailable`,
 Wait one second before retrying the scan. Other lookups, provider calls
 and job controls bypass this queue. An active watcher reports
 `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`. Automatic and
-explicit indexes share the host slots. Reads can still use the last
+explicit indexes share the host slots with automatic biomarker refreshes.
+Reads can still use the last
 complete generation with the usual freshness checks.
 
 A secondary project opened through `projectPath` gets its own same-user Unix
@@ -178,7 +179,20 @@ and graph freshness remain separate. Require exact current evidence before
 using a result as source truth.
 
 `autoSync.recentFailures` retains the latest 16 redacted failure events across
-recovery. `failureActive` reports a current retry condition; `lastErrorCode`,
+recovery. Each event includes `code`, `cleanupCode`, `at` (Unix milliseconds),
+`stage`, `path` (project-relative or null), `errorClass` and `retrySucceeded`.
+A managed index also includes its `operationId`. A fresh recheck or successful
+sync marks the outstanding events recovered. A read interrupted by a write
+moves from `errors` to `transientReadFailures` if the watcher recovers within
+60 seconds of the first interrupted read. Reads recovered within a scan
+also count as transient. Later recovery leaves the failures in `errors`.
+`recoveredSourceChanges` counts resolved source drift separately. Recovery
+accounts for all outstanding edit interruptions, including those that have
+left the 16-entry history. Storage, policy and cleanup failures stay in
+`errors`. A failed post-publication check retains
+the `source_changed_during_index` retry policy and reports the underlying
+`errorClass` and path when known.
+`failureActive` reports a current retry condition. `lastErrorCode`,
 `lastCleanupFailureCode`, and `lastFailureAt` retain the latest historical event.
 `lastIndexProfile` reports the latest successful preparation, pipeline, per-stage,
 history, and total timings separately from debounce and query latency.
@@ -232,7 +246,8 @@ Unchanged documents keep their content-addressed vectors.
 - Syncs within one second share one catch-up (a continuous burst starts it
   within ten seconds). Syncs during a running catch-up share one follow-up.
 - A failed catch-up never fails or retries the sync. It is reported as
-  `autoSync.embeddingFailures` (consecutive), `lastEmbeddingErrorCode`, and
+  `autoSync.embeddingFailures` (consecutive), `lastEmbeddingErrorCode`, the
+  underlying `lastEmbeddingErrorClass`, and
   `nextEmbeddingAt`, with backoff from 30 seconds doubling to 4 minutes. After
   five consecutive failures only the next sync starts another attempt.
 - `embeddingAttempts` counts sweeps that ran; a check that found complete
@@ -543,8 +558,34 @@ and its allowed arguments.
 
 ### Biomarkers
 
-- `codevetra_biomarkers` is read-only. When the current fingerprint has no
-  stored complete relation it returns `state: not_computed`, `findings: []`, and
+- `codevetra_biomarkers` is read-only. After publication, the last complete
+  computation is available with `freshness: stale`, `evidence.state: stale`,
+  `stale: true`, the original `generationId`, the `currentGenerationId`,
+  `changedFiles` and `changedFilesTruncated`. The reason is
+  `generation_changed` for another graph or `inputs_changed` for changed
+  detector inputs on the same graph. The latter has equal generation IDs
+  and no changed files. The same provenance appears in
+  `featureReadiness.biomarkers`. Requested stale rollups report
+  `biomarkerRollupState: stale` and `biomarkerProvenance`. In that case
+  `readinessCountsAreCurrentGenerationFenced` is false. Current layer analysis
+  and current symbols never augment these results. Treat old paths and line
+  numbers as historical. `allowStale` independently controls a stale live index.
+- Historical ranked filters apply before the limit. Historical symbol mode
+  returns `findings` for matching qualified or simple names in the saved rows,
+  up to 500 across all requested names. An empty result cannot establish symbol
+  absence. Stats and coverage use the saved counts only. Review and audit
+  continue to require the current fingerprint.
+- `featureReadiness.biomarkerAutoRefresh` reports active thresholds or null.
+  `autoSync.biomarkerRefreshes`, `biomarkerRefreshFailures` and
+  `biomarkerRefreshCancellations` count independent watcher outcomes.
+  `biomarkerRefreshRetries` counts successful refreshes that required
+  a retry. `biomarkerRefreshAlreadyRunning` counts overlaps with an
+  active computation. A watcher waits for two seconds without a publication
+  and for automatic embedding catch-up to settle before requesting a slot.
+  `lastBiomarkerErrorClass` retains the last failed refresh category.
+  [Configure thresholds](CONFIGURATION.md#auto-sync-and-mcp-routing) to opt in.
+- With no saved computation, `codevetra_biomarkers` returns
+  `state: not_computed`, `findings: []`, and
   the exact confirmed refresh action without starting detector computation.
 - `codevetra_status` preserves the rest of its payload in that state and
   reports an empty inline rollup with `biomarkerRollupState: not_computed`.
@@ -554,6 +595,12 @@ and its allowed arguments.
   deadline. `timeoutMs` remains an exclusive legacy alias.
 - Results name the effective timeout and its source; the MCP client deadline
   always bounds the native operation, including its inner deadline.
+- Confirmed execution waits for the watcher's sync and embedding catch-up
+  within the requested deadline. Dry runs inspect the existing cache immediately.
+  A changed input triggers one retry on the same generation and deadline.
+  A successful retry reports `refreshOutcome: recomputedAfterRetry`.
+  An overlapping request reports `refreshOutcome: alreadyRunning` without
+  statistics. Check status after the active computation finishes.
 - Source-rule contract `source_rules_v4` retains raw cyclomatic complexity but
   excludes a narrowly recognized Rust value mapping from `complex_method` and
   `brain_method`. The whole body must be one match with unguarded, qualified
