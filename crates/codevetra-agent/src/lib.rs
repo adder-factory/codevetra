@@ -26,11 +26,11 @@ use codevetra_db::{
 use codevetra_domain::{
     ContentDigest, NormalizedPath, ProjectId, SourceManifestDigestBuilder, project_root_identity,
 };
-pub use codevetra_extract::IgnoreMarkerLimit;
 use codevetra_extract::{
     DiscoveryLimits, DiscoveryPolicy, NestedRepositoryPolicy, SourceDiscoveryOptions, SourceLimits,
     SourceRoot,
 };
+pub use codevetra_extract::{ExtractedReference, ExtractedSymbol, IgnoreMarkerLimit};
 pub use codevetra_indexer::{
     NATIVE_PROGRESS_TIMEOUT, NativeIndexObserver, NativeIndexPhase, PipelineFailureReason,
     PipelineFileFailure, PipelineStage, SupervisorState, SupervisorStatus,
@@ -61,6 +61,7 @@ mod history;
 mod imports;
 mod issue_history;
 mod layering;
+mod linked_worktree;
 mod navigation;
 mod position_navigation;
 mod relocation;
@@ -131,6 +132,11 @@ pub use issue_history::{
     IssueHistoryIndexError, IssueHistoryIndexOptions, IssueHistoryIndexRequest,
 };
 pub use layering::{LayerAnalysisError, LayerAnalysisReport, LayerViolation};
+pub use linked_worktree::{
+    IndexedRevision, WORKTREE_OVERLAY_MAXIMUM_DURATION, WORKTREE_OVERLAY_MAXIMUM_FILES,
+    WORKTREE_OVERLAY_MAXIMUM_SOURCE_BYTES, WorktreeFile, WorktreeFileState, WorktreeOverlay,
+    WorktreeOverlayError, WorktreeOverlayLimits, WorktreeOverlayState, WorktreeSource,
+};
 pub use navigation::{NavigationPolicy, NavigationReport, NavigationRequest};
 pub use position_navigation::{
     PositionAnchor, PositionOperation, PositionRequest, PositionResult, PositionState,
@@ -1757,6 +1763,11 @@ pub enum ProjectError {
     /// Project root is missing, inaccessible, or not a directory.
     #[error("CodeVetra project root is unavailable")]
     ProjectRootUnavailable,
+    /// A reader asked for existing storage and the project has none.
+    #[error(
+        "project is not initialized: no CodeVetra index exists at this path, and nothing was created. Ask the user first, then run `codevetra admin init -i` in the project root"
+    )]
+    ProjectNotInitialized,
     /// The project's native store could not be opened or read.
     #[error("The project's RocksDB store is unavailable")]
     DatabaseUnavailable,

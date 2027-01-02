@@ -339,7 +339,7 @@ impl ProjectRuntime {
         options: SourceCompareOptions,
         cancellation: ProjectCancellation,
     ) -> Result<SourceCompareReport, SourceCompareError> {
-        compare_sources_at(&self.root, options, cancellation).await
+        compare_sources_at(self.change_root(), options, cancellation).await
     }
 }
 

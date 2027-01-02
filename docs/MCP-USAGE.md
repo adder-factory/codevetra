@@ -317,7 +317,9 @@ belongs to all five profiles.
 | `read-only` | The 35 tools other than `codevetra_admin` | Retrieval without write/admin operations: `serve` additionally refuses every mutating call branch |
 
 `serve --no-write-tools` applies the same read-only call enforcement under any
-profile.
+profile. A server that is read-only in either way and also runs with
+`--no-auto-sync` never creates an index. In a project without one it exits with
+status 3.
 
 Profiles are immutable authorization ceilings for one server process. Tool
 lists are deterministic, and a tool hidden by the selected profile or an exact
@@ -485,6 +487,110 @@ The query tools accept scope, including the read branches of `coverage`,
 `admin` (including doctor), `note`, `role`, `session`, `playbook`, `ask` in
 `local_chat` mode and mutating branches. An invalid or unsupported declaration
 returns the tool error code `scope_invalid` before the operation runs.
+
+### Querying a linked Git worktree
+
+A linked worktree does not need its own index. When `projectPath` is inside a
+linked Git worktree that has no index of its own, or `serve --mcp` was started in
+one, the server answers from the index of the main checkout and adds the
+worktree's own changes. To ask about another worktree of the connected project,
+pass its absolute path as `overlayPath`:
+
+```json
+{"name":"codevetra_node","arguments":{"symbol":"new_function","overlayPath":"/srv/projects/app-topic"}}
+```
+
+`overlayPath` is available on `codevetra_status` and on every query tool that
+accepts `scope`. The server checks as Git does that the directory is registered as
+a linked worktree of the indexed repository. A path through a symbolic link is
+resolved first and then names the worktree it leads to. Use project-relative paths
+in the other arguments.
+
+The compared files are the worktree's differences from its merge base with the
+commit the index was built from, plus untracked files that Git does not ignore.
+Renames count as both names. The normal extractors parse those files for this one
+request. Nothing is written in the worktree, the index does not change, and no
+watcher starts for the worktree.
+
+Each index generation records the commit and the uncommitted paths of the checkout
+it was built from. The main checkout can therefore move to another commit without
+making the comparison wrong. An index from an earlier version has no such record.
+Then `differencesComplete` is `false`, files are compared with the worktree's own
+commit, and the next `index` or sync adds the record. One reply uses one
+generation: if a new one is published meanwhile, the call fails with `conflict` and
+can be repeated.
+
+Indexed results keep their format. Results from changed files carry
+`"scope":"changed"` with their text withheld, as described for `scope` above. A
+client can still send `scope`; its paths are added. Only the paths a client sends
+affect which declaration `codevetra_node` prefers. At most 2,000 entries are
+marked. If the changes do not fit, whole directories are marked, and if that is not
+enough either, or not every difference is known, `scope.markingIncomplete` is
+`true`. The top-level
+`worktreeOverlay` object holds everything that was read from the worktree:
+
+| Field | Content |
+| --- | --- |
+| `state` | `live`, or `scope_only` when a limit was exceeded |
+| `limit` | With `scope_only`: `file_limit`, `byte_limit`, `time_limit` or `listing_unavailable` |
+| `relation` | Both checkout paths, `worktreeCommit`, `indexedCommit` and `comparedWithCommit` |
+| `differencesComplete` | Whether `files` and the marked paths cover every difference from the index |
+| `uncertainty` | Without complete differences: `indexed_commit_unknown`, `checkout_changes_unknown` or `changes_not_listed` |
+| `index` | Generation and source revision of the index that answered |
+| `files` | Up to 50 changed files with Git's change kind, freshness and content hash |
+| `changedFileCounts` | Number of changed files in each freshness state |
+| `changedOnlyInCheckoutCount` | Files that only the main checkout changed |
+| `evidence` | Matching declarations, references and source lines, each labelled `overlay` |
+| `affectedTests` | For `codevetra_affected` and `codevetra_tests_for` with files: direct tests of changed files |
+
+A file's `state` is `fresh` when it was parsed for this request, `same_as_index`
+when the index already holds that content, `deleted`, `not_indexed` for a file the
+project does not index, `unreadable`, or `not_read` when a limit was exceeded.
+
+One request reads at most 200 changed files and 8 MiB of source. Git, reading and
+parsing share five seconds, or half of the caller's remaining time if that is
+less. File count and sizes are checked before anything is read, and files that turn
+out to match the index count too. Over any of these limits no changed file is used
+as evidence: `state` is `scope_only` and the reply only marks the changed files.
+If Git does not list the changes in time, no changed file is known and
+`uncertainty` is `changes_not_listed`. `codevetra_context` and `codevetra_ask` use the same files
+and do not read the worktree again. Evidence is limited to 50
+declarations, 100 references and 50 source lines, with `truncated` set when more
+exist. Declarations include at most 8 KiB of source each and 48 KiB together.
+
+Overlay evidence is not resolved like the index:
+
+- References are matched by name. `to.candidates` lists possible targets, and
+  `origin` says whether each was found in the `overlay` or the `index`.
+- `codevetra_graph` adds direct references only. Multi-level traversal, ranking
+  and semantic search use the index.
+- A lookup whose subject exists only in the worktree returns
+  `indexed.state` `not_found` together with the overlay evidence.
+- Free text is compared with declaration names only. The `kind`, `languageFilter`
+  and `pathFilter` arguments and the `kind:`, `lang:`, `path:`, `name:` and `sig:`
+  qualifiers apply as in the index. A query with `callers-of:`, `callees-of:`,
+  `depends-on:` or `centrality:` gets no overlay evidence, because these need the
+  graph of the whole project.
+- `codevetra_node` selects worktree declarations by its usual rules: kind, then
+  exact case, then the paths the client sent in `scope`.
+- `affectedTests` holds tests from changed worktree files that are selected
+  themselves or that call a declaration of a selected file by name. `state` is
+  `direct`, or `abstained` when there is none. `withoutEvidence` lists the selected
+  files without a direct test. Such a file can still have tests that the worktree
+  did not change.
+- Tools that look up neither a symbol, a file nor text report the changed files
+  and mark indexed results without adding evidence.
+
+`serve --mcp` started in such a worktree serves the main checkout's project, or
+joins its running owner, as if it had been started there. Only the main checkout
+is watched. Calls without `projectPath` are about the worktree. If the main
+checkout has no index, `serve --mcp` exits with status 3 and a `projectPath` in the
+worktree returns `not_found`, both with the remedy.
+
+Calls that change state are refused with `invalid_arguments` when they are
+addressed to such a worktree. Read-only tools without indexed file evidence answer
+for the main checkout and say so in an additional text block. Run
+`codevetra index` in a worktree only if it should have its own index.
 
 ### Graph traversal fields
 

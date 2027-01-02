@@ -27,6 +27,18 @@ pub(crate) struct ServiceArguments {
     action: Action,
 }
 
+impl ServiceArguments {
+    /// The project whose watcher this command would register or start.
+    pub(crate) fn watched_project_mut(&mut self) -> Option<&mut PathBuf> {
+        match &mut self.action {
+            Action::Install(configure) | Action::Start(configure) => {
+                Some(&mut configure.project.project_path)
+            }
+            Action::Stop(_) | Action::Disable(_) | Action::Status(_) | Action::List { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Action {
     /// Install the project watcher without waking a dormant project.

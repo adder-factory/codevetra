@@ -1,6 +1,14 @@
 use codevetra_agent::{IndexFailure, PipelineFailureReason, PipelineStage, ProjectError};
 use serde::Serialize;
 
+/// Exit statuses of the `codevetra` process, documented in `docs/CLI-REFERENCE.md`.
+/// The command line or input was rejected, or the operation failed.
+pub(crate) const EXIT_FAILURE: u8 = 1;
+/// The report of `doctor`, `setup` or `llm install` is not ready.
+pub(crate) const EXIT_NOT_READY: u8 = 2;
+/// The command needs an existing index, found none for its path and created nothing.
+pub(crate) const EXIT_NOT_INITIALIZED: u8 = 3;
+
 pub(crate) const GENERATION_CAPACITY_LIMIT: &str = "maxGenerationBytes";
 pub(crate) const GENERATION_CAPACITY_SCOPE: &str = "codevetra_process";
 pub(crate) const GENERATION_CAPACITY_NEXT_ACTION: &str = "inspect native working limits independently of maxGenerationBytes; maxGenerationBytes cannot exceed 8589934592 bytes (8 GiB), so when that ceiling is already selected exclude machine-generated or compiled artifacts with --exclude or project configuration, then run an explicit codevetra index; legacy spill settings have no effect; auto-sync suppresses itself after five capacity failures";

@@ -673,8 +673,10 @@ impl OwnerConnection {
             .send(&mut stream).await;
             return;
         };
-        let scoped_listing =
-            call.name == crate::mcp_handler::FILES_TOOL && call.arguments.contains_key("scope");
+        let scoped_listing = call.name == crate::mcp_handler::FILES_TOOL
+            && ["scope", crate::mcp_handler::worktree_overlay::ARGUMENT]
+                .iter()
+                .any(|argument| call.arguments.contains_key(*argument));
         let operation = crate::mcp_handler::continuation::ISSUER
             .scope(scope, handler.call(call, context.clone()));
         tokio::pin!(operation);

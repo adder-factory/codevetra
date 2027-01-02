@@ -43,7 +43,8 @@ impl crate::ProjectRuntime {
             return Ok(verified);
         };
         verified.generation = Some(generation.generation_id().clone());
-        let Ok(commit) = crate::compare::resolve_commit(&self.root, input.base_ref).await else {
+        let Ok(commit) = crate::compare::resolve_commit(self.change_root(), input.base_ref).await
+        else {
             return Ok(verified);
         };
         for file in &comparison.files {

@@ -79,7 +79,7 @@ async fn resolve_input(
                     NODE_AMBIGUOUS_CANDIDATE_LIMIT + 1,
                 ),
                 kind,
-                move |path| scope.as_ref().is_some_and(|scope| scope.matches_path(path)),
+                move |path| scope.as_ref().is_some_and(|scope| scope.declares(path)),
             )
             .await
             .map_err(internal_error)?

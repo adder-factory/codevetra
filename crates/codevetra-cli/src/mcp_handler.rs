@@ -1,4 +1,4 @@
-use codevetra_db::rocks::RetentionPolicy;
+use codevetra_db::rocks::{RetentionPolicy, StoreCreation};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
@@ -30,6 +30,7 @@ use codevetra_agent::{
     TestEvidenceOptions, TestEvidenceReport, VerificationCommand, WorkingTreeOverlayRequest,
     judge_dead_code_candidates,
 };
+use codevetra_config::{LinkedWorktree, ProjectLocation};
 use codevetra_db::{
     AgentArtifactContent, AgentArtifactKind, AgentArtifactQuery, AgentArtifactScope,
     FileSummarySaveRequest, ModuleSummarySaveRequest, NeighborSummarySaveInput,
@@ -113,6 +114,7 @@ mod position_tools;
 mod rocks;
 mod source_reuse;
 mod source_selection;
+pub(crate) mod worktree_overlay;
 pub(crate) mod worktree_scope;
 use crate::byte_format::format_binary_bytes;
 use crate::error_codes::{SecondaryFailure, index_stage_failure_code};
@@ -161,7 +163,7 @@ const TRACE_TO_CULPRITS_TOOL: &str = "codevetra_trace_to_culprits";
 const VERIFY_TOOL: &str = "codevetra_verify";
 const REVIEW_TOOL: &str = "codevetra_review";
 const PLAYBOOK_TOOL: &str = "codevetra_playbook";
-const ADMIN_TOOL: &str = "codevetra_admin";
+pub(crate) const ADMIN_TOOL: &str = "codevetra_admin";
 const ASK_TOOL: &str = "codevetra_ask";
 const BLAME_TOOL: &str = "codevetra_blame";
 const CHANGED_SINCE_TOOL: &str = "codevetra_changed_since";
@@ -212,7 +214,6 @@ const INTENT_PRIORITY_MAXIMUM_TOKENS: usize = 32;
 const INTENT_PRIORITY_MAXIMUM_CANDIDATES: u16 = 20;
 const MAX_CACHED_PROJECT_RUNTIMES: usize = 16;
 const MAX_PROJECT_PATH_BYTES: usize = 4_096;
-const MAX_PROJECT_PARENT_STEPS: usize = 64;
 const ALLOWED_PROJECTS_ENV: &str = "CODEVETRA_ALLOWED_PROJECTS";
 const RESULT_MAXIMUM_LIMIT: u16 = 100;
 const ASK_DEFAULT_RETRIEVE_K: u16 = 12;
@@ -253,6 +254,7 @@ const TESTS_FOR_DESCRIPTION_CANDIDATES: u16 = 100;
 const TESTS_FOR_DESCRIPTION_MATCHES: usize = 10;
 const REVIEW_DEFAULT_FILES: u16 = 200;
 const REVIEW_MAXIMUM_FILES: u16 = 512;
+const NO_SOURCE_CHANGES: &str = "no_uncommitted_supported_source_changes";
 const ADMIN_JOB_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Job bound for one admin action. Actions that build a generation receive
@@ -494,6 +496,16 @@ On `owner_busy`, wait one second before retrying the source scan. Active watcher
 - Select tests through reverse structural impact: `codevetra_affected`.
 - Review committed, staged, unstaged, and untracked changes against a ref: `codevetra_review`.
 - Start, poll, or cancel bounded index/embed lifecycle work: `codevetra_admin`.
+
+## Linked Git worktrees
+
+A worktree made with `git worktree add` needs no index of its own. Query it as usual, or name it in `overlayPath`, and do not index it. Indexed evidence then comes from the main checkout, and `worktreeOverlay` holds what the worktree changed.
+
+- Results marked `changed` describe the main checkout's version of a file. Use the evidence under `worktreeOverlay` for the worktree's version.
+- `state: scope_only` means the changed files were not read. Read them yourself.
+- `differencesComplete: false` means other files can differ too. `uncertainty` says why, and indexing the main checkout again usually resolves it.
+- `codevetra_affected` lists direct tests of changed files in `affectedTests`. A file under `withoutEvidence` has no known direct test, which does not prove it is untested.
+- If neither checkout has an index, ask the user, then index the main checkout.
 
 ## Evidence discipline
 
@@ -1429,6 +1441,8 @@ struct AffectedFileInputs {
     values: Vec<String>,
     derived_from_git: bool,
     git_truncated: bool,
+    /// Why there is nothing to look up when `values` is empty.
+    empty_reason: &'static str,
 }
 
 struct FileImpactLookup<'input> {
@@ -1598,10 +1612,11 @@ impl ContextWorkingTree {
         }
     }
 
-    const fn needs_overlay(self, format: ContextFormat, freshness: IndexFreshness) -> bool {
+    fn needs_overlay(self, format: ContextFormat, freshness: IndexFreshness) -> bool {
         matches!(self, Self::Live)
             || matches!(format, ContextFormat::Handoff)
-            || (matches!(self, Self::Auto) && !matches!(freshness, IndexFreshness::Current))
+            || (matches!(self, Self::Auto)
+                && (freshness != IndexFreshness::Current || worktree_scope::overlay_active()))
     }
 }
 
@@ -2278,9 +2293,20 @@ struct ProjectRuntimeCache {
 enum ProjectRouteError {
     InvalidPath,
     NotInitialized,
+    WorktreeNotInitialized,
+    WorktreeReadOnly,
     NotAllowed,
     DatabaseUnavailable,
     RuntimeUnavailable,
+}
+
+/// Project root of one call and the linked worktree it was addressed through.
+#[derive(Debug, PartialEq, Eq)]
+struct ProjectRoute {
+    root: PathBuf,
+    worktree: Option<LinkedWorktree>,
+    /// What the call may do when the project's storage is missing.
+    creation: StoreCreation,
 }
 
 impl ProjectRuntimeCache {
@@ -2340,19 +2366,20 @@ impl ProjectRuntimeCache {
             .await
     }
 
-    async fn runtime_for_bounded(
+    /// Open one resolved project root; `creation` decides what missing storage means.
+    async fn runtime_at(
         &self,
-        input: &str,
+        root: &Path,
+        creation: StoreCreation,
         context: &ToolCallContext,
     ) -> Result<Arc<ProjectRuntime>, ProjectRouteError> {
-        let root = self.resolve_project_root(input)?;
         {
             let mut state = self.state.lock().await;
             if state.closed || context.should_stop() {
                 return Err(ProjectRouteError::RuntimeUnavailable);
             }
-            if let Some(runtime) = state.runtimes.get(&root).map(|entry| entry.runtime.clone()) {
-                touch_project_runtime(&mut state, &root);
+            if let Some(runtime) = state.runtimes.get(root).map(|entry| entry.runtime.clone()) {
+                touch_project_runtime(&mut state, root);
                 return Ok(runtime);
             }
         }
@@ -2367,8 +2394,8 @@ impl ProjectRuntimeCache {
             if state.closed || context.should_stop() {
                 return Err(ProjectRouteError::RuntimeUnavailable);
             }
-            if let Some(runtime) = state.runtimes.get(&root).map(|entry| entry.runtime.clone()) {
-                touch_project_runtime(&mut state, &root);
+            if let Some(runtime) = state.runtimes.get(root).map(|entry| entry.runtime.clone()) {
+                touch_project_runtime(&mut state, root);
                 return Ok(runtime);
             }
             let evicted = if state.runtimes.len() >= MAX_CACHED_PROJECT_RUNTIMES {
@@ -2404,7 +2431,8 @@ impl ProjectRuntimeCache {
         }
         let entry = self
             .open_entry(
-                &root,
+                root,
+                creation,
                 context,
                 auto_sync_enabled,
                 startup_reconciliation_enabled,
@@ -2412,14 +2440,15 @@ impl ProjectRuntimeCache {
             .await?;
         let runtime = entry.runtime.clone();
         let mut state = self.state.lock().await;
-        state.runtimes.insert(root.clone(), entry);
-        touch_project_runtime(&mut state, &root);
+        state.runtimes.insert(root.to_path_buf(), entry);
+        touch_project_runtime(&mut state, root);
         Ok(runtime)
     }
 
     async fn open_entry(
         &self,
         root: &Path,
+        creation: StoreCreation,
         context: &ToolCallContext,
         auto_sync_enabled: bool,
         startup_reconciliation_enabled: bool,
@@ -2433,7 +2462,7 @@ impl ProjectRuntimeCache {
                 .min(Duration::from_secs(30)),
         )
         .map_err(|_| ProjectRouteError::RuntimeUnavailable)?;
-        let opening = ProjectRuntime::open_with_request(root, &request);
+        let opening = ProjectRuntime::open_with_creation(root, creation, &request);
         tokio::pin!(opening);
         let opened = tokio::select! {
             biased;
@@ -2441,7 +2470,10 @@ impl ProjectRuntimeCache {
             () = tokio::time::sleep_until(context.deadline()) => { request.cancel(); opening.await },
             result = &mut opening => result,
         };
-        let runtime = Arc::new(opened.map_err(|_| ProjectRouteError::DatabaseUnavailable)?);
+        let runtime = Arc::new(opened.map_err(|error| match error {
+            ProjectError::ProjectNotInitialized => ProjectRouteError::NotInitialized,
+            _ => ProjectRouteError::DatabaseUnavailable,
+        })?);
         if context.should_stop() {
             runtime
                 .shutdown()
@@ -2625,27 +2657,54 @@ impl ProjectRuntimeCache {
             .map_or_default(ProjectAutoSync::status)
     }
 
-    fn resolve_project_root(&self, input: &str) -> Result<PathBuf, ProjectRouteError> {
+    /// Resolve a client path to its project without opening or creating anything.
+    async fn resolve_route(
+        &self,
+        input: &str,
+        need: ProjectNeed,
+    ) -> Result<ProjectRoute, ProjectRouteError> {
         if input.trim().is_empty() || input.len() > MAX_PROJECT_PATH_BYTES || input.contains('\0') {
             return Err(ProjectRouteError::InvalidPath);
         }
-        let mut candidate = canonical_project_candidate(input)?;
-        for _ in 0..MAX_PROJECT_PARENT_STEPS {
-            if has_project_marker(&candidate)? {
-                if !self.project_allowed(&candidate) {
-                    return Err(ProjectRouteError::NotAllowed);
-                }
-                return Ok(candidate);
+        let path = PathBuf::from(input);
+        // Project markers and Git pointer files are read off the async workers.
+        let (location, requested) = tokio::task::spawn_blocking(move || {
+            (codevetra_config::locate_project(&path), path.canonicalize())
+        })
+        .await
+        .map_err(|_| ProjectRouteError::RuntimeUnavailable)?;
+        // Only an explicit index that names the configured directory itself may create
+        // its storage, never a call for a parent that the walk found.
+        let creates = |root: &PathBuf| {
+            need == ProjectNeed::Create && requested.as_ref().is_ok_and(|path| path == root)
+        };
+        let (root, outcome) = match location.map_err(|_| ProjectRouteError::InvalidPath)? {
+            ProjectLocation::Initialized(root) => (root, Ok(None)),
+            ProjectLocation::Configured(root)
+            | ProjectLocation::UnindexedWorktree {
+                configured: Some(root),
+            } if creates(&root) => (root, Ok(None)),
+            ProjectLocation::LinkedWorktree(linked) if need == ProjectNeed::Read => {
+                (linked.project.clone(), Ok(Some(linked)))
             }
-            let Some(parent) = candidate.parent() else {
-                break;
-            };
-            if parent == candidate {
-                break;
+            ProjectLocation::LinkedWorktree(linked) => {
+                (linked.project, Err(ProjectRouteError::WorktreeReadOnly))
             }
-            candidate = parent.to_path_buf();
+            ProjectLocation::Configured(root) => (root, Err(ProjectRouteError::NotInitialized)),
+            ProjectLocation::UnindexedWorktree { .. } => {
+                return Err(ProjectRouteError::WorktreeNotInitialized);
+            }
+            ProjectLocation::NotInitialized => return Err(ProjectRouteError::NotInitialized),
+        };
+        // A registered worktree belongs to the repository that owns the allowed index.
+        if !self.project_allowed(&root) {
+            return Err(ProjectRouteError::NotAllowed);
         }
-        Err(ProjectRouteError::NotInitialized)
+        outcome.map(|worktree| ProjectRoute {
+            root,
+            worktree,
+            creation: need.creation(),
+        })
     }
 
     fn project_allowed(&self, root: &std::path::Path) -> bool {
@@ -2657,32 +2716,6 @@ impl ProjectRuntimeCache {
                     .any(|allowed_root| root == allowed_root || root.starts_with(allowed_root))
             })
     }
-}
-
-fn canonical_project_candidate(input: &str) -> Result<PathBuf, ProjectRouteError> {
-    let canonical = std::fs::canonicalize(input).map_err(|_| ProjectRouteError::InvalidPath)?;
-    if canonical.is_file() {
-        return canonical
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .ok_or(ProjectRouteError::InvalidPath);
-    }
-    canonical
-        .is_dir()
-        .then_some(canonical)
-        .ok_or(ProjectRouteError::InvalidPath)
-}
-
-fn has_project_marker(candidate: &Path) -> Result<bool, ProjectRouteError> {
-    let state = codevetra_config::project_state_directory(candidate)
-        .map_err(|_| ProjectRouteError::InvalidPath)?;
-    let Ok(metadata) = std::fs::symlink_metadata(state) else {
-        return Ok(false);
-    };
-    if metadata.file_type().is_symlink() {
-        return Err(ProjectRouteError::InvalidPath);
-    }
-    Ok(metadata.is_dir())
 }
 
 async fn start_cached_watcher(
@@ -2712,9 +2745,9 @@ async fn start_cached_watcher(
     Ok(auto_sync)
 }
 
-fn touch_project_runtime(state: &mut ProjectRuntimeCacheState, root: &PathBuf) {
+fn touch_project_runtime(state: &mut ProjectRuntimeCacheState, root: &Path) {
     state.order.retain(|candidate| candidate != root);
-    state.order.push_back(root.clone());
+    state.order.push_back(root.to_path_buf());
 }
 
 #[derive(Serialize)]
@@ -3541,6 +3574,7 @@ const fn project_error_class(error: &ProjectError) -> ProjectErrorClass {
         | ProjectError::ProjectConfiguration(_)
         | ProjectError::RequestCancelled => ProjectErrorClass::Operation,
         ProjectError::ProjectRootUnavailable
+        | ProjectError::ProjectNotInitialized
         | ProjectError::DatabaseUnavailable
         | ProjectError::MigrationFailed
         | ProjectError::RegisterFailed
@@ -3585,7 +3619,9 @@ const fn admin_job_index_failure(error: &ProjectError) -> AdminJobFailure {
 
 const fn admin_job_general_failure(error: &ProjectError) -> AdminJobFailure {
     match error {
-        ProjectError::ProjectRootUnavailable => AdminJobFailure::ProjectUnavailable,
+        ProjectError::ProjectRootUnavailable | ProjectError::ProjectNotInitialized => {
+            AdminJobFailure::ProjectUnavailable
+        }
         ProjectError::DatabaseUnavailable
         | ProjectError::MigrationFailed
         | ProjectError::SchemaMigrationBlocked { .. }
@@ -4455,10 +4491,12 @@ struct PreparedAdminProjectRoot {
     state_directory_created: bool,
 }
 
-fn prepare_admin_project_root(
+/// Resolve the directory `admin init` names without creating anything, so the caller
+/// can authorize the exact destination first.
+fn resolve_admin_project_root(
     requested: Option<&str>,
     current_root: &Path,
-) -> Result<PreparedAdminProjectRoot, ToolError> {
+) -> Result<PathBuf, ToolError> {
     let requested_path = requested.map_or_else(|| current_root.to_path_buf(), PathBuf::from);
     if !requested_path.is_absolute() {
         return Err(safe_error(
@@ -4466,6 +4504,12 @@ fn prepare_admin_project_root(
             "admin init/uninit path must be absolute",
         ));
     }
+    let unavailable = || {
+        safe_error(
+            ToolErrorCode::Unavailable,
+            "admin project directory could not be inspected",
+        )
+    };
     match std::fs::symlink_metadata(&requested_path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
             return Err(safe_error(
@@ -4473,28 +4517,49 @@ fn prepare_admin_project_root(
                 "admin project path must be a real directory, not a symlink",
             ));
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(&requested_path).map_err(|_| {
-                safe_error(
-                    ToolErrorCode::Unavailable,
-                    "admin project directory could not be created",
-                )
-            })?;
-        }
-        Err(_) => {
-            return Err(safe_error(
-                ToolErrorCode::Unavailable,
-                "admin project directory could not be inspected",
-            ));
-        }
+        Ok(_) => return requested_path.canonicalize().map_err(|_| unavailable()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(unavailable()),
     }
-    let root = std::fs::canonicalize(&requested_path).map_err(|_| {
+    // Everything below the nearest existing directory is created later, so its real
+    // location is known now. A parent step there could not be checked.
+    let existing = requested_path
+        .ancestors()
+        .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
+        .ok_or_else(unavailable)?;
+    let missing = requested_path
+        .strip_prefix(existing)
+        .map_err(|_| unavailable())?;
+    if missing
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(safe_error(
+            ToolErrorCode::InvalidArguments,
+            "admin project path must not contain parent steps below a missing directory",
+        ));
+    }
+    Ok(existing
+        .canonicalize()
+        .map_err(|_| unavailable())?
+        .join(missing))
+}
+
+/// Create the authorized project directory and its private state directory.
+fn prepare_admin_project_root(root: PathBuf) -> Result<PreparedAdminProjectRoot, ToolError> {
+    std::fs::create_dir_all(&root).map_err(|_| {
         safe_error(
             ToolErrorCode::Unavailable,
-            "admin project directory could not be canonicalized",
+            "admin project directory could not be created",
         )
     })?;
+    // A directory replaced since it was authorized leads somewhere else.
+    if root.canonicalize().ok().as_ref() != Some(&root) {
+        return Err(safe_error(
+            ToolErrorCode::Unavailable,
+            "admin project directory changed while it was prepared",
+        ));
+    }
     let state = codevetra_config::prepare_project_state(&root)
         .map_err(|error| safe_error(ToolErrorCode::InvalidArguments, error.to_string()))?;
     let state_directory_created = match std::fs::symlink_metadata(&state) {
@@ -4789,23 +4854,21 @@ impl CoreTools<'_> {
             .await
     }
 
-    async fn routed_runtime(
+    /// Runtime of an already resolved project root.
+    async fn runtime_at(
         &self,
-        path: &str,
+        root: &Path,
+        creation: StoreCreation,
         context: &ToolCallContext,
     ) -> Result<Arc<ProjectRuntime>, ToolError> {
         if self.routing == ProjectRouting::ProjectSocket {
-            let root = self
-                .project_cache
-                .resolve_project_root(path)
-                .map_err(project_route_error)?;
             if root != self.runtime.project_root_for_host_operations() {
                 return Err(project_socket_scope_error());
             }
             return Ok(self.runtime.clone());
         }
         self.project_cache
-            .runtime_for_bounded(path, context)
+            .runtime_at(root, creation, context)
             .await
             .map_err(project_route_error)
     }
@@ -4886,6 +4949,62 @@ impl CoreTools<'_> {
         }
     }
 
+    /// Run a call in the project its `projectPath` names.
+    async fn execute_in_project(
+        &self,
+        mut request: DispatchRequest,
+        project_path: &Value,
+        path_map: &codevetra_config::ProjectPathMap,
+    ) -> Result<ToolResult, ToolError> {
+        let project_path = path_map
+            .to_server(project_path.as_str().ok_or_else(invalid_arguments)?)
+            .map_err(|_| invalid_arguments())?;
+        let route = self
+            .project_cache
+            .resolve_route(
+                &project_path,
+                ProjectNeed::of(&self.definitions, &request.call),
+            )
+            .await
+            .map_err(project_route_error)?;
+        let runtime = self
+            .runtime_at(&route.root, route.creation, &request.context)
+            .await?;
+        let scoped = self.scoped_to(runtime);
+        let without_worktree = match route.worktree {
+            Some(linked) => {
+                let paths = self.project_cache.path_map().await?;
+                worktree_overlay::ClientWorktree::mapped(&linked.worktree, paths)?
+                    .apply(&self.definitions, &mut request.call)?
+            }
+            None => false,
+        };
+        let result = Box::pin(CoreTools(&scoped).execute_with_macro_stack(
+            request.call,
+            request.context,
+            request.macro_stack,
+        ))
+        .await?;
+        Ok(if without_worktree {
+            result.with_additional_text(worktree_overlay::UNSUPPORTED_NOTE.to_owned())
+        } else {
+            result
+        })
+    }
+
+    /// Run a call against the index together with a linked worktree's live changes.
+    async fn execute_with_overlay(
+        &self,
+        request: DispatchRequest,
+        linked: LinkedWorktree,
+    ) -> Result<ToolResult, ToolError> {
+        let (scope, runtime) = worktree_overlay::open(self, linked, &request).await?;
+        let overlaid = self.scoped_to(runtime);
+        scope
+            .run(Box::pin(CoreTools(&overlaid).execute_routed(request)))
+            .await
+    }
+
     async fn execute_routed(&self, mut request: DispatchRequest) -> Result<ToolResult, ToolError> {
         self.apply_connection_defaults(&mut request.call);
         let output = mapped_paths::Output::for_call(&request.call);
@@ -4897,17 +5016,17 @@ impl CoreTools<'_> {
             &empty
         };
         if let Some(project_path) = request.call.arguments.remove("projectPath") {
-            let project_path = path_map
-                .to_server(project_path.as_str().ok_or_else(invalid_arguments)?)
-                .map_err(|_| invalid_arguments())?;
-            let runtime = self.routed_runtime(&project_path, &request.context).await?;
-            let scoped = self.scoped_to(runtime);
-            return Box::pin(CoreTools(&scoped).execute_with_macro_stack(
-                request.call,
-                request.context,
-                request.macro_stack,
-            ))
-            .await;
+            return Box::pin(self.execute_in_project(request, &project_path, path_map)).await;
+        }
+        if let Some(linked) = worktree_overlay::take(
+            &self.definitions,
+            &mut request.call,
+            path_map,
+            self.runtime.project_root_for_host_operations(),
+        )
+        .await?
+        {
+            return Box::pin(self.execute_with_overlay(request, linked)).await;
         }
         // Routing and macros each re-enter dispatch. Admit only the concrete
         // project operation, once, through all source and native completion.
@@ -4985,6 +5104,10 @@ impl CoreTools<'_> {
         let result = match (Box::pin(self.dispatch(request)).await, output) {
             (Ok(result), Some(output)) => output.present(result, &self.project_cache).await,
             (result, _) => result,
+        };
+        let result = match (&scope, result) {
+            (Some(scope), Err(error)) => Box::pin(scope.recover(self, error)).await,
+            (_, result) => result,
         };
         let result = match (scope, result) {
             (Some(scope), Ok(result)) => {
@@ -5508,6 +5631,38 @@ async fn admin_dispatch_models(
     }
 }
 
+/// What one exact call needs from the index of the project it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectNeed {
+    /// Reads an existing index.
+    Read,
+    /// Changes or maintains an existing index.
+    Change,
+    /// Explicitly asks for an index, so a missing one is created.
+    Create,
+}
+
+impl ProjectNeed {
+    pub(crate) fn of(definitions: &[ToolDefinition], call: &ToolCall) -> Self {
+        if read_only_call_allowed(definitions, call) {
+            return Self::Read;
+        }
+        let action = call.arguments.get("action").and_then(Value::as_str);
+        if call.name == ADMIN_TOOL && matches!(action, Some("init" | "index")) {
+            Self::Create
+        } else {
+            Self::Change
+        }
+    }
+
+    pub(crate) const fn creation(self) -> StoreCreation {
+        match self {
+            Self::Read | Self::Change => StoreCreation::Never,
+            Self::Create => StoreCreation::IfMissing,
+        }
+    }
+}
+
 pub(crate) fn read_only_call_allowed(definitions: &[ToolDefinition], call: &ToolCall) -> bool {
     if definitions
         .iter()
@@ -5678,7 +5833,7 @@ async fn with_stale_overlay(
     packet: ContextPacket,
     input: StaleOverlayInput<'_>,
 ) -> Result<ContextPacket, ToolError> {
-    if input.freshness == IndexFreshness::Current {
+    if input.freshness == IndexFreshness::Current && !worktree_scope::overlay_active() {
         return Ok(packet);
     }
     let overlay = handler
@@ -8912,7 +9067,7 @@ impl GraphTools<'_> {
                     "derivedFromGit": inputs.derived_from_git,
                     "inputFiles": [],
                     "impact": null,
-                    "reason": "no_uncommitted_supported_source_changes",
+                    "reason": inputs.empty_reason,
                     "commands": [],
                     "commandsExecuted": false
                 }),
@@ -8968,17 +9123,33 @@ impl GraphTools<'_> {
                 values,
                 derived_from_git: false,
                 git_truncated: false,
+                empty_reason: NO_SOURCE_CHANGES,
             });
         }
-        let options = ReviewOptions::new("HEAD")
+        if let Some(captured) = self.runtime.captured_changes() {
+            return Ok(AffectedFileInputs {
+                values: captured
+                    .files
+                    .iter()
+                    .take(usize::from(REVIEW_MAXIMUM_FILES))
+                    .map(|file| file.path.as_str().to_owned())
+                    .collect(),
+                derived_from_git: true,
+                git_truncated: captured.files.len() > usize::from(REVIEW_MAXIMUM_FILES),
+                empty_reason: if captured.listed {
+                    NO_SOURCE_CHANGES
+                } else {
+                    "worktree_changes_not_listed"
+                },
+            });
+        }
+        let options = ReviewOptions::new(self.runtime.change_base())
             .and_then(|options| options.with_max_changed_files(REVIEW_MAXIMUM_FILES))
             .map_err(review_error)?;
-        let comparison = codevetra_agent::discover_git_comparison(
-            self.runtime.project_root_for_host_operations(),
-            &options,
-        )
-        .await
-        .map_err(review_error)?;
+        let comparison =
+            codevetra_agent::discover_git_comparison(self.runtime.change_root(), &options)
+                .await
+                .map_err(review_error)?;
         if cancellation.is_cancelled() {
             return Err(project_error(&ProjectError::RequestCancelled));
         }
@@ -8990,6 +9161,7 @@ impl GraphTools<'_> {
                 .collect(),
             derived_from_git: true,
             git_truncated: comparison.truncated(),
+            empty_reason: NO_SOURCE_CHANGES,
         })
     }
 
@@ -11736,7 +11908,7 @@ struct DoctorRemediation {
 async fn apply_doctor_fixes(handler: &CodeVetraMcpHandler) -> Result<DoctorRemediation, ToolError> {
     let root = handler.runtime.project_root_for_host_operations();
     let mut outcome = DoctorRemediation::default();
-    let prepared = prepare_admin_project_root(None, root)?;
+    let prepared = prepare_admin_project_root(root.to_path_buf())?;
     if prepared.state_directory_created {
         outcome.applied = true;
         outcome.actions.push(json!({
@@ -11880,17 +12052,21 @@ async fn prepare_admin_init(
             return Err(project_socket_scope_error());
         }
     }
-    let target_root = prepare_admin_project_root(requested, root)?;
+    // Init names the exact directory that gets its own index, even in a linked worktree.
+    let destination = resolve_admin_project_root(requested, root)?;
+    if !handler.project_cache.project_allowed(&destination) {
+        return Err(project_route_error(ProjectRouteError::NotAllowed));
+    }
     let maximum_source_bytes = parse_admin_max_file_size(arguments)?;
+    let index_requested = optional_bool(arguments, "index")?.unwrap_or(false);
+    let verbose = optional_bool(arguments, "verbose")?.unwrap_or(false);
+    let target_root = prepare_admin_project_root(destination)?;
     if let Some(bytes) = maximum_source_bytes {
         run_mcp_config_io(|| write_project_max_file_size(&target_root.root, bytes))
             .map_err(project_llm_error)?;
     }
-    let index_requested = optional_bool(arguments, "index")?.unwrap_or(false);
-    let verbose = optional_bool(arguments, "verbose")?.unwrap_or(false);
-    let path = target_root.root.to_str().ok_or_else(invalid_arguments)?;
     let runtime = CoreTools(handler)
-        .routed_runtime(path, context)
+        .runtime_at(&target_root.root, StoreCreation::IfMissing, context)
         .await
         .map_err(|_| {
             safe_error(
@@ -12512,7 +12688,8 @@ impl SummaryReviewTools<'_> {
             )
             .await;
         }
-        let base_ref = optional_text(&arguments, "baseRef")?.unwrap_or("HEAD");
+        let base_ref =
+            optional_text(&arguments, "baseRef")?.unwrap_or_else(|| self.runtime.change_base());
         let max_changed_files = optional_integer(
             &arguments,
             "maxChangedFiles",
@@ -14907,6 +15084,7 @@ fn project_error_reason(error: &ProjectError) -> &'static str {
 const fn project_setup_error_reason(error: &ProjectError) -> Option<&'static str> {
     match error {
         ProjectError::ProjectRootUnavailable => Some("project_root_unavailable"),
+        ProjectError::ProjectNotInitialized => Some("project_not_initialized"),
         ProjectError::ProjectConfiguration(_) => Some("project_configuration_unavailable"),
         ProjectError::DatabaseUnavailable => Some("database_unavailable"),
         ProjectError::MigrationFailed => Some("migration_failed"),
@@ -19676,6 +19854,7 @@ struct ReadDefinition {
 fn read_definition(mut input: ReadDefinition) -> Result<ToolDefinition, ToolContractError> {
     source_reuse::schema(input.name, &mut input.schema);
     worktree_scope::schema(input.name, &mut input.schema);
+    worktree_overlay::schema(input.name, &mut input.schema);
     ToolDefinition::new(ToolDefinitionInput::new(
         input.name,
         input.description,
@@ -20875,6 +21054,7 @@ fn summaries_definition() -> Result<ToolDefinition, ToolContractError> {
         "allowStale": {"type": "boolean"}
     });
     worktree_scope::schema(SUMMARIES_TOOL, &mut schema);
+    worktree_overlay::schema(SUMMARIES_TOOL, &mut schema);
     ToolDefinition::new(ToolDefinitionInput::new(
         SUMMARIES_TOOL,
         "Digest-fenced agent summary bridge. Pull pending current-generation symbols, then save bounded summaries only when the echoed structural hash still matches; stale items are skipped rather than overwriting evidence.",
@@ -20913,7 +21093,7 @@ fn review_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Too
             "description": "Select context for Git or unified-diff impact, neighbors for semantic sister implementations, risk for project triage, agent-audit for agent-prone findings, numerical for generation-scoped static numerical hazards, or trust for live readiness. Inferred from mode-specific inputs; no-input defaults to risk."
         },
         "diff": {"type": "string", "maxLength": REVIEW_MAXIMUM_DIFF_BYTES, "description": "(context) Bounded unified-diff text. When omitted, compare the live checkout to baseRef."},
-        "baseRef": {"type": "string", "minLength": 1, "maxLength": REF_MAXIMUM_LENGTH, "default": "HEAD"},
+        "baseRef": {"type": "string", "minLength": 1, "maxLength": REF_MAXIMUM_LENGTH, "description": "(context) Defaults to HEAD, or in a linked worktree to the commit its changes start from."},
         "maxChangedFiles": {"type": "integer", "minimum": 1, "maximum": REVIEW_MAXIMUM_FILES},
         "maxCallersPerSymbol": {"type": "integer", "minimum": 0, "maximum": REVIEW_MAXIMUM_CALLERS_CALLEES_PER_SYMBOL, "default": REVIEW_DEFAULT_CALLERS_PER_SYMBOL},
         "maxCalleesPerSymbol": {"type": "integer", "minimum": 0, "maximum": REVIEW_MAXIMUM_CALLERS_CALLEES_PER_SYMBOL, "default": REVIEW_DEFAULT_CALLEES_PER_SYMBOL},
@@ -26476,6 +26656,7 @@ fn review_error(error: ReviewError) -> ToolError {
             ToolErrorCode::Unavailable,
             "Git is unavailable for CodeVetra review",
         ),
+        ReviewError::Cancelled => project_error(&ProjectError::RequestCancelled),
         ReviewError::GitOutputLimitExceeded
         | ReviewError::GitOutputInvalid
         | ReviewError::GitCommandFailed
@@ -26699,8 +26880,15 @@ fn project_route_error(error: ProjectRouteError) -> ToolError {
         ),
         ProjectRouteError::NotInitialized => safe_error(
             ToolErrorCode::NotFound,
-            "No initialized .codevetra project was found at or above projectPath",
+            "projectPath is not initialized: no CodeVetra index exists at or above it, and nothing was created. Ask the user first, then run `codevetra admin init -i` in the project root",
         ),
+        ProjectRouteError::WorktreeNotInitialized => safe_error(
+            ToolErrorCode::NotFound,
+            "projectPath is not initialized: this linked worktree and its main checkout have no CodeVetra index, and nothing was created. Ask the user first, then run `codevetra admin init -i` in the main checkout, which also answers for its worktrees, or `codevetra index` in this worktree to give it its own index",
+        ),
+        ProjectRouteError::WorktreeReadOnly => {
+            safe_error(ToolErrorCode::InvalidArguments, worktree_overlay::READ_ONLY)
+        }
         ProjectRouteError::NotAllowed => safe_error(
             ToolErrorCode::InvalidArguments,
             "projectPath is outside CODEVETRA_ALLOWED_PROJECTS",
@@ -26803,7 +26991,7 @@ pub(crate) fn safe_error(code: ToolErrorCode, message: impl Into<String>) -> Too
     }
 }
 
-fn native_capabilities() -> Value {
+pub(crate) fn native_capabilities() -> Value {
     json!({"storage":"rocksdb","engineVersion":codevetra_db::rocks::ENGINE_VERSION,"hardChecksPassed":true,
         "graphSnapshots":true,"atomicPublication":true,"perProjectOwnership":true,
         "lexicalAlgorithm":"native_bm25","lexicalIndex":"generation_field_postings_v1",
@@ -27907,10 +28095,12 @@ mod tests {
         let directory = tempfile::tempdir()
             .unwrap_or_else(|error| panic!("admin init tempdir failed: {error}"));
         let path = directory.path().to_string_lossy().into_owned();
-        let first = prepare_admin_project_root(Some(&path), directory.path())
+        let root = resolve_admin_project_root(Some(&path), directory.path())
+            .unwrap_or_else(|error| panic!("admin init destination failed: {error:?}"));
+        let first = prepare_admin_project_root(root.clone())
             .unwrap_or_else(|error| panic!("admin init marker failed: {error:?}"));
         assert!(first.state_directory_created);
-        let second = prepare_admin_project_root(Some(&path), directory.path())
+        let second = prepare_admin_project_root(root)
             .unwrap_or_else(|error| panic!("admin init marker retry failed: {error:?}"));
         assert!(!second.state_directory_created);
         assert!(first.root.join(".codevetra").is_dir());
@@ -29771,10 +29961,11 @@ mod tests {
         .unwrap_or_else(|error| panic!("other project source failed: {error}"));
         let other_runtime = handler
             .project_cache
-            .runtime_for_bounded(
-                other_project
-                    .to_str()
-                    .unwrap_or_else(|| panic!("fixture path encoding")),
+            .runtime_at(
+                &other_project
+                    .canonicalize()
+                    .unwrap_or_else(|error| panic!("fixture path failed: {error}")),
+                StoreCreation::Never,
                 &ToolCallContext::local(Duration::from_secs(30)),
             )
             .await
