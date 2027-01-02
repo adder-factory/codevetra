@@ -2939,9 +2939,9 @@ fn clean_comment_line(mut line: &str, first: bool, last: bool) -> &str {
         }
     }
     if last {
-        line = line.strip_suffix("*/").unwrap_or(line);
+        line = line.trim_suffix("*/");
     }
-    line.trim().strip_prefix('*').unwrap_or(line.trim()).trim()
+    line.trim().trim_prefix('*').trim()
 }
 
 fn is_decorative_rule_line(
@@ -3124,7 +3124,7 @@ impl<'tree> Iterator for DirectChildren<'tree> {
             }
             let node = self.cursor.node();
             #[cfg(test)]
-            DIRECT_CHILD_WORK.set(DIRECT_CHILD_WORK.get().saturating_add(1));
+            DIRECT_CHILD_WORK.update(|count| count.saturating_add(1));
             if !self.named_only || node.is_named() {
                 return Some(node);
             }

@@ -529,7 +529,7 @@ impl ProjectRuntime {
             .await
     }
 
-    /// Search with explicit cancellation across the endpoint and both PostgreSQL channels.
+    /// Search with shared cancellation across the endpoint, BM25 and vector retrieval.
     /// # Errors
     ///
     /// Returns an error when channel preparation fails, `cancellation` wins, or

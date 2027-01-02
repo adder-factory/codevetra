@@ -176,7 +176,7 @@ impl ScipExport {
     }
 }
 
-/// Export one immutable PostgreSQL graph snapshot as standard SCIP plus exact typed edges.
+/// Export one immutable graph snapshot as standard SCIP plus exact typed edges.
 /// # Errors
 ///
 /// Returns an error if snapshot identities/relations are inconsistent, source

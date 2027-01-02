@@ -58,7 +58,7 @@ pub enum PipelineStage {
     Copy,
     /// Build relational/derived graph state.
     RelationalMerge,
-    /// Maintain the `ParadeDB` BM25 index.
+    /// Maintain native BM25 postings and corpus statistics.
     Bm25,
     /// Generate and persist model-scoped vectors.
     Vector,
@@ -147,16 +147,16 @@ impl PipelineStageTiming {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupervisorState {
-    /// Constructed but not yet holding a lease.
+    /// Constructed and waiting for work to start.
     Queued,
-    /// Lease-owned work is running and making bounded progress.
+    /// Supervised work is running under the progress watchdog.
     Active,
     /// Cancellation was signalled; the work is inside its grace period or,
     /// past it, still finishing a synchronous section before cleanup.
     Cancelling,
     /// Progress stalled or cooperative cancellation exceeded its grace period.
     Wedged,
-    /// Work published successfully and released its exact lease token.
+    /// Supervised work finished successfully.
     Completed,
     /// Acquisition, work, durable cleanup, or release failed.
     Failed,
@@ -174,9 +174,9 @@ pub enum CancellationReason {
     OperationDeadline,
     /// No stage or counter progress arrived before its deadline.
     ProgressStalled,
-    /// PostgreSQL rejected the exact lease token after takeover/expiry.
+    /// Legacy lease-loss cancellation retained for status compatibility.
     LeaseLost,
-    /// A heartbeat request failed or exceeded its database deadline.
+    /// Legacy heartbeat failure retained for status compatibility.
     LeaseHeartbeatFailed,
 }
 

@@ -81,7 +81,7 @@ pub use walk::JSX_CONTEXT_UNBOUND_RESOLUTION_PREFIX;
 
 /// Digest of every Rust extractor/domain source input and the locked parser dependency graph.
 ///
-/// PostgreSQL parse-cache rows use this identity so any extraction implementation, serialized
+/// Native parse-cache records use this identity so any extraction implementation, serialized
 /// fact contract, language registry, or locked grammar change becomes an automatic cache miss.
 #[must_use]
 pub fn native_extractor_contract_digest() -> codevetra_domain::ContentDigest {

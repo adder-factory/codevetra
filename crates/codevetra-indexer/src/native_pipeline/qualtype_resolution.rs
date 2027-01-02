@@ -1,5 +1,5 @@
-//! Small, evidence-bound nominal and enum lookups. The owner catalog is shared
-//! by the memory and spilled index builders; it never scans the project per site.
+//! Resolve nominal types and enums against the generation's owner catalog
+//! without scanning the project at each reference site.
 
 use super::{
     FileId, HashMap, NativeFileFacts, RESOLUTION_MAP_NODE_ALLOWANCE, ReferenceKind,

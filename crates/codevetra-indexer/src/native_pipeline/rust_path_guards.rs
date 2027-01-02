@@ -89,7 +89,7 @@ pub(super) fn declaration_name(symbol: &NativeSymbolFacts) -> Option<&str> {
     } else {
         symbol.name.as_str()
     };
-    Some(name.strip_prefix("r#").unwrap_or(name))
+    Some(raw_name(name))
 }
 
 fn retain_module(
@@ -247,7 +247,7 @@ pub(super) fn module_declared(index: &ResolutionIndex, query: (&FileId, &str)) -
 }
 
 pub(super) fn raw_name(name: &str) -> &str {
-    name.strip_prefix("r#").unwrap_or(name)
+    name.trim_prefix("r#")
 }
 
 pub(super) fn same_path(left: &str, right: &str) -> bool {

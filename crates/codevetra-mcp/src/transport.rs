@@ -35,18 +35,19 @@ where
         }
 
         saw_bytes = true;
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let payload_bytes = newline.unwrap_or(available.len());
+        let (payload, terminated) = available
+            .split_once(|&byte| byte == b'\n')
+            .map_or((available, false), |(line, _)| (line, true));
         BoundedPayload {
             line: &mut line,
             overflowed: &mut overflowed,
             maximum_bytes,
         }
-        .append(available, payload_bytes);
+        .append(payload);
 
-        let consumed = newline.map_or(available.len(), |position| position + 1);
+        let consumed = payload.len() + usize::from(terminated);
         reader.consume(consumed);
-        if newline.is_some() {
+        if terminated {
             return Ok(finish_line(line, overflowed));
         }
     }
@@ -59,17 +60,17 @@ struct BoundedPayload<'a> {
 }
 
 impl BoundedPayload<'_> {
-    fn append(&mut self, available: &[u8], payload_bytes: usize) {
+    fn append(&mut self, payload: &[u8]) {
         if *self.overflowed {
             return;
         }
-        if crate::byte_budget::admit_bytes(self.line.len(), payload_bytes, self.maximum_bytes)
+        if crate::byte_budget::admit_bytes(self.line.len(), payload.len(), self.maximum_bytes)
             .is_none()
         {
             *self.overflowed = true;
             return;
         }
-        self.line.extend_from_slice(&available[..payload_bytes]);
+        self.line.extend_from_slice(payload);
     }
 }
 
@@ -208,6 +209,30 @@ impl std::io::Write for Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_input_drains_only_the_oversized_line_and_preserves_the_tail()
+    -> Result<(), ServeError> {
+        let mut reader = tokio::io::BufReader::with_capacity(3, b"abc\ntoolong\n\nend".as_slice());
+        assert!(
+            matches!(read_bounded_line(&mut reader, 3).await?, BoundedLine::Line(line) if line == b"abc")
+        );
+        assert!(matches!(
+            read_bounded_line(&mut reader, 3).await?,
+            BoundedLine::TooLarge
+        ));
+        assert!(
+            matches!(read_bounded_line(&mut reader, 3).await?, BoundedLine::Line(line) if line.is_empty())
+        );
+        assert!(
+            matches!(read_bounded_line(&mut reader, 3).await?, BoundedLine::Line(line) if line == b"end")
+        );
+        assert!(matches!(
+            read_bounded_line(&mut reader, 3).await?,
+            BoundedLine::Eof
+        ));
+        Ok(())
+    }
 
     #[test]
     fn frame_stops_at_the_encoded_byte_limit_before_allocating_the_rest()

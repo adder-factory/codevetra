@@ -18,6 +18,10 @@ The reviewed versions and platform assets are in `scripts/build-tools.json`.
 It needs Python 3.11 or newer and downloads release binaries instead of building
 another toolchain. Windows uses `python` in place of `python3`.
 
+All members inherit the workspace lints. A discarded `DropGuard` is an error.
+Bind the guard for the lifetime of the work it protects. Clippy requires
+`since` and `note` on deprecated items.
+
 ## Cache placement on the development Mac
 
 Cargo home, Rustup home and this checkout's `target` are on the mounted
@@ -127,6 +131,22 @@ raw command exceeds the system limit. It then builds the fixture with sccache
 0.23.0 and with the release helper in separate output directories. Both probes
 must compile with the final flag intact past the 32,767-character limit and
 execute successfully.
+
+## Release paths
+
+The release profile sets [`trim-paths = "all"`](https://doc.rust-lang.org/cargo/reference/profiles.html#trim-paths)
+so even a direct Cargo release build remaps Rust source paths in objects and
+diagnostics. A diagnostic can therefore name a path that an editor cannot
+open directly. Development and test builds keep local paths for debugging.
+Aborting on panic and stripping symbols still leave source locations in
+the executable.
+
+For distribution, the release helpers also map private roots such as runner
+and temporary directories. They cover both slash styles and drive-letter
+cases on Windows, set native compiler prefix maps for C and C++, and keep
+the Windows linker from embedding the full PDB path. The final executable
+must still pass the platform privacy audit. Keep debugger path maps
+(`*.trim-paths.json`) out of archives because they contain local paths.
 
 ## CLI completion dependency
 

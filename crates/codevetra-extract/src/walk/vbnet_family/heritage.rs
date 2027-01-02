@@ -40,7 +40,7 @@ struct HeritageKey {
 impl Ord for HeritageKey {
     fn cmp(&self, other: &Self) -> Ordering {
         #[cfg(test)]
-        HERITAGE_WORK.set(HERITAGE_WORK.get().saturating_add(1));
+        HERITAGE_WORK.update(|count| count.saturating_add(1));
         (self.span, self.kind, &self.owner).cmp(&(other.span, other.kind, &other.owner))
     }
 }

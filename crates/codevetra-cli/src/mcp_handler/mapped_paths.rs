@@ -464,7 +464,7 @@ fn confined_below_existing(root: &Path, path: &Path, prefix: &Path) -> Result<Pa
     let suffix = path
         .strip_prefix(prefix)
         .map_err(|_| project_socket_scope_error())?;
-    Ok(if suffix.as_os_str().is_empty() {
+    Ok(if suffix.is_empty() {
         existing
     } else {
         existing.join(suffix)

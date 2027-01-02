@@ -250,7 +250,7 @@ impl DirectoryInventory {
             let local = repository
                 .strip_prefix(root)
                 .map_err(|_| SourceDiscoveryError::Walk)?;
-            let prefix = if local.as_os_str().is_empty() {
+            let prefix = if local.is_empty() {
                 None
             } else {
                 Some(super::prefixed_path(None, local)?)

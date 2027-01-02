@@ -8,8 +8,8 @@ use serde::{Serialize, Serializer, ser::SerializeStruct};
 use super::{
     AffectedTest, ContextGraphDirection, DEFAULT_REVIEW_AFFECTED_TESTS, DEFAULT_REVIEW_EVIDENCE,
     DEFAULT_REVIEW_GRAPH_NODES, DEFAULT_REVIEW_ROOTS, DEFAULT_REVIEW_SYMBOLS_PER_FILE,
-    EvidenceItem, HybridSearchPacket, IndexFreshness, MAX_REVIEW_CHANGED_PATHS, RedactedCount,
-    RetrievalError, TaskIntent, TraversalBudget, WORKING_TREE_OVERLAY_MAXIMUM_EXCERPT_BYTES,
+    EvidenceItem, HybridSearchPacket, IndexFreshness, MAX_REVIEW_CHANGED_PATHS, RetrievalError,
+    TaskIntent, TraversalBudget, WORKING_TREE_OVERLAY_MAXIMUM_EXCERPT_BYTES,
     WORKING_TREE_OVERLAY_MAXIMUM_RESULTS, WORKING_TREE_OVERLAY_MAXIMUM_TERM_BYTES,
     WORKING_TREE_OVERLAY_MAXIMUM_TERMS, invalid, validate_review_budget,
 };
@@ -687,7 +687,9 @@ impl fmt::Debug for ReviewRequest {
         formatter
             .debug_struct("ReviewRequest")
             .field("project_id", &self.project_id)
-            .field("changed_paths", &RedactedCount(self.changed_paths.len()))
+            .field_with("changed_paths", |f| {
+                write!(f, "<redacted:{}>", self.changed_paths.len())
+            })
             .field("freshness", &self.freshness)
             .field("budget", &self.budget)
             .field("changed_files_truncated", &self.changed_files_truncated)

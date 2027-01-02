@@ -1,4 +1,4 @@
-//! Deterministic, non-LLM retrieval over CodeVetra's published PostgreSQL graph.
+//! Deterministic, non-LLM retrieval over CodeVetra's published `RocksDB` graph.
 
 mod engine;
 mod hybrid;
@@ -267,6 +267,8 @@ mod contract_tests {
         assert!(!rendered.contains("credential shaped private query"));
         assert!(!rendered.contains("private_anchor_name"));
         assert!(rendered.contains("query: <redacted>"));
+        assert!(rendered.contains("anchors: <redacted:1>"));
+        assert!(format!("{request:#?}").contains("anchors: <redacted:1>,"));
     }
 
     #[test]

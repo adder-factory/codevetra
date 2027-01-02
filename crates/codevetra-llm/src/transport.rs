@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -135,12 +135,8 @@ struct TransportRegistry {
 }
 
 pub(crate) fn model_transport(settings: TransportSettings<'_>) -> Result<Arc<ModelTransport>, ()> {
-    static REGISTRY: OnceLock<Mutex<TransportRegistry>> = OnceLock::new();
-    REGISTRY
-        .get_or_init(|| Mutex::new(TransportRegistry::default()))
-        .lock()
-        .map_err(|_| ())?
-        .get(settings)
+    static REGISTRY: LazyLock<Mutex<TransportRegistry>> = LazyLock::new(Mutex::default);
+    REGISTRY.lock().map_err(|_| ())?.get(settings)
 }
 
 impl TransportRegistry {

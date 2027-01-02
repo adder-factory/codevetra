@@ -11,7 +11,7 @@ use std::{
     ffi::OsStr,
     path::Path,
     process::Stdio,
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -396,9 +396,8 @@ impl CredentialCache {
 }
 
 fn cache_slot(command: &CredentialCommand) -> CacheSlot {
-    static CACHE: OnceLock<Mutex<CredentialCache>> = OnceLock::new();
+    static CACHE: LazyLock<Mutex<CredentialCache>> = LazyLock::new(Mutex::default);
     CACHE
-        .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .slot(command)

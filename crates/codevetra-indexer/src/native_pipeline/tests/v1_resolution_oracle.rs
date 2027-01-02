@@ -1,7 +1,7 @@
 //! Exact v1.1.33 resolved-target parity, complementary to the per-file oracle.
 //!
 //! All 73 frozen corpora are extracted, accumulated, resolved and canonically
-//! validated by the real native pipeline, without PostgreSQL, SCIP or an LLM.
+//! validated by the native pipeline without publication, SCIP or an LLM.
 //! This unit-test module uses the same private production boundary as
 //! `build_capability_generation`; no test API is added to the shipped library.
 //! Every non-containment capture is checked, including same-file relationships.

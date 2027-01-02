@@ -202,7 +202,7 @@ struct RelativeReadRequest<'input> {
 }
 
 impl ProjectRuntime {
-    /// Export the exact fresh PostgreSQL graph to a project-local SCIP artifact.
+    /// Export the verified current graph snapshot to a project-local SCIP artifact.
     /// # Errors
     ///
     /// Returns an error when the current generation is absent or stale, the

@@ -202,7 +202,7 @@ impl fmt::Display for InvalidDigest {
 
 impl std::error::Error for InvalidDigest {}
 
-/// Mutating project operation serialized by an observable database lease.
+/// Mutating project operation subject to exclusive writer admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectOperation {
@@ -219,7 +219,7 @@ pub enum ProjectOperation {
 }
 
 impl ProjectOperation {
-    /// Parse the stable PostgreSQL representation.
+    /// Parse the stable storage representation.
     ///
     /// # Errors
     ///
@@ -236,7 +236,7 @@ impl ProjectOperation {
         }
     }
 
-    /// Stable PostgreSQL representation.
+    /// Stable storage representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -280,7 +280,7 @@ pub enum GenerationState {
 }
 
 impl GenerationState {
-    /// Stable PostgreSQL representation.
+    /// Stable storage representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -434,13 +434,13 @@ impl GenerationDigestVersion {
         Self::V40,
     ];
 
-    /// Stable PostgreSQL `smallint` representation.
+    /// Stable 16-bit storage representation.
     #[must_use]
     pub const fn database_value(self) -> i16 {
         self as i16
     }
 
-    /// Validate a PostgreSQL value before it enters generation type-state.
+    /// Validate the stored version before it enters generation type-state.
     ///
     /// # Errors
     ///
@@ -591,7 +591,7 @@ pub enum DocumentKind {
 }
 
 impl DocumentKind {
-    /// Stable PostgreSQL representation.
+    /// Stable storage representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -697,13 +697,13 @@ impl EdgeKind {
     /// Every edge kind, in stable storage order.
     pub const ALL: [Self; EDGE_KINDS.len()] = EDGE_KINDS;
 
-    /// Stable PostgreSQL representation.
+    /// Stable storage representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         EDGE_KIND_VALUES[self as usize]
     }
 
-    /// Parse the stable PostgreSQL and wire representation.
+    /// Parse the stable storage and wire representation.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         EDGE_KINDS.into_iter().find(|kind| kind.as_str() == value)

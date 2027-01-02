@@ -163,6 +163,7 @@ unused_workspace_dependencies = "deny"
 warnings = { level = "deny", priority = -2 }
 future_incompatible = { level = "deny", priority = -1 }
 rust_2018_idioms = { level = "deny", priority = -1 }
+let_underscore_drop_guard = "deny"
 missing_docs = "deny"
 unused_crate_dependencies = "deny"
 unsafe_code = "forbid"
@@ -171,8 +172,17 @@ unsafe_code = "forbid"
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 allow_attributes_without_reason = "deny"
+bufreader_stdin = "deny"
 dbg_macro = "deny"
+deprecated_attributes_without_note = "deny"
+deprecated_attributes_without_since = "deny"
+ifs_as_logical_ops = "deny"
+needless_nonzero_get = "deny"
+option_zip_none = "deny"
 todo = "deny"
+try_from_instead_of_from_str = "deny"
+unnecessary_as_slice = "deny"
+unnecessary_box_pin = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
@@ -183,6 +193,8 @@ lto = "thin"
 overflow-checks = true
 panic = "abort"
 strip = "symbols"
+# Preserve the release helpers' remapping scope, including diagnostics.
+trim-paths = "all"
 
 # Runtime-neutral facade for the ABAP bindings; see vendor/README.md.
 [patch.crates-io]

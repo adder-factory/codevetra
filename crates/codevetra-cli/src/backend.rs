@@ -1779,12 +1779,14 @@ fn tail_log(path: &Path, lines: u16) -> Result<Option<String>, String> {
     file.take(MAXIMUM_LOG_TAIL_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| "log file cannot be read".to_owned())?;
-    if start > 0
-        && let Some(newline) = bytes.iter().position(|byte| *byte == b'\n')
+    let tail = if start > 0
+        && let Some((_, rest)) = bytes.split_once(|&byte| byte == b'\n')
     {
-        bytes.drain(..=newline);
-    }
-    let text = String::from_utf8_lossy(&bytes);
+        rest
+    } else {
+        &bytes
+    };
+    let text = String::from_utf8_lossy(tail);
     let selected = text
         .lines()
         .rev()

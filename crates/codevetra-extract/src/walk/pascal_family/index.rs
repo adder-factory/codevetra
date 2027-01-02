@@ -736,13 +736,10 @@ fn pair_key<'tree>(
         let exact = unpaired
             .iter()
             .position(|candidate| candidate.signature == body.signature);
-        let sole =
-            (body.signature.is_abbreviated() && candidates.len() == 1 && unpaired.len() == 1)
-                .then_some(0);
-        let Some(index) = exact.or(sole) else {
+        let sole = (body.signature.is_abbreviated() && candidates.len() == 1).then_some(0);
+        let Some(declaration) = exact.or(sole).and_then(|index| unpaired.try_remove(index)) else {
             continue;
         };
-        let declaration = unpaired.remove(index);
         pairing
             .implementation_of
             .insert(declaration.node.start_byte(), body.node);

@@ -556,10 +556,7 @@ fn escape_mermaid(value: &str) -> String {
 }
 
 pub(super) fn write_artifact(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
+    if let Some(parent) = path.parent().filter(|parent| !parent.is_empty()) {
         fs::create_dir_all(parent).map_err(|_| {
             format!(
                 "could not create graph export directory {}",

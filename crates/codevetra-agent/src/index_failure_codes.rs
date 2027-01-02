@@ -4,9 +4,7 @@ use crate::{PipelineFailureReason, PipelineStage, ProjectError};
 
 /// Stable code for a failed bounded cleanup of index staging state.
 pub const INDEX_CLEANUP_FAILED_CODE: &str = "index_cleanup_failed";
-/// Stable code for a schema migration that another session's PostgreSQL locks
-/// kept from applying for its whole lock-contention budget. Like `lease_busy`,
-/// it is retryable contention: nothing was applied.
+/// Compatibility code for retryable schema lock contention before any changes.
 pub const SCHEMA_BUSY_CODE: &str = "schema_busy";
 /// Stable code for a project state that a newer binary wrote. It is not
 /// retryable: this binary left the state unchanged and cannot read it.

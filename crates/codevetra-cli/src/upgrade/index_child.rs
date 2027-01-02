@@ -1,15 +1,11 @@
 //! The supervised `codevetra index --supervised` child of `upgrade --apply`.
 //!
-//! The child reports one compact JSON progress line on stderr whenever its
-//! observable work changes, from its start: while it connects and migrates
-//! the schema, a bounded startup liveness line changes instead. It is
-//! stopped only on an explicit bound:
-//! [`IndexChildPolicy::inactivity`] without a changed progress line, or the
-//! [`IndexChildPolicy::ceiling`] since spawn. Stopping first closes the
-//! child's stdin, which it treats as a cooperative cancellation request (the
-//! indexer fails its staging generation and releases its exact project
-//! lease), and only after [`IndexChildPolicy::grace`] falls back to a hard
-//! kill, whose lease then expires on its own TTL.
+//! The child reports bounded startup liveness while it opens the project
+//! or connects to its owner, then writes a JSON line on stderr when work
+//! advances. The parent closes stdin to request cooperative cancellation
+//! after [`IndexChildPolicy::inactivity`] without a changed progress line or
+//! [`IndexChildPolicy::ceiling`] since spawn. Only after [`IndexChildPolicy::grace`]
+//! does the parent kill a child that has yet to exit.
 
 use std::{process::Stdio, time::Duration};
 
@@ -35,15 +31,13 @@ pub(super) const INDEX_INACTIVITY_TIMEOUT: Duration = Duration::from_mins(15);
 /// verification around it.
 const INDEX_BUILD_ALLOWANCE: Duration = Duration::from_mins(150);
 /// Absolute bound on the index child even while it keeps reporting progress:
-/// its startup (connection and schema migrations), its bounded wait for a
+/// opening the project or connecting to its owner, a bounded wait for a
 /// competing writer, and one generation build.
 pub(super) const INDEX_ABSOLUTE_CEILING: Duration = SUPERVISED_STARTUP_ALLOWANCE
     .saturating_add(SUPERVISED_WRITER_WAIT)
     .saturating_add(INDEX_BUILD_ALLOWANCE);
-/// Time a cooperatively cancelled child gets to fail its generation and
-/// release its lease before it is killed. It covers the supervisor's own
-/// finish reserve (10 s worker grace, a 3-minute COPY, five 5-second database
-/// steps) and stays below the 5-minute lease TTL a killed child would leave.
+/// Time for the child to await native cleanup and report its outcome
+/// before the parent forces termination.
 pub(super) const INDEX_TERMINATION_GRACE: Duration = Duration::from_mins(4);
 /// How long pipes are drained after the child exits, in case a descendant
 /// inherited them.
@@ -138,17 +132,14 @@ impl DeadlineTrigger {
 /// How a timed-out child ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChildStop {
-    /// It exited within the grace with `request_cancelled` and no
-    /// `cleanup_failure`, which it reports only after PostgreSQL showed its
-    /// lease released and no generation it reserved still `staging` or
-    /// `ready`.
+    /// The child exited within the grace period and reported
+    /// `request_cancelled` without a secondary `cleanup_failure`.
     Cooperative,
     /// It exited within the grace with another failure, or with
     /// `request_cancelled` plus a `cleanup_failure`, so the cleanup is not
     /// confirmed.
     Unconfirmed,
-    /// It did not exit within the grace and was killed; its lease expires
-    /// on its own TTL.
+    /// The parent forced termination after the grace period.
     Forced,
 }
 
@@ -354,13 +345,15 @@ impl<Stderr: AsyncRead + Unpin> StderrScan<Stderr> {
             if available.is_empty() {
                 return Ok((!self.line.is_empty()).then(|| std::mem::take(&mut self.line)));
             }
-            let newline = available.iter().position(|byte| *byte == b'\n');
-            let taken = newline.map_or(available.len(), |position| position + 1);
+            let (payload, terminated) = available
+                .split_once(|&byte| byte == b'\n')
+                .map_or((available, false), |(line, _)| (line, true));
             let room = MAXIMUM_STDERR_LINE_BYTES.saturating_sub(self.line.len());
-            let content = newline.unwrap_or(available.len());
-            self.line.extend_from_slice(&available[..content.min(room)]);
-            self.reader.consume(taken);
-            if newline.is_some() {
+            self.line
+                .extend_from_slice(&payload[..payload.len().min(room)]);
+            let consumed = payload.len() + usize::from(terminated);
+            self.reader.consume(consumed);
+            if terminated {
                 return Ok(Some(std::mem::take(&mut self.line)));
             }
         }
@@ -529,6 +522,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stderr_keeps_the_bounded_prefix_and_resumes_after_the_newline() -> std::io::Result<()>
+    {
+        let mut bytes = vec![b'x'; MAXIMUM_STDERR_LINE_BYTES + 1];
+        bytes.extend_from_slice(b"\n\ntail");
+        let mut scan = StderrScan::new(bytes.as_slice());
+        assert_eq!(
+            scan.next_line().await?,
+            Some(vec![b'x'; MAXIMUM_STDERR_LINE_BYTES])
+        );
+        assert_eq!(scan.next_line().await?, Some(Vec::new()));
+        assert_eq!(scan.next_line().await?, Some(b"tail".to_vec()));
+        assert_eq!(scan.next_line().await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_stalled_child_is_asked_to_stop_and_releases_cooperatively_before_any_kill() {
         let directory = workspace();
         // The child reports once, then blocks on stdin like a real supervised
@@ -653,8 +662,7 @@ mod tests {
     async fn an_exit_without_confirmed_cleanup_is_not_reported_as_cooperative() {
         let directory = workspace();
         for failure in [
-            // The cancellation is the primary failure, but PostgreSQL did not
-            // confirm the cleanup of what the child held.
+            // The child reported a cleanup failure alongside cancellation.
             r#"printf '{\n  "error": {\n    "code": "request_cancelled",\n    "previous_generation_visible": true,\n    "cleanup_failure": {\n      "code": "index_cleanup_failed",\n      "message": "cleanup failed"\n    }\n  }\n}\n' >&2"#,
             r#"printf '{\n  "error": {\n    "code": "index_cleanup_failed"\n  }\n}\n' >&2"#,
         ] {
