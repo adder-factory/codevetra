@@ -495,10 +495,13 @@ fn rust_renamed_literal_path_dependencies_bind_their_exact_local_crate() {
 
 #[test]
 fn rust_path_dependencies_do_not_select_orphan_default_libraries_with_a_custom_entry() {
-    for configuration in [
-        "[lib]\npath = \"src/actual.rs\"\n",
-        "[lib]\nname = \"different\"\n",
-        "",
+    for (configuration, expected) in [
+        (
+            "[lib]\npath = \"src/actual.rs\"\n",
+            Some("core/src/actual.rs"),
+        ),
+        ("[lib]\nname = \"different\"\n", None),
+        ("", Some("core/src/lib.rs")),
     ] {
         let manifest =
             format!("[package]\nname = \"demo-core\"\nversion = \"1.0.0\"\n{configuration}");
@@ -513,10 +516,10 @@ fn rust_path_dependencies_do_not_select_orphan_default_libraries_with_a_custom_e
             ("app/src/lib.rs", "fn use_it() { demo_core::helper(); }\n"),
         ]);
         let reference = call(&facts, "app/src/lib.rs", "demo_core::helper");
-        if configuration.is_empty() {
+        if let Some(library) = expected {
             assert_eq!(
                 reference.target_symbol_id.as_ref(),
-                Some(&capability_symbol(&facts, "core/src/lib.rs", "helper").symbol_id)
+                Some(&capability_symbol(&facts, library, "helper").symbol_id)
             );
             assert_eq!(
                 reference.resolution_provenance,

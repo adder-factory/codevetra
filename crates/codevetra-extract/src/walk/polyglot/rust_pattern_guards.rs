@@ -16,7 +16,11 @@ const SITE_KINDS: [&str; 6] = [
     "parameter",
     "closure_expression",
 ];
-const LEAF_KINDS: [&str; 17] = [
+const LEAF_KINDS: [&str; 21] = [
+    "mutable_specifier",
+    "crate",
+    "super",
+    "self",
     "type_identifier",
     "field_identifier",
     "scoped_identifier",
@@ -54,7 +58,10 @@ pub(super) fn retain(
     if !container(pattern) {
         return Ok(false);
     }
-    for (position, candidate) in descendants_including_root(pattern).enumerate() {
+    // Guard expressions and closure parameter types are not patterns. Walking
+    // those subtrees would both invent bindings and obscure known names.
+    let nodes = pattern_nodes(pattern);
+    for (position, candidate) in nodes.enumerate() {
         builder.context.ensure_active()?;
         let invalid = candidate.is_error() || candidate.is_missing();
         let unknown = candidate.is_named() && !supported_node(candidate);
@@ -62,12 +69,26 @@ pub(super) fn retain(
             rust_use_guards::unrepresented_binding(builder, ("*".to_owned(), node))?;
             return Ok(true);
         }
-        if rust_reads::PATTERN_BINDING_KINDS.contains(&candidate.kind()) {
+        if rust_reads::pattern_binding(candidate) {
             let name = builder.context.owned_text(candidate)?;
             rust_use_guards::unrepresented_binding(builder, (name, node))?;
         }
     }
     Ok(true)
+}
+
+fn pattern_nodes(pattern: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let condition = pattern.child_by_field_name("condition");
+    let children = super::children(pattern)
+        .take_while(move |child| Some(*child) != condition)
+        .map(|child| {
+            if child.kind() == "parameter" {
+                child.child_by_field_name("pattern").unwrap_or(child)
+            } else {
+                child
+            }
+        });
+    std::iter::once(pattern).chain(children.flat_map(descendants_including_root))
 }
 
 fn supported_node(node: Node<'_>) -> bool {
