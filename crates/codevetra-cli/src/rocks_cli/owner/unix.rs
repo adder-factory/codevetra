@@ -888,6 +888,7 @@ mod tests {
             arguments: serde_json::from_value(json!({"by":"content", "query":"example"}))?,
             timeout_millis,
             tool_ceiling: None,
+            read_only: false,
         };
         let (_, context) = request.admit(&handler).ok_or("scan rejected")?;
         Ok(context)
