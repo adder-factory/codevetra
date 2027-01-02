@@ -14,7 +14,13 @@ use super::{
 
 type Packages = HashMap<String, Package>;
 type Workspaces<'a> = HashMap<&'a str, Workspace<'a>>;
-type Definitions<'a> = HashMap<&'a str, (FileId, Reach)>;
+type Definitions<'a> = HashMap<&'a str, Definition>;
+
+struct Definition {
+    manifest: FileId,
+    reach: Reach,
+    naming: rust_dependency_paths::CrateName,
+}
 
 #[derive(Default)]
 pub(super) struct DispatchIndex {
@@ -254,7 +260,7 @@ fn register_package<'file, Cancel>(
 where
     Cancel: FnMut() -> bool,
 {
-    let dependencies = direct_dependencies(target, file, cancelled)?;
+    let dependencies = direct_dependencies(target, (file, directory), cancelled)?;
     target.budget.charge(
         RESOLUTION_MAP_NODE_ALLOWANCE
             + usize_to_u64(size_of::<(String, Package)>() + directory.len()),
@@ -398,7 +404,7 @@ where
 
 fn direct_dependencies<Cancel>(
     target: &mut ResolutionIndexTarget<'_>,
-    file: &NativeFileFacts,
+    (file, directory): (&NativeFileFacts, &str),
     cancelled: &mut Cancel,
 ) -> Result<Dependencies, StageItemFailure>
 where
@@ -409,15 +415,28 @@ where
         if cancelled() {
             return Err(StageItemFailure);
         }
-        if let Some(kind) = CargoDependencyKind::for_binding(binding)
-            && let Some(manifest) = rust_dependency_paths::dependency_manifest(
-                target.index,
-                &file.file.normalized_path,
-                binding,
-            )
+        if binding.kind != super::ImportBindingKind::Namespace
+            || binding.module_specifier == "<cargo-inherited-dependency>"
         {
-            retain_dependency(target.budget, dependencies.of_kind(kind), manifest)?;
+            continue;
         }
+        let manifest = rust_dependency_paths::dependency_manifest(
+            target.index,
+            &file.file.normalized_path,
+            binding,
+        );
+        if let (Some(kind), Some(resolved)) = (CargoDependencyKind::for_binding(binding), manifest)
+        {
+            retain_dependency(target.budget, dependencies.of_kind(kind), resolved)?;
+        }
+        let proven = manifest
+            .filter(|(_, reach)| *reach == Reach::Proven)
+            .map(|(id, _)| id.clone());
+        rust_dependency_paths::bind_dependency(
+            target,
+            (directory, &binding.local_name, proven.as_ref()),
+            rust_dependency_paths::dependency_package(binding).1,
+        )?;
     }
     Ok(dependencies)
 }
@@ -580,10 +599,17 @@ where
         {
             target.budget.charge(
                 RESOLUTION_MAP_NODE_ALLOWANCE
-                    + usize_to_u64(size_of::<(&str, (FileId, Reach))>() + root.as_str().len()),
+                    + usize_to_u64(size_of::<(&str, Definition)>() + root.as_str().len()),
             )?;
             definitions.try_reserve(1).map_err(|_| StageItemFailure)?;
-            definitions.insert(alias, (root.clone(), certainty));
+            definitions.insert(
+                alias,
+                Definition {
+                    manifest: root.clone(),
+                    reach: certainty,
+                    naming: rust_dependency_paths::dependency_package(binding).1,
+                },
+            );
             continue;
         }
         let pattern = binding.module_specifier.as_str();
@@ -908,12 +934,24 @@ where
         }
         if binding.module_specifier == "<cargo-inherited-dependency>"
             && let Some(kind) = CargoDependencyKind::for_binding(binding)
-            && let Some((manifest, certainty)) = definitions.get(binding.imported_name.as_str())
+            && let Some(definition) = definitions.get(binding.imported_name.as_str())
         {
+            let dependency_reach = reach.min(definition.reach);
+            if dependency_reach == Reach::Proven {
+                rust_dependency_paths::bind_dependency(
+                    target,
+                    (
+                        member.directory,
+                        &binding.local_name,
+                        Some(&definition.manifest),
+                    ),
+                    definition.naming,
+                )?;
+            }
             retain_dependency(
                 target.budget,
                 package.dependencies.of_kind(kind),
-                (manifest, reach.min(*certainty)),
+                (&definition.manifest, dependency_reach),
             )?;
         }
     }

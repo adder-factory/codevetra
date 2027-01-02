@@ -923,6 +923,12 @@ Use `--limit` (1–100) and the returned `--after` continuation for references.
 See [the navigation evidence contract](MCP-USAGE.md#cursor-navigation-and-symbol-references)
 for ambiguity, unsupported/coarse evidence, stale-source and continuation rules.
 
+Rust calls through local values can carry `native-rust-local-call` with no
+target. A namesake in another crate receives no caller from that site.
+For a qualified tuple-variant constructor, look up the variant's callers.
+The [Rust resolution rules](v2/EXTRACTION.md#resolution) explain Cargo names
+and how to interpret `implements` edges from inline modules.
+
 Source-bearing `context`, `explore`, `review`, `node`, and `files` commands support
 `--source-reuse offer|reuse|full|reset` with explicit `--known-sources` handles.
 No shared daemon consumption history exists. Recover a delivered exact range

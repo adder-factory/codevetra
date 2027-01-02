@@ -42,6 +42,7 @@ const DIGEST_V36_DOMAIN: &[u8] = b"codevetra-v4-logical-generation-v36";
 const DIGEST_V37_DOMAIN: &[u8] = b"codevetra-v4-logical-generation-v37";
 const DIGEST_V38_DOMAIN: &[u8] = b"codevetra-v4-logical-generation-v38";
 const DIGEST_V39_DOMAIN: &[u8] = b"codevetra-v4-logical-generation-v39";
+const DIGEST_V40_DOMAIN: &[u8] = b"codevetra-v4-logical-generation-v40";
 
 /// Each digest contract's hash domain, in [`GenerationDigestVersion::ALL`]
 /// order. The length follows `ALL`, so a new contract does not compile until
@@ -86,6 +87,7 @@ const DIGEST_DOMAINS: [&[u8]; GenerationDigestVersion::ALL.len()] = [
     DIGEST_V37_DOMAIN,
     DIGEST_V38_DOMAIN,
     DIGEST_V39_DOMAIN,
+    DIGEST_V40_DOMAIN,
 ];
 
 pub(super) fn logical_digest<Cancel>(
@@ -147,6 +149,7 @@ const fn digest_includes_numerical_sites(version: GenerationDigestVersion) -> bo
             | GenerationDigestVersion::V37
             | GenerationDigestVersion::V38
             | GenerationDigestVersion::V39
+            | GenerationDigestVersion::V40
     )
 }
 
