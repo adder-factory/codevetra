@@ -96,6 +96,9 @@ where
 {
     while let Some(response) = responses.recv().await {
         let mut encoded = encode_bounded(response, maximum_bytes)?;
+        encoded
+            .try_reserve_exact(1)
+            .map_err(|_| ServeError::OutputWriteFailed)?;
         encoded.push(b'\n');
         output
             .write_all(&encoded)
@@ -109,16 +112,79 @@ where
 }
 
 fn encode_bounded(response: JsonRpcResponse, maximum_bytes: usize) -> Result<Vec<u8>, ServeError> {
-    let encoded = serde_json::to_vec(&response).map_err(|_| ServeError::OutputWriteFailed)?;
-    if encoded.len() <= maximum_bytes {
+    if let Some(encoded) = encode_bounded_json(&response, maximum_bytes)? {
         return Ok(encoded);
     }
+    encode_bounded_json(&response.output_too_large(), maximum_bytes)?
+        .ok_or(ServeError::OutputWriteFailed)
+}
 
-    let fallback = response.output_too_large();
-    let encoded = serde_json::to_vec(&fallback).map_err(|_| ServeError::OutputWriteFailed)?;
-    if encoded.len() <= maximum_bytes {
-        Ok(encoded)
-    } else {
-        Err(ServeError::OutputWriteFailed)
+/// Serialize a compact stdio or owner frame, stopping before a write would
+/// exceed the byte limit. Oversized frames return `Ok(None)` without a prefix.
+///
+/// # Errors
+/// Returns an output error for allocation or serialization failures.
+pub fn encode_bounded_json(
+    value: &impl serde::Serialize,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, ServeError> {
+    let mut frame = Frame {
+        bytes: Vec::new(),
+        limit,
+    };
+    match serde_json::to_writer(&mut frame, value) {
+        Ok(()) => Ok(Some(frame.bytes)),
+        Err(error) if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => Ok(None),
+        Err(_) => Err(ServeError::OutputWriteFailed),
+    }
+}
+
+struct Frame {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for Frame {
+    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+        let size = crate::byte_budget::admit_bytes(self.bytes.len(), input.len(), self.limit)
+            .ok_or(std::io::ErrorKind::FileTooLarge)?;
+        if size > self.bytes.capacity() {
+            let target = size
+                .checked_next_power_of_two()
+                .unwrap_or(self.limit)
+                .max(256)
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(target - self.bytes.len())
+                .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        }
+        self.bytes.extend_from_slice(input);
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_stops_at_the_encoded_byte_limit_before_allocating_the_rest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        let mut frame = Frame {
+            bytes: Vec::new(),
+            limit: 1000,
+        };
+        frame.write_all(&[0; 999])?;
+        assert!(frame.write_all(&[0; 20]).is_err());
+        assert_eq!(frame.bytes.len(), 999);
+        assert!(frame.bytes.capacity() <= frame.limit);
+        assert_eq!(encode_bounded_json(&"\n", 4)?, Some(br#""\n""#.to_vec()));
+        assert_eq!(encode_bounded_json(&"\n", 3)?, None);
+        Ok(())
     }
 }

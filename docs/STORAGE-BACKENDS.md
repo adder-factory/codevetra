@@ -22,6 +22,13 @@ current effective user. It makes owned directories private (`0700`), including
 existing directories, and refuses foreign ownership and symlinks. Owner routing
 checks the state directory, socket, and peer against the actual effective user.
 
+Native index attempts also share a per-user set of file locks in
+`~/.codevetra/index-slots`. The locks limit concurrent index jobs across
+project owners, independently of the RocksDB primary and snapshot leases.
+The OS releases the locks on process exit. Leave the files in place.
+Readers continue using complete revisions while writers wait or publish.
+See [owner memory](PERF-TUNING.md#owner-memory).
+
 Four dedicated foreground storage workers isolate native blocking calls from
 Tokio. Admission bounds jobs and bytes, and reserves capacity for reads during
 writes. The CLI reserves 512 MiB of pending request buffers; the lower-level

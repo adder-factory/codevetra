@@ -1,7 +1,7 @@
 //! Poll and cancel an explicitly started job on the existing project owner.
 
 use super::owner::OwnerClient;
-use codevetra_mcp::{ToolCall, ToolCallContext, ToolResult};
+use codevetra_mcp::{ToolCall, ToolCallContext, ToolError, ToolErrorCode, ToolResult};
 use serde_json::{Map, Value};
 use std::{path::Path, time::Duration};
 
@@ -67,7 +67,7 @@ impl<'a> RemoteJobs<'a> {
             let result = match outcome {
                 Ok(result) => result,
                 Err(_) if context.should_stop() => return self.stop(job, &owner).await,
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.wire_message().to_owned()),
             };
             let value = payload(&result)?;
             if let Some(observed) = value.get("progress")
@@ -94,17 +94,10 @@ pub(crate) fn is_status_request(call: &ToolCall) -> bool {
 impl RemoteJobs<'_> {
     async fn stop(&self, job: u64, owner: &str) -> Result<ToolResult, String> {
         let context = ToolCallContext::local(DRAIN);
-        let mut result = self.call(
-        request("cancel", job),
-        context.clone(),
-        Some(owner.to_owned()),
-    )
-    .await
-    .map(|(_, result)| result)
-    .map_err(|_| {
-        "native job cancellation could not be acknowledged; the owner retains the admitted job"
-            .to_owned()
-    })?;
+        let (_, mut result) = self
+            .call(request("cancel", job), context.clone(), Some(owner.to_owned()))
+            .await
+            .map_err(|error| cancellation_failure(&error, "native job cancellation could not be acknowledged. The prior job outcome is unverified."))?;
         loop {
             let (_, status) = identity(&result)
                 .ok_or_else(|| "native owner returned malformed cancellation status".to_owned())?;
@@ -123,10 +116,7 @@ impl RemoteJobs<'_> {
                 )
                 .await
                 .map(|(_, result)| result)
-                .map_err(|_| {
-                    "native job cleanup could not be verified; the owner retains the admitted job"
-                        .to_owned()
-                })?;
+                .map_err(|error| cancellation_failure(&error, "native job cleanup could not be verified. Check codevetra_status before starting new work."))?;
         }
     }
 
@@ -135,18 +125,26 @@ impl RemoteJobs<'_> {
         call: ToolCall,
         context: ToolCallContext,
         expected_owner: Option<String>,
-    ) -> Result<(String, ToolResult), String> {
+    ) -> Result<(String, ToolResult), ToolError> {
         self.connect()
-            .await?
+            .await
+            .map_err(super::owner::transport_error)?
             .call_owned(call, context, expected_owner)
             .await
-            .map_err(|error| error.wire_message().to_owned())
     }
 
     async fn connect(&self) -> Result<OwnerClient, String> {
         OwnerClient::connect(self.root)
             .await?
             .ok_or_else(|| "native project owner became unavailable".to_owned())
+    }
+}
+
+fn cancellation_failure(error: &ToolError, fallback: &'static str) -> String {
+    if error.code() == ToolErrorCode::Conflict {
+        error.wire_message().to_owned()
+    } else {
+        fallback.to_owned()
     }
 }
 

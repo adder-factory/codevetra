@@ -16,7 +16,26 @@ impl OwnerClient {
         context: ToolCallContext,
         expected_owner: Option<String>,
     ) -> impl Future<Output = Result<(String, ToolResult), ToolError>> {
-        let _ = (self, call, context, expected_owner);
+        self.call_forwarded(
+            call,
+            context,
+            crate::mcp_handler::continuation::Forwarding::direct(expected_owner),
+        )
+    }
+
+    pub(super) fn call_forwarded(
+        self,
+        call: ToolCall,
+        context: ToolCallContext,
+        forwarding: crate::mcp_handler::continuation::Forwarding,
+    ) -> impl Future<Output = Result<(String, ToolResult), ToolError>> {
+        let _ = (
+            self,
+            call,
+            context,
+            forwarding.expected_owner,
+            forwarding.macro_job_base,
+        );
         std::future::ready(Err(super::transport_error(
             "native project owner transport is unavailable",
         )))

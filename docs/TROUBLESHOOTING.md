@@ -110,6 +110,36 @@ for diagnosis and use step 3.
 
 See [engine updates and rollback](STORAGE-BACKENDS.md#engine-updates-and-rollback).
 
+## Source scan reports `owner_busy`
+
+The scan waited for its owner's source scan slot until its request budget
+ran out. The MCP error is retryable. Wait one second, then retry the scan.
+Use `pathFilter` or `language` to narrow it. Exact and BM25 lookups,
+`node`, `graph`, `files`, `context` and `status` bypass scan admission.
+Check `autoSync.heavyReadLimit` on an active watcher. Index jobs wait
+separately for a host slot and consume no failure attempts while queued.
+
+## Memory peak or OOM kill
+
+Run `codevetra watch --managed-log` or use the managed service. Match the
+OS exit time to `atUnixMillis` in `.codevetra/logs/watch.log` and
+`watch.log.1`. Group records by `operationId` within one watcher run.
+An `owner_read` identifies a scan. For `auto_sync` or `explicit_index`,
+look for the last `stage` before termination. `waiting` means another
+job had priority. `preparation` and pipeline stages identify admitted work.
+A missing final sample does not rule out an OOM. Check
+`watcherService.logUnavailableReason` if logs are missing.
+
+On an 8 GB host start with [both settings](PERF-TUNING.md#owner-memory)
+at 1, park idle watchers and check model memory. For host admission errors
+verify that each process can create and lock private files under
+`~/.codevetra/index-slots`. Never delete live lock files. If one publication
+alone exhausts memory, review the admitted sources and generation budget.
+After restart, check `codevetra_status`. A surviving session can make fresh
+calls. Discard old job IDs, cursor and source tokens on `ownerChanged`.
+A previous job's outcome is unverified. Check [rollback guidance](MCP-USAGE.md)
+if the replacement owner is 4.0.16.
+
 ## Native storage keeps growing
 
 Start with `db usage`. Compare allocated database/SST/WAL bytes, live logical

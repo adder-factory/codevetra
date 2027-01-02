@@ -101,6 +101,7 @@ mod argument_guidance;
 #[cfg(test)]
 mod argument_guidance_tests;
 mod budget_error;
+pub(crate) mod continuation;
 use budget_error::internal_error;
 mod decision_accounting;
 mod mapped_paths;
@@ -476,6 +477,9 @@ CodeVetra is generation-scoped evidence over per-project RocksDB, code-aware BM2
 4. Make the smallest coherent change.
 5. Call `codevetra_review` against the intended base and `codevetra_affected` for structurally related tests.
 6. Run the repository's real formatter, linter, type, test, security, and release gates.
+
+After a Unix owner restart, keep the session open. Check `codevetra_status` on `_meta.ownerChanged`. The previous job outcome is unverified. Discard prior job IDs, delta cursors and source handles. Poll or cancel only with a current session job ID. These checks also apply to macro steps. Inspect `failedSteps`.
+On `owner_busy`, wait one second before retrying the source scan. Active watcher status reports `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`. Lookups can use the last complete revision during indexing.
 
 ## Which tool answers which question
 
@@ -2259,6 +2263,7 @@ impl CachedProjectRuntime {
 }
 
 struct ProjectRuntimeCache {
+    memory: crate::owner_memory::Budget,
     path_map: tokio::sync::OnceCell<codevetra_config::ProjectPathMap>,
     state: Mutex<ProjectRuntimeCacheState>,
     watch_policy: std::sync::OnceLock<crate::watch_policy::WatchPolicy>,
@@ -2309,6 +2314,7 @@ impl ProjectRuntimeCache {
             closed: false,
         };
         Self {
+            memory: crate::owner_memory::Budget::configured(),
             path_map: tokio::sync::OnceCell::new(),
             state: Mutex::new(state),
             watch_policy: std::sync::OnceLock::new(),
@@ -2453,9 +2459,13 @@ impl ProjectRuntimeCache {
                 .map_err(|_| ProjectRouteError::RuntimeUnavailable)?;
             return Err(ProjectRouteError::RuntimeUnavailable);
         }
-        let auto_sync =
-            start_cached_watcher(&runtime, auto_sync_enabled, startup_reconciliation_enabled)
-                .await?;
+        let auto_sync = start_cached_watcher(
+            &runtime,
+            auto_sync_enabled,
+            startup_reconciliation_enabled,
+            &self.memory,
+        )
+        .await?;
         #[cfg(unix)]
         let owner = if let Some(host) = self.host.get() {
             let Ok(owner) = rocks::start_secondary_owner(host, &runtime, context).await else {
@@ -2597,6 +2607,7 @@ impl ProjectRuntimeCache {
                     ProjectAutoSync::start_with_policy(
                         entry.runtime.clone(),
                         startup_reconciliation_enabled,
+                        self.memory.clone(),
                         (root == &self.default_root)
                             .then(|| self.watch_policy.get().cloned())
                             .flatten(),
@@ -2688,9 +2699,15 @@ async fn start_cached_watcher(
     runtime: &Arc<ProjectRuntime>,
     auto_sync_enabled: bool,
     startup_reconciliation_enabled: bool,
+    memory: &crate::owner_memory::Budget,
 ) -> Result<Option<ProjectAutoSync>, ProjectRouteError> {
     let auto_sync = if auto_sync_enabled {
-        if let Ok(sync) = ProjectAutoSync::start(runtime.clone(), startup_reconciliation_enabled) {
+        if let Ok(sync) = ProjectAutoSync::start_with_policy(
+            runtime.clone(),
+            startup_reconciliation_enabled,
+            memory.clone(),
+            None,
+        ) {
             Some(sync)
         } else {
             runtime
@@ -2780,7 +2797,7 @@ impl CursorCache {
                 .to_le_bytes(),
         );
         let digest = hasher.finalize().to_hex();
-        let call_id = format!("c_{}", &digest[..16]);
+        let call_id = continuation::cursor(&digest[..16]);
         state.insert(
             call_id.clone(),
             CursorEntry {
@@ -3323,9 +3340,24 @@ impl AdminJobs {
             let _work = watch_policy
                 .as_ref()
                 .map(crate::watch_policy::WatchPolicy::working);
+            let index_policy = watch_policy.as_ref().filter(|_| {
+                matches!(
+                    action,
+                    AdminAction::Index
+                        | AdminAction::Sync
+                        | AdminAction::Init
+                        | AdminAction::EmbedOnly
+                        | AdminAction::ScipImport
+                )
+            });
+            let monitored = crate::watch_policy::measure_index(
+                index_policy,
+                crate::watch_policy::IndexJob::Explicit,
+                operation,
+            );
             let operation = codevetra_db::NativeDatabase::with_request(
                 native_control.clone(),
-                std::panic::AssertUnwindSafe(operation).catch_unwind(),
+                std::panic::AssertUnwindSafe(monitored).catch_unwind(),
             );
             tokio::pin!(operation);
             let result = tokio::select! {
@@ -4852,7 +4884,13 @@ impl CoreTools<'_> {
                 storage_request.cancel();
                 let result = operation.await;
                 // Keep a business result that actually completed before tracing drained.
-                result.map_err(|_| safe_error(ToolErrorCode::Timeout, "CodeVetra request deadline expired"))
+                result.map_err(|error| {
+                    if error.diagnostic().is_some_and(|detail| detail.code == crate::owner_memory::BUSY_CODE) {
+                        error
+                    } else {
+                        safe_error(ToolErrorCode::Timeout, "CodeVetra request deadline expired")
+                    }
+                })
             },
             result = &mut operation => result,
         }
@@ -4881,6 +4919,44 @@ impl CoreTools<'_> {
             ))
             .await;
         }
+        // Routing and macros each re-enter dispatch. Admit only the concrete
+        // project operation, once, through all source and native completion.
+        let base = if request.macro_stack.is_empty() {
+            0
+        } else {
+            continuation::prepare_step(&mut request.call)?
+        };
+        let label = source_scan(&request.call);
+        let context = request.context.clone();
+        let work = Box::pin(self.execute_project(request, output, paths, path_map));
+        let result = if let Some(label) = label {
+            let permit = self.project_cache.memory.read(&context).await?;
+            crate::watch_policy::measure_read(
+                self.project_cache.watch_policy.get(),
+                label,
+                async move {
+                    let result = work.await;
+                    drop(permit);
+                    result
+                },
+            )
+            .await
+        } else {
+            work.await
+        }?;
+        if base == 0 {
+            return Ok(result);
+        }
+        continuation::present(result, base, false)
+    }
+
+    async fn execute_project(
+        &self,
+        mut request: DispatchRequest,
+        output: Option<mapped_paths::Output>,
+        paths: mapped_paths::InputPaths,
+        path_map: &codevetra_config::ProjectPathMap,
+    ) -> Result<ToolResult, ToolError> {
         let control = request.call.name == ADMIN_TOOL
             && matches!(
                 request.call.arguments.get("action").and_then(Value::as_str),
@@ -5043,6 +5119,24 @@ const DISPATCH_GROUP_TOOLS: &[(&str, DispatchGroup)] = &[
     (PLAYBOOK_TOOL, DispatchGroup::Operations),
     (ADMIN_TOOL, DispatchGroup::Operations),
 ];
+
+fn source_scan(call: &ToolCall) -> Option<&'static str> {
+    if call.name != FIND_TOOL {
+        return None;
+    }
+    match FindAxis::parse(call.arguments.get("by")?.as_str()?).ok()? {
+        FindAxis::Content => Some("find_content"),
+        FindAxis::Environment => Some("find_env"),
+        FindAxis::Sql => Some("find_sql"),
+        FindAxis::Build => Some("find_build"),
+        FindAxis::Name
+        | FindAxis::Auto
+        | FindAxis::Hybrid
+        | FindAxis::Path
+        | FindAxis::Reference
+        | FindAxis::Bm25 => None,
+    }
+}
 
 fn dispatch_group(name: &str) -> Result<DispatchGroup, ToolError> {
     parse_named_variant(name, DISPATCH_GROUP_TOOLS)
@@ -19605,7 +19699,7 @@ fn read_definition(mut input: ReadDefinition) -> Result<ToolDefinition, ToolCont
 fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: STATUS_TOOL,
-        description: "Report native storage health and current-generation inventory. project.fresh compares live source. project.complete requires a published generation representing every admitted source file and canonical item. Counts report skipped items, failed and skipped parses, and unindexable files. project.snapshot.current.skipped_items contains bounded examples. Includes the last failed index attempt, feature readiness, watcher registration, idle policy and log availability, with optional bounded hotspot and biomarker rollups.",
+        description: "Report native storage health and current-generation inventory. project.fresh compares live source. project.complete requires a published generation representing every admitted source file and canonical item. Counts report skipped items, failed and skipped parses, and unindexable files. project.snapshot.current.skipped_items contains bounded examples. Includes the last failed index attempt, feature readiness, watcher registration, idle policy and log availability, with optional bounded hotspot and biomarker rollups. Active autoSync reports heavyReadLimit for source scans and hostIndexSlots for index jobs. After ownerChanged, discard previous job IDs, cursors and source handles.",
         schema: json!({
             "topHotspots": {
                 "type": "number",
@@ -19808,7 +19902,7 @@ fn explore_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, To
         "summary": {"type": "boolean"},
         "decision": {"type": "string", "enum": ["auto", "native"], "default": "auto", "description": "auto permits bounded Jev navigation only when decisionLlm is configured. Question, candidate metadata and bounded source are sent to Typesafe. native disables decision-provider calls. Summary requests always stay native."},
         "mode": {"type": "string", "enum": ["auto", "deterministic", "hybrid"]},
-        "since": {"type": "string", "minLength": 1, "maxLength": EXPLORE_CURSOR_MAXIMUM_BYTES, "description": "Opaque call id from a prior equivalent exploration; returns only newly observed evidence and source rows."},
+        "since": {"type": "string", "minLength": 1, "maxLength": EXPLORE_CURSOR_MAXIMUM_BYTES, "description": "Opaque call id from an equivalent exploration on this owner. Omit after ownerChanged."},
         "lowTokens": {"type": "boolean", "default": false},
         "allowStale": {"type": "boolean"}
     });
@@ -19843,7 +19937,7 @@ fn find_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
         "op": {"type": "string", "enum": ["read", "write", "ddl"], "description": "SQL reference operation filter."},
         "includeTests": {"type": "boolean", "default": true, "description": "Environment and SQL axes only."},
         "limit": {"type": "integer", "minimum": 1, "maximum": FIND_SOURCE_MAXIMUM_LIMIT, "description": format!("For by=name/path/reference/bm25/hybrid/auto: 1 to {FIND_NAME_MAXIMUM_LIMIT}. For by=content/env/sql/build: 1 to {FIND_SOURCE_MAXIMUM_LIMIT}. Omit to use the mode-specific default.")},
-        "since": {"type": "string", "minLength": 1, "maxLength": FIND_CURSOR_MAXIMUM_BYTES, "description": "Delta cursor for exact name and content results."},
+        "since": {"type": "string", "minLength": 1, "maxLength": FIND_CURSOR_MAXIMUM_BYTES, "description": "Delta cursor for exact name and content results. Omit after ownerChanged."},
         "compact": {"type": "boolean", "description": "Exact name mode only. Set compact=true when requesting fields."},
         "fields": {"type": "array", "minItems": 1, "maxItems": FIND_MAXIMUM_FIELDS, "description": "Select columns for exact name search (by=name, mode=exact). Requires compact=true or lowTokens=true.", "items": {"type": "string", "enum": ["name", "kind", "path", "line", "signature", "id"]}},
         "lowTokens": {"type": "boolean", "default": false, "description": "Use compact exact-name or minified BM25/hybrid output while retaining provenance. With by=name, requires mode=exact and also enables compact fields."},
@@ -19851,7 +19945,7 @@ fn find_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
     });
     read_definition(ReadDefinition {
         name: FIND_TOOL,
-        description: "Find symbols by exact/fuzzy/semantic/intent evidence, search source with safe regex and enclosing-symbol attribution, or locate environment-variable, SQL-relation, and module build-context references. Native BM25/fuzzy and model-scoped vector provenance remain explicit; delta cursors are bounded and query-scoped. Source scan warnings identify partial coverage or omitted results and how to narrow with pathFilter.",
+        description: "Find symbols by exact/fuzzy/semantic/intent evidence, search source with safe regex and enclosing-symbol attribution, or locate environment-variable, SQL-relation, and module build-context references. Native BM25/fuzzy and model-scoped vector provenance remain explicit; delta cursors are bounded and query-scoped. Source scan warnings identify partial coverage or omitted results and how to narrow with pathFilter. Only content, env, sql and build queue for a scan slot. On owner_busy, retry after 1 second.",
         schema,
         required: &["by"],
         annotations,
@@ -20260,7 +20354,7 @@ fn files_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Tool
         "pattern": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
         "format": {"type": "string", "enum": ["tree", "flat", "grouped", "summary", "symbols", "deps", "module", "read"]},
         "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
-        "sourceHandle": {"type":"string","minLength":1,"maxLength":source_reuse::MAX_HANDLE_BYTES,"description":"Recover exact delivered bytes after revalidating generation and source hash. Mutually exclusive with file/range/stale options."},
+        "sourceHandle": {"type":"string","minLength":1,"maxLength":source_reuse::MAX_HANDLE_BYTES,"description":"Recover exact delivered bytes after revalidating generation and source hash. Read by path after ownerChanged. Mutually exclusive with file/range/stale options."},
         "byteOffset": {"type":"integer","minimum":0,"description":"UTF-8 byte offset; use excerpt.endByte for continuation, including very long single lines."},
         "byteLimit": {"type":"integer","minimum":1,"maximum":FILE_SOURCE_MAXIMUM_BYTE_LIMIT},
         "lineOffset": {"type": "integer", "minimum": 0, "maximum": RANGE_MAXIMUM_LINE},
@@ -20366,7 +20460,7 @@ fn graph_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Tool
         "minConfidence": {"type": "string", "enum": ["EXTRACTED", "INFERRED", "AMBIGUOUS"]},
         "compact": {"type": "boolean"},
         "fields": {"type": "array", "minItems": 1, "maxItems": FIND_MAXIMUM_FIELDS, "items": {"type": "string", "enum": ["name", "kind", "path", "line", "id", "role"]}},
-        "since": {"type": "string", "minLength": 1, "maxLength": GRAPH_CURSOR_MAXIMUM_BYTES},
+        "since": {"type": "string", "minLength": 1, "maxLength": GRAPH_CURSOR_MAXIMUM_BYTES, "description":"Delta cursor from this owner. Omit after ownerChanged."},
         "includeRoles": {"type": "boolean"},
         "includeTests": {"type": "boolean"},
         "lowTokens": {"type": "boolean"},
@@ -20762,7 +20856,7 @@ fn session_definition() -> Result<ToolDefinition, ToolContractError> {
     });
     ToolDefinition::new(ToolDefinitionInput::new(
         SESSION_TOOL,
-        "Create and resume active durable investigation sessions; inspect ordered privacy-redacted call history, navigation audits, and aggregate latency/error usage; save, replay, list, or delete bounded tool macros with recursive positional substitution. Session state lives in the native project store and survives MCP/client restarts.",
+        "Create and resume active durable investigation sessions; inspect ordered privacy-redacted call history, navigation audits, and aggregate latency/error usage; save, replay, list, or delete bounded tool macros with recursive positional substitution. Session state lives in the native project store and survives MCP/client restarts. Macro steps check the current owner after substitution. Check failedSteps and poll by the job ID from this session.",
         object_schema(schema, &["action"]),
     ))
     .map(|definition| definition.with_annotations(write_annotations()))
@@ -21390,7 +21484,7 @@ fn admin_definition() -> Result<ToolDefinition, ToolContractError> {
         "enrich":{"type":"boolean","description":"Run configured model enrichment after structural publication."},
         "baseOnly":{"type":"boolean","default":false,"description":"Index/sync only. Publish the base graph and requested history without structural summaries, classification, or model enrichment; used by the direct CLI for consistent owner routing."},
         "verbose": {"type": "boolean", "description": "Init/index/embed-only only. Retain the complete native worker and generation metrics in operator output."},
-        "jobId": {"type": "integer", "minimum": 1},
+        "jobId": {"type": "integer", "minimum": 1, "description":"Poll or cancel using the ID returned in this MCP session. After ownerChanged, discard prior IDs, check codevetra_status and supply a current ID for cancel."},
         "confirm": {"type": "boolean", "description": "Required with biomarkers-refresh when dryRun is false and for other explicitly guarded admin mutations."},
 
         "dryRun": {"type": "boolean", "default": true, "description": "biomarkers-refresh plans without mutation by default; set false only with confirm true."},
@@ -26720,7 +26814,7 @@ fn ignore_marker_limit_error(marker: &codevetra_agent::IgnoreMarkerLimit) -> Too
     )
 }
 
-fn safe_error(code: ToolErrorCode, message: impl Into<String>) -> ToolError {
+pub(crate) fn safe_error(code: ToolErrorCode, message: impl Into<String>) -> ToolError {
     match ToolError::safe(code, message) {
         Ok(error) => error,
         Err(_) => ToolError::internal(),
@@ -27521,6 +27615,26 @@ mod tests {
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
+        }
+    }
+
+    #[test]
+    fn only_find_axes_that_search_source_need_scan_admission() {
+        for axis in ["content", "env", "sql", "build"] {
+            assert!(source_scan(&policy_call(FIND_TOOL, json!({"by":axis}))).is_some());
+        }
+        for axis in ["name", "bm25", "path", "reference", "auto", "hybrid"] {
+            assert!(source_scan(&policy_call(FIND_TOOL, json!({"by":axis}))).is_none());
+        }
+        for tool in [
+            STATUS_TOOL,
+            NODE_TOOL,
+            GRAPH_TOOL,
+            FILES_TOOL,
+            CONTEXT_TOOL,
+            ASK_TOOL,
+        ] {
+            assert!(source_scan(&policy_call(tool, json!({"mode":"local_chat"}))).is_none());
         }
     }
 

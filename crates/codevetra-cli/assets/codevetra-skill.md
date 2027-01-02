@@ -34,6 +34,16 @@ Never present stale or unknown-freshness evidence as current. If the index is
 stale, use the explicit `codevetra_admin` index/sync action and poll its job
 status. Do not delete locks or database state while an owner is alive.
 
+When a Unix owner restarts, keep the MCP session open. On
+`_meta.ownerChanged: "true"`, discard earlier job IDs, delta cursors and
+source handles. Check `codevetra_status` before starting work again. The
+previous job outcome is unverified.
+Use a current session job ID to cancel after a handoff. Macro steps check
+continuations after substitution. Check `failedSteps` before using results.
+On `owner_busy`, wait one second and retry the source scan. Check status for
+freshness, `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`. Lookups
+remain available during indexing.
+
 | Tool | Use |
 | --- | --- |
 | `codevetra_status` | Current generation, counts, and live-source freshness |

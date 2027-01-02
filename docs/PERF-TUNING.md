@@ -298,6 +298,62 @@ files use serial hashing. A complete index can reuse a bounded manifest from its
 initial hash scan instead of repeating discovery and source reads. Parsing and
 publication still verify source identities and the complete source fences.
 
+## Owner memory
+
+On an 8 GB host serving about a dozen projects, start with both limits at
+1 and use the same home and host setting for all CodeVetra processes.
+Park unused watchers. Reserve memory for the OS, each active RocksDB instance
+and any local model services.
+
+| Setting | Default and range | Work it bounds |
+| --- | --- | --- |
+| `CODEVETRA_OWNER_HEAVY_READS` | 1, valid 1–4 | Concurrent `find` scans by `content`, `env`, `sql` and `build` in one owner, including cached projects |
+| `CODEVETRA_HOST_INDEX_SLOTS` | 1, valid 1–4 | Concurrent automatic and explicit native index jobs across processes sharing one user's host state |
+
+The scan queue honors the caller's cancellation and deadline. If the
+deadline expires in the queue, wait one second after `owner_busy` and retry
+the scan. An individual project still admits one scan at a time, with up
+to eight workers, 1,000,000 bytes per file and 256 MiB of source in total.
+Lookups and model calls bypass scan admission. Indexing does not reserve
+read slots. Readers can use the last complete snapshot during a build.
+
+An index waits for a slot within its existing operation deadline. The
+watcher can leave the queue on shutdown without consuming a failure
+attempt. An admitted publication still drains before shutdown. Independent hosts,
+different user homes and older executables have separate budgets. A higher
+slot count can increase peak memory. No setting here reduces the peak of
+a single large publication or caps total RSS. The multi-gigabyte OOM on
+a repository of about 24,000 files has not been reproduced. If a rebuild
+alone exhausts memory, review the source set and `maxGenerationBytes`.
+A smaller ceiling can refuse publication. Always check freshness after a
+capacity failure.
+
+Managed services and `watch --managed-log` write source-free records in
+`.codevetra/logs/watch.log`. Group records by `operationId` within one
+watcher run. A record names the starting scan or index stage before work
+begins. Index records also report waiting and completion. An `owner_read`
+reports the scan code and samples RSS after releasing its permit. It logs
+a new high for that scan type. `auto_sync` and `explicit_index` sample
+about every 50 ms during the index, recording increases in each stage's
+peak. `peakRssKiB` reports sampled process RSS and `stagePeakRssKiB`
+groups index samples by stage. A null peak means no sample yet. Brief
+peaks can escape sampling. Concurrent operations observe the same process,
+so adding their values would double count memory.
+
+To reproduce the comparison, run the ignored
+`concurrent_content_scans_and_auto_sync_peak_rss` test in the CLI's
+`rocks_owner` target with output capture disabled. It generates 128 Rust
+files totaling 64 MiB, samples the watcher PID for one search, concurrent
+searches and an automatic publication, and verifies completed scan bytes.
+`CODEVETRA_RSS_CLIENTS` accepts 1 through 5 and defaults to 5.
+
+One unoptimized macOS run on this corpus measured 94,096 KiB peak RSS
+for one scan, 102,560 KiB for five concurrent requests and 240,416 KiB
+for automatic publication. All five requests scanned the full 64 MiB.
+The same host measured 87,040, 89,824 and 233,008 KiB respectively
+before owner admission. Publication dominated both runs. Measure the actual
+repository before sizing a production host.
+
 ## Persistent autosync and longer workloads
 
 Headless watchers run independently of MCP stdin. On macOS and Linux
