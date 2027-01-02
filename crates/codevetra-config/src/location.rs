@@ -82,12 +82,7 @@ pub fn locate_project(path: &Path) -> Result<ProjectLocation, ProjectLocationErr
     let mut in_worktree = false;
     for directory in start.ancestors().take(MAXIMUM_PARENT_STEPS) {
         if configured.is_none() {
-            let found = if directory == start {
-                marker(directory)?
-            } else {
-                parent_marker(directory)?
-            };
-            match found {
+            match walk_marker(&start, directory)? {
                 Some(Marker::Storage) => {
                     return Ok(ProjectLocation::Initialized(directory.to_path_buf()));
                 }
@@ -95,13 +90,10 @@ pub fn locate_project(path: &Path) -> Result<ProjectLocation, ProjectLocationErr
                 None => {}
             }
         }
-        if let Some(registration) = Registration::of(directory) {
-            if let Some(main) = registration.main_checkout()
-                && let Some(linked) = indexed_counterpart(&start, directory, main)?
-            {
-                return Ok(ProjectLocation::LinkedWorktree(linked));
-            }
-            in_worktree = true;
+        match worktree_top(&start, directory)? {
+            WorktreeTop::Linked(linked) => return Ok(ProjectLocation::LinkedWorktree(linked)),
+            WorktreeTop::Unindexed => in_worktree = true,
+            WorktreeTop::Absent => {}
         }
         if configured.is_some() && fs::symlink_metadata(directory.join(GIT_ENTRY)).is_ok() {
             break;
@@ -198,6 +190,40 @@ fn parent_marker(directory: &Path) -> Result<Option<Marker>, NameMigrationError>
         });
         if holds_storage { Err(error) } else { Ok(None) }
     })
+}
+
+/// Project state inside `directory`; above the starting directory the walk uses
+/// the parent rules of [`parent_marker`].
+fn walk_marker(start: &Path, directory: &Path) -> Result<Option<Marker>, NameMigrationError> {
+    if directory == start {
+        marker(directory)
+    } else {
+        parent_marker(directory)
+    }
+}
+
+/// How one directory of the upward walk relates to a registered linked worktree.
+enum WorktreeTop {
+    /// The directory is not the top of a registered linked worktree.
+    Absent,
+    /// A registered linked worktree for which no indexed counterpart was found.
+    Unindexed,
+    /// A linked worktree answered from its main checkout's index.
+    Linked(LinkedWorktree),
+}
+
+/// Whether `directory` is the top of a registered linked worktree, and whether a
+/// main checkout holds an indexed counterpart of `start`.
+fn worktree_top(start: &Path, directory: &Path) -> Result<WorktreeTop, NameMigrationError> {
+    let Some(registration) = Registration::of(directory) else {
+        return Ok(WorktreeTop::Absent);
+    };
+    let linked = registration
+        .main_checkout()
+        .map(|main| indexed_counterpart(start, directory, main))
+        .transpose()?
+        .flatten();
+    Ok(linked.map_or(WorktreeTop::Unindexed, WorktreeTop::Linked))
 }
 
 /// Find the indexed directory of `main` that corresponds to `start` or a parent of it.
