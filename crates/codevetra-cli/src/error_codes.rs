@@ -28,7 +28,7 @@ pub(crate) const EXIT_STATUSES: [(u8, &str); 4] = [
 
 pub(crate) const GENERATION_CAPACITY_LIMIT: &str = "maxGenerationBytes";
 pub(crate) const GENERATION_CAPACITY_SCOPE: &str = "codevetra_process";
-pub(crate) const GENERATION_CAPACITY_NEXT_ACTION: &str = "inspect native working limits independently of maxGenerationBytes; maxGenerationBytes cannot exceed 8589934592 bytes (8 GiB), so when that ceiling is already selected exclude machine-generated or compiled artifacts with --exclude or project configuration, then run an explicit codevetra index; legacy spill settings have no effect; auto-sync suppresses itself after five capacity failures";
+pub(crate) const GENERATION_CAPACITY_NEXT_ACTION: &str = "Check native working limits and maxGenerationBytes (at most 8589934592 bytes (8 GiB)). To reduce input, exclude machine-generated or compiled artifacts such as generated JSON caches with .codevetraignore, --exclude or project configuration. Run codevetra index to verify recovery. After five capacity failures auto-sync backs off.";
 pub(crate) use codevetra_agent::{
     INDEX_CLEANUP_FAILED_CODE, SCHEMA_BUSY_CODE, SCHEMA_VERSION_AHEAD_CODE,
     index_stage_failure_code,
@@ -42,10 +42,11 @@ const SCIP_OVERLAY_ROLLBACK_FAILED_MESSAGE: &str = "CodeVetra could not roll bac
 pub(crate) const fn is_generation_capacity_failure(error: &ProjectError) -> bool {
     matches!(
         error,
-        ProjectError::IndexStageFailedWithReason {
-            reason: PipelineFailureReason::GenerationCapacityExceeded,
-            ..
-        }
+        ProjectError::IndexCapacity(_)
+            | ProjectError::IndexStageFailedWithReason {
+                reason: PipelineFailureReason::GenerationCapacityExceeded,
+                ..
+            }
     )
 }
 
@@ -102,6 +103,8 @@ struct DirectIndexFailure<'failure> {
     cleanup_failure: Option<SecondaryFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure_record_error: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capacity: Option<&'failure codevetra_db::GenerationCapacity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capacity_limit: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,6 +184,14 @@ pub(crate) fn direct_index_failure_json(
                 description: codevetra_agent::IgnoreMarkerLimit::ACTION,
             }),
         ),
+        ProjectError::IndexCapacity(detail) => (
+            Some(detail.stage),
+            detail.path.as_ref().map(|path| DirectFileFailure {
+                path: path.as_str(),
+                reason: PipelineFailureReason::GenerationCapacityExceeded.as_str(),
+                description: PipelineFailureReason::GenerationCapacityExceeded.description(),
+            }),
+        ),
         ProjectError::IndexStageFailed { stage }
         | ProjectError::IndexStageFailedWithReason { stage, .. } => (Some(*stage), None),
         ProjectError::IndexStageFileFailed { stage, failure } => (
@@ -205,6 +216,7 @@ pub(crate) fn direct_index_failure_json(
                 .failure
                 .record_failed()
                 .then_some("index_failure_record_unavailable"),
+            capacity: error.generation_capacity(),
             capacity_limit: capacity.then_some(GENERATION_CAPACITY_LIMIT),
             capacity_scope: capacity.then_some(GENERATION_CAPACITY_SCOPE),
             next_action: capacity.then_some(GENERATION_CAPACITY_NEXT_ACTION),

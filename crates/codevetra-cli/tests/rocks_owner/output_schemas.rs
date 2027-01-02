@@ -1,7 +1,7 @@
 //! Every tool declares its structured result, and every real result matches it.
 //! A strict client rejects a result that does not.
 use super::read_only::McpProcess;
-use super::scope_sweep::{ENGINE, fixture, query_cases, serve_fixture_answers};
+use super::scope_sweep::{ENGINE, indexed_fixture, query_cases, serve_fixture_answers};
 use codevetra_llm::{ProjectLlmTier, ProjectLlmTierInput, write_project_llm_tiers};
 use serde_json::{Map, Value, json};
 use std::{
@@ -387,7 +387,14 @@ async fn every_real_result_matches_the_output_schema_its_tool_declares() -> Test
                 .without_credentials(),
         ],
     )?;
-    let mut owner = fixture(project.path()).await?;
+    indexed_fixture(project.path()).await?;
+    // Exercise watcher fields on every structured result while keeping the
+    // seeded generation stable during the schema sweep.
+    let mut owner = McpProcess::open(
+        project.path(),
+        &["serve", "--mcp", "--profile", "full", "--no-startup-sync"],
+    )
+    .await?;
     tokio::select! {
         result = every_call(&mut owner) => result?,
         result = serve_fixture_answers(listener) => return result,

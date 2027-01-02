@@ -2633,7 +2633,13 @@ async fn proxy_admits_lookups_and_reports_busy_only_for_a_scan_out_of_time() -> 
         .memory = crate::owner_memory::Budget::default();
     let handler = Arc::new(handler);
     let context = || ToolCallContext::local(deadline);
-    let listener = CachedOwner::start(root.path(), handler.project_socket(), &context()).await?;
+    let listener = CachedOwner::start(
+        root.path(),
+        handler.project_socket(),
+        handler.watcher_probe().await,
+        &context(),
+    )
+    .await?;
     let proxy = OwnerProxy::new(root.path(), handler.tools(), false);
     let permit = handler
         .handler
@@ -2688,6 +2694,75 @@ async fn proxy_admits_lookups_and_reports_busy_only_for_a_scan_out_of_time() -> 
     assert_eq!(
         after?.structured_content().ok_or("scan missing")?["evidence"]["report"]["filesScanned"],
         1
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capacity_suspension_is_visible_on_status_and_stale_search_replies() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("engine.rs");
+    std::fs::write(&file, "pub fn sample() {}")?;
+    let control = StorageRequest::new(Duration::from_secs(30))?;
+    let native = RocksProjectRuntime::open(root.path(), &control).await?;
+    native
+        .index(codevetra_agent::RocksIndexOptions::default(), &control)
+        .await?;
+    std::fs::write(file, "pub fn edited() {}")?;
+    let revision = native.status(&control).await?.live_source_revision;
+    let handler = RocksHandler::new(native.clone(), false)?
+        .with_synchronization(false)
+        .await?;
+    {
+        let state = handler.handler.project_cache.state.lock().await;
+        let watcher = state
+            .runtimes
+            .get(native.project_root_for_host_operations())
+            .and_then(|entry| entry.auto_sync.as_ref())
+            .ok_or("missing watcher")?;
+        watcher.exhaust_capacity(&revision);
+    }
+    let status = health_result(&handler, "codevetra_status", json!({})).await?;
+    let result = handler
+        .call(
+            ToolCall {
+                name: "codevetra_find".to_owned(),
+                arguments: serde_json::from_value(
+                    json!({"by":"name","query":"sample","allowStale":true}),
+                )?,
+            },
+            ToolCallContext::local(Duration::from_secs(30)),
+        )
+        .await?;
+    let call = |name: &str| ToolCall {
+        name: name.to_owned(),
+        arguments: Map::new(),
+    };
+    let context = || ToolCallContext::local(Duration::from_secs(30));
+    let guide = handler.call(call("codevetra_playbook"), context()).await?;
+    let strict = handler.call(call("codevetra_imports"), context()).await;
+    handler.close().await?;
+    let search = result.structured_content().ok_or("no search result")?;
+    assert_eq!(search["freshness"], "stale");
+    let notice = &status["autoSyncSuspension"];
+    assert_eq!(notice["reason"], "parse_generation_capacity_exceeded");
+    assert!(notice["since"].is_u64());
+    assert_eq!(notice["nextRetryAt"], status["autoSync"]["nextRetryAt"]);
+    assert_eq!(search["autoSyncSuspension"], *notice);
+    let text: Value = serde_json::from_str(result.primary_text().ok_or("missing search text")?)?;
+    assert_eq!(text["autoSyncSuspension"], *notice);
+    assert!(
+        guide
+            .additional_text()
+            .any(|line| line.contains("auto-sync suspended"))
+    );
+    let error = strict.err().ok_or("strict audit accepted stale source")?;
+    assert_eq!(error.code().as_str(), "not_ready");
+    assert!(error.wire_message().contains("auto-sync suspended"));
+    assert!(
+        result
+            .additional_text()
+            .any(|line| line.contains("auto-sync suspended"))
     );
     Ok(())
 }

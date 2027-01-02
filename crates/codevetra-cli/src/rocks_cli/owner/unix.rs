@@ -316,10 +316,12 @@ impl CachedOwner {
     pub(crate) async fn start(
         root: &Path,
         handler: Arc<dyn ToolHandler>,
+        watcher: crate::auto_sync::WatcherProbe,
         context: &ToolCallContext,
     ) -> Result<Self, String> {
         let sessions = session_directory(root).await?;
         let mut listener = OwnerListener::bind_for(root, context).await?;
+        listener.watcher = watcher;
         let (stop, stopped) = watch::channel(false);
         let task = tokio::spawn(async move { listener.run(handler, stopped).await });
         Ok(Self {
@@ -344,6 +346,7 @@ impl CachedOwner {
 }
 
 pub(crate) struct OwnerListener {
+    pub(super) watcher: crate::auto_sync::WatcherProbe,
     listener: UnixListener,
     _guard: SocketGuard,
     project: String,
@@ -428,6 +431,7 @@ impl OwnerListener {
         Ok(Self {
             listener,
             _guard: guard,
+            watcher: crate::auto_sync::WatcherProbe::default(),
             project,
             uid,
             instance,
@@ -452,7 +456,12 @@ impl OwnerListener {
                     let Ok((stream, _)) = accepted else { break Err(unavailable()) };
                     if stream.peer_cred().is_ok_and(|credentials| credentials.uid() == self.uid) {
                         let Ok(permit) = ADMISSION.try_acquire() else { continue };
-                        let connection = OwnerConnection { handler: handler.clone(), project: self.project.clone(), owner_instance: self.instance.clone() };
+                        let connection = OwnerConnection {
+                            handler: handler.clone(),
+                            project: self.project.clone(),
+                            owner_instance: self.instance.clone(),
+                            watcher: self.watcher.clone(),
+                        };
                         let closing = closing.subscribe();
                         self.connections.push(Box::pin(async move {
                             let _permit = permit;
@@ -634,6 +643,7 @@ fn endpoint_for_user(root: &Path, uid: u32) -> Result<(PathBuf, String, u32), St
 }
 
 struct OwnerConnection {
+    watcher: crate::auto_sync::WatcherProbe,
     handler: Arc<dyn ToolHandler>,
     project: String,
     owner_instance: String,
@@ -645,6 +655,7 @@ impl OwnerConnection {
             handler,
             project,
             owner_instance,
+            watcher,
         } = self;
         let request: Request =
             match tokio::time::timeout(IO_TIMEOUT, read_frame(&mut stream, REQUEST_BYTES)).await {
@@ -669,12 +680,16 @@ impl OwnerConnection {
                 let reply = Reply::Ok {
                     owner_instance,
                     result: ToolResult::text(env!("CARGO_PKG_VERSION")).with_structured_content(
-                        Map::from_iter([(
-                            "generationDigestVersion".to_owned(),
-                            Value::from(
-                                codevetra_domain::GenerationDigestVersion::CURRENT.database_value(),
+                        Map::from_iter([
+                            (
+                                "generationDigestVersion".to_owned(),
+                                Value::from(
+                                    codevetra_domain::GenerationDigestVersion::CURRENT
+                                        .database_value(),
+                                ),
                             ),
-                        )]),
+                            ("watcher".to_owned(), serde_json::json!(watcher.activity())),
+                        ]),
                     ),
                 };
                 reply.send(&mut stream).await;
@@ -842,6 +857,7 @@ pub(super) async fn watch(
     policy: &crate::watch_policy::WatchPolicy,
 ) -> Result<Vec<fs::File>, String> {
     let mut listener = OwnerListener::bind(root).await?;
+    listener.watcher = handler.watcher_probe().await;
     handler.enable_secondary_owners();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let owner = listener.run(handler.project_socket(), stopped);

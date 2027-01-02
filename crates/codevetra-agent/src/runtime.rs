@@ -19,6 +19,30 @@ use codevetra_db::rocks::{RocksError, StorageRequest, StoreCreation};
 use codevetra_domain::GenerationDigestVersion;
 
 impl ProjectError {
+    /// Measured generation charge, when a stage rejected one.
+    #[must_use]
+    pub const fn generation_capacity(&self) -> Option<&codevetra_db::GenerationCapacity> {
+        match self {
+            Self::IndexCapacity(detail) => Some(&detail.capacity),
+            _ => None,
+        }
+    }
+
+    /// Known project-relative input shared by the watcher and failure receipt.
+    #[must_use]
+    pub fn index_failure_path(&self) -> Option<codevetra_domain::NormalizedPath> {
+        use codevetra_domain::NormalizedPath;
+        match self {
+            Self::IndexCapacity(detail) => detail.path.clone(),
+            Self::SourceReadFailed { path, .. } => Some(path.clone()),
+            Self::IndexStageFileFailed { failure, .. } => Some(failure.path().clone()),
+            Self::IgnoreMarkerTooLarge(marker) => marker.project_path().cloned(),
+            Self::ProjectConfiguration(_) => NormalizedPath::parse(".codevetra/config.json").ok(),
+            Self::ScipOverlayInvalid => NormalizedPath::parse(".codevetra/scip/overlay.scip").ok(),
+            _ => None,
+        }
+    }
+
     /// Keep named read budgets actionable and other status failures source-free.
     #[must_use]
     pub fn status_read_error(error: &codevetra_db::StorageError) -> Self {
@@ -227,7 +251,19 @@ impl ProjectRuntime {
         &self,
         cancellation: ProjectCancellation,
     ) -> Result<ProjectStatus, ProjectError> {
-        self.status_observing(cancellation, false).await
+        self.status_observing(cancellation, false)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    /// Compare source freshness and watcher retry inputs in the same scan.
+    /// # Errors
+    /// Rejects the same storage and source failures as [`Self::status`].
+    pub async fn status_for_watcher(
+        &self,
+    ) -> Result<(ProjectStatus, crate::ProjectWatchInputs), ProjectError> {
+        self.status_observing(ProjectCancellation::new(), false)
+            .await
     }
 
     /// Compare live source with the current publication. Settled file hashes
@@ -242,6 +278,7 @@ impl ProjectRuntime {
     ) -> Result<ProjectStatus, ProjectError> {
         self.status_observing(cancellation.with_query_scope(), true)
             .await
+            .map(|(status, _)| status)
     }
 
     /// Read the published snapshot and its live freshness for indexed evidence.
@@ -293,7 +330,7 @@ impl ProjectRuntime {
         &self,
         cancellation: ProjectCancellation,
         reuse: bool,
-    ) -> Result<ProjectStatus, ProjectError> {
+    ) -> Result<(ProjectStatus, crate::ProjectWatchInputs), ProjectError> {
         let request = CodeVetraDatabase::request_control(Duration::from_secs(30))
             .map_err(|error| ProjectError::status_read_error(&error))?;
         let operation =
@@ -321,12 +358,17 @@ impl ProjectRuntime {
             .as_ref()
             .and_then(|project| project.current.as_ref());
         let fresh = snapshot_freshness(current, &source)?;
-        Ok(ProjectStatus {
+        let status = ProjectStatus {
             completeness: crate::IndexCompleteness::from_generation(current),
             snapshot,
             live_source_revision: source.live_source_revision,
             fresh,
-        })
+        };
+        let inputs = crate::ProjectWatchInputs {
+            settings: source.observed_admission.into_settings(),
+            admitted_paths: source.admitted_paths,
+        };
+        Ok((status, inputs))
     }
 
     /// Publish a complete graph or reuse the exact current revision.
@@ -631,6 +673,9 @@ pub(super) fn classify_native_error(error: &RocksProjectError) -> ProjectError {
         RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Native(
             codevetra_indexer::NativePipelineError::IgnoreMarkerTooLarge(marker),
         )) => ProjectError::IgnoreMarkerTooLarge(marker.clone()),
+        RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Native(
+            codevetra_indexer::NativePipelineError::Capacity(detail),
+        )) => ProjectError::IndexCapacity(detail.clone()),
         RocksProjectError::Native(codevetra_indexer::NativeRocksGraphError::Native(error)) => {
             if matches!(
                 error,

@@ -165,11 +165,31 @@ impl RocksIndexOptions {
     }
 }
 
+/// Reduce the manifest on the source worker before status awaits further storage reads.
+struct StatusSource {
+    digest: ContentDigest,
+    admitted_paths: [u8; 32],
+}
+
+fn status_source(source: SourceRevision) -> StatusSource {
+    let mut paths = blake3::Hasher::new_derive_key("codevetra.watch.admitted-paths.v1");
+    for (path, _) in &source.admitted_manifest {
+        // Normalized paths exclude NUL, so each path is framed independently of its contents.
+        paths.update(path.as_str().as_bytes()).update(&[0]);
+    }
+    StatusSource {
+        digest: source.digest,
+        admitted_paths: *paths.finalize().as_bytes(),
+    }
+}
+
 /// Exact current revision and its complete live-source comparison.
 #[derive(Clone, Debug, Serialize)]
 pub struct RocksStatus {
     #[serde(skip)]
     pub(crate) observed_admission: crate::source_scan::ObservationPolicy,
+    #[serde(skip)]
+    pub(crate) admitted_paths: [u8; 32],
     /// Active native runtime.
     pub storage: &'static str,
     /// Native engine version.
@@ -185,6 +205,17 @@ pub struct RocksStatus {
     /// Coverage read with this generation's graph counts.
     #[serde(flatten)]
     pub completeness: crate::IndexCompleteness,
+}
+
+impl RocksStatus {
+    /// Take the retry inputs from this scan without rereading the project.
+    #[must_use]
+    pub fn into_watch_inputs(self) -> crate::ProjectWatchInputs {
+        crate::ProjectWatchInputs {
+            settings: self.observed_admission.into_settings(),
+            admitted_paths: self.admitted_paths,
+        }
+    }
 }
 
 /// Native index outcome, preserving maintenance and post-publication freshness.
@@ -494,18 +525,26 @@ impl RocksProjectRuntime {
         retain_overlay: bool,
         admission: SourceAdmission,
     ) -> Result<(SourceRevision, ProjectSourcePolicy), RocksProjectError> {
-        self.scan_observing(request, retain_overlay, admission, false, None)
-            .await
+        self.scan_observing(
+            request,
+            retain_overlay,
+            admission,
+            false,
+            None,
+            std::convert::identity,
+        )
+        .await
     }
 
-    async fn scan_observing(
+    async fn scan_observing<T: Send + 'static>(
         &self,
         request: &StorageRequest,
         retain_overlay: bool,
         admission: SourceAdmission,
         reuse: bool,
         scope: Option<Arc<crate::source_scan::QuerySourceScope>>,
-    ) -> Result<(SourceRevision, ProjectSourcePolicy), RocksProjectError> {
+        finish: fn(SourceRevision) -> T,
+    ) -> Result<(T, ProjectSourcePolicy), RocksProjectError> {
         request.check()?;
         let permit = tokio::select! {
             permit = self.scans.clone().acquire_owned() => permit.map_err(|_| RocksError::Closed)?,
@@ -563,7 +602,7 @@ impl RocksProjectRuntime {
             if let (Some(cache), Some(observed)) = (cache, observed) {
                 cache.replace(observed);
             }
-            Ok((source, policy))
+            Ok((finish(source), policy))
         })
         .await
         .map_err(Into::into)
@@ -620,7 +659,7 @@ impl RocksProjectRuntime {
         let admission =
             SourceAdmission::inherited(self.current(request).await?.map(|(revision, _)| revision));
         let (source, policy) = self
-            .scan_observing(request, false, admission, reuse, scope)
+            .scan_observing(request, false, admission, reuse, scope, status_source)
             .await?;
         let observed_admission = crate::source_scan::ObservationPolicy::new(
             policy.origin.0,
@@ -660,6 +699,7 @@ impl RocksProjectRuntime {
         };
         Ok(RocksStatus {
             observed_admission,
+            admitted_paths: source.admitted_paths,
             completeness,
             storage: "rocksdb",
             engine_version: codevetra_db::rocks::ENGINE_VERSION,
@@ -711,28 +751,27 @@ impl RocksProjectRuntime {
                 ProjectError::RequestCancelled | ProjectError::IndexLeaseBusy
             ) && let Some(code) = crate::index_stage_failure_code(&error)
             {
-                let (stage, path) = match &error {
-                    ProjectError::IndexStageFileFailed { stage, failure } => {
-                        (stage.as_str(), Some(failure.path().clone()))
-                    }
-                    ProjectError::IndexStageFailed { stage }
-                    | ProjectError::IndexStageFailedWithReason { stage, .. } => {
-                        (stage.as_str(), None)
-                    }
-                    ProjectError::IgnoreMarkerTooLarge(marker) => {
-                        ("discover", marker.project_path().cloned())
-                    }
-                    ProjectError::SourceScanFailed | ProjectError::SourceDiscoveryFailed(_) => {
-                        ("discover", None)
-                    }
-                    ProjectError::SourceReadFailed { path, .. } => ("read", Some(path.clone())),
-                    ProjectError::SourceChangedDuringIndex => ("verify_source", None),
-                    ProjectError::IndexPublicationFailed => ("publish", None),
-                    _ => ("index", None),
+                let stage = match &error {
+                    ProjectError::IndexCapacity(detail) => detail.stage.as_str(),
+                    ProjectError::IndexStageFileFailed { stage, .. }
+                    | ProjectError::IndexStageFailed { stage }
+                    | ProjectError::IndexStageFailedWithReason { stage, .. } => stage.as_str(),
+                    ProjectError::IgnoreMarkerTooLarge(_)
+                    | ProjectError::SourceScanFailed
+                    | ProjectError::SourceDiscoveryFailed(_) => "discover",
+                    ProjectError::SourceReadFailed { .. } => "read",
+                    ProjectError::SourceChangedDuringIndex => "verify_source",
+                    ProjectError::IndexPublicationFailed => "publish",
+                    _ => "index",
                 };
                 if self
                     .database
-                    .record_index_failure(stage, code, path)
+                    .record_index_failure_with_capacity(
+                        stage,
+                        code,
+                        error.index_failure_path(),
+                        error.generation_capacity().cloned(),
+                    )
                     .await
                     .is_err()
                 {

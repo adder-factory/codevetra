@@ -397,13 +397,13 @@ and about four characters make one token.
 
 | Profile | Tools | v4.0.16 | v4.0.17 | Change | Limit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `full`, `core` | 36 | 99,561 | 78,871 | -21% | 86,000 |
-| `read-only` | 29 | 88,871 (35 tools) | 60,900 | -31% | 66,000 |
-| `review` | 18 | 88,871 (35 tools) | 44,172 | -50% | 48,000 |
-| `coding` | 15 | 88,871 (35 tools) | 37,883 | -57% | 41,000 |
+| `full`, `core` | 36 | 99,561 | 80,785 | -19% | 86,000 |
+| `read-only` | 29 | 88,871 (35 tools) | 62,478 | -30% | 66,000 |
+| `review` | 18 | 88,871 (35 tools) | 45,222 | -49% | 48,000 |
+| `coding` | 15 | 88,871 (35 tools) | 38,789 | -56% | 41,000 |
 
-On a host that defers tools, only the six tools marked for startup are loaded:
-19,341 characters in every profile, with a limit of 20,000. The server instructions
+On a host that defers tools, the six tools loaded at startup take
+19,863 characters in every profile, with a limit of 20,000. The server instructions
 take at most 921 characters, with a limit of 3,000 that is added to each profile's
 limit for the combined size. Every limit allows one more tool than the profile has.
 
@@ -418,13 +418,13 @@ of 36 tools cannot reach that value without losing arguments or validation:
 | Part of the `full` list | v4.0.16 | v4.0.17 | Can it shrink? |
 | --- | ---: | ---: | --- |
 | Argument names, types, bounds and accepted values | 38,562 | 39,787 | No: this is the contract that validates every call, now for 494 arguments instead of 463 |
-| Result schemas | 1,244 | 6,689 | No: every tool with a structured result now declares it, and clients check results against it |
+| Result schemas | 1,244 | 8,761 | No. Every tool with a structured result declares it, and clients check results against it. |
 | Names, titles, behavior hints and loading hints | 5,936 | 7,620 | No: hosts choose and approve tools by them |
-| Tool and argument descriptions | 53,819 | 24,775 | Partly |
+| Tool and argument descriptions | 53,819 | 24,617 | Partly |
 
-The first three rows take 54,096 characters. That leaves 10,904 below 65,000, so
+The first three rows take 56,168 characters. That leaves 8,832 below 65,000, so
 fitting would mean deleting more than half of the remaining descriptions. They average
-47 characters for each tool and argument, and about 3,000 of them repeat numeric
+46 characters for each tool and argument, and about 3,000 of them repeat numeric
 bounds for [hosts that show simplified signatures](MCP-USAGE.md#argument-limits-and-recovery).
 Three arguments that nearly every tool accepts (`projectPath`, `overlayPath` and
 `scope`) take 6,600.
@@ -443,6 +443,39 @@ finishes admitted work and releases its memory and primary lease. Resume it
 with `service start`. Check `service status` for the manager's running state,
 and `.codevetra/logs/watch.log` for the last idle exit or sync failure.
 The macOS LaunchAgent uses the background process type.
+
+For unchanged inputs, persistent index failures retry after 30 seconds,
+1 minute, 2 minutes and 4 minutes. Five generation capacity failures or
+five persistent failures with the same code pause the fast loop across
+source revisions.
+The next attempts wait **1 hour, then 6 hours, then 24 hours** after each
+failure, capped at one attempt per day. These are policy choices. An hour
+gives a busy source mirror time to settle. A second probe fits in the same
+working day. A persistent oversize project costs only one daily build after
+that. Each probe still needs the usual index slot and byte admission.
+
+During either suspension, edits that only change file contents or sizes
+preserve the deadline, backoff step and suspension start. A change to the
+set of admitted paths or to effective project source settings, including
+`maxGenerationBytes` and exclusions, re-arms fast retries on observation.
+An event for `.codevetraignore` or legacy `.cartographignore` does so even
+when the admitted files are unchanged.
+A new watcher starts its own reconciliation and retry count.
+
+The watcher still coalesces events and checks for missed changes every
+30 seconds. A failed freshness check keeps the last known revision. If a
+check fails at the retry deadline, the watcher checks again in 30 seconds.
+`autoSync.nextRetryAt` gives the scheduled retry in Unix milliseconds.
+The watcher compares it with the host clock, so a backward clock adjustment
+can delay the retry until that time. The timer does not keep an idle watcher
+alive. An explicit index can restore freshness before the deadline.
+
+A capacity report shows the first rejected charge and its ceiling. Parse
+retention and canonical output use `maxGenerationBytes`. The resolver and
+validation working sets each have a separate ceiling of four times that
+value. These are modeled allocations. Compare the top three admitted
+languages by source bytes with the file counts to find generated inputs
+worth excluding. See [recovery](TROUBLESHOOTING.md#native-generation-reaches-its-capacity-bound).
 
 `autoSync.recentFailures` retains the latest 16 redacted failure events even
 after recovery. `failureActive` distinguishes a current retry condition from

@@ -154,6 +154,52 @@ impl GenerationSourceAdmission {
     }
 }
 
+/// The first modeled charge that exceeded a generation or working-set limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[error("needed {needed_bytes} bytes of {limit_bytes}")]
+pub struct GenerationByteLimit {
+    /// Cumulative charge including the rejected item.
+    pub needed_bytes: u64,
+    /// Active byte ceiling at this stage.
+    pub limit_bytes: u64,
+}
+
+/// Admission totals for one source language, independent of its fact count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceContribution {
+    /// Canonical language identifier.
+    pub language: codevetra_domain::SourceLanguage,
+    /// Number of admitted files.
+    pub files: u64,
+    /// Bytes of source before extraction.
+    pub source_bytes: u64,
+}
+
+/// Bounded context for an oversized generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerationCapacity {
+    /// Measured charge and the stage's actual ceiling.
+    #[serde(flatten)]
+    pub usage: GenerationByteLimit,
+    /// Largest admitted languages by source bytes, with stable ties.
+    pub largest_sources: Vec<SourceContribution>,
+}
+
+impl GenerationCapacity {
+    /// Keep receipts and the watcher's sixteen-event history small.
+    pub const MAXIMUM_CONTRIBUTORS: usize = 3;
+
+    fn valid(&self) -> bool {
+        self.usage.needed_bytes > self.usage.limit_bytes
+            && self.usage.limit_bytes > 0
+            && self.largest_sources.len() <= Self::MAXIMUM_CONTRIBUTORS
+            && self.largest_sources.iter().all(|source| source.files > 0)
+    }
+}
+
 /// Last diagnosed index failure, retained across publications and writer cleanup.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FailedGeneration {
@@ -165,6 +211,9 @@ pub struct FailedGeneration {
     pub code: String,
     /// Project-relative source, when the failure identifies one.
     pub location: Option<IndexFailureLocation>,
+    /// Present when the failing generation stage measured a rejected charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<Box<GenerationCapacity>>,
     /// Whether a later publication superseded this failure. Absent when the order is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded: Option<bool>,
@@ -183,12 +232,14 @@ impl FailedGeneration {
         stage: &'static str,
         code: &'static str,
         path: Option<codevetra_domain::NormalizedPath>,
+        capacity: Option<GenerationCapacity>,
     ) -> Self {
         Self {
             time: jiff::Timestamp::now().to_string(),
             stage: stage.to_owned(),
             code: code.to_owned(),
             location: path.map(|path| IndexFailureLocation { path }),
+            capacity: capacity.map(Box::new),
             superseded: None,
         }
     }
@@ -204,6 +255,10 @@ impl FailedGeneration {
     fn valid(&self) -> bool {
         Self::valid_token(&self.stage)
             && Self::valid_token(&self.code)
+            && self
+                .capacity
+                .as_deref()
+                .is_none_or(GenerationCapacity::valid)
             && self.time.parse::<jiff::Timestamp>().is_ok()
     }
 }

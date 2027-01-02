@@ -1,11 +1,10 @@
 //! Keep only typed causes and validated relative paths at the watcher boundary.
 use super::{
     AutoSyncFailureEvent, AutoSyncFailureState, AutoSyncState, INDEX_CLEANUP_FAILED_CODE,
-    IndexFailure, ProjectError, project_error_code, unix_millis,
+    IndexFailure, ProjectError, project_error_code,
 };
 use crate::watch_policy::{self, Observation};
 use codevetra_agent::{PipelineFailureReason, SourceDiscoveryError, SourceReadError};
-use codevetra_domain::NormalizedPath;
 use std::sync::atomic::Ordering;
 
 pub(super) const STATUS_FAILED: &str = "status_failed";
@@ -26,6 +25,7 @@ impl AutoSyncFailureEvent {
     pub(super) fn index(attempt: &IndexFailure, observed: &Observation, at: u64) -> Self {
         let error = attempt.error();
         let stage = match error {
+            ProjectError::IndexCapacity(detail) => detail.stage.as_str(),
             ProjectError::IndexStageFileFailed { stage, .. }
             | ProjectError::IndexStageFailed { stage }
             | ProjectError::IndexStageFailedWithReason { stage, .. } => stage.as_str(),
@@ -66,7 +66,8 @@ impl AutoSyncFailureEvent {
             at,
             cleanup_code: None,
             operation_id: None,
-            path: relative_path(error),
+            path: error.index_failure_path(),
+            capacity: error.generation_capacity().cloned(),
             error_class: error_class(error, code),
             retry_succeeded: false,
             recovery: if edit_interrupted(error) {
@@ -80,25 +81,13 @@ impl AutoSyncFailureEvent {
     }
 }
 
-fn relative_path(error: &ProjectError) -> Option<NormalizedPath> {
-    match error {
-        ProjectError::SourceReadFailed { path, .. } => Some(path.clone()),
-        ProjectError::IndexStageFileFailed { failure, .. } => Some(failure.path().clone()),
-        ProjectError::IgnoreMarkerTooLarge(marker) => marker.project_path().cloned(),
-        ProjectError::ProjectConfiguration(_) => {
-            NormalizedPath::parse(super::CONFIG_RELATIVE_PATH).ok()
-        }
-        ProjectError::ScipOverlayInvalid => {
-            NormalizedPath::parse(super::SCIP_OVERLAY_RELATIVE_PATH).ok()
-        }
-        _ => None,
-    }
-}
-
 fn error_class(error: &ProjectError, code: &'static str) -> &'static str {
     match error {
         ProjectError::StatusReadFailed(cause) | ProjectError::RetrievalFailed { cause, .. } => {
             cause.as_str()
+        }
+        ProjectError::IndexCapacity(_) => {
+            PipelineFailureReason::GenerationCapacityExceeded.as_str()
         }
         ProjectError::SourceDiscoveryFailed(cause) => discovery_class(cause),
         ProjectError::SourceReadFailed { cause, .. } => cause.code(),
@@ -197,7 +186,7 @@ impl AutoSyncState {
     }
 
     pub(super) async fn status_failure(&self, error: &ProjectError, schedule: bool) {
-        let event = AutoSyncFailureEvent::new(error, STATUS_FAILED, "status", unix_millis());
+        let event = AutoSyncFailureEvent::new(error, STATUS_FAILED, "status", self.retry_now());
         if schedule {
             // The status bucket throttles unknown revisions without consuming
             // a known revision's capacity or repeated-index-failure allowance.

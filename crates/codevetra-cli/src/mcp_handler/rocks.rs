@@ -19,6 +19,11 @@ impl RocksHandler {
         self
     }
     #[cfg(unix)]
+    pub(crate) async fn watcher_probe(&self) -> crate::auto_sync::WatcherProbe {
+        super::CoreTools(&self.handler).watcher_probe().await
+    }
+
+    #[cfg(unix)]
     pub(crate) fn enable_secondary_owners(self: &Arc<Self>) {
         self.handler
             .project_cache
@@ -120,11 +125,13 @@ impl ProjectSocketHandler {
 pub(super) async fn start_secondary_owner(
     host: &std::sync::Weak<RocksHandler>,
     runtime: &Arc<ProjectRuntime>,
+    watcher: Option<&crate::auto_sync::ProjectAutoSync>,
     context: &ToolCallContext,
 ) -> Result<crate::rocks_cli::owner::CachedOwner, String> {
     crate::rocks_cli::owner::CachedOwner::start(
         runtime.project_root_for_host_operations(),
         Arc::new(ProjectSocketHandler::new(host.clone(), runtime)),
+        watcher.map_or_default(crate::auto_sync::ProjectAutoSync::probe),
         context,
     )
     .await

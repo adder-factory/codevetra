@@ -11,8 +11,27 @@ pub(crate) use memory::{IndexJob, Observation, measure_index, measure_read, meas
 pub(crate) const LOG_PATH: &str = ".codevetra/logs/watch.log";
 const MAX_IDLE_SECONDS: u64 = 7 * 24 * 60 * 60;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
 pub(crate) struct IdleExit(Duration);
+
+impl From<IdleExit> for u64 {
+    fn from(idle: IdleExit) -> Self {
+        idle.seconds()
+    }
+}
+
+impl TryFrom<u64> for IdleExit {
+    type Error = &'static str;
+
+    fn try_from(seconds: u64) -> Result<Self, Self::Error> {
+        if (1..=MAX_IDLE_SECONDS).contains(&seconds) {
+            Ok(Self(Duration::from_secs(seconds)))
+        } else {
+            Err("idle exit must be 1 second to 7 days, for example 30m")
+        }
+    }
+}
 
 impl Default for IdleExit {
     fn default() -> Self {
@@ -44,9 +63,8 @@ impl FromStr for IdleExit {
             .parse::<u64>()
             .ok()
             .and_then(|n| n.checked_mul(multiplier))
-            .filter(|secs| (1..=MAX_IDLE_SECONDS).contains(secs))
-            .map(|secs| Self(Duration::from_secs(secs)))
             .ok_or(invalid)
+            .and_then(Self::try_from)
     }
 }
 
@@ -166,6 +184,10 @@ impl WatchPolicy {
                 () = tokio::time::sleep_until(state.last + self.idle.0), if state.active == 0 => return Ok(()),
             }
         }
+    }
+
+    pub(crate) const fn idle_exit(&self) -> IdleExit {
+        self.idle
     }
 
     pub(crate) const fn idle_seconds(&self) -> u64 {

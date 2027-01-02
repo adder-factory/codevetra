@@ -285,6 +285,8 @@ CodeVetra is generation-scoped evidence over per-project RocksDB, code-aware BM2
 
 const WATCHER_STATUS: &str = r"
 
+Check `watcherService.running` for a live watcher, including an `unmanaged` one. On `autoSyncSuspension`, check `reason`, `since` and `nextRetryAt` (Unix ms). Five capacity failures or five persistent failures with the same code pause fast retries across content edits. Check `capacityRetrySuppressed` and `repeatedFailureRetrySuppressed` in `autoSync`. Compare `capacity.neededBytes` with `limitBytes` and review `largestSources` before excluding generated caches. If no attempt is running or scheduled, fix the cause and have the project indexed with `codevetra index`. Verify freshness after recovery.
+
 Inspect `autoSync.recentFailures` for `stage`, project-relative `path`, `errorClass` and `retrySucceeded`. Check `operationId` against the managed log when present. `transientReadFailures` counts reads recovered during a scan or within 60 seconds of the first interrupted read. Later recoveries stay in `errors`. `recoveredSourceChanges` counts verification drift resolved on retry.
 
 Check `featureReadiness.biomarkers` before using a rollup. `featureReadiness.biomarkerAutoRefresh` shows the publication or minute thresholds (off by default). When due, the watcher waits for two quiet seconds and embedding catch-up before taking a host index slot. A new publication cancels an unfinished refresh. Check `autoSync` for `biomarkerRefreshes`, `biomarkerRefreshRetries`, `biomarkerRefreshAlreadyRunning`, `biomarkerRefreshFailures`, `biomarkerRefreshCancellations`, `lastBiomarkerErrorClass` and `lastEmbeddingErrorClass`.";
@@ -441,6 +443,8 @@ mod tests {
         let playbook = guide.playbook();
         let instructions = guide.instructions();
         for (fact, visible) in [
+            ("autoSyncSuspension", guide.has("status")),
+            ("watcherService.running", guide.has("status")),
             ("autoSync.recentFailures", guide.has("status")),
             ("retrySucceeded", guide.has("status")),
             ("transientReadFailures", guide.has("status")),

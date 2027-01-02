@@ -24,6 +24,24 @@ OpenSSH and exchanges MCP messages on the SSH process's standard input and outpu
    A watcher registered with `codevetra service install` stays parked after such an exit.
    On Unix, SSH-launched MCP processes reuse that watcher through private same-user IPC.
 
+## Check a systemd watcher
+
+Run `codevetra status /srv/mirror/app --json` under the service account.
+A system or template unit that invokes `codevetra watch` directly normally
+shows `watcherService.registration: "unmanaged"` and `running: true`.
+Compare `pid` and `idleExitSeconds` with the unit. A registered user unit
+can remain installed while parked. In `codevetra service status`, the
+top-level `running` refers to that managed unit. The nested
+`watcherService.running` checks the project owner without starting it.
+
+After a mirror outage, check `project.fresh` and `autoSyncSuspension`
+before using the graph. Five capacity failures or five persistent index
+failures with the same code pause fast retries. Writes to files already
+admitted keep the slow schedule. Check `autoSync.nextRetryAt` on the owner.
+Let the mirror settle and inspect `autoSync.recentFailures` for measured
+bytes, the limit and large source groups. A new process retries on startup
+and can hit the same limit again. See [capacity recovery](TROUBLESHOOTING.md#native-generation-reaches-its-capacity-bound).
+
 ## Sharing an 8 GB host
 
 For about a dozen projects under one service account, start with

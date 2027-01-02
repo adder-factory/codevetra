@@ -103,9 +103,9 @@ pub use parse_cache::{
     NativeParseCacheWrite,
 };
 pub use project::{
-    FailedGeneration, FileParseCounts, GenerationCounts, GenerationSourceAdmission,
-    GenerationStorageSummary, IndexFailureLocation, IndexedCheckout, ProjectCurrentGeneration,
-    ProjectSnapshot,
+    FailedGeneration, FileParseCounts, GenerationByteLimit, GenerationCapacity, GenerationCounts,
+    GenerationSourceAdmission, GenerationStorageSummary, IndexFailureLocation, IndexedCheckout,
+    ProjectCurrentGeneration, ProjectSnapshot, SourceContribution,
 };
 pub use qualified::{
     QualifiedCentralityComparator, QualifiedSymbolHit, QualifiedSymbolPage, QualifiedSymbolQuery,

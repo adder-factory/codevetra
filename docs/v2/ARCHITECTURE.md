@@ -309,8 +309,18 @@ shared across column families. Snapshots preserve complete prior revisions
 while current publication proceeds.
 
 Source verification before/after publication detects concurrent edits. Watcher
-retries are bounded and report capacity suppression separately from ordinary
-source changes. File-local diagnostics retain a normalized path and the typed
+retries are bounded. Five generation capacity failures or five persistent
+index failures with the same code suspend fast retries across content edits.
+The watcher owns the [backoff](../PERF-TUNING.md#persistent-autosync-and-longer-workloads)
+in memory. The source scan hashes admitted paths in manifest order, separately
+from the source and generation digests. A change to that path set or to
+parsed source settings re-arms retries. An ignore marker event also re-arms
+them. Failed freshness probes retain the last known revision and suspension.
+A fresh observation clears both guards. The ordered parse fold retains the first rejected
+charge and path. Resolution and reduction propagate measured working
+or output limits. The manifest accumulates source totals by language and
+reports at most three on failure. The failure receipt survives restarts.
+File-local diagnostics retain a normalized path and the typed
 read cause through hashing and parse revalidation. The host stage observer
 counts reads recovered within a complete scan and correlates failed index
 attempts with their managed log records. The native report's
@@ -655,7 +665,12 @@ migration preserves legacy PostgreSQL resources and does not import their
 user-authored state; see [migration](ROCKSDB-MIGRATION.md).
 
 Unix owner IPC validates same-user peers, private paths, bounded connections,
-frames, replies, and deadlines. Each lazily routed Unix project binds its own
+frames, replies, and deadlines. A project-scoped tool reads watcher activity
+from its serving owner. The private version probe also observes the watcher's
+active flag and idle policy through a weak reference. Service inspection
+can therefore report live activity without starting work or extending the
+idle deadline. The registration still describes only the saved service.
+A suspended owner supplies a short warning with project tool results. Each lazily routed Unix project binds its own
 listener after acquiring its native lease. Cached listeners share the
 process-wide connection budget and the serving host's authorization ceiling.
 Both primary and cached listeners [reserve time for the reply](../PERF-TUNING.md#owner-memory)

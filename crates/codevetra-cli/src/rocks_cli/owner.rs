@@ -76,7 +76,7 @@ pub(crate) struct OwnerClient {
 }
 
 impl OwnerClient {
-    pub(crate) async fn binary(self) -> Option<OwnerBinary> {
+    async fn probe(self) -> Option<ToolResult> {
         let budget = Duration::from_secs(1);
         let call = ToolCall {
             name: VERSION_PROBE.to_owned(),
@@ -89,9 +89,17 @@ impl OwnerClient {
         .await
         .ok()?
         .ok()?;
-        if reply.is_error() {
-            return None;
-        }
+        (!reply.is_error()).then_some(reply)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) async fn watcher(self) -> Option<crate::auto_sync::WatcherActivity> {
+        let reply = self.probe().await?;
+        serde_json::from_value(reply.structured_content()?.get("watcher")?.clone()).ok()
+    }
+
+    pub(crate) async fn binary(self) -> Option<OwnerBinary> {
+        let reply = self.probe().await?;
         let version = crate::upgrade::reported_version(reply.primary_text()?)?.to_owned();
         let contract = reply
             .structured_content()?
@@ -265,6 +273,7 @@ pub(crate) async fn serve(
     #[cfg(unix)]
     {
         let mut listener = unix::OwnerListener::bind(root).await?;
+        listener.watcher = handler.watcher_probe().await;
         handler.enable_secondary_owners();
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let stdio = async {

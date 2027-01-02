@@ -12,6 +12,7 @@ use std::{
 };
 
 mod projection;
+pub(super) use projection::account_report;
 
 pub(crate) const MAX_SCOPE_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_ENTRIES: usize = 2000;
@@ -293,7 +294,7 @@ pub(super) fn take(
     Ok(Some(scope))
 }
 
-fn trace_byte_limit(call: &ToolCall) -> Option<u64> {
+pub(super) fn trace_byte_limit(call: &ToolCall) -> Option<u64> {
     // The trace handler owns argument validation. Only a successful report reaches accounting.
     (call.name == super::NAVIGATE_TOOL
         && call.arguments.get("operation").and_then(Value::as_str) == Some("trace"))

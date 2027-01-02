@@ -282,6 +282,31 @@ impl ToolError {
         self.code
     }
 
+    /// Append an adapter-supplied, public notice if it fits. Keep the original
+    /// category and diagnostic, and never amend the fixed internal error.
+    #[must_use]
+    pub fn with_safe_notice(mut self, notice: &str) -> Self {
+        let separator = if self.message.ends_with(['.', '!', '?']) {
+            " "
+        } else {
+            ". "
+        };
+        if self.code != ToolErrorCode::Internal
+            && !notice.is_empty()
+            && self
+                .message
+                .len()
+                .saturating_add(separator.len())
+                .saturating_add(notice.len())
+                <= Self::MAXIMUM_SAFE_MESSAGE_BYTES
+        {
+            let message = self.message.to_mut();
+            message.push_str(separator);
+            message.push_str(notice);
+        }
+        self
+    }
+
     /// Agent-safe message, with internal failures fully redacted.
     #[must_use]
     pub fn wire_message(&self) -> &str {
@@ -415,6 +440,45 @@ pub(crate) const fn valid_deadline(deadline: Duration) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn notices_preserve_redaction_diagnostics_and_the_message_limit()
+    -> Result<(), ToolContractError> {
+        let original = ToolError::safe(ToolErrorCode::NotReady, "Stale")?.with_diagnostic(
+            ToolErrorDiagnostic {
+                code: "stale",
+                stage: "lookup",
+                cause: "changed",
+                retryable: true,
+                next_action: "Retry",
+            },
+        );
+        let amended = original.clone().with_safe_notice("Retry later");
+        assert_eq!(amended.wire_message(), "Stale. Retry later");
+        let full = ToolError::safe(
+            ToolErrorCode::NotReady,
+            "a".repeat(ToolError::MAXIMUM_SAFE_MESSAGE_BYTES - 2),
+        )?;
+        assert_eq!(full.clone().with_safe_notice("x"), full);
+        assert_eq!(
+            ToolError::safe(ToolErrorCode::NotReady, "Stale.")?
+                .with_safe_notice("Retry later")
+                .wire_message(),
+            "Stale. Retry later"
+        );
+        assert_eq!(amended.diagnostic(), original.diagnostic());
+        assert_eq!(
+            original
+                .clone()
+                .with_safe_notice(&"a".repeat(ToolError::MAXIMUM_SAFE_MESSAGE_BYTES)),
+            original
+        );
+        assert_eq!(
+            ToolError::internal().with_safe_notice("Retry later"),
+            ToolError::internal()
+        );
+        Ok(())
+    }
 
     #[cfg(debug_assertions)]
     #[test]
