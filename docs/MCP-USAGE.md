@@ -561,7 +561,8 @@ Omit `limit` for other admin actions.
 
 The `timeoutMs` range also depends on the action: `biomarkers-refresh` accepts
 1–300,000 milliseconds, `llm-apply` accepts 1–600,000, and `scip-export` accepts
-100–1,800,000 (default 120,000). For biomarkers, prefer
+100–300,000 (default 120,000), because its whole deadline bounds one storage read.
+For biomarkers, prefer
 `databaseQueryTimeoutMs`; passing both names is rejected. Other admin actions
 do not accept `timeoutMs`.
 

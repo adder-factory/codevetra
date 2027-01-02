@@ -156,7 +156,8 @@ pub use review::{
     discover_git_comparison,
 };
 pub use scip_interchange::{
-    ScipExportReport, ScipExportRequest, ScipImportLimits, ScipImportReport, ScipImportRequest,
+    MAXIMUM_SCIP_EXPORT_TIMEOUT, ScipExportReport, ScipExportRequest, ScipImportLimits,
+    ScipImportReport, ScipImportRequest,
 };
 pub use source_context::{
     FileSourceContext, FileSourceExcerpt, FileSourceOptions, FileSourceRequest, OmittedSourceRange,
