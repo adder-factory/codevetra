@@ -5,8 +5,10 @@ mod dependency_ownership;
 
 use std::assert_matches;
 
-use codevetra_domain::{ReferenceKind, SourceLanguage, SymbolKind};
-use codevetra_extract::{ExtractedFile, NativeExtractor, SourceLimits, SourceSnapshot};
+use codevetra_domain::{FileParseStatus, ReferenceKind, SourceLanguage, SymbolKind};
+use codevetra_extract::{
+    DiagnosticCode, ExtractedFile, NativeExtractor, SourceLimits, SourceSnapshot,
+};
 
 const SOURCE_LIMIT: usize = 1024 * 1024;
 
@@ -265,6 +267,68 @@ model Post {
                 .as_deref()
                 .is_some_and(|signature| signature.contains("DATABASE_URL"))
     }));
+}
+
+/// The cut removes the end of one block and the start of the next comment.
+const DAMAGED_PRISMA: &str = r#"datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator clomposite type used by documents.
+type Photo {
+  height Int
+  width  Int
+  url    String
+}
+"#;
+
+/// Tree-sitter error recovery decides which facts a damaged file keeps, and they belong to
+/// the generation contract. Tree-sitter 0.27.2 lost the whole type here; 0.27.3 recovers it.
+/// If a parser update changes this result, the contract needs a new version.
+#[test]
+fn damaged_source_keeps_the_facts_of_the_pinned_parser_recovery() {
+    let file = extract("schema/base.prisma", DAMAGED_PRISMA);
+    assert_eq!(file.parse_status, FileParseStatus::Partial);
+    let symbols = file
+        .symbols
+        .iter()
+        .map(|symbol| {
+            (
+                symbol.kind,
+                symbol.qualified_name.as_str(),
+                symbol.span.start_byte()..symbol.span.end_byte(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        symbols,
+        [
+            (SymbolKind::Struct, "Photo", 123..179),
+            (SymbolKind::Field, "Photo::height", 138..148),
+            (SymbolKind::Field, "Photo::width", 151..161),
+            (SymbolKind::Field, "Photo::url", 164..177),
+        ]
+    );
+    let diagnostics = file
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.code,
+                diagnostic
+                    .span
+                    .map(|span| span.start_byte()..span.end_byte()),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        diagnostics,
+        [
+            (DiagnosticCode::SyntaxError, Some(78..122)),
+            (DiagnosticCode::SyntaxError, Some(104..121)),
+        ]
+    );
 }
 
 fn extract(path: &str, source: &str) -> ExtractedFile {

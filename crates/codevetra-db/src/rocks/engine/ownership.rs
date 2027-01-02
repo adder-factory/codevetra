@@ -5,8 +5,9 @@ use std::{
 };
 
 use super::{
-    ContentDigest, DB, FORMAT_KEY, FORMAT_VERSION, IteratorMode, Options, PROJECT_KEY, Result,
-    RocksError, family_names, merge_counter, operation,
+    ACTIVE_KEY, CURRENT_KEY, ContentDigest, DB, FORMAT_KEY, FORMAT_VERSION, IteratorMode, Options,
+    PROJECT_KEY, Result, RocksError, decode_sequence, family_names, merge_counter, newer_contract,
+    operation, revision_key,
 };
 
 #[cfg(unix)]
@@ -147,7 +148,10 @@ pub(super) fn validate_native(directory: &Path, identity: &ContentDigest) -> Res
     if names.iter().any(|name| !expected.contains(&name.as_str())) {
         return Err(RocksError::Format);
     }
-    let native = DB::open_cf_for_read_only(&options, directory, &names, false)
+    // Each family needs the operator itself: without it, log replay stops at the
+    // first counter update and hides every later record from this validation.
+    let families = names.iter().map(|name| (name, options.clone()));
+    let native = DB::open_cf_with_opts_for_read_only(&options, directory, families, false)
         .map_err(|_| operation("read_format"))?;
     match native
         .get(FORMAT_KEY)
@@ -165,6 +169,7 @@ pub(super) fn validate_native(directory: &Path, identity: &ContentDigest) -> Res
             {
                 return Err(RocksError::ProjectMismatch);
             }
+            refuse_newer_contract(&native)?;
         }
         None => {
             // First native open creates CFs individually. It is safe to finish
@@ -179,6 +184,25 @@ pub(super) fn validate_native(directory: &Path, identity: &ContentDigest) -> Res
                     return Err(RocksError::Format);
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a published or interrupted generation that only a newer executable can
+/// interpret. This runs on the read-only handle because a writable open recovers
+/// the log and ends interrupted work, which would change the newer store.
+/// Malformed pointers and records keep their own errors on the normal path.
+fn refuse_newer_contract(native: &DB) -> Result<()> {
+    let read = |key: &[u8]| native.get(key).map_err(|_| operation("read_format"));
+    for pointer in [CURRENT_KEY, ACTIVE_KEY] {
+        let Some(Ok(sequence)) = read(pointer)?.map(|bytes| decode_sequence(&bytes)) else {
+            continue;
+        };
+        if let Some(contract) =
+            read(&revision_key(sequence))?.and_then(|bytes| newer_contract(&bytes))
+        {
+            return Err(RocksError::NewerContract { contract });
         }
     }
     Ok(())

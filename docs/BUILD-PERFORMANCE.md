@@ -63,13 +63,32 @@ sccache, including RocksDB and grammar builds. Local compiler-cache storage is
 capped at 8 GiB; CI uses 2 GiB. Cargo target artifacts have their usual lifecycle
 and are not included in that compiler-cache cap.
 
-Normal local incremental Rust builds remain enabled. sccache 0.20 passes those
+The same configuration sets `AWS_LC_SYS_USE_SYSTEM = "0"`, so the HTTPS
+cryptography library is compiled from the locked source even when the machine has
+a compatible system copy. It needs only the C compiler that the other native
+dependencies use: no CMake, Go or NASM.
+
+That setting is a default for local builds. An `AWS_LC_SYS_*` variable in your
+shell overrides it, and a target-specific form such as
+`AWS_LC_SYS_USE_SYSTEM_aarch64_apple_darwin` has priority over the plain one. To
+see what a build uses, list the variables and check the executable:
+
+```sh
+env | grep '^AWS_LC_SYS_'
+scripts/verify-bundled-aws-lc.sh target/release/codevetra
+```
+
+Release builds remove every inherited `AWS_LC_SYS_*` variable and then set
+`AWS_LC_SYS_USE_SYSTEM=0`. The release audit fails when the executable does not
+contain the pinned AWS-LC version.
+
+Normal local incremental Rust builds remain enabled. sccache 0.23 passes those
 through; it caches eligible non-incremental libraries and C/C++ objects. CI
 disables incremental compilation to use the shared compiler cache. Binaries,
 procedural macros and crates needing system linking are not Rust cache hits.
 Checkout paths and `CARGO_MANIFEST_DIR` are retained in keys, so a cache hit
 cannot silently substitute a fixture path from another worktree. See the
-[pinned sccache Rust limitations](https://github.com/mozilla/sccache/blob/v0.20.1/docs/Rust.md).
+[pinned sccache Rust limitations](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Rust.md).
 
 Ubuntu unit, quality, and native jobs share the same dependency-cache key and
 fallback namespace. A workspace version bump changes the exact key but still
@@ -105,7 +124,7 @@ Cargo's persisted target artifacts. The scoped build helper preserves compiler
 flags, MSVC discovery, concurrency, and path remapping, and restores inherited
 wrapper settings on success or failure. Windows CI requires error 206 when a
 raw command exceeds the system limit. It then builds the fixture with sccache
-0.20.1 and with the release helper in separate output directories. Both probes
+0.23.0 and with the release helper in separate output directories. Both probes
 must compile with the final flag intact past the 32,767-character limit and
 execute successfully.
 

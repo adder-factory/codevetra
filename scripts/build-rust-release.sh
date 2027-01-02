@@ -105,6 +105,14 @@ if [[ "$TARGET" == aarch64-unknown-linux-gnu ]]; then
   append_encoded_rust_flag 'link-arg=-fuse-ld=lld'
 fi
 
+# AWS_LC_SYS_* settings can make the AWS-LC build script link a system library,
+# and their target-specific form overrides .cargo/config.toml. Release builds
+# ignore all inherited ones and compile the source that Cargo.lock pins.
+while IFS= read -r inherited_aws_lc_setting; do
+  unset "$inherited_aws_lc_setting"
+done < <(compgen -e AWS_LC_SYS_)
+export AWS_LC_SYS_USE_SYSTEM=0
+
 if [[ "${CODEVETRA_BENCHMARK_LINKERS:-0}" == 1 ]]; then
   cargo rustc --locked --release --package codevetra-cli --bin codevetra --target "$TARGET" -- \
     -C "linker=$ROOT/scripts/benchmark-linker.py"

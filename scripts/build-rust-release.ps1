@@ -148,12 +148,14 @@ $TreeText = $Tree -join "`n"
 if ($TreeText -match '(?i)(^|[-_ ])(sqlite|libsqlite)') {
   throw 'CodeVetra v2 release dependency graph contains SQLite'
 }
-if ($TreeText -match 'aws-lc-(?:rs|sys) v[0-9]') {
-  throw 'CodeVetra release dependency graph contains the duplicate AWS-LC Rustls provider'
+if ($TreeText -match '(?m)(?:^|[^A-Za-z0-9_-])ring v[0-9]') {
+  throw 'CodeVetra release dependency graph contains the duplicate ring Rustls provider'
 }
-if ($TreeText -notmatch 'ring v[0-9]') {
-  throw 'CodeVetra release dependency graph does not contain the required ring Rustls provider'
+if ($TreeText -notmatch 'aws-lc-rs v[0-9]') {
+  throw 'CodeVetra release dependency graph does not contain the required AWS-LC Rustls provider'
 }
+# The graph names the crate, not the library that its build script linked.
+Assert-BundledAwsLc -Path $Binary -Lockfile (Join-Path $Root 'Cargo.lock')
 
 Compress-Archive -Path $Stage -DestinationPath $Archive -Force
 Copy-Item $Binary $Direct

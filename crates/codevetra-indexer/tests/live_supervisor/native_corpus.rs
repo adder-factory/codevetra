@@ -220,7 +220,8 @@ const EXPECTED_CORPUS_FINGERPRINT: &str =
     "ab91088c482ed36d31759382283342654ce6958be4e601429b8181da531c5fc1";
 
 // V39 and V40 change only the domain for this non-Rust corpus. Independent
-// encoding of all six tables reproduces the V39 and V40 identities.
+// encoding of all six tables reproduces the V39 and V40 identities, and every
+// source parses with Tree-sitter 0.27.3 as before.
 // V37 removes references to scoped TypeScript type parameters (twelve rows: nine
 // type_of references and three returns references to a function's own generic
 // parameter, at candidate-search.ts:273, subgraph.ts:174 and name-matcher.ts:952)

@@ -1,12 +1,12 @@
 # Formal verification
 
-CodeVetra uses Kani 0.68.0 and Verus 0.2026.11.22.1ce6a59 for pure contracts
+CodeVetra uses Kani 0.69.0 and Verus 0.2026.12.27.fb52791 for pure contracts
 at the production admission, storage, source, protocol and retrieval boundaries.
 Required builds still use the exact stable compiler in `rust-toolchain.toml`.
 Verifier compilers and solvers are development tools, never runtime dependencies.
-The pinned Verus binary requires Rust 1.100.0 compiler libraries. Sandbox setup
-installs that separate toolchain while production and Shuttle use Rust 1.100.1.
-Shuttle 0.9.10 additionally checks selected production async interleavings; its
+The pinned Verus binary requires Rust 1.100.1 compiler libraries. Sandbox setup
+installs that separate toolchain while production and Shuttle use Rust 1.101.0.
+Shuttle 0.9.12 additionally checks selected production async interleavings; its
 separate locked harness is also absent from the shipped dependency graph.
 
 ## Scope and proof status
@@ -144,11 +144,19 @@ immediately for a future deadline, which would inject unrelated timeout exits
 into these cancellation scenarios. Production deadline checks are unchanged;
 the real runtime suite continues to test timeout behavior.
 
+Each simulated task has a 60 KiB stack, set in `verification/shuttle/src/main.rs`.
+Shuttle 0.9.11 raised its default from that size to 2 MiB; the harness keeps the
+smaller size because every scenario and both mutations pass with it. A guard page
+stops a task that needs more, so a deeper scenario fails instead of corrupting
+memory. Raise the constant only together with a measured peak.
+
 Failed schedules are printed into the persistent sandbox output. Replay one
 with `scripts/verify-formal.sh shuttle --case <name> --replay <hex-schedule>`.
 Replay and single-case runs retain the same kernel limits and step bound; they
-do not count as the complete required suite. The [upstream release](https://github.com/awslabs/shuttle/releases/tag/v0.9.10)
-includes notification/channel scheduling-point fixes required by these tests.
+do not count as the complete required suite. The [upstream release](https://github.com/awslabs/shuttle/releases/tag/v0.9.12)
+consumes a task's wake when its poll starts, as Tokio does, so a lost wake that
+an extra poll used to hide now fails as a deadlock. Schedules recorded with
+Shuttle 0.9.10 or earlier can fail to replay.
 
 ## Run locally
 

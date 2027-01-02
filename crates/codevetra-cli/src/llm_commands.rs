@@ -1747,6 +1747,20 @@ fn print_json(value: &impl Serialize) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Args)]
+pub(super) struct InstallArguments {
+    #[command(flatten)]
+    report: ProjectReport,
+    #[command(flatten)]
+    models: ModelInstallFlags,
+    /// Model directory (defaults to ~/.codevetra/models).
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Parallel checksum-bounded model downloads.
+    #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u16).range(1..=4))]
+    concurrency: u16,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2368,18 +2382,4 @@ mod tests {
         );
         assert_eq!(row.model.as_deref(), Some(codevetra_llm::JEV_MODEL));
     }
-}
-
-#[derive(Debug, Args)]
-pub(super) struct InstallArguments {
-    #[command(flatten)]
-    report: ProjectReport,
-    #[command(flatten)]
-    models: ModelInstallFlags,
-    /// Model directory (defaults to ~/.codevetra/models).
-    #[arg(long)]
-    dir: Option<PathBuf>,
-    /// Parallel checksum-bounded model downloads.
-    #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u16).range(1..=4))]
-    concurrency: u16,
 }

@@ -30,7 +30,8 @@ pub(crate) const GENERATION_CAPACITY_LIMIT: &str = "maxGenerationBytes";
 pub(crate) const GENERATION_CAPACITY_SCOPE: &str = "codevetra_process";
 pub(crate) const GENERATION_CAPACITY_NEXT_ACTION: &str = "inspect native working limits independently of maxGenerationBytes; maxGenerationBytes cannot exceed 8589934592 bytes (8 GiB), so when that ceiling is already selected exclude machine-generated or compiled artifacts with --exclude or project configuration, then run an explicit codevetra index; legacy spill settings have no effect; auto-sync suppresses itself after five capacity failures";
 pub(crate) use codevetra_agent::{
-    INDEX_CLEANUP_FAILED_CODE, SCHEMA_BUSY_CODE, index_stage_failure_code,
+    INDEX_CLEANUP_FAILED_CODE, SCHEMA_BUSY_CODE, SCHEMA_VERSION_AHEAD_CODE,
+    index_stage_failure_code,
 };
 /// Stable code for a SCIP import that could not restore the project's
 /// previous overlay after its forced index failed or was cancelled.
@@ -228,6 +229,19 @@ mod tests {
         let message = direct_index_failure_message(&error);
         assert!(message.contains("resolve/progress_stalled"));
         assert!(message.ends_with("(reason: resolve_progress_stalled)"));
+    }
+
+    #[test]
+    fn a_state_from_a_newer_codevetra_keeps_its_own_code_and_recovery_choice() {
+        let error = ProjectError::SchemaVersionAhead {
+            binary_version: "4.0.0",
+            database_schema_version: 41,
+            supported_schema_version: 40,
+        };
+        let message = direct_index_failure_message(&error);
+        assert!(message.contains("newer CodeVetra (contract V41)"));
+        assert!(message.contains("Upgrade, or move this state aside and reindex"));
+        assert!(message.ends_with("(reason: schema_version_ahead)"));
     }
 
     #[test]

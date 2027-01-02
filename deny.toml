@@ -29,11 +29,11 @@ allow = [
   "Zlib",
 ]
 
-# zstd-sys 2.2.0 declares the BSD-2-Clause legacy decoder notice.
+# zstd-sys 2.2.1 declares the BSD-2-Clause legacy decoder notice.
 # Exact-version review: all upstream license texts are packaged in the storage bundle.
 [[licenses.exceptions]]
 name = "zstd-sys"
-version = "=2.2.0"
+version = "=2.2.1"
 allow = ["BSD-2-Clause"]
 
 # notify's polling backend uses XXH3. The reviewed Boost license exempts
@@ -57,15 +57,16 @@ deny = [
   { crate = "sqlx-postgres", reason = "The PostgreSQL runtime was retired in the native storage cutover" },
   { crate = "tokio-postgres", reason = "CodeVetra has one native RocksDB storage backend" },
   { crate = "postgres", reason = "CodeVetra has one native RocksDB storage backend" },
-  { crate = "aws-lc-rs", reason = "CodeVetra standardizes Rustls on ring to avoid duplicate crypto providers" },
-  { crate = "aws-lc-sys", reason = "CodeVetra standardizes Rustls on ring to avoid duplicate crypto providers" },
+  { crate = "ring", reason = "CodeVetra standardizes Rustls on AWS-LC to avoid duplicate crypto providers" },
   { crate = "libsqlite3-sys", reason = "CodeVetra uses only the native RocksDB runtime" },
   { crate = "rusqlite", reason = "CodeVetra uses only the native RocksDB runtime" },
   { crate = "sqlx-sqlite", reason = "CodeVetra uses only the native RocksDB runtime" },
 ]
 skip = [
   { crate = "tree-sitter@0.26.13", reason = "Local ABAP compatibility facade reexports 0.27 types and has no native code; the workspace gate verifies exactly one 0.27 runtime" },
-  { crate = "getrandom@0.2.17", reason = "ring/rustls has not yet adopted getrandom 0.4" },
+  { crate = "walkdir@2.5.1", reason = "ignore 0.4.35 and notify 9.0.1 require walkdir 2" },
+  { crate = "windows-link@0.2.1", reason = "parking_lot_core 0.9 and windows-sys 0.61 require windows-link 0.2; tokio 1.55.1 requires windows-link 0.101" },
+  { crate = "windows-sys@0.61.2", reason = "mio, rustls-platform-verifier, socket2, tempfile and winapi-util do not accept windows-sys 0.101; notify 9.0.1 requires it" },
 ]
 
 [sources]

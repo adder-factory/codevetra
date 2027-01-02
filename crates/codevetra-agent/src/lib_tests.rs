@@ -26,7 +26,12 @@ fn storage_and_schema_error_displays_identify_the_project_rocksdb_store() {
                 database_schema_version: 4,
                 supported_schema_version: 2,
             },
-            &["at version 4", "CodeVetra 4.0.0", "up to version 2"][..],
+            &[
+                "newer CodeVetra (contract V4)",
+                "CodeVetra 4.0.0",
+                "up to V2",
+                "move this state aside and reindex",
+            ][..],
         ),
     ] {
         let message = error.to_string();

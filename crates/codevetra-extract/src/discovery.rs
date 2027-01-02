@@ -42,6 +42,9 @@ const MAX_GIT_PATH_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
 const MIN_NESTED_DIRECTORY_SCAN_LIMIT: usize = 4_096;
 const NESTED_DIRECTORY_MULTIPLIER: usize = 64;
 const MAX_NESTED_DIRECTORY_SCAN_LIMIT: usize = 10_000_000;
+/// Directory descriptors one sorted walk may hold. Deeper trees buffer the
+/// listing of their shallowest open directory and close it.
+const MAX_OPEN_WALK_DIRECTORIES: usize = 10;
 const MAX_GITMODULES_BYTES: u64 = 1024 * 1024;
 const MAX_IGNORE_MARKER_BYTES: u64 = 1024 * 1024;
 const TRACKED_PATH_OUTPUT_MULTIPLIER: u64 = 8;
@@ -506,6 +509,7 @@ impl<'a> SourceCollector<'a> {
         let mut matcher = WalkIgnores::new(self.project_root, input.root)?;
         let mut walk = walkdir::WalkDir::new(input.root)
             .follow_links(false)
+            .max_open(MAX_OPEN_WALK_DIRECTORIES)
             .sort_by_file_name()
             .into_iter();
         let mut visited = 0_usize;

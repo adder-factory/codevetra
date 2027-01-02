@@ -5,6 +5,8 @@ mod cli_surface;
 mod dependency_ownership;
 #[path = "rocks_cli/linked_worktree.rs"]
 mod linked_worktree;
+#[path = "rocks_cli/newer_state.rs"]
+mod newer_state;
 #[path = "rocks_cli/uninitialized.rs"]
 mod uninitialized;
 

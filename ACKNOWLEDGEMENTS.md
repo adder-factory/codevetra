@@ -29,7 +29,7 @@ The native executable uses these principal projects:
 | [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | Stable identities, source revisions, and logical generation digests |
 | [reqwest](https://github.com/seanmonstar/reqwest) | MIT OR Apache-2.0 | HTTP client for optional LLM, embedding, and Jev providers and for `codevetra upgrade` release downloads |
 | [rustls](https://github.com/rustls/rustls) | Apache-2.0 OR ISC OR MIT | TLS for HTTPS requests |
-| [ring](https://github.com/briansmith/ring) | Apache-2.0 AND ISC | Cryptography provider for rustls |
+| [aws-lc-rs](https://github.com/aws/aws-lc-rs) / [AWS-LC](https://github.com/aws/aws-lc) | ISC AND (Apache-2.0 OR ISC); AWS-LC adds Apache-2.0, MIT and BSD-3-Clause parts | Cryptography provider for rustls, with post-quantum key exchange |
 | [ignore](https://github.com/BurntSushi/ripgrep/tree/master/crates/ignore) | Unlicense OR MIT | Git-compatible bounded source discovery |
 | [notify](https://github.com/notify-rs/notify) | CC0-1.0 | Native recursive filesystem watching with a bounded polling fallback |
 | [xxhash-rust](https://crates.io/crates/xxhash-rust/0.8.21) | BSL-1.0 | XXH3 content hashing in notify's polling backend |
@@ -115,7 +115,7 @@ request so the acknowledgement can be corrected.
 ## Native storage cutover
 
 The native backend includes [RocksDB](https://github.com/meta/rocksdb)
-11.12.0 through [rust-rocksdb](https://github.com/zaidoon1/rust-rocksdb), with
+11.14.0 through [rust-rocksdb](https://github.com/zaidoon1/rust-rocksdb), with
 [LZ4](https://github.com/lz4/lz4) and [Zstandard](https://github.com/facebook/zstd)
 compression. Lossless publication blocks use the MIT-licensed
 [lz4_flex](https://github.com/PSeitz/lz4_flex) Rust implementation.
