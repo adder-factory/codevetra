@@ -54,16 +54,19 @@ all 36 commands with examples checked against the parser and long help.
 
 ### Profile membership
 
-Profiles deliberately bound the surface; a hidden tool cannot be called by name.
-Only `codevetra_admin` is profile-restricted:
+Profiles deliberately bound the surface; a hidden tool cannot be called by name, and
+the `unknown_tool` error names the profiles that have it.
+`full` and `core` (the default) advertise all 36 tools. The other profiles:
 
-| Profile | Advertised tools |
+<!-- CODEVETRA_MCP_PROFILES_START -->
+
+| Profile | Tools |
 | --- | --- |
-| `full` | All 36 |
-| `core` (default) | All 36 |
-| `coding` | The 35 tools other than `codevetra_admin` |
-| `review` | The 35 tools other than `codevetra_admin` |
-| `read-only` | The 35 tools other than `codevetra_admin`; `serve` also refuses mutating call branches |
+| `coding` | `status`, `playbook`, `context`, `explore`, `find`, `entry_points`, `files`, `node`, `at_range`, `navigate`, `graph`, `affected`, `tests_for`, `verify`, `review` |
+| `review` | `status`, `playbook`, `context`, `find`, `files`, `node`, `at_range`, `navigate`, `graph`, `review`, `compare_to_ref`, `changed_since`, `affected`, `tests_for`, `verify`, `biomarkers`, `numerical`, `blame` |
+| `read-only` | All except `admin`, `coverage`, `history`, `note`, `role`, `session`, `summaries` |
+
+<!-- CODEVETRA_MCP_PROFILES_END -->
 
 See [MCP profiles](MCP-USAGE.md#profiles) for the intended use of each.
 

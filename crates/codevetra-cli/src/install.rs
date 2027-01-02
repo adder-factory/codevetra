@@ -24,7 +24,7 @@ const IGNORE_COMMENT: &str = "# CodeVetra private agent configuration";
 const SECTION_START: &str = "<!-- CODEVETRA_START -->";
 const SECTION_END: &str = "<!-- CODEVETRA_END -->";
 const OPENCODE_SCHEMA: &str = "https://opencode.ai/config.json";
-const SKILL_TEMPLATE: &str = include_str!("../assets/codevetra-skill.md");
+pub(crate) const SKILL_TEMPLATE: &str = include_str!("../assets/codevetra-skill.md");
 const PERMISSIONS: [&str; 7] = [
     "mcp__codevetra__codevetra_find",
     "mcp__codevetra__codevetra_context",
@@ -34,12 +34,16 @@ const PERMISSIONS: [&str; 7] = [
     "mcp__codevetra__codevetra_at_range",
     "mcp__codevetra__codevetra_status",
 ];
-const INSTRUCTIONS: &str = r"<!-- CODEVETRA_START -->
+pub(crate) const INSTRUCTIONS: &str = r"<!-- CODEVETRA_START -->
 ## CodeVetra
 
 CodeVetra v4 is this workspace's native Rust code-intelligence MCP server. Its
 graph is stored in per-project RocksDB with bounded native workers; SQLite is
 not a supported runtime or fallback.
+
+Pick the tool by the question. To find or trace code (symbols, callers, impact,
+tests), query CodeVetra before a text search. Use text search for exact text it
+did not return, non-code files, or when CodeVetra is stale or unavailable.
 
 When CodeVetra is initialized, call `codevetra_status` before trusting graph
 evidence. Start coding tasks with `codevetra_context`, narrow with
@@ -2889,6 +2893,37 @@ mod tests {
         assert_eq!(updated.matches(SECTION_START).count(), 1);
         assert!(!updated.contains("CARTOGRAPH_START"));
     }
+
+    #[test]
+    fn installed_guidance_sends_code_navigation_to_codevetra_before_text_search() {
+        const RULE: &str = "To find or trace code (symbols, callers, impact, tests), query \
+            CodeVetra before a text search. Use text search for exact text it did not return, \
+            non-code files, or when CodeVetra is stale or unavailable.";
+        let project = tempfile::tempdir().unwrap_or_else(|error| panic!("project: {error}"));
+        let home = tempfile::tempdir().unwrap_or_else(|error| panic!("home: {error}"));
+        let executable = fake_executable(project.path());
+        for (target, location) in [
+            (InstallTarget::Claude, InstallLocation::Local),
+            (InstallTarget::Codex, InstallLocation::Global),
+        ] {
+            let request = request(project.path(), home.path(), &executable, target, location);
+            install(&request).unwrap_or_else(|error| panic!("install: {error}"));
+        }
+        let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for path in [
+            project.path().join("CLAUDE.local.md"),
+            project.path().join(".claude/skills/codevetra/SKILL.md"),
+            home.path().join(".codex/AGENTS.md"),
+        ] {
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            assert!(one_line(&text).contains(RULE), "{}", path.display());
+        }
+        let guidance = crate::guidance::Guidance::new(&[], false);
+        assert!(guidance.instructions().contains(RULE));
+        assert!(guidance.playbook().contains(RULE));
+    }
+
     #[test]
     fn legacy_hermes_and_skill_files_migrate_once_with_recoverable_originals() {
         let project = tempfile::tempdir().unwrap_or_else(|error| panic!("project: {error}"));

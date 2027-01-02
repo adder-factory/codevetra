@@ -765,6 +765,21 @@ impl ProjectLlmTierInput {
         input.with_api_key_env(api_key_env)
     }
 
+    /// Pin the decision tier to `model` instead of the preset's release.
+    /// # Errors
+    ///
+    /// Returns an error for a non-decision tier.
+    pub fn with_decision_model(
+        mut self,
+        model: &crate::jev::JevModel,
+    ) -> Result<Self, ProjectLlmConfigError> {
+        if self.tier != ProjectLlmTier::Decision {
+            return Err(ProjectLlmConfigError::InvalidTier);
+        }
+        model.as_str().clone_into(&mut self.model);
+        Ok(self)
+    }
+
     /// Replace the decision tier's provider feature allowlist, for example
     /// `["explore", "context"]`. Other tiers reject a feature list.
     /// # Errors

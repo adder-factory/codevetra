@@ -193,6 +193,23 @@ fn mcp_budget_reports_effective_read_only_profile_and_write_gate() {
 }
 
 #[test]
+fn every_profile_passes_the_startup_budget_check() {
+    let project = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir failed: {error}"));
+    for profile in ["full", "core", "coding", "read-only", "review"] {
+        let report = json_success(
+            project.path(),
+            &["mcp-budget", "--profile", profile, "--check", "--json"],
+        );
+        assert_eq!(
+            report["overLimit"],
+            serde_json::json!([]),
+            "profile {profile}"
+        );
+        assert_eq!(report["upFrontTools"]["toolCount"], 6, "profile {profile}");
+    }
+}
+
+#[test]
 fn public_cli_exercises_native_agent_backend_and_optional_llm_routes() {
     let project = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir failed: {error}"));
     let project_path = project.path().to_string_lossy().into_owned();

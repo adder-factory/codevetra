@@ -12,8 +12,8 @@ use futures_util::FutureExt as _;
 use super::OwnerStartupError;
 use codevetra_db::rocks::StorageRequest;
 use codevetra_mcp::{
-    BoxToolFuture, ProtocolServer, ToolCall, ToolCallContext, ToolDefinition, ToolError,
-    ToolErrorCode, ToolHandler, ToolResult,
+    BackgroundJobs, BoxToolFuture, ProtocolServer, ToolCall, ToolCallContext, ToolDefinition,
+    ToolError, ToolErrorCode, ToolHandler, ToolResult,
 };
 use std::{
     num::NonZeroU32,
@@ -195,6 +195,10 @@ impl ToolHandler for OwnerProxy {
         self.definitions.clone()
     }
 
+    fn background_jobs(&self) -> Option<&dyn BackgroundJobs> {
+        Some(&crate::mcp_handler::ADMIN_JOB_TASKS)
+    }
+
     fn call(&self, call: ToolCall, context: ToolCallContext) -> BoxToolFuture<'_> {
         Box::pin(async move {
             if !self.definitions.iter().any(|tool| tool.name() == call.name) {
@@ -212,6 +216,13 @@ impl ToolHandler for OwnerProxy {
             let context = context
                 .with_tool_ceiling(self.definitions.iter().map(ToolDefinition::name))
                 .map_err(|_| ToolError::internal())?;
+            // The owner records its clients' calls, so it has to know that this
+            // one may store nothing.
+            let context = if self.read_only {
+                context.with_read_only()
+            } else {
+                context
+            };
             // Serialize only the first reply. Once pinned, independent calls
             // remain concurrent and cannot address a replacement owner's jobs.
             let _initialization = if self.owner_instance.get().is_none() {

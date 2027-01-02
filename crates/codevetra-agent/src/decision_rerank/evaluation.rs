@@ -256,7 +256,7 @@ async fn live_fixed_candidate_context_ranking_pilot() {
             >= 12,
         "pilot must exercise the provider for at least half its cases"
     );
-    let report = json!({"schemaVersion":1,"model":JEV_MODEL,"generation":generation,
+    let report = json!({"schemaVersion":1,"model":codevetra_llm::JEV_MODEL,"generation":generation,
         "casesFingerprint":blake3::hash(CASES.as_bytes()).to_hex().to_string(),
         "scope":"retrieval-only ordering on the same native-generated candidate pool; exact and graph anchors excluded",
         "latencyScope":"nativeContextMs is the complete native query; cold/warm elapsedMs measure the additional Jev decision only",

@@ -32,10 +32,10 @@ pub(super) fn definition(
 ) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: NAVIGATE_TOOL,
-        description: "Navigate exact cursor occurrences to definitions, references by resolved symbol identity, or evidenced implementations/overrides. Uses one-based lines, zero-based UTF-8 byte columns and half-open byte ranges. Ambiguous, coarse, unsupported and stale evidence remain explicit; reference continuations never mix generations. trace returns bounded possible static execution paths for JS/TS with nested source steps, exact call evidence and explicit unknowns.",
+        description: "Definition, references or implementations of the symbol at a position (1-based line, 0-based UTF-8 byte column). trace lists possible JS/TS execution paths from a symbol.",
         schema: json!({
             "operation":{"type":"string","enum":["definition","references","implementation","trace"]},
-            "focusSymbolId":{"type":"string","minLength":1,"maxLength":SYMBOL_ID_BYTES,"description":"trace only: annotate an exact target/changed symbol without hiding guards."},
+            "focusSymbolId":{"type":"string","minLength":1,"maxLength":SYMBOL_ID_BYTES,"description":"trace: mark this symbol in the paths."},
             "maxSteps":{"type":"integer","minimum":1,"maximum":MAXIMUM_TRACE_STEPS},
             "maxDepth":{"type":"integer","minimum":0,"maximum":MAXIMUM_TRACE_DEPTH},
             "maxBytes":{"type":"integer","minimum":MINIMUM_TRACE_BYTES,"maximum":MAXIMUM_TRACE_BYTES},

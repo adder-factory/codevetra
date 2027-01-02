@@ -47,7 +47,8 @@ fn offered_actions_cannot_repeat_or_use_unobserved_provider_paths() {
 
 #[test]
 fn candidate_admission_bounds_bytes_and_deduplicates_identity() {
-    let mut report = NavigationReport::new(NavigationStop::NotConfigured, None);
+    let mut report =
+        NavigationReport::new(JEV_MODEL.to_owned(), NavigationStop::NotConfigured, None);
     let candidate = NavigationCandidate {
         symbol_id: symbol(),
         path: "src/a.rs".to_owned(),

@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn Error>>;
-const ENGINE: &str = "src/engine.ts";
+pub(super) const ENGINE: &str = "src/engine.ts";
 const MARKER: &str = "ScopeCanary";
 const ENGINE_SOURCE: &str = "/** renderFrame ScopeCanaryEngine */\nexport function renderFrame() { return 'ScopeCanaryEngine'; } // ScopeCanaryEngine\n";
 const FILES: &[(&str, &str)] = &[
@@ -70,7 +70,7 @@ fn git(root: &Path, args: &[&str]) -> TestResult {
     Ok(())
 }
 
-async fn fixture(root: &Path) -> Result<McpProcess, Box<dyn Error>> {
+pub(super) async fn fixture(root: &Path) -> Result<McpProcess, Box<dyn Error>> {
     fs::create_dir(root.join("src"))?;
     for (path, source) in FILES {
         fs::write(root.join(path), source)?;
@@ -198,7 +198,7 @@ async fn seed_vectors(db: &codevetra_db::NativeDatabase) -> TestResult {
 }
 
 // The test drives this future alongside the sweep. Dropping it closes the listener.
-async fn serve_fixture_answers(listener: TcpListener) -> TestResult {
+pub(super) async fn serve_fixture_answers(listener: TcpListener) -> TestResult {
     loop {
         let (socket, _) = listener.accept().await?;
         let mut input = BufReader::new(socket);
@@ -339,7 +339,7 @@ fn add_query_variants(calls: &mut Vec<(&'static str, Value)>) {
     ]);
 }
 
-fn query_cases(id: &Value) -> Vec<(&'static str, Value)> {
+pub(super) fn query_cases(id: &Value) -> Vec<(&'static str, Value)> {
     let mut calls = individual_queries(id);
     add_find_modes(&mut calls);
     add_query_variants(&mut calls);

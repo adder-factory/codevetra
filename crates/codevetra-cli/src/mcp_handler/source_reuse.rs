@@ -99,8 +99,8 @@ pub(super) fn schema(name: &str, value: &mut Value) {
     if !supported(name) {
         return;
     }
-    value["sourceReuse"] = json!({"type":"string","enum":["offer","reuse","full","reset"],"description":"Opt in to exact source handles. reuse requires explicit knownSources held by this client; full/reset ignore acknowledgements. Opt-in responses use JSON with whole ToolResult byte accounting."});
-    value["knownSources"] = json!({"type":"array","maxItems":MAX_HANDLES,"items":{"type":"string","minLength":1,"maxLength":MAX_HANDLE_BYTES},"description":"Only acknowledge source handles whose exact text this client still has. No server-side history is retained."});
+    value["sourceReuse"] = json!({"type":"string","enum":["offer","reuse","full","reset"],"description":"Return source handles; reuse skips the text of knownSources, full and reset send it again."});
+    value["knownSources"] = json!({"type":"array","maxItems":MAX_HANDLES,"items":{"type":"string","minLength":1,"maxLength":MAX_HANDLE_BYTES},"description":"Handles whose exact text you still have."});
 }
 
 pub(super) fn take(

@@ -23,8 +23,9 @@ pub use config::{
 };
 pub use credential::{CredentialCommand, CredentialCommandError, CredentialCommandFailure};
 pub use jev::{
-    JEV_ENDPOINT, JEV_MODEL, JevAnswer, JevClient, JevDecision, JevError, JevFeature, JevQuestion,
-    JevSettings, JevUsage, NoulCriteria, jev_feature_enabled,
+    JEV_ENDPOINT, JEV_MODEL, JevAnswer, JevClient, JevDecision, JevError, JevFeature, JevModel,
+    JevModelError, JevQuestion, JevSettings, JevUsage, NoulCriteria, jev_feature_enabled,
+    recognized_jev_model,
 };
 pub use model::{EmbeddingBatch, EmbeddingError, EmbeddingModelIdentity, EmbeddingVector};
 pub use models::{
