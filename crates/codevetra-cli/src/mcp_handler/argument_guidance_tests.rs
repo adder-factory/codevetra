@@ -332,12 +332,12 @@ fn action_property<'a>(schema: &'a Value, action: &str, field: &str) -> &'a Valu
 fn argument_guidance_admin_timeout_schema_matches_each_handler() {
     let definition = admin_definition().unwrap_or_else(|error| panic!("definition: {error}"));
     let schema = definition.input_schema();
-    assert_eq!(schema["properties"]["timeoutMs"]["maximum"], 1_800_000);
+    assert_eq!(schema["properties"]["timeoutMs"]["maximum"], 600_000);
     let description = schema["properties"]["timeoutMs"]["description"]
         .as_str()
         .unwrap_or_default();
     for (action, minimum, maximum) in [
-        ("scip-export", 100, 1_800_000),
+        ("scip-export", 100, 300_000),
         ("biomarkers-refresh", 1, 300_000),
         ("llm-apply", 1, 600_000),
     ] {
@@ -350,7 +350,7 @@ fn argument_guidance_admin_timeout_schema_matches_each_handler() {
         action_property(schema, "scip-export", "timeoutMs")["default"],
         120_000
     );
-    for timeout in [100, 300_001, 1_800_000] {
+    for timeout in [100, 120_000, 300_000] {
         let args = policy_call(
             ADMIN_TOOL,
             json!({"action":"scip-export", "timeoutMs":timeout}),
@@ -363,7 +363,8 @@ fn argument_guidance_admin_timeout_schema_matches_each_handler() {
     }
     for timeout in [
         json!(99),
-        json!(1_800_001),
+        json!(300_001),
+        json!(1_800_000),
         json!(100.5),
         json!("private-value"),
     ] {
@@ -377,7 +378,7 @@ fn argument_guidance_admin_timeout_schema_matches_each_handler() {
             .unwrap_or_else(|| panic!("invalid SCIP timeout accepted"));
         assert_eq!(
             error.wire_message(),
-            "timeoutMs must be an integer from 100 to 1800000 (inclusive)"
+            "timeoutMs must be an integer from 100 to 300000 (inclusive)"
         );
     }
 }
@@ -456,12 +457,12 @@ fn argument_guidance_scip_cli_keeps_defaults_owned_by_its_handler() {
         "admin",
         "scip-export",
         "--timeout-ms",
-        "1800000",
+        "300000",
     ])
     .unwrap_or_else(|error| panic!("CLI: {error}")) else {
         panic!("tool route");
     };
-    assert_eq!(invocation.arguments()["timeoutMs"], 1_800_000);
+    assert_eq!(invocation.arguments()["timeoutMs"], 300_000);
     assert!(admin_arguments::scip_export(invocation.arguments()).is_ok());
 }
 

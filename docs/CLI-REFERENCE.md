@@ -70,7 +70,7 @@ codevetra review --ref <GIT_REF>
 codevetra doctor [PROJECT]
 codevetra admin biomarkers-refresh [--project-path <path>] [--no-dry-run --confirm] [--format json]
   [--database-query-timeout-ms 240000]
-codevetra admin scip-export [--out index.scip] [--maximum-rows 5000000]
+codevetra admin scip-export [--out index.scip] [--maximum-rows 5000000] [--timeout-ms 120000]
 codevetra admin scip-import [--in index.scip] [--maximum-rows 10000000]
   [--maximum-source-bytes 268435456] [--workers 16]
 ```
@@ -469,6 +469,10 @@ diagnostics. `--quiet` suppresses successful hook output, not failures.
 - `scip-export` requires a fresh generation and writes atomically inside the
   project. It emits standard SCIP plus a forward-compatible CodeVetra extension
   for every exact edge kind and represented site count.
+  `--timeout-ms` bounds its snapshot read: 100 to 300,000 ms, the limit of one
+  storage call, default 120,000. A larger value is rejected before the job
+  starts. The whole job, including the artifact write, is cancelled after five
+  minutes.
 - `scip-import` validates a bounded project-local artifact, installs it at
   `.codevetra/scip/overlay.scip`, and forces a new generation. Covered files use
   SCIP facts; uncovered files retain native extraction.

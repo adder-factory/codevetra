@@ -43,7 +43,7 @@ impl NativeDatabase {
         if request.maximum_rows == 0
             || request.maximum_rows > MAXIMUM_INTERCHANGE_ROWS
             || request.statement_timeout.is_zero()
-            || request.statement_timeout > std::time::Duration::from_secs(300)
+            || request.statement_timeout > crate::rocks::MAXIMUM_STORAGE_CALL_TIMEOUT
         {
             return Err(Error::InvalidBounds);
         }

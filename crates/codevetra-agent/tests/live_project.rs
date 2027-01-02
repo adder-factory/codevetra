@@ -29,11 +29,12 @@ use codevetra_agent::{
     DiffReviewOptions, EmbeddingClientRequest, EmbeddingOptions, FileDriftOptions,
     FileSourceOptions, FileSourceRequest, HistoryIndexOptions, ImportAuditError,
     ImportAuditOptions, ImportAuditRequest, ImportAuditSource, ImportAuditTarget, IndexLiveSource,
-    IndexOptions, IndexReport, LcovLoadOptions, ProjectCancellation, ProjectError, ProjectRuntime,
-    RenamePlanError, RenamePlanOptions, RenamePlanRequest, RetrievalClientRequest,
-    RetrievalOptions, RetrievalRequest, ReviewOptions, ScipExportRequest, ScipImportLimits,
-    ScipImportRequest, SourceContextOptions, SourceContextRequest, SourceSearchOptions,
-    TestEvidenceOptions, WorkingTreeOverlayRequest, judge_dead_code_candidates,
+    IndexOptions, IndexReport, LcovLoadOptions, MAXIMUM_SCIP_EXPORT_TIMEOUT, ProjectCancellation,
+    ProjectError, ProjectRuntime, RenamePlanError, RenamePlanOptions, RenamePlanRequest,
+    RetrievalClientRequest, RetrievalOptions, RetrievalRequest, ReviewOptions, ScipExportRequest,
+    ScipImportLimits, ScipImportRequest, SourceContextOptions, SourceContextRequest,
+    SourceSearchOptions, TestEvidenceOptions, WorkingTreeOverlayRequest,
+    judge_dead_code_candidates,
 };
 use codevetra_db::{
     CurrentGenerationLookup, DeadCodeQuery, ExactTextLookup, FileCochangeQuery,
@@ -772,6 +773,33 @@ export function verifyJwtSignature(token: string): boolean {
             .await
             .unwrap_or_else(|error| panic!("native shutdown failed: {error}"));
     }
+}
+
+/// The advertised maximum export deadline must also be one the storage read accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scip_export_accepts_its_advertised_maximum_deadline() {
+    let project = live_project_fixture();
+    std::fs::create_dir(project.path().join("src"))
+        .unwrap_or_else(|error| panic!("source directory failed: {error}"));
+    std::fs::write(project.path().join("src/lib.rs"), "pub fn exported() {}\n")
+        .unwrap_or_else(|error| panic!("source failed: {error}"));
+    let runtime = ProjectRuntime::open(project.path())
+        .await
+        .unwrap_or_else(|error| panic!("runtime connect failed: {error}"));
+    let indexed = runtime
+        .index(IndexOptions::default())
+        .await
+        .unwrap_or_else(|error| panic!("index failed: {error}"));
+    let exported = runtime
+        .export_scip_with_cancellation(
+            ScipExportRequest::new("longest.scip", 10_000)
+                .and_then(|request| request.with_timeout(MAXIMUM_SCIP_EXPORT_TIMEOUT))
+                .unwrap_or_else(|error| panic!("export request failed: {error}")),
+            ProjectCancellation::new(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("export at the maximum deadline failed: {error}"));
+    assert_eq!(exported.generation_id, indexed.generation_id);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -20,7 +20,9 @@ use crate::{
 };
 
 const DEFAULT_INTERCHANGE_TIMEOUT: Duration = Duration::from_mins(2);
-const MAXIMUM_INTERCHANGE_TIMEOUT: Duration = Duration::from_mins(30);
+/// Longest accepted SCIP export deadline. The whole deadline bounds the export's
+/// repeatable graph read, one storage call, so it cannot exceed the storage call limit.
+pub const MAXIMUM_SCIP_EXPORT_TIMEOUT: Duration = codevetra_db::rocks::MAXIMUM_STORAGE_CALL_TIMEOUT;
 const MAXIMUM_INTERCHANGE_ROWS: u64 = 5_000_000;
 const READ_BUFFER_BYTES: usize = 64 * 1024;
 const DEFAULT_PACKAGE_VERSION: &str = "workspace";
@@ -51,13 +53,15 @@ impl ScipExportRequest {
         })
     }
 
-    /// Override the complete repeatable-read and source-export timeout.
+    /// Override the deadline of the export's repeatable snapshot read, one storage
+    /// call. Source verification and the artifact write follow it; a caller bounds
+    /// the whole export with its own cancellation.
     /// # Errors
     ///
     /// Returns [`ProjectError::InvalidOptions`] when `timeout` is zero or
     /// exceeds the maximum interchange operation duration.
     pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, ProjectError> {
-        if timeout.is_zero() || timeout > MAXIMUM_INTERCHANGE_TIMEOUT {
+        if timeout.is_zero() || timeout > MAXIMUM_SCIP_EXPORT_TIMEOUT {
             return Err(ProjectError::InvalidOptions);
         }
         self.timeout = timeout;
@@ -712,6 +716,25 @@ mod tests {
     use codevetra_scip::{ScipDocument, ScipIndex, encode_scip_index};
 
     use super::*;
+
+    #[test]
+    fn export_timeout_is_bounded_by_the_storage_call_limit() {
+        let request = ScipExportRequest::new("index.scip", 10)
+            .unwrap_or_else(|error| panic!("request failed: {error}"));
+        assert!(
+            request
+                .clone()
+                .with_timeout(MAXIMUM_SCIP_EXPORT_TIMEOUT)
+                .is_ok()
+        );
+        assert!(
+            request
+                .clone()
+                .with_timeout(MAXIMUM_SCIP_EXPORT_TIMEOUT + Duration::from_millis(1))
+                .is_err()
+        );
+        assert!(request.with_timeout(Duration::ZERO).is_err());
+    }
 
     #[test]
     fn import_reader_rejects_symlinks_and_enforces_decoded_rows() {

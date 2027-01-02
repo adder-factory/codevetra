@@ -5,7 +5,9 @@ use super::{
     ADMIN_QUERY_TIMEOUT_MAXIMUM_MS, NumericBounds, ROLE_CLASSIFICATION_MAXIMUM_LIMIT,
     StringArrayBounds, invalid_arguments, optional_integer, optional_text, reject_admin_extras,
 };
-use codevetra_agent::{ScipExportRequest, ScipImportLimits, ScipImportRequest};
+use codevetra_agent::{
+    MAXIMUM_SCIP_EXPORT_TIMEOUT, ScipExportRequest, ScipImportLimits, ScipImportRequest,
+};
 use codevetra_mcp::ToolError;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -16,7 +18,7 @@ pub(super) const SCIP_IMPORT_ROWS: NumericBounds<u64> =
 pub(super) const SCIP_IMPORT_BYTES: NumericBounds<u64> =
     NumericBounds::new(1, 256 * 1024 * 1024, 256 * 1024 * 1024);
 pub(super) const SCIP_EXPORT_TIMEOUT: NumericBounds<u64> =
-    NumericBounds::new(100, 120_000, 30 * 60 * 1_000);
+    NumericBounds::new(100, 120_000, MAXIMUM_SCIP_EXPORT_TIMEOUT.as_secs() * 1_000);
 pub(super) const PRUNE_KEEP: NumericBounds<u8> = NumericBounds::new(0, 2, 32);
 pub(super) const PRUNE_GENERATIONS: NumericBounds<u16> = NumericBounds::new(1, 4, 100);
 pub(super) const PRUNE_VERSIONS: NumericBounds<u32> = NumericBounds::new(1, 10_000, 10_000);
