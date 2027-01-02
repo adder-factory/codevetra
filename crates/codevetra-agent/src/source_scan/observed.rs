@@ -49,6 +49,10 @@ impl std::fmt::Debug for ObservationPolicy {
 }
 
 impl ObservationPolicy {
+    pub(crate) fn into_settings(self) -> ProjectSourceSettings {
+        self.settings
+    }
+
     pub(crate) fn admits_publication(
         &self,
         run_excludes: &[String],

@@ -1129,6 +1129,16 @@ impl ProjectSourcePolicy {
     }
 }
 
+/// Watcher retry identity from a complete scan. Content edits change the
+/// source revision independently of the admitted paths and project settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectWatchInputs {
+    /// Parsed source and generation settings, independent of config file formatting.
+    pub settings: ProjectSourceSettings,
+    /// Digest of admitted normalized paths in deterministic manifest order.
+    pub admitted_paths: [u8; 32],
+}
+
 /// Cheap, immutable source-policy snapshot used by filesystem watchers before
 /// they enqueue a full status reconciliation.
 #[derive(Clone, Debug)]
@@ -1848,6 +1858,9 @@ pub enum ProjectError {
         /// Stable credential-safe stage identifier.
         stage: PipelineStage,
     },
+    /// A measured generation bound rejected input before publication.
+    #[error("CodeVetra index operation failed during {0}. The previous generation remains visible")]
+    IndexCapacity(Box<codevetra_indexer::GenerationCapacityFailure>),
     /// One exact native pipeline stage failed for an allowlisted actionable reason.
     #[error(
         "CodeVetra index operation failed during {stage}/{reason}; the previous generation remains visible"

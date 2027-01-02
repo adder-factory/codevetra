@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     OutputFormat,
+    auto_sync::WatcherActivity,
     watch_policy::{IdleExit, LOG_PATH},
 };
 
@@ -51,6 +52,9 @@ enum Action {
     /// Stop the watcher while retaining its on-demand registration.
     Disable(Project),
     /// Show registration, service manager state, and native owner availability.
+    ///
+    /// watcherService.running describes the live project watcher. An unmanaged
+    /// watcher can be running even when the service manager has no registration.
     Status(Project),
     /// List owned registrations for this user, including parked projects.
     List {
@@ -83,6 +87,8 @@ struct Configure {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WatcherRegistration {
     pub(crate) registration: String,
+    pub(crate) running: Option<bool>,
+    pub(crate) pid: Option<std::num::NonZeroU32>,
     pub(crate) idle_exit_seconds: Option<u64>,
     pub(crate) executable_current: Option<bool>,
     pub(crate) log_path: String,
@@ -91,9 +97,51 @@ pub(crate) struct WatcherRegistration {
 }
 
 impl WatcherRegistration {
+    pub(crate) fn observe(
+        &mut self,
+        activity: Option<WatcherActivity>,
+        pid: Option<std::num::NonZeroU32>,
+    ) {
+        self.running = activity.map(|state| !matches!(state, WatcherActivity::Inactive));
+        self.pid = pid.filter(|_| self.running == Some(true));
+        if self.registration == "absent" {
+            match self.running {
+                Some(true) => "unmanaged".clone_into(&mut self.registration),
+                None => "unavailable".clone_into(&mut self.registration),
+                Some(false) => {}
+            }
+        }
+        if let Some(WatcherActivity::Headless(idle)) = activity {
+            self.idle_exit_seconds = Some(idle.seconds());
+        }
+    }
+
+    /// A socket alone could be a read-only owner. The version probe neither
+    /// starts synchronization nor renews the existing watcher's idle window.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn observe_owner(&mut self, root: &Path) -> Option<bool> {
+        match super::owner::OwnerClient::connect(root).await {
+            Ok(Some(client)) => {
+                let pid = client.peer().pid();
+                self.observe(client.watcher().await, pid);
+                Some(true)
+            }
+            Ok(None) => {
+                self.observe(Some(WatcherActivity::Inactive), None);
+                Some(false)
+            }
+            Err(_) => {
+                self.observe(None, None);
+                None
+            }
+        }
+    }
+
     pub(super) fn state(registration: &'static str) -> Self {
         Self {
             registration: registration.to_owned(),
+            running: None,
+            pid: None,
             idle_exit_seconds: None,
             executable_current: None,
             log_path: LOG_PATH.to_owned(),
@@ -103,7 +151,7 @@ impl WatcherRegistration {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) async fn observation(project: &Path) -> WatcherRegistration {
+pub(crate) async fn registration(project: &Path) -> WatcherRegistration {
     let root = project.to_owned();
     tokio::task::spawn_blocking(move || {
         registration::Registration::inspect(&root, None).map(|r| r.report())
@@ -116,8 +164,21 @@ pub(crate) async fn observation(project: &Path) -> WatcherRegistration {
 
 /// Managed watchers exist only on macOS and Linux, so nothing is registered here.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn observation(_project: &Path) -> impl Future<Output = WatcherRegistration> {
+pub(crate) fn registration(_project: &Path) -> impl Future<Output = WatcherRegistration> {
     std::future::ready(WatcherRegistration::state("unsupported"))
+}
+
+/// Fallback for a doctor that could not obtain a project-scoped tool result.
+pub(crate) async fn observation(project: &Path) -> WatcherRegistration {
+    let report = registration(project).await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut report = report;
+        report.observe_owner(project).await;
+        report
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    report
 }
 
 #[derive(Debug, PartialEq, Eq)]

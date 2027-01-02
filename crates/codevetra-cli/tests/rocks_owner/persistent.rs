@@ -761,7 +761,11 @@ async fn wait_fresh(root: &Path, name: &str) -> Result<(), Box<dyn Error>> {
 }
 
 pub(super) async fn start_watch(root: &Path) -> Result<Child, Box<dyn Error>> {
-    let mut child = command(root, &["watch"])
+    start_watch_with(root, &["watch"]).await
+}
+
+async fn start_watch_with(root: &Path, args: &[&str]) -> Result<Child, Box<dyn Error>> {
+    let mut child = command(root, args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1076,5 +1080,166 @@ async fn cancel_without_id_is_refused_before_and_after_repin() -> Result<(), Box
     other.close().await?;
     proxy.close().await?;
     assert!(sigterm(&mut watcher).await?.success());
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watcher_registration_reports_a_live_unmanaged_owner_to_cli_and_read_only_mcp()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    cli(root, &["index", "--format", "json"]).await?;
+    let mut child = start_watch_with(root, &["watch", "--idle-exit", "2h"]).await?;
+    let pid = child.id().ok_or("watcher exited early")?;
+    let mut proxy = McpProcess::open(
+        root,
+        &["serve", "--mcp", "--profile", "read-only", "--no-auto-sync"],
+    )
+    .await?;
+    let mcp = proxy.call("codevetra_status", json!({})).await?;
+    proxy.close().await?;
+    let status = cli(root, &["status", "--json"]).await?;
+    let doctor = cli(root, &["doctor", "--format", "json"]).await?;
+    let service = cli(root, &["service", "status", "--format", "json"]).await?;
+    let text = tokio::time::timeout(Duration::from_secs(30), command(root, &["status"]).output())
+        .await??;
+    assert!(sigterm(&mut child).await?.success());
+    assert_eq!(status["autoSync"]["active"], true);
+    assert_eq!(service["registered"], false);
+    assert_eq!(service["ownerAvailable"], true);
+    for observation in [
+        &mcp["result"]["structuredContent"],
+        &status,
+        &doctor,
+        &service,
+    ] {
+        let watcher = &observation["watcherService"];
+        assert_eq!(watcher["registration"], "unmanaged", "{watcher}");
+        assert_eq!(watcher["running"], true);
+        assert_eq!(watcher["pid"], pid);
+        assert_eq!(watcher["idleExitSeconds"], 7200);
+        assert!(watcher["executableCurrent"].is_null());
+    }
+    let line = std::str::from_utf8(&text.stdout)?
+        .lines()
+        .next()
+        .ok_or("missing status")?;
+    assert!(
+        line.contains("unmanaged") && line.contains("running"),
+        "{line}"
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watcher_registration_ignores_a_stale_lock_and_an_owner_without_auto_sync()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    cli(root, &["index", "--format", "json"]).await?;
+    let lock = root.join(".codevetra/native-primary.lock");
+    assert!(lock.is_file());
+    let dormant = cli(root, &["status", "--json"]).await?;
+    let mut owner = McpProcess::open(
+        root,
+        &["serve", "--mcp", "--profile", "read-only", "--no-auto-sync"],
+    )
+    .await?;
+    let read_only = owner.call("codevetra_status", json!({})).await?;
+    let service = cli(root, &["service", "status", "--format", "json"]).await?;
+    owner.close().await?;
+    assert_eq!(service["ownerAvailable"], true);
+    for observation in [
+        &dormant,
+        &read_only["result"]["structuredContent"],
+        &service,
+    ] {
+        let watcher = &observation["watcherService"];
+        assert_eq!(watcher["registration"], "absent", "{watcher}");
+        assert_eq!(watcher["running"], false);
+        assert!(watcher["pid"].is_null());
+    }
+    assert!(lock.is_file());
+    Ok(())
+}
+
+async fn wait_for_capacity_attempts(root: &Path, attempts: u64) -> Result<Value, Box<dyn Error>> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tick.tick().await;
+            let status = cli(root, &["status", "--json"]).await?;
+            if status["autoSync"]["capacityFailureAttempts"] == attempts {
+                return Ok(status);
+            }
+        }
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capacity_suspension_does_not_follow_a_restarted_watch_process()
+-> Result<(), Box<dyn Error>> {
+    use std::fmt::Write as _;
+
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    let file = root.join("engine.rs");
+    std::fs::write(&file, "pub fn original() {}")?;
+    cli(root, &["index", "--format", "json"]).await?;
+    let mut source = String::new();
+    for item in 0..64 {
+        writeln!(source, "pub fn example_{item}() {{}}")?;
+    }
+    for number in 0..16 {
+        std::fs::write(root.join(format!("sample_{number}.rs")), &source)?;
+    }
+    let config = root.join(".codevetra/config.json");
+    std::fs::write(&config, r#"{"maxGenerationBytes":524288}"#)?;
+    let mut first = start_watch(root).await?;
+    for attempt in 1..5 {
+        wait_for_capacity_attempts(root, attempt).await?;
+        std::fs::write(&file, format!("pub fn edit_{attempt}() {{}}"))?;
+    }
+    let suspended = wait_for_capacity_attempts(root, 5).await?;
+    let job = tokio::time::timeout(
+        Duration::from_secs(30),
+        command(root, &["index", "--format", "json"]).output(),
+    )
+    .await??;
+    assert!(sigterm(&mut first).await?.success());
+
+    let mut second = start_watch(root).await?;
+    let restarted = wait_for_capacity_attempts(root, 1).await?;
+    std::fs::write(config, "{}")?;
+    let fresh = wait_fresh(root, "edit_4").await;
+    let recovered = cli(root, &["status", "--json"]).await?;
+    assert!(sigterm(&mut second).await?.success());
+    fresh?;
+    assert_eq!(suspended["autoSync"]["capacityRetrySuppressed"], true);
+    assert!(suspended["autoSyncSuspension"]["nextRetryAt"].is_u64());
+    assert_eq!(restarted["autoSync"]["capacityRetrySuppressed"], false);
+    assert!(restarted["autoSync"]["nextRetryAt"].is_u64());
+    assert!(recovered["autoSyncSuspension"].is_null());
+    assert_eq!(recovered["project"]["fresh"], true);
+
+    assert!(!job.status.success());
+    let report: Value = serde_json::from_slice(&job.stderr)?;
+    let detail = &report["failureDetail"];
+    assert_eq!(detail["stage"], "parse");
+    assert!(
+        detail["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("bytes of 524288"))
+    );
+    assert_eq!(detail["capacity"]["limitBytes"], 524_288);
+    assert!(
+        detail["capacity"]["neededBytes"]
+            .as_u64()
+            .is_some_and(|n| n > 524_288)
+    );
+    assert!(report["fileFailure"]["path"].is_string());
     Ok(())
 }

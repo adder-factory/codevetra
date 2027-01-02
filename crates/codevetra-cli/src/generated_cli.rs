@@ -1666,13 +1666,17 @@ impl BiomarkerCliHints {
     }
 
     fn render_error(&self, error: String) -> String {
-        match error.as_str() {
-            mcp_handler::NO_PROJECT_INDEX | mcp_handler::NO_PUBLISHED_INDEX => format!(
-                "CodeVetra has no published project index. Run codevetra admin index {}",
-                self.project_option
-            ),
-            _ => error,
-        }
+        // A serving owner may have appended a suspension warning to either hint.
+        let Some(notice) = error
+            .strip_prefix(mcp_handler::NO_PROJECT_INDEX)
+            .or_else(|| error.strip_prefix(mcp_handler::NO_PUBLISHED_INDEX))
+        else {
+            return error;
+        };
+        format!(
+            "CodeVetra has no published project index. Run codevetra admin index {}{notice}",
+            self.project_option
+        )
     }
 
     fn render(&self, mut output: ToolResult) -> Result<ToolResult, String> {
@@ -1717,11 +1721,9 @@ impl BiomarkerCliHints {
                 "Biomarker findings have not been computed for the current generation.\n\n{command}"
             ),
         };
-        if !report.contains_key("scope") {
-            return Ok(ToolResult::text(text).with_structured_content(report));
-        }
         let mut text = text;
-        if !matches!(self.presentation, BiomarkerCliPresentation::Json)
+        if report.contains_key("scope")
+            && !matches!(self.presentation, BiomarkerCliPresentation::Json)
             && let Some(summary) = reply_summary(&report)
         {
             let _ = write!(text, "\n{summary}");
@@ -2266,6 +2268,36 @@ mod tests {
     use super::*;
 
     const ASK_ENDPOINT: &str = "http://127.0.0.1:8082";
+
+    #[test]
+    fn missing_index_cli_hint_keeps_the_suspension_notice_and_project_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use codevetra_mcp::{ToolError, ToolErrorCode};
+
+        let invocation = GeneratedToolInvocation {
+            tool_name: "codevetra_biomarkers".to_owned(),
+            project_path: PathBuf::from("example project"),
+            arguments: Map::new(),
+            render_mode: CliRenderMode::Standard,
+        };
+        let hints = BiomarkerCliHints::for_invocation(&invocation).ok_or("missing hints")?;
+        let notice = "auto-sync suspended since 1000 (Unix ms), reason copy_failed";
+        for message in [
+            mcp_handler::NO_PUBLISHED_INDEX,
+            mcp_handler::NO_PROJECT_INDEX,
+        ] {
+            let error = ToolError::safe(ToolErrorCode::NotReady, message)?.with_safe_notice(notice);
+            let rendered = hints.render_error(error.wire_message().to_owned());
+            assert!(
+                rendered.contains("codevetra admin index --project-path 'example project'"),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("codevetra_admin"));
+            assert!(rendered.ends_with(&format!(". {notice}")));
+        }
+        assert_eq!(hints.render_error("Other error".to_owned()), "Other error");
+        Ok(())
+    }
 
     #[test]
     fn biomarker_refresh_cli_deadline_exceeds_the_inner_statement_timeout() {

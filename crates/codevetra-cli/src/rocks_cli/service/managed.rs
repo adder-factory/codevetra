@@ -395,13 +395,11 @@ async fn remove(
 }
 
 async fn report(r: &Registration, state: Option<State>) -> serde_json::Value {
-    let owner = crate::rocks_cli::owner::OwnerClient::connect(&r.root)
-        .await
-        .ok()
-        .map(|client| client.is_some());
+    let mut watcher = r.report();
+    let owner = watcher.observe_owner(&r.root).await;
     json!({"storage":"rocksdb","manager":r.backend.name(),"registered":r.installed(),
         "loaded":state.map(|s| s.loaded),"running":state.map(|s| s.running),"ownerAvailable":owner,"survivesMcpDisconnect":true,
-        "restartPending":r.resume_pending,"label":r.label,"watcherService":r.report()})
+        "restartPending":r.resume_pending,"label":r.label,"watcherService":watcher})
 }
 
 pub(super) async fn disable(
@@ -486,6 +484,38 @@ pub(super) mod tests {
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn watcher_registration_preserves_parked_launchd_and_systemd_units() -> TestResult {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        for backend in [Backend::Launchd, Backend::Systemd] {
+            let mut registration = Registration::at(
+                root.clone(),
+                "/opt/example/codevetra".into(),
+                backend,
+                &root,
+            )?;
+            registration.install()?;
+            let status = report(&registration, Some(State::default())).await;
+            let watcher = &status["watcherService"];
+            assert_eq!(watcher["registration"], "installed");
+            assert_eq!(watcher["running"], false);
+            assert!(watcher["pid"].is_null());
+            assert_eq!(watcher["idleExitSeconds"], 1800);
+            assert_eq!(watcher["executableCurrent"], true);
+            let mut live = registration.report();
+            live.observe(
+                Some(crate::auto_sync::WatcherActivity::Headless("10m".parse()?)),
+                std::num::NonZeroU32::new(42),
+            );
+            assert_eq!(live.registration, "installed");
+            assert_eq!(live.running, Some(true));
+            assert_eq!(live.idle_exit_seconds, Some(600));
+            assert_eq!(live.executable_current, Some(true));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn systemctl_lifecycle_repins_running_watchers_and_preserves_parked_policy() -> TestResult

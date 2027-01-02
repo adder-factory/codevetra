@@ -14,6 +14,7 @@ type SyncFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 pub(crate) struct SyncObservation {
     pub fresh: bool,
     pub live_source_revision: ContentDigest,
+    pub inputs: codevetra_agent::ProjectWatchInputs,
 }
 
 pub(crate) struct SyncIndexReport {
@@ -52,10 +53,11 @@ impl SyncProject for ProjectRuntime {
 
     fn sync_status(self: Arc<Self>) -> SyncFuture<Result<SyncObservation, ProjectError>> {
         Box::pin(async move {
-            let status = self.status().await?;
+            let (status, inputs) = self.status_for_watcher().await?;
             Ok(SyncObservation {
                 fresh: status.fresh,
                 live_source_revision: status.live_source_revision,
+                inputs,
             })
         })
     }
@@ -115,7 +117,8 @@ impl SyncProject for RocksProjectRuntime {
                 .map_err(|error| error.status_error())?;
             Ok(SyncObservation {
                 fresh: status.fresh,
-                live_source_revision: status.live_source_revision,
+                live_source_revision: status.live_source_revision.clone(),
+                inputs: status.into_watch_inputs(),
             })
         })
     }

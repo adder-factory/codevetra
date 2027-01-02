@@ -172,6 +172,14 @@ client inactivity by default. Use `service start` to resume it or open an MCP
 session to start catch-up. Status reports the running headless idle window in
 `autoSync.idleExitSeconds`. Status and admin doctor expose the saved
 registration in `watcherService`, including the project-relative log path.
+`running` reports the active watcher for the selected project, with `pid` when
+available. A live owner with auto-sync disabled reports false. A missing
+observation reports null. `registration` is `unmanaged` for a running watcher
+without a saved unit and `absent` when neither exists. Managed installations
+retain `installed`, `legacy` or `removing`, even while parked. Inspection can
+also be `unavailable` or `unsupported`. `executableCurrent` refers to the saved
+definition. `idleExitSeconds` reports the live headless policy when available,
+otherwise the saved policy or null.
 A managed watcher that encounters a log write failure continues serving and
 reports `watcherService.logUnavailableReason: "log_write_failed"`.
 
@@ -215,13 +223,48 @@ stage is reported.
 
 ### Automatic retry policy
 
+Structured results from a project with a watcher carry
+`autoSyncSuspension` beside the existing freshness fields. It is null
+outside suspension and omitted without a watcher. While suspended, the
+object contains the stable `reason` code, `since` and `nextRetryAt` in Unix
+milliseconds. A short additional text block also reaches text-only clients.
+A failed project call includes the notice in its error text when it fits.
+Internal errors stay redacted. The original code and diagnostic still apply.
+Use `project.fresh` or the tool's `freshness` to judge the returned evidence.
+`autoSync.retrySuppressed` means fast retries are paused.
+`autoSync.nextRetryAt` in status is null while an attempt runs or when
+there is no scheduled retry. A notice with no deadline names
+`codevetra index` for manual recovery.
+
+Two guards follow the project across source revisions. Both schedule one
+index attempt after 1 hour, another after 6 hours and then one every 24 hours
+while the watcher stays active. Editing the contents of admitted files keeps
+the deadline, backoff step and original `since`. Adding, removing or renaming
+an admitted file, changing effective source settings (including
+`maxGenerationBytes`), editing `.codevetraignore` or legacy
+`.cartographignore`, or starting a new watcher re-arms fast retries.
+Rewriting the same settings has no effect.
+
+Freshness checks continue during suspension. A failed check appears in
+`recentFailures` and preserves the guard and last known revision. After an
+explicit successful index, the next fresh observation clears the guard.
+
+When a generation stage measures the charge that crossed its limit,
+`recentFailures[].capacity` and `project.snapshot.last_failed_generation.capacity`
+give `neededBytes`, `limitBytes` and `largestSources`. Up to three languages
+are ranked by admitted `sourceBytes`, with `language` and `files` for each.
+A parse rejection names the crossing input in `path` and `location.path`
+respectively. Older records and failures without a measured charge omit
+`capacity`.
+
 | Outcome | Code | Handling |
 | --- | --- | --- |
-| Persistent failure of an unchanged revision | — | Bounded exponential backoff; stops after five automatic attempts until source changes |
+| Five persistent failures confined to one revision, with different codes | — | After exponential backoff, that revision waits for changed inputs or an explicit index. A new content revision can retry. |
+| Five persistent index failures with the same non-capacity code across one or more revisions | The repeated code | `autoSync.repeatedFailureRetrySuppressed` starts the slow schedule. Check `autoSync.repeatedFailureAttempts`. |
 | Concurrent edits | `source_changed_during_index` or `parse_source_changed` | Recovery scheduled after 2–30 seconds; does not exhaust the persistent-failure circuit |
 | Another admitted native writer | `lease_busy`, before admitting a competing writer | Recovery scheduled after 2–30 seconds; does not exhaust the persistent-failure circuit |
 | Obsolete revisions or auxiliary data awaiting a bounded collection batch | `retention_backlog` | Bounded exponential backoff from 30 seconds to 15 minutes; does not exhaust the persistent-failure circuit |
-| Generation-capacity failure | — | Five trip a separate circuit that new source revisions cannot bypass; adjust the reported capacity setting and run an explicit index to prove recovery and clear the circuit |
+| Generation-capacity failure | `parse_generation_capacity_exceeded`, `resolve_generation_capacity_exceeded` or `reduce_generation_capacity_exceeded` | Five failures across one or more revisions set `autoSync.capacityRetrySuppressed` and start the slow schedule. Check `autoSync.capacityFailureAttempts`. |
 | Native storage unavailable before a revision can be recovered | — | Watcher events share an unknown-revision backoff bucket and retain a capped recovery probe rather than retrying every event or becoming permanently suppressed |
 
 - A retry timer runs even when no new filesystem event arrives; it does not wait
@@ -307,7 +350,7 @@ A failed admin job's terminal status keeps the failure that ended it in
 | `fileFailure` | A non-recoverable file-local admin index failure; the terminal job still exposes its stable failure category and the previous published generation remains untouched | The project-relative `path`, fixed `reason`, and credential-safe `description`. Ignore-marker diagnostics preserve the physical spelling. |
 | `cleanupFailure` | An `index`, `sync`, `embed-only`, `scip-import`, or indexing `init` job failed and the bounded cleanup of its own staging generation also failed, or a cancelled job's cleanup was not confirmed by the native owner (see details) | `code: index_cleanup_failed` and `message` |
 | `overlayRollbackFailure` | A `scip-import` job's forced index failed or was cancelled and restoring the previous SCIP overlay failed too | `code: scip_overlay_rollback_failed` and `message` |
-| `failureDetail` | A terminal generation-capacity or ignore-marker size failure | Generation capacity names `maxGenerationBytes` and its `codevetra_process` scope. For `ignore_marker_too_large`, the action identifies the marker to shorten to 1 MiB. |
+| `failureDetail` | A terminal generation-capacity or ignore-marker size failure | Generation capacity names `maxGenerationBytes`, its `codevetra_process` scope, the `stage` and, when measured, a byte-count `message` and the same `capacity` object. For `ignore_marker_too_large`, the action identifies the marker to shorten to 1 MiB. |
 
 Absolute checkout paths, source/parser text, literals, database URLs, and driver
 messages are not part of the MCP result. An invalid parser-recovery span or
@@ -354,7 +397,8 @@ profile. It keeps them listed and refuses their mutating actions.
 
 The server instructions and `codevetra_playbook` name only the tools that the
 client's server lists. `codevetra guide` prints the playbook for the full list.
-With `codevetra_status`, the playbook explains `autoSync.recentFailures`,
+With `codevetra_status`, the playbook explains `watcherService.running`,
+`autoSyncSuspension`, capacity recovery, `autoSync.recentFailures`,
 recovered reads and the optional `biomarkerAutoRefresh` thresholds. Profiles
 with `codevetra_biomarkers` also explain historical queries. Only clients
 with write access to `codevetra_admin` get refresh instructions.

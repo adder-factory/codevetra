@@ -23,7 +23,12 @@ repository rules for contributors.
 - Validate every filesystem, Git, HTTP, database, CLI, MCP, and config boundary.
   Expected failures use typed/redacted outcomes and stable public codes.
   Watcher diagnostics use the observed pipeline stage, typed error class and
-  validated project-relative paths. Count recovered reads separately.
+  validated project-relative paths. Keep measured capacity failures in the
+  same failure history. Retry schedules belong to each watcher. Track
+  admitted paths separately from content so edits preserve the slow retry
+  schedule for capacity and repeated failures. Report
+  current activity independently of service registration, using the project
+  owner's state. Count recovered reads separately.
 - Keep work bounded: bytes, rows, recursion, tasks, workers, deadlines,
   cancellation, subprocess output, and serialized responses. Budget for
   Unix owner replies within the caller's deadline and retain the actual

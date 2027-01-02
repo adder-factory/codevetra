@@ -62,6 +62,15 @@ freshness and the serving process's cache target in `autoSync.rocksdbMemoryMiB`.
 Active watchers also report `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`.
 Lookups remain available during indexing.
 
+Check `watcherService.running` for live sync, including `unmanaged` watchers.
+On `autoSyncSuspension`, read `reason`, `since` and `nextRetryAt` (Unix ms).
+Five capacity failures or five persistent failures with the same code pause
+fast retries across content edits. Check `autoSync.capacityRetrySuppressed`
+and `autoSync.repeatedFailureRetrySuppressed`. Compare `capacity.neededBytes`
+with `limitBytes` and review `largestSources` before excluding generated caches.
+If no attempt is running or scheduled, fix the cause and have the project
+indexed with `codevetra index`. Verify freshness after recovery.
+
 Inspect `autoSync.recentFailures` for `stage`, relative `path`, `errorClass` and
 `retrySucceeded`. `transientReadFailures` counts reads recovered in a scan
 or within 60 seconds of the first interrupted read. Later recoveries stay in `errors`.

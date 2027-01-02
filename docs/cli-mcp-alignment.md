@@ -136,11 +136,17 @@ bounded jobs with explicit status/cancel instead of blocking transport.
 - Invalid spans and non-cancelled parser stops instead publish an empty partial
   file with a stable degraded reason.
 - Generation-capacity failures name `maxGenerationBytes`, its CodeVetra-process
-  scope, and a bounded next action.
+  scope, and a bounded next action. Measured limits include `capacity.neededBytes`,
+  `capacity.limitBytes` and `capacity.largestSources` on both surfaces.
 - Text rendering escapes control characters, and neither surface accepts
   arbitrary parser/driver text at that boundary.
-- Auto-sync status additionally exposes its cross-revision capacity failure
-  count, circuit state, and the same limit/scope/next action.
+- Auto-sync status reports `capacityRetrySuppressed`,
+  `repeatedFailureRetrySuppressed` and `nextRetryAt`. Both slow schedules
+  survive content edits. Admitted path changes, effective settings changes
+  and ignore marker edits permit an earlier attempt. Tool results include
+  `autoSyncSuspension` alongside freshness. CLI missing-index hints keep
+  the warning and give the project-specific command. Status and doctor distinguish
+  a running unmanaged watcher from an absent registration and no watcher.
 - `serve --no-auto-sync` provides the CLI process-lifetime recovery boundary; it
   does not mutate the MCP authorization profile or create a task-local tool
   mode.

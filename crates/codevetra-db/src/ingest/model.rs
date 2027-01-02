@@ -280,8 +280,10 @@ impl GenerationMemoryMeasurement {
 pub enum GenerationMemoryModelError {
     /// The caller requested cancellation during traversal.
     Cancelled,
-    /// Retained bytes overflowed or exceeded the supplied ceiling.
+    /// Retained bytes overflowed or an allocation could not be reserved.
     RetainedLimit,
+    /// A measured charge exceeded the supplied ceiling.
+    MeasuredLimit(crate::GenerationByteLimit),
     /// Structured search metadata exceeded the storage depth contract.
     MetadataDepth,
 }
@@ -366,7 +368,12 @@ impl CanonicalGenerationFacts {
             return self.measure_retained_bytes(maximum_retained_bytes, cancelled);
         };
         if measured.retained_bytes > maximum_retained_bytes {
-            return Err(GenerationMemoryModelError::RetainedLimit);
+            return Err(GenerationMemoryModelError::MeasuredLimit(
+                crate::GenerationByteLimit {
+                    needed_bytes: measured.retained_bytes,
+                    limit_bytes: maximum_retained_bytes,
+                },
+            ));
         }
         Ok(measured)
     }
@@ -751,7 +758,12 @@ where
             .checked_add(bytes)
             .ok_or(GenerationMemoryModelError::RetainedLimit)?;
         if self.retained_bytes > self.maximum_retained_bytes {
-            Err(GenerationMemoryModelError::RetainedLimit)
+            Err(GenerationMemoryModelError::MeasuredLimit(
+                crate::GenerationByteLimit {
+                    needed_bytes: self.retained_bytes,
+                    limit_bytes: self.maximum_retained_bytes,
+                },
+            ))
         } else {
             Ok(())
         }

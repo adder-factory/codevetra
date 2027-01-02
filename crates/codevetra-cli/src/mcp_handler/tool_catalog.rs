@@ -216,7 +216,6 @@ const TITLES_AND_RESULTS: [(&str, &str, &[ResultField]); 36] = [
         "Index status",
         &[
             ("version", "string"),
-            ("autoSync", "object"),
             ("featureReadiness", "object"),
             ("rollups", "object"),
         ],
@@ -311,6 +310,10 @@ fn output_schema(name: &str, declared: Option<&Value>, results: &[ResultField]) 
         .iter()
         .map(|(field, kinds)| ((*field).to_owned(), json!({"type": json_types(kinds)})))
         .collect::<Map<_, _>>();
+    properties.insert(
+        "autoSyncSuspension".to_owned(),
+        json!({"type": ["object", "null"]}),
+    );
     if worktree_scope::supported(name) {
         properties.insert("scope".to_owned(), json!({"type": "object"}));
     }

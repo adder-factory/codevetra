@@ -77,9 +77,37 @@ then a fresh status and generation-scoped query.
 
 A serving MCP owner watches edits and periodically reconciles missed events.
 Inspect `autoSync.active`, events, attempts, publications, errors, retry time,
-and capacity suppression. Five repeated failures may suppress automatic work;
-correct the reported condition and run one explicit index. `--no-auto-sync`
-disables the watcher; `--no-startup-sync` disables the startup reconciliation.
+and `autoSyncSuspension`. Check `project.fresh` before trusting any generation.
+Five [generation capacity failures](#native-generation-reaches-its-capacity-bound)
+or five persistent failures with the same code across revisions pause fast
+retries. For the latter, look for `autoSync.repeatedFailureRetrySuppressed`
+and the repeated code in `recentFailures`. Both guards retry after 1 hour,
+then 6 hours, then every 24 hours. A failed freshness check leaves the guard
+in place. Checks continue, so a successful explicit index can clear the
+warning on the next fresh observation.
+
+Five persistent failures with a mix of codes can also stop retries for a single
+unchanged revision. If `nextRetryAt` is null and no attempt is running,
+correct the reported condition and run `codevetra index .`. A new source
+revision also permits an attempt in this case. `--no-auto-sync` disables
+the watcher. `--no-startup-sync` disables startup reconciliation.
+
+## Is a watcher running?
+
+Read `watcherService` in `codevetra status --json`. A running watcher can
+be waiting for a retry. Check `autoSync.nextRetryAt` separately.
+
+| Registration | What to check |
+| --- | --- |
+| `installed` | CodeVetra found its saved launchd or systemd user unit. If `running` is false, the watcher can be parked. Use `codevetra service start --project-path .` to resume it. |
+| `unmanaged` | The owner is watching without a CodeVetra registration. Check its `pid` and the process or service that started it. This includes external systemd units and MCP session watchers. |
+| `absent` | No saved registration and no live watcher. A lock file can remain after exit. Leave it in place. An owner with `--no-auto-sync` can still answer queries. |
+| `legacy` or `removing` | Inspect the older or partially removed registration with `codevetra service status` before changing it. |
+| `unavailable` or `unsupported` | Inspection failed or the platform lacks managed registration. A null `running` means activity is unknown. |
+
+Use `service status` to distinguish the service manager's top-level `running`
+from `watcherService.running` and socket availability (`ownerAvailable`).
+An older or unresponsive owner may provide no watcher evidence.
 
 ## A watcher reports `status_failed` while the index is fresh
 
@@ -245,13 +273,38 @@ actively changing directory and call it a verified backup.
 
 ## Native generation reaches its capacity bound
 
-The extractor still has explicit whole-generation memory and pipeline budgets;
-changing the database does not make extraction streaming or unlimited. Inspect
-the exact capacity diagnostic, source bytes, modeled retained bytes, and
-worker counts. Exclude generated/vendor/build output through project source
-policy or a bounded run-scoped exclusion. Native graph publication also has
-finite byte, row, and per-operation budgets. Increasing a configuration field
-does not override a lower native publication bound.
+After five capacity failures, `autoSync.capacityRetrySuppressed` means fast
+retries have paused. The watcher tries once after 1 hour, then after 6 hours,
+then every 24 hours while it stays active. `autoSyncSuspension` gives the
+reason, start time and next retry in Unix milliseconds. The last complete
+generation stays readable and may be stale.
+
+1. In `codevetra status --json`, check the latest `autoSync.recentFailures`
+   and `project.snapshot.last_failed_generation`. For a measured rejection,
+   compare `capacity.neededBytes` with `capacity.limitBytes` at that stage.
+   The count includes the first rejected charge. More work may remain.
+   A parse location names the file that crossed the limit, which can be small.
+2. Review `capacity.largestSources` for languages with many admitted files or
+   bytes. Generated JSON caches can add many file records even when they
+   contribute few symbols. JSON admission is unchanged. If the cache can be
+   omitted, put a pattern such as `generated/cache/*.json` in the project's
+   `.codevetraignore`, set `"exclude": ["generated/cache/**"]` in
+   `.codevetra/config.json`, or run
+   `codevetra index . --exclude 'generated/cache/**'`. Keep authored JSON.
+3. Changing effective source settings, editing `.codevetraignore` or legacy
+   `.cartographignore`, or adding, removing or renaming an admitted file
+   lets the watcher retry immediately.
+   Edits to file contents and saves of identical settings keep the slow
+   schedule. These rules also apply to repeated errors across revisions.
+   A new watcher starts with fresh counters and can suspend again. When the mirror
+   has settled, run `codevetra index .` for immediate verification, repeating
+   any run-scoped `--exclude` patterns you want to retain. Confirm
+   `project.fresh` and a real query. The saved failure can remain visible
+   with `superseded: true`.
+
+Check host headroom before changing `maxGenerationBytes`. Independent
+publication, queue and worker bounds still apply. See the
+[retry schedule](PERF-TUNING.md#persistent-autosync-and-longer-workloads).
 
 ## A query reports a native limit
 

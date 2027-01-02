@@ -316,6 +316,7 @@ nonzero and writes a structured `error` object to stderr:
 | `stage` | The index stage of the failure |
 | `previous_generation_visible` | Read from the native current-revision pointer after the failure: `true` when a published generation is still current, `false` when the project has none (for example, before its first successful index), and `null` when that bounded lookup itself failed |
 | `file_failure.path`, `file_failure.reason`, `file_failure.description` | The project-relative path, allowlisted reason, and description of a non-recoverable file-local failure |
+| `capacity` | When measured, `neededBytes`, `limitBytes` and up to three `largestSources` by admitted bytes, each with `language`, `files` and `sourceBytes` |
 | `failure_record_error` | Optional secondary error if native storage could not retain the failure diagnostic |
 | `cleanup_failure` | Optional secondary failure; see [Cleanup failures](#cleanup-failures) |
 
@@ -330,10 +331,13 @@ reason `extraction_invalid_span` or `extraction_parser_stopped`.
 For a generation-capacity failure, text and JSON name `maxGenerationBytes`, the
 `codevetra_process` scope, its hard 8 GiB maximum, and the bounded
 generated-artifact-exclusion and finite native-build limits. An out-of-range
-configuration names the field and exact inclusive range. Auto-sync performs
-bounded failed-generation cleanup after each failed attempt and suppresses
-itself after five capacity failures across source revisions; adjust the
-reported setting and run an explicit index to clear that circuit. See
+configuration names the field and exact inclusive range. A measured rejection
+reports the first charge over the stage limit. The same `capacity` object
+appears in `autoSync.recentFailures` and the saved failure. For parse admission,
+`file_failure.path`, the event's `path` and the saved `location.path` name the
+file that crossed the bound. An index routed to an existing owner returns
+the job's `failureDetail` with the stage, byte-count message and measurements
+when available. Cleanup stays bounded after each attempt. See
 [Native generation reaches its capacity bound](TROUBLESHOOTING.md#native-generation-reaches-its-capacity-bound).
 
 #### Failure codes
@@ -1155,7 +1159,37 @@ continues serving and parks at its normal idle deadline. While it is running,
 status and doctor report the intended log path and
 `watcherService.logUnavailableReason` of `log_write_failed`.
 
+The first watcher line distinguishes activity from registration.
+`watcherService.running` reports an active project watcher, `false` for an
+inactive one or `null` when unknown. `pid` identifies its owner when available.
+`idleExitSeconds` gives the live headless idle window or the saved service
+setting. A session watcher has no independent idle window.
+`registration` is `unmanaged` for a live watcher without a saved unit and
+`absent` when both are missing. Saved units retain `installed`, `legacy` or
+`removing`. Failed or unsupported inspection reports `unavailable` or
+`unsupported`. `executableCurrent` checks the saved definition only.
+On `service status`, the top-level `running` refers to the manager's unit,
+while `ownerAvailable` reports a reachable socket.
+
 Text status shows the latest failure and recovered read count while the watcher is active.
+When fast retries are suspended, the CLI adds a short warning on stderr.
+Structured results from a watched project include `autoSyncSuspension`
+alongside freshness, null when clear. Unwatched projects omit the field. Its `reason` is the stable code. `since` and `nextRetryAt`
+are Unix milliseconds. Status also reports `autoSync.nextRetryAt`, null
+while an attempt runs or when no retry is scheduled. When no deadline is
+available the warning names `codevetra index`. Missing-index errors from
+biomarker commands keep the warning alongside the project-specific CLI command.
+
+`autoSync.retrySuppressed` covers all pauses in fast retries. Five capacity
+failures set `autoSync.capacityRetrySuppressed`. Five persistent failures with
+the same non-capacity code set `autoSync.repeatedFailureRetrySuppressed`.
+Both use the [slow retry schedule](PERF-TUNING.md#persistent-autosync-and-longer-workloads)
+across content edits. A new watcher, changed effective source settings, an
+ignore marker edit or a change in the set of admitted paths can bring the
+next attempt forward. A fresh observation clears the pause, including after
+an explicit index. A pause confined to one revision also clears on a new
+source revision.
+
 Use `status --json` to inspect the 16 latest `autoSync.recentFailures`
 in chronological order. Embedding failures expose a separate
 `lastEmbeddingErrorCode` and `lastEmbeddingErrorClass`.

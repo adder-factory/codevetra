@@ -2452,7 +2452,9 @@ impl ProjectRuntimeCache {
         .await?;
         #[cfg(unix)]
         let owner = if let Some(host) = self.host.get() {
-            let Ok(owner) = rocks::start_secondary_owner(host, &runtime, context).await else {
+            let Ok(owner) =
+                rocks::start_secondary_owner(host, &runtime, auto_sync.as_ref(), context).await
+            else {
                 if let Some(sync) = auto_sync {
                     sync.shutdown().await;
                 }
@@ -3145,6 +3147,9 @@ impl AdminJobView {
                         status: AdminJobStatus::Failed,
                         failure: Some(AdminJobFailure::OperationFailed),
                         failure_detail: Some(AdminJobFailureDetail {
+                            capacity: None,
+                            message: None,
+                            stage: None,
                             reason: "job_report_limit",
                             limit: "1 MiB",
                             scope: "terminal_report",
@@ -3197,6 +3202,12 @@ struct AdminJobFileFailure {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AdminJobFailureDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capacity: Option<codevetra_db::GenerationCapacity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<PipelineStage>,
     reason: &'static str,
     limit: &'static str,
     scope: &'static str,
@@ -3575,6 +3586,7 @@ const fn project_error_class(error: &ProjectError) -> ProjectErrorClass {
         ProjectError::IgnoreMarkerTooLarge(_)
         | ProjectError::IndexFailed
         | ProjectError::IndexStageFailed { .. }
+        | ProjectError::IndexCapacity(_)
         | ProjectError::IndexStageFailedWithReason { .. }
         | ProjectError::IndexStageFileFailed { .. }
         | ProjectError::IndexLeaseFailed
@@ -3622,6 +3634,10 @@ const fn admin_job_failure(error: &ProjectError) -> AdminJobFailure {
 const fn admin_job_index_failure(error: &ProjectError) -> AdminJobFailure {
     match error {
         ProjectError::IgnoreMarkerTooLarge(_) => AdminJobFailure::IgnoreMarkerTooLarge,
+        ProjectError::IndexCapacity(detail) => admin_job_reason_failure(
+            detail.stage,
+            PipelineFailureReason::GenerationCapacityExceeded,
+        ),
         ProjectError::IndexStageFailed { stage } => admin_job_stage_failure(*stage),
         ProjectError::IndexStageFailedWithReason { stage, reason } => {
             admin_job_reason_failure(*stage, *reason)
@@ -3673,6 +3689,14 @@ const fn admin_job_general_failure(error: &ProjectError) -> AdminJobFailure {
 }
 
 fn admin_job_file_failure(error: &ProjectError) -> Option<AdminJobFileFailure> {
+    if let ProjectError::IndexCapacity(detail) = error {
+        let reason = PipelineFailureReason::GenerationCapacityExceeded;
+        return detail.path.as_ref().map(|path| AdminJobFileFailure {
+            path: path.as_str().to_owned(),
+            reason: reason.as_str(),
+            description: reason.description(),
+        });
+    }
     if let ProjectError::IgnoreMarkerTooLarge(marker) = error {
         return marker.project_filename().map(|path| AdminJobFileFailure {
             path: path.to_owned(),
@@ -3693,13 +3717,25 @@ fn admin_job_file_failure(error: &ProjectError) -> Option<AdminJobFileFailure> {
 fn admin_job_failure_detail(error: &ProjectError) -> Option<AdminJobFailureDetail> {
     if let ProjectError::IgnoreMarkerTooLarge(marker) = error {
         return Some(AdminJobFailureDetail {
+            stage: None,
+            message: None,
+            capacity: None,
             reason: codevetra_agent::IgnoreMarkerLimit::CODE,
             limit: "1 MiB",
             scope: "source discovery",
             next_action: marker.to_string(),
         });
     }
-    crate::error_codes::is_generation_capacity_failure(error).then_some(AdminJobFailureDetail {
+    crate::error_codes::is_generation_capacity_failure(error).then(|| AdminJobFailureDetail {
+        stage: match error {
+            ProjectError::IndexCapacity(detail) => Some(detail.stage),
+            ProjectError::IndexStageFailedWithReason { stage, .. } => Some(*stage),
+            _ => None,
+        },
+        capacity: error.generation_capacity().cloned(),
+        message: error
+            .generation_capacity()
+            .map(|detail| detail.usage.to_string()),
         reason: PipelineFailureReason::GenerationCapacityExceeded.as_str(),
         limit: crate::error_codes::GENERATION_CAPACITY_LIMIT,
         scope: crate::error_codes::GENERATION_CAPACITY_SCOPE,
@@ -4853,9 +4889,25 @@ pub(crate) async fn enable_handler_auto_sync(
 }
 
 impl CoreTools<'_> {
+    async fn watcher_probe(&self) -> crate::auto_sync::WatcherProbe {
+        self.project_cache
+            .state
+            .lock()
+            .await
+            .runtimes
+            .get(self.runtime.project_root_for_host_operations())
+            .and_then(|entry| entry.auto_sync.as_ref())
+            .map_or_default(ProjectAutoSync::probe)
+    }
+
     async fn watcher_service(&self) -> crate::rocks_cli::service::WatcherRegistration {
         let root = self.runtime.project_root_for_host_operations();
-        let mut report = crate::rocks_cli::service::observation(root).await;
+        let mut report = crate::rocks_cli::service::registration(root).await;
+        // A forwarded status is already executing inside the authenticated project owner.
+        report.observe(
+            Some(self.watcher_probe().await.activity()),
+            std::num::NonZeroU32::new(std::process::id()),
+        );
         if root == self.project_cache.default_root {
             report.log_unavailable_reason = self
                 .project_cache
@@ -5112,6 +5164,57 @@ impl CoreTools<'_> {
         continuation::present(result, base, false)
     }
 
+    async fn with_suspension(
+        &self,
+        result: Result<ToolResult, ToolError>,
+        trace_limit: Option<u64>,
+    ) -> Result<ToolResult, ToolError> {
+        let notice = {
+            let state = self.project_cache.state.lock().await;
+            let Some(watcher) = state
+                .runtimes
+                .get(self.runtime.project_root_for_host_operations())
+                .and_then(|entry| entry.auto_sync.as_ref())
+            else {
+                return result;
+            };
+            watcher.suspension()
+        };
+        let mut result = result.map_err(|error| match notice {
+            Some(notice) => error.with_safe_notice(&notice.to_string()),
+            None => error,
+        })?;
+        if let Some(fields) = result.structured_content_mut() {
+            fields.insert("autoSyncSuspension".to_owned(), json!(notice));
+            if let Some(limit) = trace_limit {
+                worktree_scope::account_report(fields, limit)?;
+            }
+            if notice.is_some()
+                && result
+                    .primary_text()
+                    .is_some_and(|text| text.starts_with('{'))
+            {
+                let fields = std::mem::take(
+                    result
+                        .structured_content_mut()
+                        .ok_or_else(ToolError::internal)?,
+                );
+                let text = mapped_paths::scoped_text(
+                    None,
+                    result.primary_text().unwrap_or_default(),
+                    &fields,
+                )?;
+                result = ToolResult::text(text)
+                    .with_structured_content(fields)
+                    .with_additional_text_from(&result);
+            }
+        }
+        if let Some(notice) = notice {
+            result = result.with_additional_text(notice.to_string());
+        }
+        Ok(result)
+    }
+
     async fn execute_project(
         &self,
         mut request: DispatchRequest,
@@ -5131,6 +5234,7 @@ impl CoreTools<'_> {
         };
         ensure_request_active(&request.context)?;
         let reuse = source_reuse::take(&request.call.name, &mut request.call.arguments)?;
+        let trace_limit = worktree_scope::trace_byte_limit(&request.call);
         let reuse_cancellation = request.cancellation.clone();
         let trace_name = request.call.name.clone();
         let trace_arguments = sanitize_trace_arguments(&request.call.arguments);
@@ -5168,6 +5272,8 @@ impl CoreTools<'_> {
             }
             (_, result) => result,
         };
+        // Include the warning in the exact trace and source reuse byte counts.
+        let result = self.with_suspension(result, trace_limit).await;
         let result = result.and_then(|result| match reuse {
             Some(reuse) => source_reuse::apply(
                 result,
@@ -15189,6 +15295,7 @@ const fn enrichment_failure_category(error: &ProjectError) -> &'static str {
         | ProjectError::SourceDiscoveryFailed(_)
         | ProjectError::SourceReadFailed { .. } => "source_drift",
         ProjectError::IndexStageFailed { .. }
+        | ProjectError::IndexCapacity(_)
         | ProjectError::IndexStageFailedWithReason { .. }
         | ProjectError::IndexStageFileFailed { .. }
         | ProjectError::IndexFailed => "index_pipeline",
@@ -20063,15 +20170,15 @@ fn read_definition(mut input: ReadDefinition) -> Result<ToolDefinition, ToolCont
 fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: STATUS_TOOL,
-        description: "Index health. project.fresh compares live source with the index; project.complete means every admitted file is represented. Includes counts, skipped items, the last failed index, feature readiness and autoSync limits (heavyReadLimit, hostIndexSlots). After _meta.ownerChanged, discard earlier job IDs, cursors and source handles.",
+        description: "Index health and watcher activity. project.fresh checks live source. project.complete checks coverage of admitted files. After _meta.ownerChanged, discard old job IDs, cursors and source handles.",
         schema: json!({
             "topHotspots": {
                 "type": "number",
-                "description": "Include the top hotspots, at most 30."
+                "description": "Top hotspots, at most 30."
             },
             "topBiomarkers": {
                 "type": "number",
-                "description": "Include the top findings, at most 30."
+                "description": "Top findings, at most 30."
             },
             "summaryBreakdown": {
                 "type": "boolean",
@@ -20087,7 +20194,16 @@ fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Too
     })?.with_output_schema(json!({
         "type": "object",
         "anyOf": [{"required": ["project"]}, {"required": ["error"]}],
-        "properties": {"error": tool_catalog::error_schema(), "project": {
+        "properties": {"error": tool_catalog::error_schema(),
+        "watcherService": {"type":"object","properties":{
+            "registration":{"type":"string"},"running":{"type":["boolean","null"]},
+            "pid":{"type":["integer","null"]},"idleExitSeconds":{"type":["integer","null"]}
+        }},
+        "autoSync": {"type":"object","properties":{
+            "retrySuppressed":{"type":"boolean"},"repeatedFailureRetrySuppressed":{"type":"boolean"},
+            "capacityRetrySuppressed":{"type":"boolean"},"nextRetryAt":{"type":["integer","null"]}
+        }},
+        "project": {
             "type": "object", "required": ["fresh", "complete", "skipped_item_count", "failed_parse_count", "skipped_parse_count", "unindexable_file_count", "snapshot"],
             "properties": {
                 "fresh": {"type": "boolean"},

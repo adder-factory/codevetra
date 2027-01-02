@@ -90,7 +90,8 @@ impl GraphPreparation {
                 crate::GenerationValidationError::Cancelled => {
                     request.check().err().unwrap_or(RocksError::Cancelled)
                 }
-                crate::GenerationValidationError::RetainedLimit => limit(),
+                crate::GenerationValidationError::RetainedLimit
+                | crate::GenerationValidationError::MeasuredLimit(_) => limit(),
                 _ => RocksError::InvalidInput {
                     field: "incremental_facts",
                 },
@@ -130,7 +131,8 @@ impl GraphPreparation {
                 GenerationMemoryModelError::Cancelled => {
                     request.check().err().unwrap_or(RocksError::Cancelled)
                 }
-                GenerationMemoryModelError::RetainedLimit => RocksError::Limit {
+                GenerationMemoryModelError::RetainedLimit
+                | GenerationMemoryModelError::MeasuredLimit(_) => RocksError::Limit {
                     resource: "graph_preparation_bytes",
                 },
                 GenerationMemoryModelError::MetadataDepth => RocksError::Corrupt {
@@ -186,7 +188,8 @@ impl GraphPreparation {
                 GenerationMemoryModelError::Cancelled => {
                     request.check().err().unwrap_or(RocksError::Cancelled)
                 }
-                GenerationMemoryModelError::RetainedLimit => RocksError::Limit {
+                GenerationMemoryModelError::RetainedLimit
+                | GenerationMemoryModelError::MeasuredLimit(_) => RocksError::Limit {
                     resource: "graph_input_bytes",
                 },
                 GenerationMemoryModelError::MetadataDepth => RocksError::Corrupt {

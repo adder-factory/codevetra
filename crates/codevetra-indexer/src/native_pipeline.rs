@@ -1,6 +1,9 @@
 mod application_boundaries;
 mod cache_writes;
 mod canonical_items;
+mod capacity;
+pub use capacity::GenerationCapacityFailure;
+use capacity::ParseRejection;
 mod codeigniter_resolution;
 mod codeigniter_resources;
 mod component_imports;
@@ -972,6 +975,9 @@ impl NativeGeneration {
 /// Native ingestion failed with an allowlisted cause and optional project-relative input.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum NativePipelineError {
+    /// A bounded stage rejected a measured generation charge.
+    #[error("{0}")]
+    Capacity(Box<GenerationCapacityFailure>),
     /// A marker must be shortened before a complete manifest can be discovered.
     #[error(transparent)]
     IgnoreMarkerTooLarge(codevetra_extract::IgnoreMarkerLimit),
@@ -1017,6 +1023,7 @@ impl NativePipelineError {
     pub const fn stage(&self) -> PipelineStage {
         match self {
             Self::Runtime | Self::IgnoreMarkerTooLarge(_) => PipelineStage::Discover,
+            Self::Capacity(failure) => failure.stage,
             Self::Stage(error) => error.stage(),
             Self::StageWithReason { stage, .. }
             | Self::StageWithFileFailure { stage, .. }
@@ -1029,6 +1036,7 @@ impl NativePipelineError {
     #[must_use]
     pub const fn reason(&self) -> Option<PipelineFailureReason> {
         match self {
+            Self::Capacity(_) => Some(PipelineFailureReason::GenerationCapacityExceeded),
             Self::StageWithReason { reason, .. } => Some(*reason),
             Self::StageWithFileFailure { failure, .. } => Some(failure.reason()),
             Self::Validation { reason } => *reason,
@@ -1055,6 +1063,7 @@ impl NativePipelineError {
             | Self::IgnoreMarkerTooLarge(_)
             | Self::Stage(_)
             | Self::StageWithReason { .. }
+            | Self::Capacity(_)
             | Self::Validation { .. }
             | Self::Incomplete { .. } => None,
         }
@@ -1191,13 +1200,17 @@ pub async fn build_native_generation_with_scip_and_cache(
         source_bytes: manifest.source_bytes,
         ..NativePipelineReport::default()
     };
-    let (mut extracted, parse_cache) =
-        run_parse_stage(&stages, manifest.entries, parse_cache).await?;
+    let with_sources = |error: NativePipelineError| error.with_sources(&manifest.by_language);
+    let (mut extracted, parse_cache) = run_parse_stage(&stages, manifest.entries, parse_cache)
+        .await
+        .map_err(with_sources)?;
     let skipped_items = take(&mut extracted.skipped_items);
     let skipped_before_reduce = skipped_items.count();
     let degraded_files = take(&mut extracted.degraded_files);
     let degraded_files_truncated = extracted.degraded_files_truncated;
-    let (facts, resolution) = run_resolve_stage(&stages, extracted).await?;
+    let (facts, resolution) = run_resolve_stage(&stages, extracted)
+        .await
+        .map_err(with_sources)?;
     let (facts, scip_overlay, overlay_high_water_bytes, reduction_progress_bytes) =
         match scip_overlay {
             Some(overlay) => {
@@ -1212,7 +1225,9 @@ pub async fn build_native_generation_with_scip_and_cache(
             None => (facts, None, 0, resolution.retained_bytes),
         };
     let (facts, validation, skipped_items) =
-        run_reduce_stage(&stages, facts, reduction_progress_bytes, skipped_items).await?;
+        run_reduce_stage(&stages, facts, reduction_progress_bytes, skipped_items)
+            .await
+            .map_err(with_sources)?;
     let modeled_generation_bytes = validation.output_bytes();
     Ok(NativeGeneration {
         report: NativePipelineReport {
@@ -1416,6 +1431,7 @@ async fn run_parse_stage(
     let maximum_ast_depth = config.maximum_ast_depth();
     let failures = Arc::new(Mutex::new(BTreeMap::new()));
     let worker_failures = Arc::clone(&failures);
+    let mut rejection = None;
     let execution = StageExecution::new(
         StageRunConfig::new(
             PipelineStage::Parse,
@@ -1443,19 +1459,23 @@ async fn run_parse_stage(
                         cancellation,
                     )
                     .await;
-                    match parsed {
-                        Ok(parsed) => Ok(parsed),
-                        Err(failure) => {
-                            if let Ok(mut retained) = failures.lock() {
-                                retained.insert(sequence, failure);
-                            }
-                            Err(StageItemFailure)
+                    parsed.map_err(|failure| {
+                        if let Ok(mut retained) = failures.lock() {
+                            retained.insert(sequence, failure);
                         }
-                    }
+                        StageItemFailure
+                    })
                 }
             },
         ),
-        StageFold::new(initial, ParseStageAccumulator::collect_parsed_file),
+        StageFold::new(initial, |state: &mut ParseStageAccumulator, output| {
+            state
+                .collect_parsed_file(output)
+                .map_err(|ParseRejection(error)| {
+                    rejection = Some(error);
+                    StageItemFailure
+                })
+        }),
     );
     // Keep the stage and its flusher out of the enclosing pipeline future.
     let (result, written) = Box::pin(cache_writes::run_beside(
@@ -1468,13 +1488,12 @@ async fn run_parse_stage(
             state.cache.add(written);
             Ok((state.facts, state.cache))
         }
-        Err(StageRunError::Reduce {
-            stage: PipelineStage::Parse,
-            ..
-        }) => Err(NativePipelineError::StageWithReason {
-            stage: PipelineStage::Parse,
-            reason: PipelineFailureReason::GenerationCapacityExceeded,
-        }),
+        Err(
+            error @ StageRunError::Reduce {
+                stage: PipelineStage::Parse,
+                ..
+            },
+        ) => Err(rejection.unwrap_or(NativePipelineError::Stage(error))),
         Err(error) => {
             let failure = match &error {
                 StageRunError::Item {
@@ -1568,7 +1587,7 @@ impl ParseStageAccumulator {
     fn collect_parsed_file(
         &mut self,
         output: StageOutput<FileId, ParsedManifestEntry>,
-    ) -> Result<(), StageItemFailure> {
+    ) -> Result<(), ParseRejection> {
         let (_, parsed) = output.into_parts();
         self.cache.add(parsed.cache);
         self.facts.push(parsed.file)
@@ -1889,10 +1908,8 @@ async fn run_resolve_stage(
                     match result {
                         Ok(output) => Ok(output),
                         Err(failure) => {
-                            if let Some(reason) = failure.reason()
-                                && let Ok(mut retained) = worker_failure_reason.lock()
-                            {
-                                *retained = Some(reason);
+                            if let Ok(mut retained) = worker_failure_reason.lock() {
+                                *retained = Some(failure);
                             }
                             Err(StageItemFailure)
                         }
@@ -1915,14 +1932,21 @@ async fn run_resolve_stage(
             stage: PipelineStage::Resolve,
         }),
         Err(error @ StageRunError::Item { .. }) => {
-            let reason = failure_reason.lock().ok().and_then(|retained| *retained);
-            match reason {
-                Some(reason) => Err(NativePipelineError::StageWithReason {
-                    stage: PipelineStage::Resolve,
-                    reason,
-                }),
-                None => Err(NativePipelineError::Stage(error)),
-            }
+            let failure = failure_reason.lock().ok().and_then(|retained| *retained);
+            Err(match failure {
+                Some(ResolveGenerationFailure::Capacity(Some(usage))) => {
+                    NativePipelineError::capacity(PipelineStage::Resolve, usage, None)
+                }
+                Some(ResolveGenerationFailure::Capacity(None)) => {
+                    NativePipelineError::StageWithReason {
+                        stage: PipelineStage::Resolve,
+                        reason: PipelineFailureReason::GenerationCapacityExceeded,
+                    }
+                }
+                None | Some(ResolveGenerationFailure::Unclassified) => {
+                    NativePipelineError::Stage(error)
+                }
+            })
         }
         Err(error) => Err(NativePipelineError::Stage(error)),
     }
@@ -2159,15 +2183,14 @@ async fn run_reduce_stage(
             .ok_or(NativePipelineError::Incomplete {
                 stage: PipelineStage::Reduce,
             })?;
-    result.map_err(|error| NativePipelineError::Validation {
-        reason: generation_validation_failure_reason(&error),
-    })
+    result.map_err(|error| validation_failure(&error))
 }
 
-fn generation_validation_failure_reason(
-    error: &GenerationValidationError,
-) -> Option<PipelineFailureReason> {
-    match error {
+fn validation_failure(error: &GenerationValidationError) -> NativePipelineError {
+    let reason = match error {
+        GenerationValidationError::MeasuredLimit(usage) => {
+            return NativePipelineError::capacity(PipelineStage::Reduce, *usage, None);
+        }
         GenerationValidationError::ReferenceNameTooLong => {
             Some(PipelineFailureReason::ReferenceNameTooLong)
         }
@@ -2178,7 +2201,8 @@ fn generation_validation_failure_reason(
             Some(PipelineFailureReason::CanonicalFieldRejected(field))
         }
         GenerationValidationError::Storage(_) | GenerationValidationError::Cancelled => None,
-    }
+    };
+    NativePipelineError::Validation { reason }
 }
 
 struct ReadEnvelopeIterator<Inputs> {
@@ -2266,6 +2290,7 @@ impl SourceManifestEntry {
 
 struct SourceManifest {
     entries: Vec<SourceManifestEntry>,
+    by_language: BTreeMap<SourceLanguage, codevetra_db::SourceContribution>,
     retained_bytes: u64,
     source_bytes: u64,
     maximum_bytes: u64,
@@ -2275,6 +2300,7 @@ impl SourceManifest {
     const fn new(maximum_bytes: u64) -> Self {
         Self {
             entries: Vec::new(),
+            by_language: BTreeMap::new(),
             retained_bytes: 0,
             source_bytes: 0,
             maximum_bytes,
@@ -2296,6 +2322,16 @@ impl SourceManifest {
         self.entries
             .try_reserve_exact(1)
             .map_err(|_| StageItemFailure)?;
+        let source =
+            self.by_language
+                .entry(entry.language)
+                .or_insert(codevetra_db::SourceContribution {
+                    language: entry.language,
+                    files: 0,
+                    source_bytes: 0,
+                });
+        source.files = source.files.saturating_add(1);
+        source.source_bytes = source.source_bytes.saturating_add(entry.byte_size);
         self.entries.push(entry);
         self.retained_bytes = retained_bytes;
         self.source_bytes = source_bytes;
@@ -2434,7 +2470,7 @@ impl NativeFactAccumulator {
         }
     }
 
-    fn push(&mut self, mut extracted: ExtractedFile) -> Result<(), StageItemFailure> {
+    fn push(&mut self, mut extracted: ExtractedFile) -> Result<(), ParseRejection> {
         let before = self.skipped_items.count();
         let retained = self.skipped_items.retained_bytes();
         canonical_items::quarantine(&mut extracted, &mut self.skipped_items);
@@ -2470,7 +2506,7 @@ impl NativeFactAccumulator {
         &mut self,
         file: NativeFileFacts,
         diagnostics: u64,
-    ) -> Result<(), StageItemFailure> {
+    ) -> Result<(), ParseRejection> {
         let file_bytes = file.modeled_retained_bytes();
         self.push_native_measured(file, diagnostics, file_bytes)
     }
@@ -2480,14 +2516,18 @@ impl NativeFactAccumulator {
         file: NativeFileFacts,
         diagnostics: u64,
         file_bytes: u64,
-    ) -> Result<(), StageItemFailure> {
+    ) -> Result<(), ParseRejection> {
         let minimum_retained = self
             .retained_bytes
             .checked_add(file_bytes)
             .and_then(|bytes| bytes.checked_add(usize_to_u64(size_of::<NativeFileFacts>())))
             .ok_or(StageItemFailure)?;
         if minimum_retained > self.maximum_bytes {
-            return Err(StageItemFailure);
+            return Err(ParseRejection::measured(
+                minimum_retained,
+                self.maximum_bytes,
+                &file.file.normalized_path,
+            ));
         }
         let old_capacity = self.files.capacity();
         self.files
@@ -2505,7 +2545,11 @@ impl NativeFactAccumulator {
             })
             .ok_or(StageItemFailure)?;
         if retained_bytes > self.maximum_bytes {
-            return Err(StageItemFailure);
+            return Err(ParseRejection::measured(
+                retained_bytes,
+                self.maximum_bytes,
+                &file.file.normalized_path,
+            ));
         }
         self.files.push(file);
         self.retained_bytes = retained_bytes;
@@ -3115,23 +3159,19 @@ struct ResolveBudget {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ResolveGenerationFailure {
-    reason: Option<PipelineFailureReason>,
+enum ResolveGenerationFailure {
+    Unclassified,
+    Capacity(Option<codevetra_db::GenerationByteLimit>),
 }
 
 impl ResolveGenerationFailure {
-    const fn unclassified() -> Self {
-        Self { reason: None }
-    }
-
-    const fn generation_capacity_exceeded() -> Self {
-        Self {
-            reason: Some(PipelineFailureReason::GenerationCapacityExceeded),
-        }
-    }
-
-    const fn reason(self) -> Option<PipelineFailureReason> {
-        self.reason
+    fn capacity(needed_bytes: u64, limit_bytes: u64) -> Self {
+        Self::Capacity(
+            (needed_bytes > limit_bytes).then_some(codevetra_db::GenerationByteLimit {
+                needed_bytes,
+                limit_bytes,
+            }),
+        )
     }
 }
 
@@ -5189,13 +5229,13 @@ where
         clone_policy,
     } = request;
     if cancelled() {
-        return Err(ResolveGenerationFailure::unclassified());
+        return Err(ResolveGenerationFailure::Unclassified);
     }
     let working_limit = maximum_bytes
         .checked_mul(RESOLVE_WORKING_MULTIPLIER)
-        .ok_or_else(ResolveGenerationFailure::generation_capacity_exceeded)?;
+        .ok_or(ResolveGenerationFailure::Capacity(None))?;
     let mut budget = ResolveBudget::new(extracted.retained_bytes, working_limit)
-        .map_err(|_| ResolveGenerationFailure::generation_capacity_exceeded())?;
+        .map_err(|_| ResolveGenerationFailure::capacity(extracted.retained_bytes, working_limit))?;
     if !evidence_policy.retention.docstrings {
         for file in &mut extracted.files {
             for symbol in &mut file.symbols {
@@ -5232,8 +5272,9 @@ where
         ..ResolutionReport::default()
     };
     let mut facts = GenerationFacts::default();
-    reserve_generation_vectors(&mut facts, &extracted, &mut budget)
-        .map_err(|_| ResolveGenerationFailure::generation_capacity_exceeded())?;
+    reserve_generation_vectors(&mut facts, &extracted, &mut budget).map_err(|_| {
+        ResolveGenerationFailure::capacity(budget.charged_bytes, budget.maximum_bytes)
+    })?;
     let mut event_handlers = native_event_calls::HandlerIndex::default();
     {
         let mut output = ResolutionOutput {
@@ -5271,9 +5312,9 @@ where
     let measurement = facts
         .measure_retained_bytes(working_limit, &mut cancelled)
         .map_err(classify_resolve_measurement_failure)?;
-    budget
-        .charge(measurement.transient_bytes())
-        .map_err(|_| ResolveGenerationFailure::generation_capacity_exceeded())?;
+    budget.charge(measurement.transient_bytes()).map_err(|_| {
+        ResolveGenerationFailure::capacity(budget.charged_bytes, budget.maximum_bytes)
+    })?;
     report.retained_bytes = measurement.retained_bytes();
     report.charged_high_water_bytes = budget.charged_bytes;
     Ok((facts, report))
@@ -5303,9 +5344,9 @@ where
 
 fn classify_resolve_failure(budget: &ResolveBudget) -> ResolveGenerationFailure {
     if budget.charged_bytes > budget.maximum_bytes {
-        ResolveGenerationFailure::generation_capacity_exceeded()
+        ResolveGenerationFailure::capacity(budget.charged_bytes, budget.maximum_bytes)
     } else {
-        ResolveGenerationFailure::unclassified()
+        ResolveGenerationFailure::Unclassified
     }
 }
 
@@ -5313,11 +5354,12 @@ const fn classify_resolve_measurement_failure(
     error: GenerationMemoryModelError,
 ) -> ResolveGenerationFailure {
     match error {
-        GenerationMemoryModelError::RetainedLimit => {
-            ResolveGenerationFailure::generation_capacity_exceeded()
+        GenerationMemoryModelError::RetainedLimit => ResolveGenerationFailure::Capacity(None),
+        GenerationMemoryModelError::MeasuredLimit(usage) => {
+            ResolveGenerationFailure::Capacity(Some(usage))
         }
         GenerationMemoryModelError::Cancelled | GenerationMemoryModelError::MetadataDepth => {
-            ResolveGenerationFailure::unclassified()
+            ResolveGenerationFailure::Unclassified
         }
     }
 }
@@ -21858,7 +21900,7 @@ export function secondClone(value: number) {
                 next >= CANCEL_AFTER_POLLS
             },
         );
-        assert_matches!(result, Err(ResolveGenerationFailure { reason: None }));
+        assert_matches!(result, Err(ResolveGenerationFailure::Unclassified));
         assert_eq!(polls.get(), CANCEL_AFTER_POLLS);
     }
 
@@ -21989,15 +22031,17 @@ export function secondClone(value: number) {
     #[test]
     fn resolve_measurement_classifies_only_the_retained_limit_as_capacity() {
         assert_eq!(
-            classify_resolve_measurement_failure(GenerationMemoryModelError::RetainedLimit)
-                .reason(),
-            Some(PipelineFailureReason::GenerationCapacityExceeded)
+            classify_resolve_measurement_failure(GenerationMemoryModelError::RetainedLimit),
+            ResolveGenerationFailure::Capacity(None)
         );
         for error in [
             GenerationMemoryModelError::Cancelled,
             GenerationMemoryModelError::MetadataDepth,
         ] {
-            assert_eq!(classify_resolve_measurement_failure(error).reason(), None);
+            assert_eq!(
+                classify_resolve_measurement_failure(error),
+                ResolveGenerationFailure::Unclassified
+            );
         }
     }
 
@@ -22593,6 +22637,14 @@ export function secondClone(value: number) {
             error.reason(),
             Some(PipelineFailureReason::GenerationCapacityExceeded)
         );
+        let NativePipelineError::Capacity(detail) = error else {
+            panic!("missing resolve charge")
+        };
+        assert_eq!(
+            detail.capacity.usage.limit_bytes,
+            REJECTING_GENERATION_BYTES * 4
+        );
+        assert!(detail.capacity.usage.needed_bytes > detail.capacity.usage.limit_bytes);
         drop(cancellation);
         let report = tasks
             .close_abort_and_reap_retained(Instant::now() + TEST_TIMEOUT)
@@ -22659,13 +22711,23 @@ export function secondClone(value: number) {
             config_with_generation_limit(SERIAL_WORKERS, REJECTING_GENERATION_BYTES),
         )
         .await;
-        assert_matches!(
-            result,
-            Err(NativePipelineError::StageWithReason {
-                stage: PipelineStage::Parse,
-                reason: PipelineFailureReason::GenerationCapacityExceeded,
-            })
+        let Err(error) = result else {
+            panic!("parse admitted an oversized generation")
+        };
+        assert_eq!(error.stage(), PipelineStage::Parse);
+        assert_eq!(
+            error.reason(),
+            Some(PipelineFailureReason::GenerationCapacityExceeded)
         );
+        let NativePipelineError::Capacity(detail) = error else {
+            panic!("missing measured charge")
+        };
+        assert_eq!(
+            detail.capacity.usage.limit_bytes,
+            REJECTING_GENERATION_BYTES
+        );
+        assert!(detail.capacity.usage.needed_bytes > REJECTING_GENERATION_BYTES);
+        assert!(detail.path.is_some());
         drop(cancellation);
         let report = tasks
             .close_abort_and_reap_retained(Instant::now() + TEST_TIMEOUT)

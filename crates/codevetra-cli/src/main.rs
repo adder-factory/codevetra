@@ -148,6 +148,9 @@ enum Command {
     /// across processes using the same home (1 to 4, default 1). Waiting
     /// consumes the index deadline and leaves snapshot reads available.
     /// `CODEVETRA_ROCKSDB_MEMORY_MIB` sets the owner's shared block cache target (8 to 4096 MiB, default 64).
+    /// Measured capacity errors include the stage, needed bytes, limit and
+    /// largest source languages. Exclude generated caches with --exclude
+    /// or .codevetraignore.
     #[command(visible_alias = "quickstart")]
     Index {
         #[command(flatten)]
@@ -182,6 +185,12 @@ enum Command {
     },
     /// Report current counts, source freshness, index completeness, skipped items and the last failed index attempt.
     /// Includes the serving process's `RocksDB` cache target in MiB (`autoSync.rocksdbMemoryMiB` in JSON).
+    ///
+    /// watcherService reports registration and running state separately.
+    /// An unmanaged watcher has no saved CodeVetra service. Five capacity
+    /// failures or five repeated index errors pause fast retries across edits.
+    /// autoSyncSuspension gives the reason, since and nextRetryAt in Unix ms.
+    /// If no retry is scheduled, fix the cause and run codevetra index.
     Status {
         /// Existing project root whose state should be inspected.
         #[arg(default_value = ".")]
@@ -3424,6 +3433,11 @@ async fn run_status(input: StatusRunInput) -> Result<ExitCode, String> {
     if result.is_error() {
         return Ok(ExitCode::FAILURE);
     }
+    if !input.json {
+        for message in result.additional_text() {
+            eprintln!("{message}");
+        }
+    }
     let mut value = rocks_cli::owner::status_fields(result)?;
     if input.json {
         // This evidence comes from the invoked CLI. The top-level version and
@@ -3466,6 +3480,8 @@ fn render_status_text(value: &Value) {
             "{}",
             watcher_summary(
                 watcher["registration"].as_str().unwrap_or("unavailable"),
+                watcher["running"].as_bool(),
+                watcher["pid"].as_u64(),
                 watcher["idleExitSeconds"].as_u64(),
                 watcher["logPath"]
                     .as_str()
@@ -4148,6 +4164,9 @@ impl DoctorIndexDiagnostics {
                 "Last failed generation at {} during {} ({})",
                 failure.time, failure.stage, failure.code
             );
+            if let Some(capacity) = &failure.capacity {
+                let _ = write!(output, " ({})", capacity.usage);
+            }
             if let Some(location) = &failure.location {
                 let _ = write!(output, " in {}", location.path.as_str().escape_debug());
             }
@@ -5235,6 +5254,8 @@ fn doctor_fail(
 
 fn watcher_summary(
     registration: &str,
+    running: Option<bool>,
+    pid: Option<u64>,
     idle: Option<u64>,
     log: &str,
     reason: Option<&str>,
@@ -5242,7 +5263,13 @@ fn watcher_summary(
     let idle = idle.map_or_else(String::new, |s| format!(", idle exit after {s}s"));
     let availability =
         reason.map_or_else(String::new, |reason| format!(" (unavailable: {reason})"));
-    format!("Watcher registration {registration}{idle}. Managed log: {log}{availability}")
+    let activity = match (running, pid) {
+        (Some(true), Some(pid)) => format!(", running (PID {pid})"),
+        (Some(true), None) => ", running".to_owned(),
+        (Some(false), _) => ", stopped".to_owned(),
+        (None, _) => ", activity unknown".to_owned(),
+    };
+    format!("Watcher registration {registration}{activity}{idle}. Managed log: {log}{availability}")
 }
 
 fn render_doctor_report(report: &DoctorReport) -> String {
@@ -5253,6 +5280,8 @@ fn render_doctor_report(report: &DoctorReport) -> String {
             "{}",
             watcher_summary(
                 &watcher.registration,
+                watcher.running,
+                watcher.pid.map(|pid| u64::from(pid.get())),
                 watcher.idle_exit_seconds,
                 &watcher.log_path,
                 watcher.log_unavailable_reason.as_deref(),

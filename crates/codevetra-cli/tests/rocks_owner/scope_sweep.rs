@@ -70,7 +70,16 @@ fn git(root: &Path, args: &[&str]) -> TestResult {
     Ok(())
 }
 
-pub(super) async fn fixture(root: &Path) -> Result<McpProcess, Box<dyn Error>> {
+async fn fixture(root: &Path) -> Result<McpProcess, Box<dyn Error>> {
+    indexed_fixture(root).await?;
+    McpProcess::open(
+        root,
+        &["serve", "--mcp", "--profile", "full", "--no-auto-sync"],
+    )
+    .await
+}
+
+pub(super) async fn indexed_fixture(root: &Path) -> TestResult {
     fs::create_dir(root.join("src"))?;
     for (path, source) in FILES {
         fs::write(root.join(path), source)?;
@@ -105,11 +114,7 @@ pub(super) async fn fixture(root: &Path) -> Result<McpProcess, Box<dyn Error>> {
     seed_summaries(runtime.database()).await?;
     seed_vectors(runtime.database()).await?;
     runtime.close().await?;
-    McpProcess::open(
-        root,
-        &["serve", "--mcp", "--profile", "full", "--no-auto-sync"],
-    )
-    .await
+    Ok(())
 }
 
 async fn seed_summaries(db: &codevetra_db::NativeDatabase) -> TestResult {

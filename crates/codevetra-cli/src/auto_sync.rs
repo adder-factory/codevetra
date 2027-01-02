@@ -34,6 +34,8 @@ mod runtime;
 use embedding::AutoSyncEmbeddingStatus;
 use runtime::SyncProject;
 #[cfg(test)]
+mod capacity_tests;
+#[cfg(test)]
 mod embedding_tests;
 #[cfg(test)]
 mod rocks_tests;
@@ -54,6 +56,11 @@ const TRANSIENT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const MAXIMUM_RETRY_INTERVAL: Duration = Duration::from_mins(15);
 const MAXIMUM_AUTOMATIC_ATTEMPTS_PER_REVISION: u8 = 5;
 const MAXIMUM_REPEATED_AUTOMATIC_FAILURES: u8 = 5;
+const SUSPENDED_RETRY_INTERVALS: [Duration; 3] = [
+    Duration::from_hours(1),
+    Duration::from_hours(6),
+    Duration::from_hours(24),
+];
 
 /// Live filesystem watcher plus periodic missed-event reconciliation for one project runtime.
 pub(crate) struct ProjectAutoSync {
@@ -65,7 +72,40 @@ pub(crate) struct ProjectAutoSync {
     state: Arc<AutoSyncState>,
 }
 
+/// A socket can observe a watcher without keeping the task or its project alive.
+#[derive(Clone, Default)]
+pub(crate) struct WatcherProbe(std::sync::Weak<AutoSyncState>);
+
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WatcherActivity {
+    Inactive,
+    Session,
+    Headless(crate::watch_policy::IdleExit),
+}
+
+impl WatcherProbe {
+    pub(crate) fn activity(&self) -> WatcherActivity {
+        let Some(state) = self
+            .0
+            .upgrade()
+            .filter(|state| state.active.load(Ordering::Acquire))
+        else {
+            return WatcherActivity::Inactive;
+        };
+        state
+            .watch_policy
+            .as_ref()
+            .map_or(WatcherActivity::Session, |policy| {
+                WatcherActivity::Headless(policy.idle_exit())
+            })
+    }
+}
+
 impl ProjectAutoSync {
+    pub(crate) fn probe(&self) -> WatcherProbe {
+        WatcherProbe(Arc::downgrade(&self.state))
+    }
     #[cfg(test)]
     pub(crate) fn start<Project: SyncProject + 'static>(
         runtime: Arc<Project>,
@@ -126,6 +166,18 @@ impl ProjectAutoSync {
             cancellation,
             task: Mutex::new(Some(task)),
             state,
+        })
+    }
+
+    pub(crate) fn suspension(&self) -> Option<Suspension> {
+        let status = self.state.failure_status();
+        if !status.retry_suppressed || !self.state.active.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(Suspension {
+            reason: status.last_error_code?,
+            since: status.suspended_since?,
+            next_retry_at: status.next_retry_at,
         })
     }
 
@@ -227,7 +279,16 @@ impl Drop for ProjectAutoSync {
 }
 
 #[derive(Default)]
+enum RetryClock {
+    #[default]
+    Wall,
+    #[cfg(test)]
+    Paused { start: Instant, unix_ms: u64 },
+}
+
+#[derive(Default)]
 struct AutoSyncState {
+    retry_clock: RetryClock,
     shutdown: Option<watch::Receiver<bool>>,
     memory: crate::owner_memory::Budget,
     watch_policy: Option<crate::watch_policy::WatchPolicy>,
@@ -248,6 +309,7 @@ struct AutoSyncState {
     last_incremental_files: AtomicU64,
     last_index_profile: RwLock<Option<codevetra_agent::IndexProfile>>,
     failure: RwLock<AutoSyncFailureState>,
+    ignore_marker_changed: AtomicBool,
     embedding: embedding::EmbeddingFollower,
     biomarkers: biomarkers::Refreshes,
 }
@@ -258,6 +320,7 @@ struct AutoSyncFailureStatus {
     last_cleanup_failure_code: Option<&'static str>,
     last_failure_at: Option<u64>,
     next_retry_at: Option<u64>,
+    suspended_since: Option<u64>,
     attempts: u8,
     retry_suppressed: bool,
     repeated_failure_error_code: Option<&'static str>,
@@ -270,6 +333,7 @@ struct AutoSyncFailureStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AutoSyncFailureState {
     failed_revision: Option<FailedRevision>,
+    observed_inputs: Option<codevetra_agent::ProjectWatchInputs>,
     persistent_revision_attempts: u8,
     status: AutoSyncFailureStatus,
     first_interrupted_read: Option<u64>,
@@ -285,6 +349,8 @@ pub(crate) struct AutoSyncFailureEvent {
     stage: &'static str,
     path: Option<codevetra_domain::NormalizedPath>,
     error_class: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capacity: Option<codevetra_db::GenerationCapacity>,
     retry_succeeded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     operation_id: Option<u64>,
@@ -296,6 +362,16 @@ pub(crate) struct AutoSyncFailureEvent {
 }
 
 impl AutoSyncFailureState {
+    fn reset_retry(&mut self) {
+        self.failed_revision = None;
+        self.persistent_revision_attempts = 0;
+        self.status = AutoSyncFailureStatus::default();
+    }
+
+    fn revision_changed(&self, revision: &ContentDigest) -> bool {
+        matches!(&self.failed_revision, Some(FailedRevision::Known(old)) if old != revision)
+    }
+
     fn next_revision_attempts(&self, revision: &FailedRevision, error: &ProjectError) -> (u8, u8) {
         let (attempts, persistent_attempts) = if self.failed_revision.as_ref() == Some(revision) {
             (self.status.attempts, self.persistent_revision_attempts)
@@ -325,6 +401,14 @@ enum EventSyncRoute {
 }
 
 impl AutoSyncState {
+    fn retry_now(&self) -> u64 {
+        match self.retry_clock {
+            RetryClock::Wall => unix_millis(),
+            #[cfg(test)]
+            RetryClock::Paused { start, unix_ms } => retry_at(unix_ms, start.elapsed()),
+        }
+    }
+
     fn retention_attempt_allowed(&self, now: u64) -> bool {
         now >= self.next_retention_at.load(Ordering::Acquire)
     }
@@ -369,17 +453,29 @@ impl AutoSyncState {
 
     fn automatic_attempt_allowed(&self, revision: &ContentDigest, now: u64) -> bool {
         self.failure.read().map_or(true, |failure| {
-            if failure.status.capacity_retry_suppressed
-                || failure.status.repeated_failure_retry_suppressed
-            {
-                return false;
-            }
-            match failure.failed_revision.as_ref() {
-                Some(FailedRevision::Known(failed_revision)) if failed_revision != revision => true,
-                Some(_) => retry_allowed(failure.status, now),
-                None => true,
-            }
+            retry_allowed(failure.status, now)
+                || (!failure.status.cross_revision_guard() && failure.revision_changed(revision))
         })
+    }
+
+    fn observe_inputs(&self, inputs: codevetra_agent::ProjectWatchInputs) {
+        if let Ok(mut failure) = self.failure.write() {
+            if failure.observed_inputs.as_ref().is_some_and(|previous| {
+                previous.settings != inputs.settings
+                    || (failure.status.retry_suppressed
+                        && previous.admitted_paths != inputs.admitted_paths)
+            }) {
+                failure.reset_retry();
+            }
+            failure.observed_inputs = Some(inputs);
+        }
+    }
+
+    fn begin_attempt(&self) {
+        if let Ok(mut failure) = self.failure.write() {
+            // Consume just the deadline. A slow attempt remains suspended until recovery.
+            failure.status.next_retry_at = None;
+        }
     }
 
     fn event_sync_route(&self, now: u64) -> EventSyncRoute {
@@ -389,7 +485,10 @@ impl AutoSyncState {
                 match failure.failed_revision.as_ref() {
                     None => EventSyncRoute::DirectIndex,
                     Some(FailedRevision::Known(_)) => EventSyncRoute::CheckFreshness,
-                    Some(FailedRevision::Unknown) if retry_allowed(failure.status, now) => {
+                    Some(FailedRevision::Unknown)
+                        if failure.status.retry_suppressed
+                            || retry_allowed(failure.status, now) =>
+                    {
                         EventSyncRoute::CheckFreshness
                     }
                     Some(FailedRevision::Unknown) => EventSyncRoute::WaitForRetry,
@@ -398,12 +497,7 @@ impl AutoSyncState {
     }
 
     fn reconciliation_probe_allowed(&self, now: u64) -> bool {
-        self.failure.read().map_or(true, |failure| {
-            !matches!(
-                failure.failed_revision.as_ref(),
-                Some(FailedRevision::Unknown)
-            ) || retry_allowed(failure.status, now)
-        })
+        self.event_sync_route(now) != EventSyncRoute::WaitForRetry
     }
 
     fn record_index_success(&self) {
@@ -416,10 +510,9 @@ impl AutoSyncState {
                 self.errors.fetch_add(1, Ordering::AcqRel);
                 failure.remember(event);
             }
-            self.recovered(&mut failure, unix_millis());
-            failure.failed_revision = None;
-            failure.persistent_revision_attempts = 0;
-            failure.status = AutoSyncFailureStatus::default();
+            self.recovered(&mut failure, self.retry_now());
+            failure.reset_retry();
+            failure.observed_inputs = None;
         }
     }
 
@@ -454,71 +547,121 @@ impl AutoSyncState {
         let Ok(mut failure) = self.failure.write() else {
             return;
         };
+        if matches!(revision, FailedRevision::Unknown)
+            && event.code == failure::STATUS_FAILED
+            && failure.status.retry_suppressed
+        {
+            // An unavailable probe cannot prove the admitted revision changed.
+            // Keep the original schedule, but never spin on a past deadline.
+            if failure.status.next_retry_at.is_some_and(|at| at <= now) {
+                failure.status.next_retry_at = Some(retry_at(now, INITIAL_RETRY_INTERVAL));
+            }
+            failure.remember(event);
+            return;
+        }
         let (attempts, persistent_revision_attempts) =
             failure.next_revision_attempts(&revision, error);
-        let error_code = event.code;
-        let transient = recoverable_index_interruption(error);
-        let (
-            repeated_failure_error_code,
-            repeated_failure_attempts,
-            repeated_failure_retry_suppressed,
-        ) = if transient || error_code == failure::STATUS_FAILED {
-            (
-                failure.status.repeated_failure_error_code,
-                failure.status.repeated_failure_attempts,
-                failure.status.repeated_failure_retry_suppressed,
-            )
-        } else {
-            let repeated_failure_attempts =
-                if failure.status.repeated_failure_error_code == Some(error_code) {
-                    failure.status.repeated_failure_attempts.saturating_add(1)
-                } else {
-                    1
-                };
-            (
-                Some(error_code),
-                repeated_failure_attempts,
-                repeated_failure_attempts >= MAXIMUM_REPEATED_AUTOMATIC_FAILURES,
-            )
-        };
-        let capacity_failure_attempts = if is_generation_capacity_failure(error) {
-            failure.status.capacity_failure_attempts.saturating_add(1)
-        } else {
-            failure.status.capacity_failure_attempts
-        };
-        let capacity_retry_suppressed =
-            capacity_failure_attempts >= MAXIMUM_AUTOMATIC_ATTEMPTS_PER_REVISION;
-        let retry_suppressed = capacity_retry_suppressed
-            || repeated_failure_retry_suppressed
-            || (matches!(&revision, FailedRevision::Known(_))
-                && persistent_revision_attempts >= MAXIMUM_AUTOMATIC_ATTEMPTS_PER_REVISION);
-        let interval = if matches!(error, ProjectError::IndexRetentionBacklog) {
-            retry_interval(attempts)
-        } else if transient {
-            TRANSIENT_RETRY_INTERVAL
-                .saturating_mul(2_u32.saturating_pow(u32::from(attempts.saturating_sub(1)).min(4)))
-                .min(INITIAL_RETRY_INTERVAL)
-        } else {
-            retry_interval(persistent_revision_attempts)
-        };
-        let next_retry_at = (!retry_suppressed)
-            .then(|| now.saturating_add(interval.as_millis().try_into().unwrap_or(u64::MAX)));
+        let status = &mut failure.status;
+        status.attempts = attempts;
+        status.last_error_code = Some(event.code);
+        status.last_cleanup_failure_code = cleanup_code;
+        status.last_failure_at = Some(now);
+        status.schedule(
+            error,
+            event.code,
+            now,
+            &revision,
+            persistent_revision_attempts,
+        );
         failure.remember(event);
         failure.failed_revision = Some(revision);
         failure.persistent_revision_attempts = persistent_revision_attempts;
-        failure.status = AutoSyncFailureStatus {
-            last_error_code: Some(error_code),
-            last_cleanup_failure_code: cleanup_code,
-            last_failure_at: Some(now),
-            next_retry_at,
-            attempts,
-            retry_suppressed,
-            repeated_failure_error_code,
-            repeated_failure_attempts,
-            repeated_failure_retry_suppressed,
-            capacity_failure_attempts,
-            capacity_retry_suppressed,
+    }
+}
+
+impl AutoSyncFailureStatus {
+    const fn cross_revision_guard(&self) -> bool {
+        self.capacity_retry_suppressed || self.repeated_failure_retry_suppressed
+    }
+
+    fn schedule(
+        &mut self,
+        error: &ProjectError,
+        code: &'static str,
+        now: u64,
+        revision: &FailedRevision,
+        persistent_attempts: u8,
+    ) {
+        let capacity = is_generation_capacity_failure(error);
+        let transient = recoverable_index_interruption(error);
+        if !transient && code != failure::STATUS_FAILED {
+            self.record_repeated(code, capacity);
+        }
+        if capacity {
+            self.capacity_failure_attempts = self.capacity_failure_attempts.saturating_add(1);
+        }
+        self.capacity_retry_suppressed =
+            self.capacity_failure_attempts >= MAXIMUM_AUTOMATIC_ATTEMPTS_PER_REVISION;
+        self.retry_suppressed = self.cross_revision_guard()
+            || (!capacity
+                && matches!(revision, FailedRevision::Known(_))
+                && persistent_attempts >= MAXIMUM_AUTOMATIC_ATTEMPTS_PER_REVISION);
+        self.suspended_since = self
+            .retry_suppressed
+            .then_some(self.suspended_since.unwrap_or(now));
+        self.next_retry_at = self
+            .next_interval(error, transient, persistent_attempts)
+            .map(|interval| retry_at(now, interval));
+    }
+
+    fn record_repeated(&mut self, code: &'static str, capacity: bool) {
+        self.repeated_failure_attempts = if self.repeated_failure_error_code == Some(code) {
+            self.repeated_failure_attempts.saturating_add(1)
+        } else {
+            1
         };
+        self.repeated_failure_error_code = Some(code);
+        // Only the capacity schedule owns a repeated generation bound.
+        self.repeated_failure_retry_suppressed =
+            !capacity && self.repeated_failure_attempts >= MAXIMUM_REPEATED_AUTOMATIC_FAILURES;
+    }
+
+    fn next_interval(
+        &self,
+        error: &ProjectError,
+        transient: bool,
+        persistent_attempts: u8,
+    ) -> Option<Duration> {
+        if self.retry_suppressed {
+            let step = if self.capacity_retry_suppressed {
+                self.capacity_failure_attempts
+                    .saturating_sub(MAXIMUM_AUTOMATIC_ATTEMPTS_PER_REVISION)
+            } else if self.repeated_failure_retry_suppressed {
+                self.repeated_failure_attempts
+                    .saturating_sub(MAXIMUM_REPEATED_AUTOMATIC_FAILURES)
+            } else {
+                // Different persistent errors exhausted just this revision.
+                return None;
+            };
+            let [first, second, daily] = SUSPENDED_RETRY_INTERVALS;
+            return Some(match step {
+                0 => first,
+                1 => second,
+                _ => daily,
+            });
+        }
+        if matches!(error, ProjectError::IndexRetentionBacklog) {
+            return Some(retry_interval(self.attempts));
+        }
+        if transient {
+            let exponent = u32::from(self.attempts.saturating_sub(1)).min(4);
+            return Some(
+                TRANSIENT_RETRY_INTERVAL
+                    .saturating_mul(2_u32.saturating_pow(exponent))
+                    .min(INITIAL_RETRY_INTERVAL),
+            );
+        }
+        Some(retry_interval(persistent_attempts))
     }
 }
 
@@ -542,7 +685,37 @@ fn recoverable_index_interruption(error: &ProjectError) -> bool {
 }
 
 fn retry_allowed(status: AutoSyncFailureStatus, now: u64) -> bool {
-    !status.retry_suppressed && status.next_retry_at.is_none_or(|deadline| now >= deadline)
+    status
+        .next_retry_at
+        .map_or(!status.retry_suppressed, |deadline| now >= deadline)
+}
+
+fn retry_at(now: u64, interval: Duration) -> u64 {
+    now.saturating_add(interval.as_millis().try_into().unwrap_or(u64::MAX))
+}
+
+/// Compact freshness warning for the project that actually answered a tool call.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Suspension {
+    reason: &'static str,
+    since: u64,
+    next_retry_at: Option<u64>,
+}
+
+impl std::fmt::Display for Suspension {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "auto-sync suspended since {} (Unix ms), reason {}",
+            self.since, self.reason
+        )?;
+        if let Some(at) = self.next_retry_at {
+            write!(f, ", next retry at {at} (Unix ms)")
+        } else {
+            f.write_str(". Run codevetra index for an explicit retry.")
+        }
+    }
 }
 
 /// Watcher health with validated project-relative file diagnostics.
@@ -602,15 +775,15 @@ pub(crate) struct AutoSyncStatus {
     pub next_retry_at: Option<u64>,
     /// Automatic failures recorded for the current known or unavailable-revision bucket.
     pub failed_revision_attempts: u8,
-    /// True after either the current revision or the cross-revision capacity circuit is exhausted.
+    /// Fast retries paused for this revision, repeated errors or generation capacity.
     pub retry_suppressed: AutoSyncSuppression,
     /// Consecutive automatic index failures with the same stable error code across revisions.
     pub repeated_failure_attempts: u8,
     /// True after one stable failure code trips the cross-revision automatic-index circuit.
     pub repeated_failure_retry_suppressed: AutoSyncSuppression,
-    /// Generation-capacity failures observed since the last successful automatic index.
+    /// Generation-capacity failures since recovery or re-arming.
     pub capacity_failure_attempts: u8,
-    /// True after capacity failures trip the cross-revision automatic-index circuit breaker.
+    /// Fast capacity retries paused across content edits until recovery or re-arming.
     pub capacity_retry_suppressed: AutoSyncSuppression,
     /// Exact project setting that bounded the unresolved capacity failure.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -705,18 +878,18 @@ fn watcher_handler(context: WatcherContext) -> impl FnMut(notify::Result<Event>)
     } = context;
     move |result| match result {
         Ok(event) if event_relevant(&root, &event, &filter) => {
-            if event.need_rescan() || event_changes_config(&root, &event) {
-                match ProjectWatchFilter::load(&root) {
-                    Ok(reloaded) => match filter.write() {
-                        Ok(mut current) => *current = reloaded,
-                        Err(_) => {
-                            state.errors.fetch_add(1, Ordering::AcqRel);
-                        }
-                    },
-                    Err(_) => {
-                        state.errors.fetch_add(1, Ordering::AcqRel);
-                    }
-                }
+            let config = event_changes_config(&root, &event);
+            if (event.need_rescan() || config) && !reload_filter(&root, &filter) {
+                state.errors.fetch_add(1, Ordering::AcqRel);
+            }
+            if event
+                .paths
+                .iter()
+                .any(|path| path.strip_prefix(&root).is_ok_and(ignore_marker))
+            {
+                // Markers can change without affecting membership. For config files
+                // compare parsed settings in the scan so unchanged saves do nothing.
+                state.ignore_marker_changed.store(true, Ordering::Release);
             }
             state.events.fetch_add(1, Ordering::AcqRel);
             queue_source_work(&events, &state);
@@ -727,6 +900,17 @@ fn watcher_handler(context: WatcherContext) -> impl FnMut(notify::Result<Event>)
             queue_source_work(&events, &state);
         }
     }
+}
+
+fn reload_filter(root: &Path, filter: &RwLock<ProjectWatchFilter>) -> bool {
+    let Ok(reloaded) = ProjectWatchFilter::load(root) else {
+        return false;
+    };
+    let Ok(mut current) = filter.write() else {
+        return false;
+    };
+    *current = reloaded;
+    true
 }
 
 fn queue_source_work(
@@ -857,7 +1041,7 @@ async fn run_watch_sync(runtime: &Arc<dyn SyncProject>, input: AutoSyncTask) {
     loop {
         let retry_at = state.failure_status().next_retry_at;
         let retry_delay = retry_at.map_or(RECONCILIATION_INTERVAL, |deadline| {
-            Duration::from_millis(deadline.saturating_sub(unix_millis()))
+            Duration::from_millis(deadline.saturating_sub(state.retry_now()))
         });
         tokio::select! {
             biased;
@@ -897,7 +1081,7 @@ async fn run_watch_sync(runtime: &Arc<dyn SyncProject>, input: AutoSyncTask) {
 
 async fn reconcile<Project: SyncProject + ?Sized>(runtime: &Arc<Project>, state: &AutoSyncState) {
     state.reconciliations.fetch_add(1, Ordering::AcqRel);
-    if state.reconciliation_probe_allowed(unix_millis()) {
+    if state.reconciliation_probe_allowed(state.retry_now()) {
         synchronize_if_stale(runtime, state).await;
     }
 }
@@ -922,17 +1106,12 @@ async fn synchronize_if_stale<Project: SyncProject + ?Sized>(
     runtime: &Arc<Project>,
     state: &AutoSyncState,
 ) {
-    let now = unix_millis();
     match probe(runtime, state).await {
-        Ok(status)
-            if !status.fresh
-                && state.automatic_attempt_allowed(&status.live_source_revision, now) =>
-        {
-            synchronize(runtime, state, Some(status.live_source_revision)).await;
-        }
+        Ok(status) if status.fresh => state.record_index_success(),
         Ok(status) => {
-            if status.fresh {
-                state.record_index_success();
+            state.observe_inputs(status.inputs);
+            if state.automatic_attempt_allowed(&status.live_source_revision, state.retry_now()) {
+                synchronize(runtime, state, Some(status.live_source_revision)).await;
             }
         }
         Err(error) => state.status_failure(&error, true).await,
@@ -943,7 +1122,12 @@ async fn synchronize_after_event<Project: SyncProject + ?Sized>(
     runtime: &Arc<Project>,
     state: &AutoSyncState,
 ) {
-    match state.event_sync_route(unix_millis()) {
+    if state.ignore_marker_changed.swap(false, Ordering::AcqRel)
+        && let Ok(mut failure) = state.failure.write()
+    {
+        failure.reset_retry();
+    }
+    match state.event_sync_route(state.retry_now()) {
         EventSyncRoute::DirectIndex => synchronize(runtime, state, None).await,
         EventSyncRoute::CheckFreshness => synchronize_if_stale(runtime, state).await,
         EventSyncRoute::WaitForRetry => {}
@@ -984,6 +1168,7 @@ async fn synchronize<Project: SyncProject + ?Sized>(
     state: &AutoSyncState,
     revision: Option<ContentDigest>,
 ) {
+    state.begin_attempt();
     state.sync_attempts.fetch_add(1, Ordering::AcqRel);
     state.embedding.synchronizing(true);
     let started = Instant::now();
@@ -1040,7 +1225,7 @@ async fn record_sync_failure<Project: SyncProject + ?Sized>(
     failure: &IndexFailure,
     observed: &crate::watch_policy::Observation,
 ) {
-    let mut event = AutoSyncFailureEvent::index(failure, observed, unix_millis());
+    let mut event = AutoSyncFailureEvent::index(failure, observed, state.retry_now());
     let mut probe_error = None;
     let revision = match revision {
         Some(revision) => FailedRevision::Known(revision),
@@ -1049,7 +1234,10 @@ async fn record_sync_failure<Project: SyncProject + ?Sized>(
                 event.retry_succeeded = true;
                 FailedRevision::Unknown
             }
-            Ok(status) => FailedRevision::Known(status.live_source_revision),
+            Ok(status) => {
+                state.observe_inputs(status.inputs);
+                FailedRevision::Known(status.live_source_revision)
+            }
             Err(error) => {
                 probe_error = Some(error);
                 FailedRevision::Unknown
@@ -1115,9 +1303,17 @@ fn relevant_relative_path(path: &Path, filter: &RwLock<ProjectWatchFilter>) -> b
     if normalized.starts_with(".codevetra/") {
         return false;
     }
-    filter
-        .read()
-        .map_or(true, |current| current.relevant_relative_path(path))
+    ignore_marker(path)
+        || filter
+            .read()
+            .map_or(true, |current| current.relevant_relative_path(path))
+}
+
+fn ignore_marker(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(".codevetraignore" | ".cartographignore")
+    )
 }
 
 fn event_changes_config(root: &Path, event: &Event) -> bool {
@@ -1549,8 +1745,11 @@ mod tests {
         let exhausted = state.failure_status();
         assert!(exhausted.retry_suppressed);
         assert!(exhausted.capacity_retry_suppressed);
-        assert_eq!(exhausted.next_retry_at, None);
-        assert!(!state.automatic_attempt_allowed(&unseen_revision, u64::MAX));
+        let last_revision =
+            ContentDigest::from_bytes([MAXIMUM_AUTOMATIC_ATTEMPTS_PER_REVISION; 32]);
+        assert_eq!(exhausted.next_retry_at, Some(now + 3_600_000));
+        assert!(!state.automatic_attempt_allowed(&last_revision, now));
+        assert!(!state.automatic_attempt_allowed(&unseen_revision, now));
 
         state.record_unknown_failure(&ProjectError::StatusFailed.into(), now);
         let status_gap = state.failure_status();
@@ -1559,7 +1758,9 @@ mod tests {
             MAXIMUM_AUTOMATIC_ATTEMPTS_PER_REVISION
         );
         assert!(status_gap.capacity_retry_suppressed);
-        assert!(!state.automatic_attempt_allowed(&unseen_revision, u64::MAX));
+        assert_eq!(status_gap.next_retry_at, exhausted.next_retry_at);
+        assert!(!state.automatic_attempt_allowed(&last_revision, now));
+        assert!(!state.automatic_attempt_allowed(&unseen_revision, now));
 
         state.record_index_success();
         assert!(state.automatic_attempt_allowed(&unseen_revision, now));
@@ -1591,8 +1792,9 @@ mod tests {
         let exhausted = state.failure_status();
         assert!(exhausted.retry_suppressed);
         assert!(exhausted.repeated_failure_retry_suppressed);
-        assert_eq!(exhausted.next_retry_at, None);
-        assert!(!state.automatic_attempt_allowed(&unseen_revision, u64::MAX));
+        assert_eq!(exhausted.next_retry_at, Some(now + 3_600_000));
+        assert!(!state.automatic_attempt_allowed(&unseen_revision, now));
+        assert!(state.automatic_attempt_allowed(&unseen_revision, now + 3_600_000));
 
         state.record_index_success();
         assert!(state.automatic_attempt_allowed(&unseen_revision, now));

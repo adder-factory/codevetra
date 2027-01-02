@@ -319,7 +319,7 @@ fn method_lookup_work(language: &str, count: usize) -> u64 {
     assert_method_targets(&facts, language, count);
     let stop = polls.saturating_sub(8);
     let (cancelled, actual) = counted_resolution(&inputs, Some(stop));
-    assert_matches!(cancelled, Err(ResolveGenerationFailure { reason: None }));
+    assert_matches!(cancelled, Err(ResolveGenerationFailure::Unclassified));
     assert_eq!(actual, stop);
     polls
         .checked_sub(baseline_polls)

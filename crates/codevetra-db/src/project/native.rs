@@ -162,7 +162,24 @@ impl NativeDatabase {
         code: &'static str,
         path: Option<codevetra_domain::NormalizedPath>,
     ) -> Result<(), StorageError> {
-        if !FailedGeneration::valid_token(stage) || !FailedGeneration::valid_token(code) {
+        self.record_index_failure_with_capacity(stage, code, path, None)
+            .await
+    }
+
+    /// Save the measured bound alongside the ordinary failure receipt.
+    /// # Errors
+    /// Rejects invalid failure details and returns storage or serialization errors.
+    pub async fn record_index_failure_with_capacity(
+        &self,
+        stage: &'static str,
+        code: &'static str,
+        path: Option<codevetra_domain::NormalizedPath>,
+        capacity: Option<crate::GenerationCapacity>,
+    ) -> Result<(), StorageError> {
+        if !FailedGeneration::valid_token(stage)
+            || !FailedGeneration::valid_token(code)
+            || capacity.as_ref().is_some_and(|detail| !detail.valid())
+        {
             return Err(StorageError::InvalidInput {
                 field: "index_failure",
             });
@@ -171,7 +188,7 @@ impl NativeDatabase {
             crate::rocks::StateAccess::write(None, 16_384, 1),
             move |transaction, _| {
                 let record = StoredIndexFailure {
-                    failure: FailedGeneration::new(stage, code, path),
+                    failure: FailedGeneration::new(stage, code, path, capacity),
                     published_sequence: Some(transaction.current_sequence()?.unwrap_or(0)),
                 };
                 let bytes = serde_json::to_vec(&record).map_err(|_| corrupt())?;
@@ -364,6 +381,25 @@ fn corrupt() -> RocksError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capacity_receipts_reject_an_unexceeded_limit_and_oversized_samples()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut record = serde_json::json!({
+            "time": "2026-01-02T00:00:00Z", "stage": "parse",
+            "code": "parse_generation_capacity_exceeded", "location": null,
+            "capacity": {"neededBytes": 128, "limitBytes": 128, "largestSources": []}
+        });
+        let load = |record: &serde_json::Value| {
+            serde_json::from_value::<StoredIndexFailure>(record.clone())
+        };
+        assert!(load(&record)?.for_snapshot(0, None).is_err());
+        record["capacity"]["neededBytes"] = 129.into();
+        let sample = serde_json::json!({"language":"rust","files":1,"sourceBytes":64});
+        record["capacity"]["largestSources"] = serde_json::json!(vec![sample; 4]);
+        assert!(load(&record)?.for_snapshot(0, None).is_err());
+        Ok(())
+    }
 
     #[test]
     fn failure_history_orders_legacy_timestamps_and_prefers_the_durable_sequence()

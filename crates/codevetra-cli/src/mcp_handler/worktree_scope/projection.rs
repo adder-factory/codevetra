@@ -662,7 +662,10 @@ fn reconcile_windows(fields: &mut Fields) {
 
 // Both trace and source allocation report their exact compact JSON size. Their existing
 // byte ceilings apply after projection, including any self-reported count digits.
-fn account_report(fields: &mut Fields, maximum: u64) -> Result<(), ToolError> {
+pub(in crate::mcp_handler) fn account_report(
+    fields: &mut Fields,
+    maximum: u64,
+) -> Result<(), ToolError> {
     let limit = usize::try_from(maximum).map_err(internal_error)?;
     for _ in 0..4 {
         let size = super::encoded_bytes(fields, limit).ok_or_else(|| {

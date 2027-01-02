@@ -358,7 +358,7 @@ fn repeated_salesforce_component_sites_resolve_with_linear_cancellable_work() {
         }
         for stop in [32, polls.saturating_sub(8)] {
             let (cancelled, actual) = counted_resolution(&fixtures, Some(stop));
-            assert_matches!(cancelled, Err(ResolveGenerationFailure { reason: None }));
+            assert_matches!(cancelled, Err(ResolveGenerationFailure::Unclassified));
             assert_eq!(actual, stop);
         }
         poll_counts.push(polls);

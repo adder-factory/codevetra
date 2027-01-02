@@ -229,6 +229,10 @@ const fn reduce_failure_reason_code(reason: PipelineFailureReason) -> &'static s
 pub const fn index_stage_failure_code(error: &ProjectError) -> Option<&'static str> {
     match error {
         ProjectError::IndexStageFailed { stage } => Some(pipeline_stage_failure_code(*stage)),
+        ProjectError::IndexCapacity(detail) => Some(pipeline_failure_reason_code(
+            detail.stage,
+            PipelineFailureReason::GenerationCapacityExceeded,
+        )),
         ProjectError::IndexStageFailedWithReason { stage, reason } => {
             Some(pipeline_failure_reason_code(*stage, *reason))
         }

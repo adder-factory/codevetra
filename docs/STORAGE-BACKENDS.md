@@ -149,6 +149,14 @@ async APIs do not enable Linux io_uring or RocksDB native AsyncIO.
 
 ## Graph publication and freshness
 
+The metadata record `last_failed_generation` retains a diagnosed failure
+and its ordering against publication. A measured generation bound adds
+`capacity` with the first rejected charge, stage limit and up to three
+languages by admitted source bytes. File-local admission preserves the
+normalized input in `location.path`. Older records without measurements
+remain readable. Retry counters and timers belong to the running watcher.
+Reopening storage never restores them from this record.
+
 Typed graph format 2 stores each symbol's PageRank and sampled betweenness in
 a separate eight-byte versioned record. A full rebuild compares declaration
 contents and scores independently. Reads join both records under one immutable

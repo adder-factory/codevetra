@@ -125,6 +125,9 @@ pub enum GenerationValidationError {
     /// Input, output, or conservative transient allocation exceeded policy.
     #[error("CodeVetra generation validation exceeded its retained-memory limit")]
     RetainedLimit,
+    /// A measured input, working or output charge exceeded its byte bound.
+    #[error(transparent)]
+    MeasuredLimit(#[from] crate::GenerationByteLimit),
 }
 
 impl From<GenerationMemoryModelError> for GenerationValidationError {
@@ -132,6 +135,7 @@ impl From<GenerationMemoryModelError> for GenerationValidationError {
         match error {
             GenerationMemoryModelError::Cancelled => Self::Cancelled,
             GenerationMemoryModelError::RetainedLimit => Self::RetainedLimit,
+            GenerationMemoryModelError::MeasuredLimit(limit) => Self::MeasuredLimit(limit),
             GenerationMemoryModelError::MetadataDepth => Self::Storage(invalid("metadata_depth")),
         }
     }
@@ -168,7 +172,11 @@ where
             .checked_add(measurement.transient_bytes())
             .ok_or(GenerationValidationError::RetainedLimit)?;
         if charged_bytes > self.limits.maximum_working_bytes {
-            return Err(GenerationValidationError::RetainedLimit);
+            return Err(crate::GenerationByteLimit {
+                needed_bytes: charged_bytes,
+                limit_bytes: self.limits.maximum_working_bytes,
+            }
+            .into());
         }
         self.input_bytes = measurement.retained_bytes();
         self.charged_bytes = charged_bytes;
@@ -190,7 +198,11 @@ where
             .checked_add(bytes)
             .ok_or(GenerationValidationError::RetainedLimit)?;
         if self.charged_bytes > self.limits.maximum_working_bytes {
-            return Err(GenerationValidationError::RetainedLimit);
+            return Err(crate::GenerationByteLimit {
+                needed_bytes: self.charged_bytes,
+                limit_bytes: self.limits.maximum_working_bytes,
+            }
+            .into());
         }
         Ok(())
     }
@@ -228,7 +240,8 @@ fn validate_and_reduce(facts: GenerationFacts) -> Result<CanonicalGenerationFact
             GenerationValidationError::Storage(error) => error,
             GenerationValidationError::ReferenceNameTooLong => invalid("reference_name"),
             GenerationValidationError::Cancelled => invalid("generation_validation_cancelled"),
-            GenerationValidationError::RetainedLimit => invalid("generation_retained_bytes"),
+            GenerationValidationError::RetainedLimit
+            | GenerationValidationError::MeasuredLimit(_) => invalid("generation_retained_bytes"),
         })
 }
 
@@ -2392,6 +2405,24 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[test]
+    fn capacity_reports_the_first_rejected_validation_charge()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limits = GenerationValidationLimits::new(64, 256)?;
+        let mut control = ValidationControl::new(limits, || false);
+        control.charge(250)?;
+        assert_eq!(
+            control.charge(8),
+            Err(GenerationValidationError::MeasuredLimit(
+                crate::GenerationByteLimit {
+                    needed_bytes: 258,
+                    limit_bytes: 256,
+                }
+            ))
+        );
+        Ok(())
     }
 
     #[test]

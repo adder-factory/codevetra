@@ -17,13 +17,13 @@ pub use native_extraction::{
     NativeExtractionStageConfig, NativeExtractionStageError, run_native_extraction_stage,
 };
 pub use native_pipeline::{
-    NativeGeneration, NativeGenerationBuild, NativeGenerationStorage, NativeLocalEditRequest,
-    NativeObservedFile, NativeObservedManifest, NativeParseCache, NativeParseCacheReport,
-    NativePipelineConfig, NativePipelineConfigError, NativePipelineDeadlines, NativePipelineError,
-    NativePipelineLimits, NativePipelineParallelism, NativePipelineReport, NativeRetainedLimits,
-    ScipOverlayInput, build_native_generation, build_native_generation_with_scip,
-    build_native_generation_with_scip_and_cache, native_parse_cache_contract_digest,
-    try_native_local_edit,
+    GenerationCapacityFailure, NativeGeneration, NativeGenerationBuild, NativeGenerationStorage,
+    NativeLocalEditRequest, NativeObservedFile, NativeObservedManifest, NativeParseCache,
+    NativeParseCacheReport, NativePipelineConfig, NativePipelineConfigError,
+    NativePipelineDeadlines, NativePipelineError, NativePipelineLimits, NativePipelineParallelism,
+    NativePipelineReport, NativeRetainedLimits, ScipOverlayInput, build_native_generation,
+    build_native_generation_with_scip, build_native_generation_with_scip_and_cache,
+    native_parse_cache_contract_digest, try_native_local_edit,
 };
 pub use progress::{
     CancellationReason, CancellationSignal, NativeIndexObserver, NativeIndexPhase, PipelineStage,
