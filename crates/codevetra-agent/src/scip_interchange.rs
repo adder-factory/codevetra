@@ -53,7 +53,9 @@ impl ScipExportRequest {
         })
     }
 
-    /// Override the complete repeatable-read and source-export timeout.
+    /// Override the deadline of the export's repeatable snapshot read, one storage
+    /// call. Source verification and the artifact write follow it; a caller bounds
+    /// the whole export with its own cancellation.
     /// # Errors
     ///
     /// Returns [`ProjectError::InvalidOptions`] when `timeout` is zero or
