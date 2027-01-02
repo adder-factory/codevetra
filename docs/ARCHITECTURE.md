@@ -24,6 +24,9 @@ repository rules for contributors.
   cancellation, subprocess output, and serialized responses.
 - Parallel work must reduce deterministically. Supported worker counts must
   produce identical logical facts, digests, and ordered retrieval evidence.
+- Share native index slots across processes using the same home. Keep
+  source scan admission independent so readers retain the last complete
+  snapshot. Check owner-scoped continuations at every concrete macro step.
 - Keep declaration ownership, reference location and resolution provenance
   distinct. A Rust impl can name a type in another file, and a local callable
   can shadow a project symbol without introducing a graph target. See the

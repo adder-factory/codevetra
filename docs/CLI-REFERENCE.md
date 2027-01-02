@@ -170,6 +170,11 @@ in [MCP usage](MCP-USAGE.md#querying-an-indexed-checkout-from-a-different-worktr
 
 ### Index failure reporting
 
+`index` shares `CODEVETRA_HOST_INDEX_SLOTS` with automatic indexing and
+admin jobs under the same home. Slot waits use the existing index deadline
+and honor cancellation. Readers can still use the last complete generation.
+See [persistent project owner](#persistent-project-owner) for configuration.
+
 A successful index lists omitted canonical source items in `skipped_items`.
 Rejecting a declaration produces one entry and removes its dependent references
 and numerical sites. A reference with an independently invalid name gets its own entry.
@@ -784,6 +789,25 @@ If storage becomes free first, the waiting process opens it as primary. SIGINT
 or SIGTERM ends the wait cleanly. After admission, a stdio MCP started with
 SIGINT ignored resumes ignoring it. The five-minute startup deadline reports
 the last storage contention if the lease stays held.
+
+An attached MCP session resumes fresh requests when a compatible owner
+restarts. The first such reply carries `_meta.ownerChanged: "true"`. Check
+`codevetra_status` before starting new work. The previous job outcome is
+unverified. Discard previous job IDs, delta cursors and source handles.
+
+After a handoff, cancel using a current job ID from this session. Macros
+enforce the same check on each step. See [MCP usage](MCP-USAGE.md) for
+rollback to older owners.
+
+Set `CODEVETRA_OWNER_HEAVY_READS` for source scans per owner and
+`CODEVETRA_HOST_INDEX_SLOTS` for concurrent automatic and explicit index
+jobs across projects sharing the user's home. Both accept 1 through 4
+and default to 1. Keep these defaults on an 8 GB host. Lookups and
+snapshot reads remain available during indexing. On `owner_busy`, retry
+the source scan after one second. Active watcher status includes
+`autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`.
+See [owner memory](PERF-TUNING.md#owner-memory) for the stage and RSS
+records written by `watch --managed-log`.
 
 During an upgrade, plain `codevetra status --format json` can read a protocol
 v4 owner's status and identify the responding process. This compatibility read

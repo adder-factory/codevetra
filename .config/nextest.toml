@@ -1,4 +1,25 @@
 nextest-version = "0.9.152"
+experimental = ["wrapper-scripts"]
+
+# Each test gets its own host index slots, even when the agent is linked as a
+# normal dependency. Owner fixtures can still share one HOME between children.
+[scripts.wrapper.index-home]
+command = ["python3", "-IS", "../../scripts/nextest-index-home.py"]
+target-runner = "within-wrapper"
+
+[scripts.wrapper.index-home-windows]
+command = ["python", "-IS", "../../scripts/nextest-index-home.py"]
+target-runner = "within-wrapper"
+
+[[profile.default.scripts]]
+platform = { host = "cfg(unix)" }
+filter = 'package(=codevetra-agent) | package(=codevetra-cli)'
+run-wrapper = "index-home"
+
+[[profile.default.scripts]]
+platform = { host = "cfg(windows)" }
+filter = 'package(=codevetra-agent) | package(=codevetra-cli)'
+run-wrapper = "index-home-windows"
 
 [profile.default]
 test-threads = 2
