@@ -57,7 +57,7 @@ pub(super) fn append(
     root: &Path,
     event: &'static str,
     code: Option<&'static str>,
-    peaks: Option<super::memory::Peaks>,
+    detail: Option<super::Detail>,
 ) -> io::Result<()> {
     let root = fs::canonicalize(root)?;
     let state = codevetra_config::project_state_directory(&root).map_err(|_| denied())?;
@@ -78,15 +78,20 @@ pub(super) fn append(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let mut fields = serde_json::json!({"atUnixMillis":now, "event":event, "code":code});
-    if let Some(peaks) = peaks {
-        fields["operationId"] = serde_json::json!(peaks.id);
-        fields["stage"] = serde_json::json!(peaks.stage);
-        fields["peakRssKiB"] = serde_json::json!(peaks.rss_kib);
-        if !peaks.stages.is_empty() {
-            fields["stagePeakRssKiB"] = serde_json::json!(peaks.stages);
+    let mut fields = serde_json::json!({"event":event, "code":code});
+    match detail {
+        Some(super::Detail::Warning(warning)) => fields = warning,
+        None => {}
+        Some(super::Detail::Sample(peaks)) => {
+            fields["operationId"] = serde_json::json!(peaks.id);
+            fields["stage"] = serde_json::json!(peaks.stage);
+            fields["peakRssKiB"] = serde_json::json!(peaks.rss_kib);
+            if !peaks.stages.is_empty() {
+                fields["stagePeakRssKiB"] = serde_json::json!(peaks.stages);
+            }
         }
     }
+    fields["atUnixMillis"] = serde_json::json!(now);
     let entry = format!("{fields}\n");
     let bytes = u64::try_from(entry.len()).map_err(|_| denied())?;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND;

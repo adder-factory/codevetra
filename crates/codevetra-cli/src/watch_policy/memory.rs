@@ -2,25 +2,32 @@
 //! final sample, but cannot erase the last stage that actually started.
 use super::WatchPolicy;
 use codevetra_agent::{NativeIndexObserver, NativeIndexPhase};
-#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::BTreeMap, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, oneshot};
 
 const INTERVAL: Duration = Duration::from_millis(50);
-#[cfg(unix)]
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) enum IndexJob {
     Automatic(Option<tokio::sync::watch::Receiver<bool>>),
+    Status,
     Explicit,
+}
+
+/// The last started stage of this attempt, even after the final RSS sample.
+#[derive(Default)]
+pub(crate) struct Observation {
+    pub stage: &'static str,
+    pub operation_id: Option<u64>,
+    pub recovered_reads: u64,
 }
 
 #[derive(Clone)]
 pub(super) struct Peaks {
-    #[cfg(unix)]
     pub(super) id: u64,
     pub(super) stage: &'static str,
+    last_started: &'static str,
     pub(super) rss_kib: Option<u64>,
     pub(super) stages: BTreeMap<&'static str, u64>,
 }
@@ -28,9 +35,9 @@ pub(super) struct Peaks {
 impl Peaks {
     fn new(stage: &'static str) -> Self {
         Self {
-            #[cfg(unix)]
             id: NEXT_OPERATION.fetch_add(1, Ordering::Relaxed),
             stage,
+            last_started: stage,
             rss_kib: None,
             stages: BTreeMap::new(),
         }
@@ -43,31 +50,52 @@ fn logging(policy: Option<&WatchPolicy>) -> Option<&WatchPolicy> {
 
 pub(crate) async fn measure_index<T>(
     policy: Option<&WatchPolicy>,
-    job: IndexJob,
     work: impl Future<Output = T>,
 ) -> T {
-    let (event, shutdown) = match job {
-        IndexJob::Automatic(shutdown) => ("auto_sync", shutdown),
-        IndexJob::Explicit => ("explicit_index", None),
-    };
-    let Some(policy) = logging(policy) else {
-        return codevetra_agent::with_index_host(None, shutdown, work).await;
+    if logging(policy).is_none() {
+        return codevetra_agent::with_index_host(None, None, work).await;
+    }
+    measure_sync(policy, IndexJob::Explicit, work).await.0
+}
+
+pub(crate) async fn measure_sync<T>(
+    policy: Option<&WatchPolicy>,
+    job: IndexJob,
+    work: impl Future<Output = T>,
+) -> (T, Observation) {
+    let (event, stage, shutdown) = match job {
+        IndexJob::Automatic(shutdown) => ("auto_sync", "waiting", shutdown),
+        IndexJob::Explicit => ("explicit_index", "waiting", None),
+        IndexJob::Status => ("status", "status", None),
     };
     let observer = Arc::new(IndexMemory {
-        policy: policy.clone(),
+        policy: logging(policy).cloned(),
         event,
-        peaks: Mutex::new(Peaks::new("waiting")),
+        peaks: Mutex::new(Peaks::new(stage)),
+        recovered_reads: AtomicU64::new(0),
     });
-    let (finish, finished) = oneshot::channel();
-    let sampler = observer.clone();
-    let run = async move {
-        let output = codevetra_agent::with_index_host(Some(observer), shutdown, work).await;
-        let _ = finish.send(());
-        output
+    let operation = codevetra_agent::with_index_host(Some(observer.clone()), shutdown, work);
+    let output = if observer.policy.is_some() {
+        let (finish, finished) = oneshot::channel();
+        let run = async {
+            let output = operation.await;
+            let _ = finish.send(());
+            output
+        };
+        // Every probe is reaped before returning. Sampling never owns the slot.
+        tokio::join!(run, observer.sample_until(finished)).0
+    } else {
+        operation.await
     };
-    // Every probe is reaped before returning. Sampling never owns the slot.
-    let (output, ()) = tokio::join!(run, sampler.sample_until(finished));
-    output
+    let peaks = observer.peaks.lock().await;
+    (
+        output,
+        Observation {
+            stage: peaks.last_started,
+            operation_id: observer.policy.as_ref().map(|_| peaks.id),
+            recovered_reads: observer.recovered_reads.load(Ordering::Relaxed),
+        },
+    )
 }
 
 pub(crate) async fn measure_read<T>(
@@ -114,12 +142,17 @@ impl ReadPeaks {
 }
 
 struct IndexMemory {
-    policy: WatchPolicy,
+    policy: Option<WatchPolicy>,
+    recovered_reads: AtomicU64,
     event: &'static str,
     peaks: Mutex<Peaks>,
 }
 
 impl NativeIndexObserver for IndexMemory {
+    fn recovered_reads(&self, count: u64) {
+        self.recovered_reads.fetch_add(count, Ordering::Relaxed);
+    }
+
     fn observe(&self, phase: NativeIndexPhase) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(self.transition(phase))
     }
@@ -132,15 +165,22 @@ impl IndexMemory {
             NativeIndexPhase::Preparation => "preparation",
             NativeIndexPhase::Stage(stage) => stage.as_str(),
             NativeIndexPhase::Finished => {
-                self.sample().await;
+                if self.policy.is_some() {
+                    self.sample().await;
+                }
                 "finished"
             }
         };
         let mut peaks = self.peaks.lock().await;
         peaks.stage = stage;
-        self.policy
-            .write_event(self.event, None, Some(peaks.clone()))
-            .await;
+        if phase != NativeIndexPhase::Finished {
+            peaks.last_started = stage;
+        }
+        if let Some(policy) = &self.policy {
+            policy
+                .write_event(self.event, None, Some(peaks.clone()))
+                .await;
+        }
     }
 
     async fn sample_until(&self, mut finished: oneshot::Receiver<()>) {
@@ -166,9 +206,11 @@ impl IndexMemory {
         }
         peaks.rss_kib = Some(peaks.rss_kib.unwrap_or_default().max(rss));
         peaks.stages.insert(stage, rss);
-        self.policy
-            .write_event(self.event, None, Some(peaks.clone()))
-            .await;
+        if let Some(policy) = &self.policy {
+            policy
+                .write_event(self.event, None, Some(peaks.clone()))
+                .await;
+        }
     }
 }
 
@@ -183,7 +225,7 @@ async fn resident_kib() -> Option<u64> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-async fn resident_kib() -> Option<u64> {
+pub(crate) async fn resident_kib() -> Option<u64> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt as _;
     // No procfs on macOS. Ask the system utility for a single numeric column.

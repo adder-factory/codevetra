@@ -101,7 +101,7 @@ impl ProjectRuntime {
             .database
             .project_snapshot_by_root(&self.root_identity)
             .await
-            .map_err(|_| ProjectError::StatusFailed)?;
+            .map_err(|error| ProjectError::status_read_error(&error))?;
         let current = snapshot
             .as_ref()
             .and_then(|project| project.current.as_ref());

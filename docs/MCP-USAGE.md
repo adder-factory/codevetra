@@ -131,7 +131,8 @@ If time runs out in that queue, `result._meta.code` is `unavailable`,
 Wait one second before retrying the scan. Other lookups, provider calls
 and job controls bypass this queue. An active watcher reports
 `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`. Automatic and
-explicit indexes share the host slots. Reads can still use the last
+explicit indexes share the host slots with automatic biomarker refreshes.
+Reads can still use the last
 complete generation with the usual freshness checks.
 
 A secondary project opened through `projectPath` gets its own same-user Unix
@@ -185,7 +186,20 @@ and graph freshness remain separate. Require exact current evidence before
 using a result as source truth.
 
 `autoSync.recentFailures` retains the latest 16 redacted failure events across
-recovery. `failureActive` reports a current retry condition; `lastErrorCode`,
+recovery. Each event includes `code`, `cleanupCode`, `at` (Unix milliseconds),
+`stage`, `path` (project-relative or null), `errorClass` and `retrySucceeded`.
+A managed index also includes its `operationId`. A fresh recheck or successful
+sync marks the outstanding events recovered. A read interrupted by a write
+moves from `errors` to `transientReadFailures` if the watcher recovers within
+60 seconds of the first interrupted read. Reads recovered within a scan
+also count as transient. Later recovery leaves the failures in `errors`.
+`recoveredSourceChanges` counts resolved source drift separately. Recovery
+accounts for all outstanding edit interruptions, including those that have
+left the 16-entry history. Storage, policy and cleanup failures stay in
+`errors`. A failed post-publication check retains
+the `source_changed_during_index` retry policy and reports the underlying
+`errorClass` and path when known.
+`failureActive` reports a current retry condition. `lastErrorCode`,
 `lastCleanupFailureCode`, and `lastFailureAt` retain the latest historical event.
 `lastIndexProfile` reports the latest successful preparation, pipeline, per-stage,
 history, and total timings separately from debounce and query latency.
@@ -239,9 +253,13 @@ Unchanged documents keep their content-addressed vectors.
 - Syncs within one second share one catch-up (a continuous burst starts it
   within ten seconds). Syncs during a running catch-up share one follow-up.
 - A failed catch-up never fails or retries the sync. It is reported as
-  `autoSync.embeddingFailures` (consecutive), `lastEmbeddingErrorCode`, and
+  `autoSync.embeddingFailures` (consecutive), `lastEmbeddingErrorCode`, the
+  underlying `lastEmbeddingErrorClass`, and
   `nextEmbeddingAt`, with backoff from 30 seconds doubling to 4 minutes. After
   five consecutive failures only the next sync starts another attempt.
+  A read limit during the pre-sweep project status check keeps the code
+  `status_failed` and reports `native_capacity_exceeded` or `storage_timeout`
+  as the class.
 - `embeddingAttempts` counts sweeps that ran; a check that found complete
   coverage is not an attempt. `lastEmbeddingEndpointDocuments` reports the
   documents the latest successful catch-up sent.
@@ -330,6 +348,10 @@ profile. It keeps them listed and refuses their mutating actions.
 
 The server instructions and `codevetra_playbook` name only the tools that the
 client's server lists. `codevetra guide` prints the playbook for the full list.
+With `codevetra_status`, the playbook explains `autoSync.recentFailures`,
+recovered reads and the optional `biomarkerAutoRefresh` thresholds. Profiles
+with `codevetra_biomarkers` also explain historical queries. Only clients
+with write access to `codevetra_admin` get refresh instructions.
 
 ### What a read-only server stores
 
@@ -645,13 +667,21 @@ Renames count as both names. The normal extractors parse those files for this on
 request. Nothing is written in the worktree, the index does not change, and no
 watcher starts for the worktree.
 
+`codevetra_status` reports the main checkout's watcher and refresh policy.
+Paths in `autoSync.recentFailures` are relative to that checkout. A read
+failure there can make `project.freshness_state` unavailable even when the
+worktree files are readable. [Saved biomarkers](#biomarkers) retain their
+own generation and list the indexed changes since computation in `changedFiles`.
+The separate `worktreeOverlay` describes the worktree relative to the current
+index. Direct refresh requests to the main checkout.
+
 Each index generation records the commit and the uncommitted paths of the checkout
 it was built from. The main checkout can therefore move to another commit without
 making the comparison wrong. An index from an earlier version has no such record.
 Then `differencesComplete` is `false`, files are compared with the worktree's own
-commit, and the next `index` or sync adds the record. One reply uses one
-generation: if a new one is published meanwhile, the call fails with `conflict` and
-can be repeated.
+commit, and the next `index` or sync adds the record. The overlay and the
+current indexed rows use one generation. If a new one is published meanwhile,
+the call fails with `conflict` and can be repeated.
 
 Indexed results keep their format. Results from changed files carry
 `"scope":"changed"` with their text withheld, as described for `scope` above. A
@@ -793,8 +823,34 @@ and its allowed arguments.
 
 ### Biomarkers
 
-- `codevetra_biomarkers` is read-only. When the current fingerprint has no
-  stored complete relation it returns `state: not_computed`, `findings: []`, and
+- `codevetra_biomarkers` is read-only. After publication, the last complete
+  computation is available with `freshness: stale`, `evidence.state: stale`,
+  `stale: true`, the original `generationId`, the `currentGenerationId`,
+  `changedFiles` and `changedFilesTruncated`. The reason is
+  `generation_changed` for another graph or `inputs_changed` for changed
+  detector inputs on the same graph. The latter has equal generation IDs
+  and no changed files. The same provenance appears in
+  `featureReadiness.biomarkers`. Requested stale rollups report
+  `biomarkerRollupState: stale` and `biomarkerProvenance`. In that case
+  `readinessCountsAreCurrentGenerationFenced` is false. Current layer analysis
+  and current symbols never augment these results. Treat old paths and line
+  numbers as historical. `allowStale` independently controls a stale live index.
+- Historical ranked filters apply before the limit. Historical symbol mode
+  returns `findings` for matching qualified or simple names in the saved rows,
+  up to 500 across all requested names. An empty result cannot establish symbol
+  absence. Stats and coverage use the saved counts only. Review and audit
+  continue to require the current fingerprint.
+- `featureReadiness.biomarkerAutoRefresh` reports active thresholds or null.
+  `autoSync.biomarkerRefreshes`, `biomarkerRefreshFailures` and
+  `biomarkerRefreshCancellations` count independent watcher outcomes.
+  `biomarkerRefreshRetries` counts successful refreshes that required
+  a retry. `biomarkerRefreshAlreadyRunning` counts overlaps with an
+  active computation. A watcher waits for two seconds without a publication
+  and for automatic embedding catch-up to settle before requesting a slot.
+  `lastBiomarkerErrorClass` retains the last failed refresh category.
+  [Configure thresholds](CONFIGURATION.md#auto-sync-and-mcp-routing) to opt in.
+- With no saved computation, `codevetra_biomarkers` returns
+  `state: not_computed`, `findings: []`, and
   the exact confirmed refresh action without starting detector computation.
 - `codevetra_status` preserves the rest of its payload in that state and
   reports an empty inline rollup with `biomarkerRollupState: not_computed`.
@@ -804,6 +860,12 @@ and its allowed arguments.
   deadline. `timeoutMs` remains an exclusive legacy alias.
 - Results name the effective timeout and its source; the MCP client deadline
   always bounds the native operation, including its inner deadline.
+- Confirmed execution waits for the watcher's sync and embedding catch-up
+  within the requested deadline. Dry runs inspect the existing cache immediately.
+  A changed input triggers one retry on the same generation and deadline.
+  A successful retry reports `refreshOutcome: recomputedAfterRetry`.
+  An overlapping request reports `refreshOutcome: alreadyRunning` without
+  statistics. Check status after the active computation finishes.
 - Source-rule contract `source_rules_v4` retains raw cyclomatic complexity but
   excludes a narrowly recognized Rust value mapping from `complex_method` and
   `brain_method`. The whole body must be one match with unguarded, qualified
@@ -909,6 +971,10 @@ dependency audits, layer analysis, drift, symbol issue history and test
 evidence preserve named read limits.
 Partial sections can include `resource` and `retryGuidance`. Context keeps
 its `context_retrieval_failed` diagnostic and names the resource in text.
+The same diagnostic applies when a project snapshot read hits a budget
+during `codevetra_status`. If the watcher hits that limit on its own status
+probe, it records `code: status_failed`, `stage: status` and the underlying
+`errorClass`.
 
 For `read_bytes`, `read_rows` or `lexical_workspace_bytes` in search, use
 fewer or rarer terms or an exact name. Reduce graph depth or roots for

@@ -18,31 +18,59 @@ use super::{
 use codevetra_db::rocks::{RocksError, StorageRequest, StoreCreation};
 use codevetra_domain::GenerationDigestVersion;
 
+impl ProjectError {
+    /// Keep named read budgets actionable and other status failures source-free.
+    #[must_use]
+    pub fn status_read_error(error: &codevetra_db::StorageError) -> Self {
+        let cause = crate::retrieval::storage_failure_cause(error);
+        if cause.native_budget().is_none() {
+            return Self::StatusReadFailed(cause);
+        }
+        Self::RetrievalFailed {
+            stage: crate::RetrievalFailureStage::Retrieval,
+            cause,
+        }
+    }
+}
+
+impl RocksProjectError {
+    /// Preserve the pipeline cause, cleanup result and failure receipt of a native attempt.
+    #[must_use]
+    pub fn into_index_failure(self) -> IndexFailure {
+        index_error(self)
+    }
+
+    /// A status probe has no index stage. Preserve its storage or source cause.
+    #[must_use]
+    pub fn status_error(&self) -> ProjectError {
+        use crate::RetrievalFailureCause as Cause;
+        let cause = match self {
+            Self::Storage(RocksError::GenerationChanged) => return query_publication_changed(),
+            Self::Storage(RocksError::Cancelled) => return ProjectError::RequestCancelled,
+            Self::Storage(
+                RocksError::Limit { resource }
+                | RocksError::Operation {
+                    operation: resource @ "operation_deadline",
+                },
+            ) => {
+                return ProjectError::status_read_error(
+                    &codevetra_db::StorageError::from_native_limit(resource),
+                );
+            }
+            Self::Storage(RocksError::Corrupt { .. } | RocksError::Format) => {
+                Cause::NativeRecordInvalid
+            }
+            Self::Storage(_) => Cause::StorageUnavailable,
+            other => return classify_native_error(other),
+        };
+        ProjectError::StatusReadFailed(cause)
+    }
+}
+
 fn query_publication_changed() -> ProjectError {
     ProjectError::RetrievalFailed {
         stage: crate::RetrievalFailureStage::Retrieval,
         cause: crate::RetrievalFailureCause::GenerationChanged,
-    }
-}
-
-fn snapshot_read_error(error: &codevetra_db::StorageError) -> ProjectError {
-    let cause = crate::retrieval::storage_failure_cause(error);
-    if cause.native_budget().is_none() {
-        return ProjectError::StatusFailed;
-    }
-    ProjectError::RetrievalFailed {
-        stage: crate::RetrievalFailureStage::Retrieval,
-        cause,
-    }
-}
-
-fn query_status_error(error: &RocksProjectError) -> ProjectError {
-    match error {
-        RocksProjectError::Storage(RocksError::GenerationChanged) => query_publication_changed(),
-        RocksProjectError::Storage(RocksError::Limit { resource }) => {
-            snapshot_read_error(&codevetra_db::StorageError::from_native_limit(resource))
-        }
-        other => classify_native_error(other),
     }
 }
 
@@ -176,6 +204,14 @@ impl ProjectRuntime {
         )
     }
 
+    /// Subscribe to the native owner's publications for optional detector work.
+    #[must_use]
+    pub fn biomarker_publications(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::BiomarkerPublication>> {
+        self.native.biomarker_publications()
+    }
+
     /// Compare the complete current publication with live source bytes.
     /// # Errors
     /// Rejects failed native reads, source scans or cancellation.
@@ -235,7 +271,7 @@ impl ProjectRuntime {
             self.database
                 .project_snapshot_by_root(&self.root_identity)
                 .await
-                .map_err(|error| snapshot_read_error(&error))
+                .map_err(|error| ProjectError::status_read_error(&error))
         })
         .await?;
         if snapshot
@@ -259,7 +295,7 @@ impl ProjectRuntime {
         reuse: bool,
     ) -> Result<ProjectStatus, ProjectError> {
         let request = CodeVetraDatabase::request_control(Duration::from_secs(30))
-            .map_err(|error| snapshot_read_error(&error))?;
+            .map_err(|error| ProjectError::status_read_error(&error))?;
         let operation =
             self.native
                 .status_in_scope(&request, reuse, cancellation.query_scope.clone());
@@ -272,12 +308,12 @@ impl ProjectRuntime {
             },
             result = &mut operation => result,
         }
-        .map_err(|error| query_status_error(&error))?;
+        .map_err(|error| error.status_error())?;
         let snapshot = self
             .database
             .project_snapshot_by_root(&self.root_identity)
             .await
-            .map_err(|error| snapshot_read_error(&error))?;
+            .map_err(|error| ProjectError::status_read_error(&error))?;
         if cancellation.is_cancelled() {
             return Err(ProjectError::RequestCancelled);
         }
@@ -479,7 +515,7 @@ impl ProjectRuntime {
         if output.live_source != IndexLiveSource::Matched
             && options.source_drift == SourceDriftPolicy::Rebuild
         {
-            return Err(ProjectError::SourceChangedDuringIndex.into());
+            return Err(IndexFailure::source_drift(report.verification_cause));
         }
         Ok(output)
     }
@@ -712,7 +748,7 @@ mod tests {
         let resource = "read_bytes";
         let error = RocksProjectError::Storage(RocksError::Limit { resource });
         assert_eq!(
-            query_status_error(&error).native_budget(),
+            error.status_error().native_budget(),
             Some(codevetra_db::NativeBudgetError::Capacity { resource })
         );
         assert_eq!(
@@ -723,8 +759,74 @@ mod tests {
             }
         );
         assert_eq!(
-            query_status_error(&RocksProjectError::Storage(RocksError::GenerationChanged)),
+            RocksProjectError::Storage(RocksError::GenerationChanged).status_error(),
             query_publication_changed()
+        );
+    }
+
+    #[test]
+    fn status_reads_preserve_named_budgets_and_deadlines_on_both_paths() {
+        use crate::RetrievalFailureCause as Cause;
+        use codevetra_db::StorageError;
+        for (resource, cause) in [
+            (
+                "read_rows",
+                Cause::NativeCapacityExceeded {
+                    resource: "read_rows",
+                },
+            ),
+            ("read_deadline", Cause::StorageTimeout),
+        ] {
+            let expected = ProjectError::RetrievalFailed {
+                stage: crate::RetrievalFailureStage::Retrieval,
+                cause,
+            };
+            assert_eq!(
+                ProjectError::status_read_error(&StorageError::from_native_limit(resource)),
+                expected
+            );
+            assert_eq!(
+                RocksProjectError::Storage(RocksError::Limit { resource }).status_error(),
+                expected
+            );
+        }
+        let deadline = RocksError::Operation {
+            operation: "operation_deadline",
+        };
+        assert_eq!(
+            RocksProjectError::Storage(deadline).status_error(),
+            ProjectError::RetrievalFailed {
+                stage: crate::RetrievalFailureStage::Retrieval,
+                cause: Cause::StorageTimeout,
+            }
+        );
+    }
+
+    #[test]
+    fn status_reads_keep_corruption_unavailability_and_cancellation_distinct() {
+        use crate::RetrievalFailureCause as Cause;
+        use codevetra_db::StorageError;
+        for (snapshot, native, cause) in [
+            (
+                StorageError::NativeRecordInvalid,
+                RocksError::Format,
+                Cause::NativeRecordInvalid,
+            ),
+            (
+                StorageError::DatabaseOperation {
+                    operation: "snapshot",
+                },
+                RocksError::Closed,
+                Cause::StorageUnavailable,
+            ),
+        ] {
+            let expected = ProjectError::StatusReadFailed(cause);
+            assert_eq!(ProjectError::status_read_error(&snapshot), expected);
+            assert_eq!(RocksProjectError::Storage(native).status_error(), expected);
+        }
+        assert_eq!(
+            RocksProjectError::Storage(RocksError::Cancelled).status_error(),
+            ProjectError::RequestCancelled
         );
     }
 

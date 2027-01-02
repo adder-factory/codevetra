@@ -28,6 +28,9 @@ pub enum NativeIndexPhase {
 
 /// Optional host diagnostics. A transition is delivered before its work starts.
 pub trait NativeIndexObserver: Send + Sync {
+    /// Count edit-interrupted reads only after a complete retry has succeeded.
+    fn recovered_reads(&self, _count: u64) {}
+
     /// Record one bounded transition without access to source or paths.
     fn observe(
         &self,

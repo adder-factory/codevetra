@@ -67,6 +67,7 @@ impl<'a> IndexRun<'a> {
         });
         let pipeline_started = std::time::Instant::now();
         let index_policy = policy.index;
+        let refresh = policy.origin.0.biomarker_refresh();
         let scip_overlay = source.scip_overlay.is_some();
         let observed_source = source.native_manifest.is_some();
         let PreparedGraph {
@@ -98,11 +99,10 @@ impl<'a> IndexRun<'a> {
         } else {
             progress.publishing().await?;
         }
-        let publication_store = runtime.store.with_request(request);
         // Every source has been read and is verified again below, so the Git state in
         // between belongs to this generation. Asking now does not delay verification.
         let (publication, checkout) = tokio::join!(
-            publication_store.publish_graph(input),
+            self.publish(input, refresh),
             Box::pin(runtime.observe_checkout(request)),
         );
         let publication = publication?;
@@ -133,6 +133,24 @@ impl<'a> IndexRun<'a> {
         .await
     }
 
+    async fn publish(
+        &self,
+        input: super::GraphPublicationInput,
+        refresh: Option<codevetra_config::BiomarkerRefreshPolicy>,
+    ) -> Result<codevetra_db::rocks::GraphPublication, RocksProjectError> {
+        let store = self.runtime.store.with_request(self.request);
+        let publication = store.publish_graph(input).await?;
+        // Supersede the previous refresh as soon as the write succeeds, even
+        // if Git is still describing the checkout or the new policy is off.
+        self.runtime
+            .publications
+            .send_replace(Some(super::BiomarkerPublication {
+                generation: publication.revision.generation_id.clone(),
+                policy: refresh,
+            }));
+        Ok(publication)
+    }
+
     async fn complete_index(
         &self,
         completed: IndexCompletion,
@@ -159,7 +177,7 @@ impl<'a> IndexRun<'a> {
             .auxiliary(&cache_contract)
             .await;
         let generation = &publication.revision.generation_id;
-        let (fresh, source_verification_error) =
+        let (fresh, verification_cause) =
             self.runtime.verify_publication(generation, request).await;
         if fresh {
             self.runtime
@@ -187,7 +205,17 @@ impl<'a> IndexRun<'a> {
             retention_completed: Some(retention_progress.is_some_and(|report| report.complete)),
             retention_progress,
             retention_error,
-            source_verification_error,
+            source_verification_error: verification_cause.as_ref().map(|error| {
+                match error {
+                    crate::ProjectError::StatusReadFailed(cause)
+                    | crate::ProjectError::RetrievalFailed { cause, .. } => cause.as_str(),
+                    crate::ProjectError::SourceReadFailed { cause, .. } => cause.code(),
+                    other => crate::index_stage_failure_code(other)
+                        .unwrap_or("source_verification_failed"),
+                }
+                .to_owned()
+            }),
+            verification_cause,
         })
     }
 
@@ -245,6 +273,7 @@ impl<'a> IndexRun<'a> {
             retention_progress,
             retention_error,
             source_verification_error: None,
+            verification_cause: None,
         })
     }
 }

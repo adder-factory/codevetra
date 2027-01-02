@@ -1790,12 +1790,17 @@ struct UnindexedStatusRequest<'context> {
     database_storage: &'context Value,
 }
 
+struct BiomarkerRollup {
+    rows: Vec<StructuralFinding>,
+    superseded: Option<codevetra_db::SupersededFindings>,
+}
+
 struct StatusFeatureEvidence {
     inventory: Value,
     languages: Value,
     readiness: Value,
     layer_findings: Vec<Value>,
-    biomarker_page: Option<Vec<StructuralFinding>>,
+    biomarker_page: Option<BiomarkerRollup>,
 }
 
 struct StatusReadinessParts {
@@ -1822,7 +1827,7 @@ struct StatusStructuralReadinessEvidence {
     numerical: Value,
     numerical_state: &'static str,
     layer_findings: Vec<Value>,
-    biomarker_page: Option<Vec<StructuralFinding>>,
+    biomarker_page: Option<BiomarkerRollup>,
 }
 
 struct StatusRollupRequest<'context> {
@@ -1831,7 +1836,7 @@ struct StatusRollupRequest<'context> {
     source_settings: &'context ProjectSourceSettings,
     project_id: &'context ProjectId,
     layer_findings: Vec<Value>,
-    biomarker_page: Option<Vec<StructuralFinding>>,
+    biomarker_page: Option<BiomarkerRollup>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1956,6 +1961,8 @@ impl BiomarkerMode {
         }
     }
 }
+
+mod historical_findings;
 
 struct BiomarkerExecution<'input> {
     arguments: &'input Map<String, Value>,
@@ -2600,6 +2607,21 @@ impl ProjectRuntimeCache {
         state.auto_sync_enabled = true;
         state.startup_reconciliation_enabled = startup_reconciliation_enabled;
         Ok(())
+    }
+
+    async fn wait_for_embeddings(&self, root: &Path) {
+        // Subscribe under the cache lock, then release it before waiting.
+        let settled = self
+            .state
+            .lock()
+            .await
+            .runtimes
+            .get(root)
+            .and_then(|entry| entry.auto_sync.as_ref())
+            .map(ProjectAutoSync::embeddings_settled);
+        if let Some(settled) = settled {
+            settled.await;
+        }
     }
 
     async fn auto_sync_status(&self, root: &Path) -> AutoSyncStatus {
@@ -3406,11 +3428,7 @@ impl AdminJobs {
                         | AdminAction::ScipImport
                 )
             });
-            let monitored = crate::watch_policy::measure_index(
-                index_policy,
-                crate::watch_policy::IndexJob::Explicit,
-                operation,
-            );
+            let monitored = crate::watch_policy::measure_index(index_policy, operation);
             let operation = codevetra_db::NativeDatabase::with_request(
                 native_control.clone(),
                 std::panic::AssertUnwindSafe(monitored).catch_unwind(),
@@ -3576,7 +3594,10 @@ const fn project_error_class(error: &ProjectError) -> ProjectErrorClass {
         | ProjectError::RegisterFailed
         | ProjectError::BeginGenerationFailed
         | ProjectError::SourceScanFailed
-        | ProjectError::StatusFailed => ProjectErrorClass::General,
+        | ProjectError::SourceDiscoveryFailed(_)
+        | ProjectError::SourceReadFailed { .. }
+        | ProjectError::StatusFailed
+        | ProjectError::StatusReadFailed(_) => ProjectErrorClass::General,
     }
 }
 
@@ -3625,8 +3646,11 @@ const fn admin_job_general_failure(error: &ProjectError) -> AdminJobFailure {
         | ProjectError::SchemaVersionAhead { .. }
         | ProjectError::RegisterFailed
         | ProjectError::BeginGenerationFailed
-        | ProjectError::StatusFailed => AdminJobFailure::DatabaseUnavailable,
+        | ProjectError::StatusFailed
+        | ProjectError::StatusReadFailed(_) => AdminJobFailure::DatabaseUnavailable,
         ProjectError::SourceScanFailed
+        | ProjectError::SourceDiscoveryFailed(_)
+        | ProjectError::SourceReadFailed { .. }
         | ProjectError::SymbolNotFound
         | ProjectError::FileNotFound
         | ProjectError::SourceContextUnavailable
@@ -10024,41 +10048,40 @@ impl InsightTools<'_> {
         let source_settings =
             load_project_source_settings(self.runtime.project_root_for_host_operations())
                 .map_err(project_llm_error)?;
+        let presentation = BiomarkerPresentation { format, low_tokens };
         if !source_settings.enable_biomarkers() {
-            let mut evidence = json!({
-                "mode": mode.as_str(),
-                "state": "disabled_by_project_config",
-                "findings": [],
-            });
-            attach_biomarker_catalog(mode, &mut evidence);
-            return biomarker_result(
-                freshness,
-                &evidence,
-                BiomarkerPresentation { format, low_tokens },
-            );
+            return uncomputed_biomarkers(mode, freshness, presentation, false);
         }
-        let Some(stats) = self
+        let selection = historical_findings::Selection::parse(mode, &arguments)?;
+        let Some(page) = self
             .runtime
             .database()
-            .cached_current_structural_finding_stats(&project_id)
+            .latest_finding_page(
+                &project_id,
+                &generation_id,
+                selection.query.as_ref(),
+                &selection.names,
+            )
             .await
-            .map_err(internal_error)?
+            .map_err(|error| match error {
+                StorageError::CurrentGenerationChanged => context_failure_error(
+                    RetrievalFailureStage::Retrieval,
+                    RetrievalFailureCause::GenerationChanged,
+                ),
+                other => internal_error(other),
+            })?
         else {
-            let mut evidence = json!({
-                "mode": mode.as_str(),
-                "state": "not_computed",
-                "reason": "not_computed",
-                "findings": [],
-                "currentGenerationFenced": true,
-                "nextAction": "Run codevetra admin biomarkers-refresh --no-dry-run --confirm",
-            });
-            attach_biomarker_catalog(mode, &mut evidence);
-            return biomarker_result(
-                freshness,
-                &evidence,
-                BiomarkerPresentation { format, low_tokens },
-            );
+            return uncomputed_biomarkers(mode, freshness, presentation, true);
         };
+        let codevetra_db::FindingPage {
+            stats,
+            rows,
+            matched,
+            superseded,
+        } = page;
+        if let Some(origin) = superseded {
+            return selection.historical_result(&origin, &stats, &rows, matched, presentation);
+        }
         let layer_report = match self
             .runtime
             .analyze_layers(&project_id, layer_cancellation.clone())
@@ -10099,12 +10122,16 @@ impl InsightTools<'_> {
             layer_findings,
             layer_violation_count,
         };
-        match mode {
+        let result = match mode {
             BiomarkerMode::Coverage => biomarker_coverage(&execution, &layer_coverage),
             BiomarkerMode::Stats => biomarker_stats(execution),
             BiomarkerMode::Symbol => biomarker_symbols(self, execution).await,
-            BiomarkerMode::Ranked => biomarker_ranked(self, execution).await,
-        }
+            BiomarkerMode::Ranked => biomarker_ranked(execution, rows, matched),
+        }?;
+        // Symbol and layer lookups may have raced another publication after
+        // the detector snapshot was captured.
+        stale_audit_generation(self, &generation_id, layer_cancellation).await?;
+        Ok(result)
     }
 
     async fn numerical(
@@ -13271,6 +13298,36 @@ impl AdminCoreTools<'_> {
     ) -> Result<ToolResult, ToolError> {
         let options = parse_biomarker_refresh_options(arguments)?;
         let started = Instant::now();
+        if options.dry_run {
+            return self.biomarker_refresh_report(options, started).await;
+        }
+        let control = codevetra_db::NativeDatabase::request_control(options.statement_timeout)
+            .map_err(biomarker_refresh_storage_error)?;
+        let root = self.runtime.project_root_for_host_operations();
+        tokio::select! {
+            biased;
+            error = control.stopped() => return Err(match error {
+                codevetra_db::rocks::RocksError::Cancelled => safe_error(
+                    ToolErrorCode::Unavailable, "Biomarker refresh cancelled during embedding catch-up"
+                ),
+                _ => biomarker_refresh_storage_error(StorageError::StatementTimeout {
+                    operation: "biomarker_embedding_catch_up",
+                }),
+            }),
+            () = self.project_cache.wait_for_embeddings(root) => {}
+        }
+        codevetra_db::NativeDatabase::with_request(
+            control,
+            self.biomarker_refresh_report(options, started),
+        )
+        .await
+    }
+
+    async fn biomarker_refresh_report(
+        &self,
+        options: BiomarkerRefreshOptions,
+        started: Instant,
+    ) -> Result<ToolResult, ToolError> {
         let (project_id, freshness) =
             current_project_for_evidence(self, ProjectCancellation::new(), true).await?;
         let inventory_query = FileSurfaceQuery::new(1).map_err(internal_error)?;
@@ -13309,13 +13366,28 @@ impl AdminCoreTools<'_> {
             .refresh_current_structural_findings(&project_id, options.statement_timeout)
             .await
             .map_err(biomarker_refresh_storage_error)?;
+        if refresh == codevetra_db::StructuralFindingRefresh::AlreadyRunning {
+            return fresh_json_result(
+                freshness,
+                &json!({
+                    "dryRun": false,
+                    "confirmed": true,
+                    "refreshOutcome": refresh,
+                    "statementTimeoutMs": u64::try_from(options.statement_timeout.as_millis()).unwrap_or(u64::MAX),
+                    "statementTimeoutSource": options.timeout_source,
+                    "nextAction": "Wait for the active computation to finish and check status",
+                }),
+            );
+        }
         let stats = self
             .runtime
             .database()
             .cached_current_structural_finding_stats(&project_id)
             .await
             .map_err(internal_error)?
-            .ok_or_else(ToolError::internal)?;
+            .ok_or_else(|| {
+                biomarker_refresh_storage_error(StorageError::CurrentGenerationChanged)
+            })?;
         fresh_json_result(
             freshness,
             &json!({
@@ -14373,7 +14445,7 @@ async fn run_structural_rollup_sweep(
         .database()
         .project_snapshot_by_root(runtime.root_identity())
         .await
-        .map_err(|_| ProjectError::StatusFailed)?
+        .map_err(|error| ProjectError::status_read_error(&error))?
         .ok_or(ProjectError::StatusFailed)?;
     let context = StructuralRollupContext {
         expected_generation: snapshot
@@ -14975,7 +15047,7 @@ async fn finish_neighbor_sweep(
         .database()
         .project_snapshot_by_root(context.runtime.root_identity())
         .await
-        .map_err(|_| ProjectError::StatusFailed)?
+        .map_err(|error| ProjectError::status_read_error(&error))?
         .and_then(|snapshot| snapshot.current)
         .map(|current| current.generation_id);
     stats.source_changed = latest.as_ref() != Some(context.generation_id);
@@ -15106,7 +15178,10 @@ const fn enrichment_failure_category(error: &ProjectError) -> &'static str {
         ProjectError::EmbeddingConfigurationUnavailable
         | ProjectError::EmbeddingOperationFailed
         | ProjectError::HnswCreateSharedMemoryUnavailable => "semantic_model",
-        ProjectError::SourceChangedDuringIndex | ProjectError::SourceScanFailed => "source_drift",
+        ProjectError::SourceChangedDuringIndex
+        | ProjectError::SourceScanFailed
+        | ProjectError::SourceDiscoveryFailed(_)
+        | ProjectError::SourceReadFailed { .. } => "source_drift",
         ProjectError::IndexStageFailed { .. }
         | ProjectError::IndexStageFailedWithReason { .. }
         | ProjectError::IndexStageFileFailed { .. }
@@ -15145,7 +15220,9 @@ const fn project_setup_error_reason(error: &ProjectError) -> Option<&'static str
 
 const fn project_index_error_reason(error: &ProjectError) -> Option<&'static str> {
     match error {
-        ProjectError::StatusFailed => Some("project_status_unavailable"),
+        ProjectError::StatusFailed | ProjectError::StatusReadFailed(_) => {
+            Some("project_status_unavailable")
+        }
         other => index_stage_failure_code(other),
     }
 }
@@ -15278,7 +15355,7 @@ async fn current_project_id(runtime: &ProjectRuntime) -> Result<ProjectId, Proje
         .database()
         .project_snapshot_by_root(runtime.root_identity())
         .await
-        .map_err(|_| ProjectError::StatusFailed)?
+        .map_err(|error| ProjectError::status_read_error(&error))?
         .map(|snapshot| snapshot.project_id)
         .ok_or(ProjectError::StatusFailed)
 }
@@ -15846,7 +15923,7 @@ async fn run_summary_sweep(request: SummarySweepRequest) -> Result<Value, Projec
         .database()
         .project_snapshot_by_root(runtime.root_identity())
         .await
-        .map_err(|_| ProjectError::StatusFailed)?
+        .map_err(|error| ProjectError::status_read_error(&error))?
         .ok_or(ProjectError::StatusFailed)?;
     let generation_id = snapshot
         .current
@@ -16908,6 +16985,7 @@ fn status_feature_readiness(request: &IndexedStatusRequest, parts: &StatusReadin
         "coverage": parts.coverage,
         "roles": parts.roles,
         "biomarkers": parts.biomarker_stats,
+        "biomarkerAutoRefresh": request.source_settings.biomarker_refresh(),
         "numerical": {
             "state": parts.numerical_state,
             "staticAnalyzer": numerical_static_analyzer_contract(),
@@ -16921,7 +16999,7 @@ fn status_feature_readiness(request: &IndexedStatusRequest, parts: &StatusReadin
             "queryTool": NUMERICAL_TOOL,
             "evidenceLevelsRemainDistinct": true
         },
-        "readinessCountsAreCurrentGenerationFenced": true
+        "readinessCountsAreCurrentGenerationFenced": parts.biomarker_stats["stale"] != true
     })
 }
 
@@ -17038,34 +17116,52 @@ async fn load_status_structural_readiness(
         if !biomarkers_enabled {
             return Ok(None);
         }
-        if request.options.top_biomarkers == 0 {
-            return database
-                .cached_current_structural_finding_stats(&request.project_id)
-                .await
-                .map(|stats| stats.map(|stats| (stats, Vec::new())));
-        }
-        let query = StructuralFindingQuery::new(request.options.top_biomarkers)?
-            .with_minimum_severity(StructuralFindingSeverity::Warning);
+        let query = (request.options.top_biomarkers > 0)
+            .then(|| StructuralFindingQuery::new(request.options.top_biomarkers))
+            .transpose()?;
         database
-            .cached_structural_finding_page(&request.project_id, &query)
+            .latest_finding_page(&request.project_id, &generation_id, query.as_ref(), &[])
             .await
     };
-    let (findings, layers, numerical) = tokio::join!(
+    let (findings, numerical) = tokio::join!(
         finding_stats_future,
-        handler
-            .runtime
-            .analyze_layers(&request.project_id, request.cancellation.clone()),
         database.current_numerical_site_stats(CurrentGenerationLookup::new(
             &request.project_id,
             &generation_id,
         )),
     );
-    let layer_findings = status_layer_findings(biomarkers_enabled, layers)?;
+    if let Err(error @ StorageError::CurrentGenerationChanged) = &findings {
+        return Err(status_phase_error("biomarkers", started, error));
+    }
+    let historical = findings.as_ref().is_ok_and(|result| {
+        result
+            .as_ref()
+            .is_some_and(|page| page.superseded.is_some())
+    });
+    let layer_findings = if historical || !biomarkers_enabled {
+        Some(Vec::new())
+    } else {
+        let layers = handler
+            .runtime
+            .analyze_layers(&request.project_id, request.cancellation.clone())
+            .await;
+        status_layer_findings(biomarkers_enabled, layers)?
+    };
     let (mut biomarker_stats, biomarker_page) = match findings {
-        Ok(Some((stats, rows))) => (
-            merge_layer_finding_stats(stats, layer_findings.as_ref().map_or(0, Vec::len))?,
-            Some(rows),
-        ),
+        Ok(Some(page)) => {
+            let stats = if let Some(origin) = &page.superseded {
+                historical_findings::stats(&page.stats, origin)?
+            } else {
+                merge_layer_finding_stats(page.stats, layer_findings.as_ref().map_or(0, Vec::len))?
+            };
+            (
+                stats,
+                Some(BiomarkerRollup {
+                    rows: page.rows,
+                    superseded: page.superseded,
+                }),
+            )
+        }
         Ok(None) if biomarkers_enabled => (status_biomarker_stats_pending(), None),
         Ok(None) => (json!({"state": "disabled_by_project_config"}), None),
         Err(error) if request.options.top_biomarkers > 0 => return Err(internal_error(error)),
@@ -17159,12 +17255,19 @@ async fn load_status_rollups(request: StatusRollupRequest<'_>) -> Result<Value, 
             .await
     };
     let hotspots = hotspot_future.await.map_err(internal_error)?;
+    let origin = request
+        .biomarker_page
+        .as_ref()
+        .filter(|_| request.options.top_biomarkers > 0)
+        .and_then(|page| page.superseded.as_ref());
+    let provenance = origin.map(|source| json!({"stale": true, "source":source}));
     let (biomarkers, biomarker_rollup_state) = match request.biomarker_page {
         _ if request.options.top_biomarkers == 0 => (Vec::new(), "not_requested"),
         _ if !request.source_settings.enable_biomarkers() => {
             (Vec::new(), "disabled_by_project_config")
         }
-        Some(rows) => (rows, "ready"),
+        Some(page) if page.superseded.is_some() => (page.rows, "stale"),
+        Some(page) => (page.rows, "ready"),
         None => (Vec::new(), "not_computed"),
     };
     let mut biomarkers = biomarkers
@@ -17189,6 +17292,7 @@ async fn load_status_rollups(request: StatusRollupRequest<'_>) -> Result<Value, 
         "topHotspots": request.options.top_hotspots,
         "topBiomarkers": request.options.top_biomarkers,
         "biomarkerRollupState": biomarker_rollup_state,
+        "biomarkerProvenance": provenance,
         "summaryBreakdown": request.options.summary_breakdown,
         "hotspots": hotspots,
         "biomarkers": biomarkers,
@@ -17251,6 +17355,8 @@ async fn observe_project_status(
             error @ (ProjectError::ProjectConfiguration(_)
             | ProjectError::QuerySourceChanged
             | ProjectError::SourceScanFailed
+            | ProjectError::SourceDiscoveryFailed(_)
+            | ProjectError::SourceReadFailed { .. }
             | ProjectError::ProjectRootUnavailable
             | ProjectError::ScipOverlayInvalid),
         ) => {
@@ -17258,7 +17364,7 @@ async fn observe_project_status(
                 .database()
                 .project_snapshot_by_root(runtime.root_identity())
                 .await
-                .map_err(|_| project_error(&ProjectError::StatusFailed))?;
+                .map_err(|error| project_error(&ProjectError::status_read_error(&error)))?;
             if cancellation.is_cancelled() {
                 return Err(project_error(&ProjectError::RequestCancelled));
             }
@@ -19035,6 +19141,25 @@ fn biomarker_layer_evidence(report: LayerAnalysisReport) -> Result<(usize, Vec<V
     Ok((layer_violation_count, layer_findings))
 }
 
+fn uncomputed_biomarkers(
+    mode: BiomarkerMode,
+    freshness: IndexFreshness,
+    presentation: BiomarkerPresentation<'_>,
+    enabled: bool,
+) -> Result<ToolResult, ToolError> {
+    let mut evidence = if enabled {
+        json!({
+            "mode": mode.as_str(), "state": "not_computed", "reason": "not_computed",
+            "findings": [], "currentGenerationFenced": true,
+            "nextAction": "Run codevetra admin biomarkers-refresh --no-dry-run --confirm",
+        })
+    } else {
+        json!({"mode":mode.as_str(),"state":"disabled_by_project_config","findings":[]})
+    };
+    attach_biomarker_catalog(mode, &mut evidence);
+    biomarker_result(freshness, &evidence, presentation)
+}
+
 fn attach_biomarker_catalog(mode: BiomarkerMode, evidence: &mut Value) {
     if mode == BiomarkerMode::Coverage {
         evidence["catalog"] = json!(codevetra_domain::biomarkers::detector_capabilities());
@@ -19129,14 +19254,12 @@ async fn symbol_biomarker_findings(
     Ok(findings)
 }
 
-async fn biomarker_symbols(
-    handler: &CodeVetraMcpHandler,
-    execution: BiomarkerExecution<'_>,
-) -> Result<ToolResult, ToolError> {
-    let symbol_name =
-        optional_bounded_text(execution.arguments, "symbol", CONTEXT_ANCHOR_MAXIMUM_BYTES)?;
+fn requested_biomarker_symbols(
+    arguments: &Map<String, Value>,
+) -> Result<(bool, Vec<String>), ToolError> {
+    let symbol_name = optional_bounded_text(arguments, "symbol", CONTEXT_ANCHOR_MAXIMUM_BYTES)?;
     let symbol_names = optional_string_array(
-        execution.arguments,
+        arguments,
         "symbols",
         StringArrayBounds::new(BIOMARKER_MAXIMUM_SYMBOLS, CONTEXT_ANCHOR_MAXIMUM_BYTES),
     )?;
@@ -19147,6 +19270,14 @@ async fn biomarker_symbols(
     let requested = symbol_name
         .map(|symbol| vec![symbol.to_owned()])
         .unwrap_or(symbol_names);
+    Ok((batch, requested))
+}
+
+async fn biomarker_symbols(
+    handler: &CodeVetraMcpHandler,
+    execution: BiomarkerExecution<'_>,
+) -> Result<ToolResult, ToolError> {
+    let (batch, requested) = requested_biomarker_symbols(execution.arguments)?;
     let mut results = Vec::with_capacity(requested.len());
     for requested_name in requested {
         let symbol =
@@ -19249,26 +19380,18 @@ impl<'input> RankedBiomarkerFilters<'input> {
     }
 }
 
-async fn biomarker_ranked(
-    handler: &CodeVetraMcpHandler,
+fn biomarker_ranked(
     execution: BiomarkerExecution<'_>,
+    rows: Vec<StructuralFinding>,
+    matched: u64,
 ) -> Result<ToolResult, ToolError> {
     let filters = RankedBiomarkerFilters::parse(execution.arguments)?;
-    let query = filters.query()?;
-    let database = handler.runtime.database();
-    let (findings, total) = tokio::join!(
-        database.query_current_structural_findings(&execution.project_id, &query),
-        database.count_current_structural_findings(&execution.project_id, &query),
-    );
-    let mut findings = findings
-        .map_err(internal_error)?
+    let mut findings = rows
         .into_iter()
         .map(|finding| serde_json::to_value(finding).map_err(internal_error))
         .collect::<Result<Vec<_>, _>>()?;
     let mut filtered_layers = filter_layer_findings(execution.layer_findings, filters.filter);
-    let total = total
-        .map_err(internal_error)?
-        .saturating_add(u64::try_from(filtered_layers.len()).unwrap_or(u64::MAX));
+    let total = matched.saturating_add(u64::try_from(filtered_layers.len()).unwrap_or(u64::MAX));
     findings.append(&mut filtered_layers);
     sort_and_truncate_findings(&mut findings, filters.limit);
     let shown = u64::try_from(findings.len()).unwrap_or(u64::MAX);
@@ -20816,7 +20939,7 @@ fn biomarkers_definition(
         "limit": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAXIMUM_LIMIT, "default": BIOMARKER_DEFAULT_LIMIT, "description": "Ranked mode only."},
         "format": {"type": "string", "enum": ["markdown", "json"]},
         "lowTokens": {"type": "boolean"},
-        "allowStale": {"type": "boolean"}
+        "allowStale": {"type": "boolean", "description": "Permit a stale source index. Check evidence.stale separately."}
     });
     read_definition(ReadDefinition {
         name: BIOMARKERS_TOOL,
@@ -22781,6 +22904,9 @@ fn parse_file_symbol_kinds(value: Option<&str>) -> Result<Option<BTreeSet<String
 }
 
 fn render_biomarker_markdown(evidence: &Value, low_tokens: bool) -> String {
+    if evidence["stale"] == true {
+        return historical_findings::markdown(evidence, low_tokens);
+    }
     if evidence.get("state").and_then(Value::as_str) == Some("not_computed") {
         return if low_tokens {
             "# code-health state=not_computed next=biomarkers-refresh".to_owned()

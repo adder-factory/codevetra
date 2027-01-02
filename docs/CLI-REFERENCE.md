@@ -208,6 +208,12 @@ appears in
 `worktreeOverlay`, separate from the indexed results, and indexed results from
 changed files are marked `changed`. Nothing is written in the worktree.
 
+`status --json` reports the main checkout's watcher, including
+`autoSync.recentFailures`. The paths in those failures are relative to the
+main checkout. For [stale biomarkers](#biomarker-statistics), `changedFiles`
+tracks indexed changes since the last computation. Read `worktreeOverlay`
+for the worktree's changes. Run `admin biomarkers-refresh` in the main checkout.
+
 ```sh
 cd /srv/projects/app-topic
 codevetra node new_function
@@ -239,8 +245,9 @@ Limits and the reply format are in
 
 ### Index failure reporting
 
-`index` shares `CODEVETRA_HOST_INDEX_SLOTS` with automatic indexing and
-admin jobs under the same home. Slot waits use the existing index deadline
+`index` shares `CODEVETRA_HOST_INDEX_SLOTS` with automatic indexing,
+admin indexing and automatic biomarker refreshes under the same home.
+Slot waits use the existing index deadline
 and honor cancellation. Readers can still use the last complete generation.
 See [persistent project owner](#persistent-project-owner) for configuration.
 
@@ -866,16 +873,30 @@ its five-second deadline. The fingerprint covers:
 - the current generation;
 - the superseded generation the growth detector compares against;
 - imported coverage;
-- materialised similarity;
+- materialised similarity, embedding vectors and summaries;
 - the calendar day bounding the growth window;
 - the detector contract compiled into the binary.
 
-Any change marks the stored relation uncomputed until an explicit refresh
-replaces it.
+When the graph or detector inputs change, `codevetra biomarkers` and
+`status` keep the earlier detector results, labeled `stale`. JSON includes
+`stale: true`, `generationId`, `currentGenerationId`, `changedFiles` and
+`changedFilesTruncated`. Text includes a stale warning. On active watchers,
+`autoSync` reports `biomarkerRefreshes`,
+`biomarkerRefreshFailures`, `lastBiomarkerErrorClass` and
+`biomarkerRefreshCancellations`. `biomarkerRefreshRetries` counts successful
+refreshes that needed a second attempt. `biomarkerRefreshAlreadyRunning`
+counts overlaps with another detector run. The path list covers indexed additions,
+edits and deletions since computation, including edits later reverted. Symbol mode filters historical finding names and returns matching
+rows without resolving current symbols. Layer findings are omitted.
+`reason: generation_changed` identifies a newer graph. For
+`reason: inputs_changed` both generation IDs are equal and the changed-file
+list is empty. An embedding sweep can cause this even with a fresh graph.
+[Automatic refresh](CONFIGURATION.md#auto-sync-and-mcp-routing) is opt-in.
 
 | State | Meaning |
 | --- | --- |
-| `featureReadiness.biomarkers` `state: pending`, `reason: not_computed` | Before the first computation. `codevetra biomarkers` returns the same typed state without mutation, and requested status rollups return `biomarkers: []` plus `biomarkerRollupState: not_computed` instead of failing |
+| `featureReadiness.biomarkers` `state: pending`, `reason: not_computed` | No saved computation. `codevetra biomarkers` returns `state: not_computed` and `findings: []` without mutation. Requested status rollups return `biomarkers: []` and `biomarkerRollupState: not_computed`. |
+| `featureReadiness.biomarkers` `state: stale` | The previous computation remains available. Requested rollups include `biomarkerRollupState: stale` and `biomarkerProvenance`. Review and audit require current findings. |
 | `featureReadiness.biomarkers` `state: unavailable` with `reason: timeout` or `reason: database_error` | Remains reserved for a storage read that genuinely failed |
 | `featureReadiness.biomarkers.projectLayerAnalysis` `state: unavailable`, `reason: source_changed` | Source changed during the layer check. Status still returns the indexed biomarker data and the other readiness fields |
 
@@ -883,6 +904,8 @@ When a CLI biomarker query needs an index or a refresh, its hint includes a
 shell-quoted `--project-path` for the selected project. The `admin` command
 accepts `--format json`. The same project-qualified refresh command appears
 in pending biomarker details from `status`, `review risk` and `review agent-audit`.
+For historical output, the CLI keeps the findings and supplies the same
+project-qualified refresh command.
 
 `codevetra admin biomarkers-refresh` is dry-run-first. Execute mode requires
 `--no-dry-run --confirm` and accepts a native operation deadline through
@@ -890,15 +913,20 @@ in pending biomarker details from `status`, `review risk` and `review agent-audi
 `--timeout-ms` spelling remains an exclusive compatibility alias. Dry-run and
 execution output report `statementTimeoutMs` and `statementTimeoutSource`; the
 caller deadline bounds the operation even when the selected inner timeout is longer.
+An executed refresh waits for the watcher's current sync and embedding
+catch-up within that deadline. A dry run only inspects the current cache.
 
 Refresh keeps packed document identities, reference counts, and clone keys in
 bounded inventories. Input, reference, and clone stages receive separate native
 read allowances; detector evaluation advances in batches of at most 4096 symbols.
 Every stage requires the original generation, and publication rechecks the full
-input fingerprint. One overall deadline and one retained computation admission
-cover the stages and publication; concurrent computations report capacity rather
-than accumulating inventories. Existing per-request read and workspace limits
-remain enforced. Embedded script metrics in Svelte, Vue, and Astro use their
+input fingerprint. A changed auxiliary input triggers one retry with the
+same generation and deadline. The response reports
+`refreshOutcome: recomputedAfterRetry` when it succeeds. A concurrent
+computation returns `refreshOutcome: alreadyRunning` without statistics.
+Wait for it to finish and recheck status. Each attempt retains the project's
+single detector admission through publication. Existing per-request read
+and workspace limits remain enforced. Embedded script metrics in Svelte, Vue, and Astro use their
 JavaScript/TypeScript dialect for source-detector coverage while keeping host-file
 locations. The CLI and MCP preserve distinct failures:
 
@@ -908,7 +936,8 @@ locations. The CLI and MCP preserve distinct failures:
   during computation; retry against the current generation.
 - `biomarker_refresh_invalid_record`: detector inputs failed validation;
   no complete result was published.
-- `biomarker_refresh_timeout`: the selected native deadline expired.
+- `biomarker_refresh_timeout`: the selected native deadline expired, including
+  any wait for embedding catch-up.
 
 An uncomputed relation is not a zero-finding result. Internal storage details
 remain redacted, and refresh output identifies its detector authority as
@@ -1070,8 +1099,8 @@ enforce the same check on each step. See [MCP usage](MCP-USAGE.md) for
 rollback to older owners.
 
 Set `CODEVETRA_OWNER_HEAVY_READS` for source scans per owner and
-`CODEVETRA_HOST_INDEX_SLOTS` for concurrent automatic and explicit index
-jobs across projects sharing the user's home. Both accept 1 through 4
+`CODEVETRA_HOST_INDEX_SLOTS` for concurrent index jobs and automatic
+biomarker refreshes across projects sharing the user's home. Both accept 1 through 4
 and default to 1. Keep these defaults on an 8 GB host. Lookups and
 snapshot reads remain available during indexing. On `owner_busy`, retry
 the source scan after one second. Active watcher status includes
@@ -1117,6 +1146,23 @@ lifecycle events and redacted synchronization failures go to
 continues serving and parks at its normal idle deadline. While it is running,
 status and doctor report the intended log path and
 `watcherService.logUnavailableReason` of `log_write_failed`.
+
+Text status shows the latest failure and recovered read count while the watcher is active.
+Use `status --json` to inspect the 16 latest `autoSync.recentFailures`
+in chronological order. Embedding failures expose a separate
+`lastEmbeddingErrorCode` and `lastEmbeddingErrorClass`.
+If the project status read before a sweep hits a native limit, the code
+stays `status_failed`. The class distinguishes `native_capacity_exceeded`
+from `storage_timeout`.
+Each history entry includes the stage, a relative path when
+known, the typed `errorClass` and `retrySucceeded`. Compare `errors` with
+`transientReadFailures` for reads recovered within a scan or within
+60 seconds of the first interrupted read and
+`recoveredSourceChanges` for source changes resolved on retry. Both include
+recovered attempts beyond the 16 displayed events. An outage that lasts
+longer stays in `errors` even after `retrySucceeded` becomes true.
+Managed logs record one JSON warning per failed attempt. Other watchers
+write the warning to stderr. The status history reflects subsequent retries.
 
 ### Cursor navigation
 

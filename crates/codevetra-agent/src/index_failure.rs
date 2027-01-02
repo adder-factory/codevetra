@@ -17,6 +17,7 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexFailure {
     error: ProjectError,
+    verification: Option<Box<ProjectError>>,
     cleanup_failed: bool,
     record_failed: bool,
     overlay_rollback_failed: bool,
@@ -27,6 +28,20 @@ impl IndexFailure {
     #[must_use]
     pub const fn error(&self) -> &ProjectError {
         &self.error
+    }
+
+    /// An unsuccessful source probe can also prevent verification. Keep its
+    /// cause separate from the primary source-drift retry policy.
+    #[must_use]
+    pub fn verification_error(&self) -> Option<&ProjectError> {
+        self.verification.as_deref()
+    }
+
+    pub(crate) fn source_drift(verification: Option<ProjectError>) -> Self {
+        Self {
+            verification: verification.map(Box::new),
+            ..Self::from(ProjectError::SourceChangedDuringIndex)
+        }
     }
 
     /// Whether bounded cleanup of this attempt's staging generation also
@@ -86,6 +101,7 @@ impl IndexFailure {
     pub fn into_requested_cancellation(self) -> Self {
         Self {
             error: ProjectError::RequestCancelled,
+            verification: None,
             cleanup_failed: false,
             ..self
         }
@@ -96,6 +112,7 @@ impl From<ProjectError> for IndexFailure {
     fn from(error: ProjectError) -> Self {
         Self {
             error,
+            verification: None,
             record_failed: false,
             cleanup_failed: false,
             overlay_rollback_failed: false,

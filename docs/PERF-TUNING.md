@@ -320,7 +320,7 @@ and any local model services.
 | Setting | Default and range | Work it bounds |
 | --- | --- | --- |
 | `CODEVETRA_OWNER_HEAVY_READS` | 1, valid 1–4 | Concurrent `find` scans by `content`, `env`, `sql` and `build` in one owner, including cached projects |
-| `CODEVETRA_HOST_INDEX_SLOTS` | 1, valid 1–4 | Concurrent automatic and explicit native index jobs across processes sharing one user's host state |
+| `CODEVETRA_HOST_INDEX_SLOTS` | 1, valid 1–4 | Concurrent native index jobs and automatic biomarker refreshes across processes sharing one user's host state |
 
 For tool calls forwarded over a Unix socket, the client sends its remaining
 time in whole milliseconds, capped at 300,000 ms. Primary and cached project
@@ -397,9 +397,9 @@ and about four characters make one token.
 
 | Profile | Tools | v4.0.16 | v4.0.17 | Change | Limit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `full`, `core` | 36 | 99,561 | 78,793 | -21% | 86,000 |
-| `read-only` | 29 | 88,871 (35 tools) | 60,822 | -32% | 66,000 |
-| `review` | 18 | 88,871 (35 tools) | 44,094 | -50% | 48,000 |
+| `full`, `core` | 36 | 99,561 | 78,871 | -21% | 86,000 |
+| `read-only` | 29 | 88,871 (35 tools) | 60,900 | -31% | 66,000 |
+| `review` | 18 | 88,871 (35 tools) | 44,172 | -50% | 48,000 |
 | `coding` | 15 | 88,871 (35 tools) | 37,883 | -57% | 41,000 |
 
 On a host that defers tools, only the six tools marked for startup are loaded:
@@ -420,7 +420,7 @@ of 36 tools cannot reach that value without losing arguments or validation:
 | Argument names, types, bounds and accepted values | 38,562 | 39,787 | No: this is the contract that validates every call, now for 494 arguments instead of 463 |
 | Result schemas | 1,244 | 6,689 | No: every tool with a structured result now declares it, and clients check results against it |
 | Names, titles, behavior hints and loading hints | 5,936 | 7,620 | No: hosts choose and approve tools by them |
-| Tool and argument descriptions | 53,819 | 24,697 | Partly |
+| Tool and argument descriptions | 53,819 | 24,775 | Partly |
 
 The first three rows take 54,096 characters. That leaves 10,904 below 65,000, so
 fitting would mean deleting more than half of the remaining descriptions. They average
@@ -447,6 +447,17 @@ The macOS LaunchAgent uses the background process type.
 `autoSync.recentFailures` retains the latest 16 redacted failure events even
 after recovery. `failureActive` distinguishes a current retry condition from
 historical `lastErrorCode`, `lastCleanupFailureCode`, and `lastFailureAt`.
+Each event keeps at most one validated relative path (4,096 UTF-8 bytes).
+`transientReadFailures` counts edit-interrupted reads recovered during
+the two existing full-scan retries or by a successful watcher check within
+60 seconds of the first interrupted read. This allows the normal 30-second
+retry and one reconciliation interval. Repeated failures do not restart the
+window. A later success sets `retrySucceeded` but leaves the outage in `errors`.
+Inspect `errorClass` for persistent failures before changing source policy.
+`recoveredSourceChanges` records verification drift resolved on retry.
+Two counters track pending reads and drift independently of the 16 retained
+events. Such changes retain the existing source reconciliation limits.
+A managed index warning shares its `operationId` with the stage records.
 `lastIndexProfile` retains preparation, pipeline, per-stage, history, and total
 timings from the latest successful index/no-op. These exclude debounce and the
 subsequent query's source verification and transport time.
@@ -455,6 +466,46 @@ and byte hashing; the pipeline starts with admission of those observations in
 the read stage and does not report a second discover stage. XML declaration-role
 hints remain global resolver inputs, so changing a MyBatis template role selects
 complete reconciliation.
+
+A historical biomarker response reports at most 64 distinct changed files
+and 8,192 UTF-8 path bytes. The publication metadata record is capped at
+64 KiB including JSON escaping. Older entries drop first. A partial window or
+missing baseline sets `changedFilesTruncated`, as does a gap in publication
+history. Refresh for current evidence.
+`biomarkerAutoRefresh` defaults off. With an active watcher, configure
+`publications` or `minutes` from 1 to 65,535. Either threshold can trigger
+one bounded refresh after publication. The watcher waits for two seconds
+without a publication and for automatic embedding catch-up to settle.
+It then takes a host index slot under the 240-second default admin deadline.
+The wait, computation, one retry if inputs change, and publication all
+share this deadline. A newer publication cancels work, drains it before
+releasing the slot and retains only the latest request. With the default
+one slot, automatic refreshes and native indexing run one at a time.
+Confirmed manual refreshes wait for the watcher's current sync and embedding
+catch-up inside their requested deadline (240 seconds by default, 300 seconds
+maximum). They use the single per-project detector admission.
+If a computation is already running, check status when it finishes.
+Read [configuration](CONFIGURATION.md#auto-sync-and-mcp-routing) for an example.
+
+The isolated macOS test below publishes 64 generated Rust files with
+4,096 analyzed symbols, then measures one due automatic refresh in the
+unoptimized test profile. It samples process RSS with `ps` at 10 ms
+intervals plus probe time. The measurement includes the open database and
+warm index. It excludes indexing, the quiet window and embedding catch-up.
+
+| One automatic refresh | Starting RSS | Sampled peak RSS | Duration |
+| --- | ---: | ---: | ---: |
+| Before host admission | 236,064 KiB | 256,240 KiB | 4,747 ms |
+| With one available host slot | 242,784 KiB | 263,856 KiB | 4,626 ms |
+
+These single runs illustrate process cost on this fixture. Sampling can miss
+short peaks. The host slot limits overlap across projects, and the memory
+required for any single run still depends on the project.
+
+```sh
+cargo test --locked --all-features -p codevetra-cli --bin codevetra -- \
+  --ignored measure_automatic_biomarker_refresh --nocapture --test-threads=1
+```
 
 Run the sustained native workload explicitly:
 

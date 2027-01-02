@@ -346,6 +346,7 @@ fn a_linked_worktree_never_changes_the_index_or_starts_a_watcher() -> TestResult
         &["embed"],
         &["db", "prune", "--confirm", "prune-old-generations"],
         &["admin", "sync"],
+        &["admin", "biomarkers-refresh", "--no-dry-run", "--confirm"],
     ] {
         let refused = cli(&worktree, arguments)?;
         let diagnostic = String::from_utf8_lossy(&refused.stderr);
@@ -379,6 +380,8 @@ fn a_worktree_without_any_index_is_refused_and_left_unchanged() -> TestResult {
         let (before, main_before) = (contents(&worktree)?, contents(&checkouts.main())?);
         for arguments in [
             &["status"][..],
+            &["biomarkers", "--mode", "stats"],
+            &["admin", "biomarkers-refresh", "--no-dry-run", "--confirm"],
             &["find", "target", "--by", "name"],
             &["serve", "--mcp"],
             &["watch"],

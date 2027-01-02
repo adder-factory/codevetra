@@ -1041,3 +1041,75 @@ fn failed_native_migration_preserves_original_backend_and_unrelated_config() -> 
     assert!(!String::from_utf8_lossy(&output.stderr).contains(root.to_string_lossy().as_ref()));
     Ok(())
 }
+
+#[test]
+fn biomarker_cli_labels_historical_evidence_after_reopening_the_project() -> TestResult {
+    let project = project()?;
+    let root = project.path();
+    let file = root.join("src/engine.ts");
+    fs::write(
+        &file,
+        "export function previous(input: string) { return eval(input); }",
+    )?;
+    json(root, &["index", "--format", "json"])?;
+    let original = json(root, &["status", "--json"])?;
+    let generation = &original["project"]["snapshot"]["current"]["generation_id"];
+    json(
+        root,
+        &[
+            "admin",
+            "biomarkers-refresh",
+            "--no-dry-run",
+            "--confirm",
+            "--format",
+            "json",
+        ],
+    )?;
+    fs::write(&file, "export function replacement() { return 0; }")?;
+    json(root, &["index", "--format", "json"])?;
+    let status = json(root, &["status", "--json"])?;
+    assert_eq!(
+        status["featureReadiness"]["biomarkers"]["generationId"],
+        *generation
+    );
+    assert_eq!(status["featureReadiness"]["biomarkers"]["stale"], true);
+    let symbol = json(
+        root,
+        &[
+            "biomarkers",
+            "--mode",
+            "symbol",
+            "--symbol",
+            "previous",
+            "--format",
+            "json",
+        ],
+    )?;
+    assert_eq!(symbol["freshness"], "stale");
+    assert_eq!(
+        symbol["evidence"]["findings"][0]["qualifiedName"],
+        "previous"
+    );
+    assert_eq!(
+        symbol["evidence"]["projectLayerAnalysis"]["state"],
+        "not_included"
+    );
+    let totals = json(root, &["biomarkers", "--mode", "stats", "--format", "json"])?;
+    assert_eq!(totals["evidence"]["stats"]["state"], "stale");
+    assert!(
+        totals["evidence"]["nextAction"]
+            .as_str()
+            .is_some_and(|command| command.contains("--project-path"))
+    );
+    assert_eq!(
+        totals["evidence"]["nextAction"],
+        totals["evidence"]["stats"]["nextAction"]
+    );
+    let text = cli(root, &["biomarkers", "--low-tokens"])?;
+    assert!(text.status.success());
+    let rendered = String::from_utf8(text.stdout)?;
+    assert!(rendered.contains("STALE biomarkers"));
+    assert!(rendered.contains("src/engine.ts"));
+    assert!(rendered.contains(generation.as_str().ok_or("generation missing")?));
+    Ok(())
+}

@@ -1,5 +1,6 @@
 use crate::PipelineStage;
 use codevetra_domain::NormalizedPath;
+use codevetra_extract::SourceReadError;
 use std::fmt;
 use thiserror::Error;
 
@@ -23,13 +24,36 @@ enum PipelineFailureDetail {
 pub struct PipelineFileFailure {
     path: NormalizedPath,
     reason: PipelineFailureReason,
+    read_error: Option<SourceReadError>,
 }
 
 impl PipelineFileFailure {
     /// Bind one allowlisted failure reason to a validated project-relative path.
     #[must_use]
     pub const fn new(path: NormalizedPath, reason: PipelineFailureReason) -> Self {
-        Self { path, reason }
+        Self {
+            path,
+            reason,
+            read_error: None,
+        }
+    }
+
+    pub(crate) const fn from_read(path: NormalizedPath, error: SourceReadError) -> Self {
+        let reason = match error {
+            SourceReadError::Cancelled => PipelineFailureReason::ExtractionCancelled,
+            _ => PipelineFailureReason::SourceReadFailed,
+        };
+        Self {
+            path,
+            reason,
+            read_error: Some(error),
+        }
+    }
+
+    /// Underlying bounded read class, without operating-system error text.
+    #[must_use]
+    pub const fn read_error(&self) -> Option<SourceReadError> {
+        self.read_error
     }
 
     /// Exact normalized path relative to the configured project root.

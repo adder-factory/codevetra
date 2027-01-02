@@ -104,7 +104,11 @@ impl RevisionWriter {
         Ok(())
     }
 
-    pub(in crate::rocks) fn publish(&self, store: &ProjectStore) -> Result<StoredRevision> {
+    pub(in crate::rocks) fn publish(
+        &self,
+        store: &ProjectStore,
+        edits: super::FileEdits,
+    ) -> Result<StoredRevision> {
         let _serial = store.lock_mutation()?;
         let mut active = store.lock_writer()?;
         validate_fence(active.as_ref(), self)?;
@@ -135,6 +139,7 @@ impl RevisionWriter {
         put_revision(&mut batch, &meta, &revision)?;
         batch.put_cf(&meta, published_key(self.identity.sequence), []);
         batch.put_cf(&meta, CURRENT_KEY, self.identity.sequence.to_be_bytes());
+        super::publications::Publications::publish(store, &mut batch, &revision, edits)?;
         batch.delete_cf(&meta, ACTIVE_KEY);
         validate_fence(active.as_ref(), self)?;
         store.write(&batch)?;

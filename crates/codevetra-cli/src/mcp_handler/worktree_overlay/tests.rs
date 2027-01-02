@@ -101,6 +101,123 @@ fn declarations(reply: &Value) -> Vec<(&str, &str, &str)> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_status_keeps_the_main_watchers_read_failure() -> TestResult {
+    let checkouts = Checkouts::new(&[("lib.rs", "pub fn original() {}\n")]).await?;
+    checkouts.write("topic", "lib.rs", "pub fn edited() {}\n")?;
+    std::fs::write(
+        checkouts.root.path().join("app/lib.rs"),
+        b"// unfinished \xe2\x82",
+    )?;
+    let cache = &checkouts.handler.handler.project_cache;
+    cache.enable_auto_sync(true).await?;
+    let observed = tokio::time::timeout(Duration::from_secs(20), async {
+        let root = checkouts.native.project_root_for_host_operations();
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        while cache.auto_sync_status(root).await.last_error_code != Some("status_failed") {
+            poll.tick().await;
+        }
+    })
+    .await;
+    let worktree = checkouts.root.path().canonicalize()?.join("topic");
+    let routed = health_result(
+        &checkouts.handler,
+        "codevetra_status",
+        json!({"projectPath":worktree}),
+    )
+    .await;
+    let explicit = checkouts.ask("codevetra_status", json!({})).await;
+    checkouts.handler.close().await?;
+    observed?;
+    for status in [routed?, explicit??] {
+        assert_eq!(status["worktreeOverlay"]["state"], "live");
+        assert_eq!(status["project"]["freshness_state"], "unavailable");
+        let failure = status["autoSync"]["recentFailures"]
+            .as_array()
+            .and_then(|events| events.iter().find(|event| event["code"] == "status_failed"))
+            .ok_or("status probe missing from watcher history")?;
+        assert_eq!(failure["stage"], "status");
+        assert_eq!(failure["path"], "lib.rs");
+        assert_eq!(failure["errorClass"], "invalid_snapshot");
+        assert_eq!(failure["retrySucceeded"], false);
+    }
+    assert!(!worktree.join(".codevetra").exists());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_biomarkers_keep_the_saved_run_separate_from_the_new_publication() -> TestResult {
+    let checkouts = Checkouts::new(&[(
+        "engine.ts",
+        "export function engine(input: string) { return eval(input); }",
+    )])
+    .await?;
+    let database = checkouts.native.database();
+    database
+        .refresh_current_structural_findings(database.project_id(), Duration::from_secs(30))
+        .await?;
+    let mut updates = checkouts.native.biomarker_publications();
+    checkouts.write(
+        "app",
+        ".codevetra/config.json",
+        r#"{"biomarkerAutoRefresh":{"publications":2}}"#,
+    )?;
+    checkouts.write("app", "engine.ts", "export function replaced() {}")?;
+    checkouts.write("topic", "added.ts", "export function added() {}")?;
+    let request = StorageRequest::new(Duration::from_secs(30))?;
+    let publication = checkouts
+        .native
+        .index(codevetra_agent::RocksIndexOptions::default(), &request)
+        .await?;
+    let status = checkouts
+        .ask("codevetra_status", json!({"topBiomarkers":5}))
+        .await??;
+    let worktree = checkouts.root.path().canonicalize()?.join("topic");
+    let reply = health_result(
+        &checkouts.handler,
+        "codevetra_biomarkers",
+        json!({
+            "projectPath": worktree, "biomarker": "dynamic_eval",
+            "minSeverity": "info", "format": "json"
+        }),
+    )
+    .await?;
+    checkouts.handler.close().await?;
+    let current = publication.revision.generation_id;
+    let saved = &status["featureReadiness"]["biomarkers"];
+    assert_eq!(
+        status["worktreeOverlay"]["index"]["generationId"],
+        current.as_str()
+    );
+    assert_eq!(status["worktreeOverlay"]["differencesComplete"], true);
+    assert_eq!(
+        status["featureReadiness"]["biomarkerAutoRefresh"]["publications"],
+        2
+    );
+    assert_eq!(saved["stale"], true);
+    assert_ne!(saved["generationId"], current.as_str());
+    assert_eq!(saved["currentGenerationId"], current.as_str());
+    assert_eq!(saved["changedFiles"], json!(["engine.ts"]));
+    assert_eq!(
+        reply["worktreeOverlay"]["index"]["generationId"],
+        current.as_str()
+    );
+    assert_eq!(reply["freshness"], "stale");
+    assert_eq!(reply["evidence"]["generationId"], saved["generationId"]);
+    assert_eq!(reply["evidence"]["findings"][0]["finding"], "dynamic_eval");
+    assert!(!worktree.join(".codevetra").exists());
+    assert!(updates.has_changed()?);
+    let event = updates.borrow_and_update();
+    let update = event.as_ref().ok_or("missing biomarker publication")?;
+    assert_eq!(update.generation, current);
+    assert!(
+        update
+            .policy
+            .is_some_and(|policy| policy.due(2, Duration::ZERO))
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publication_during_the_request_is_a_retryable_conflict() -> TestResult {
     let checkouts = Arc::new(Checkouts::new(&[("lib.rs", "pub fn original() {}\n")]).await?);
     checkouts.write("topic", "added.rs", "pub fn added() {}\n")?;

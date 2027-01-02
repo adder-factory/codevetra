@@ -994,11 +994,120 @@ async fn detector_coverage_distinguishes_unsupported_excluded_missing_and_evalua
 }
 
 async fn coverage_result(handler: &RocksHandler) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    health_result(
+        handler,
+        "codevetra_biomarkers",
+        json!({"mode":"coverage","format":"json"}),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_biomarkers_keep_their_findings_and_change_list_after_retention() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("engine.ts");
+    let removed = root.path().join("removed.rs");
+    std::fs::write(
+        &file,
+        "export function engine(input: string) { return eval(input); }",
+    )?;
+    std::fs::write(&removed, "pub fn removed() {}")?;
+    std::fs::write(root.path().join("same.rs"), "pub fn stable() {}")?;
+    let control = StorageRequest::new(Duration::from_secs(30))?;
+    let native = RocksProjectRuntime::open(root.path(), &control).await?;
+    let first = native
+        .index(codevetra_agent::RocksIndexOptions::default(), &control)
+        .await?;
+    let database = native.database();
+    database
+        .refresh_current_structural_findings(database.project_id(), Duration::from_secs(30))
+        .await?;
+    let handler = RocksHandler::new(native.clone(), false)?;
+    std::fs::remove_file(removed)?;
+    std::fs::write(root.path().join("added.rs"), "pub fn added() {}")?;
+    for n in 0..4 {
+        std::fs::write(&file, format!("export function edited() {{ return {n}; }}"))?;
+        native
+            .index(codevetra_agent::RocksIndexOptions::default(), &control)
+            .await?;
+    }
+    let current = native
+        .status(&control)
+        .await?
+        .current
+        .ok_or("missing generation")?;
+    assert_ne!(current.generation_id, first.revision.generation_id);
+    assert!(
+        database
+            .cached_current_structural_finding_stats(database.project_id())
+            .await?
+            .is_none()
+    );
+    let status = health_result(&handler, "codevetra_status", json!({"topBiomarkers":5})).await?;
+    let historical = &status["featureReadiness"]["biomarkers"];
+    assert_eq!(historical["state"], "stale");
+    assert_eq!(historical["reason"], "generation_changed");
+    assert_eq!(historical["stale"], true);
+    assert_eq!(
+        historical["generationId"],
+        first.revision.generation_id.as_str()
+    );
+    assert_eq!(
+        historical["currentGenerationId"],
+        current.generation_id.as_str()
+    );
+    assert_eq!(
+        historical["changedFiles"],
+        json!(["added.rs", "engine.ts", "removed.rs"])
+    );
+    assert_eq!(historical["changedFilesTruncated"], false);
+    assert_eq!(status["rollups"]["biomarkerRollupState"], "stale");
+    assert_eq!(
+        status["rollups"]["biomarkerProvenance"]["source"]["generationId"],
+        historical["generationId"]
+    );
+    assert_eq!(historical["projectLayerAnalysis"]["state"], "not_included");
+    assert_eq!(
+        status["featureReadiness"]["readinessCountsAreCurrentGenerationFenced"],
+        false
+    );
+    let ranked = health_result(
+        &handler,
+        "codevetra_biomarkers",
+        json!({"mode":"ranked","biomarker":"dynamic_eval","minSeverity":"info","format":"json"}),
+    )
+    .await?;
+    assert_eq!(ranked["freshness"], "stale");
+    let evidence = &ranked["evidence"];
+    assert_eq!(evidence["generationId"], historical["generationId"]);
+    assert_eq!(evidence["changedFiles"], historical["changedFiles"]);
+    assert_eq!(evidence["reason"], "generation_changed");
+    assert_eq!(evidence["stale"], true);
+    assert_eq!(evidence["total"], 1);
+    assert_eq!(evidence["findings"][0]["path"], "engine.ts");
+    assert_eq!(evidence["findings"][0]["finding"], "dynamic_eval");
+    let coverage = coverage_result(&handler).await?;
+    assert_eq!(coverage["evidence"]["stale"], true);
+    database
+        .refresh_current_structural_findings(database.project_id(), Duration::from_secs(30))
+        .await?;
+    let latest = coverage_result(&handler).await?;
+    assert_eq!(latest["freshness"], "current");
+    assert_eq!(latest["evidence"]["state"], "ready");
+    handler.close().await?;
+    Ok(())
+}
+
+async fn health_result(
+    handler: &RocksHandler,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
     let result = handler
         .call(
             ToolCall {
-                name: "codevetra_biomarkers".to_owned(),
-                arguments: serde_json::from_value(json!({"mode":"coverage", "format":"json"}))?,
+                name: name.to_owned(),
+                arguments: serde_json::from_value(arguments)?,
             },
             ToolCallContext::local(Duration::from_secs(30)),
         )
