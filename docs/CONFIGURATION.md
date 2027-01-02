@@ -300,8 +300,21 @@ retain one previous file beside `.codevetra/logs/watch.log`.
 
 | Variable | Effect |
 | --- | --- |
+| `CODEVETRA_OWNER_HEAVY_READS` | Concurrent source scans (`find` by `content`, `env`, `sql` or `build`) across one owner's projects. Accepts 1 through 4. Missing or invalid values use 1. Each project still runs one source scan at a time. |
+| `CODEVETRA_HOST_INDEX_SLOTS` | Concurrent native index jobs across processes sharing one user's home on the host. Accepts 1 through 4. Missing or invalid values use 1. Applies to automatic and explicit indexing, including forced publication. |
 | `CODEVETRA_WATCH_DEBOUNCE_MS` | MCP auto-sync quiet window, 50 through 60,000 ms; an unset, unparsable, or out-of-range value uses the 150 ms default. See [Performance tuning](PERF-TUNING.md#auto-sync-watcher) for the coalescing deadline |
 | `CODEVETRA_ALLOWED_PROJECTS` | Restricts the MCP `projectPath` argument. When set, it is an OS path list (`:`-separated on Unix, `;` on Windows) of directories; a routed project must be the server's own project, a directory below it, or one of the listed directories or below it. Entries that do not resolve to an existing directory are ignored. Other projects fail with `projectPath is outside CODEVETRA_ALLOWED_PROJECTS`. `codevetra_admin` `init` is checked before it creates a directory or changes a setting. A linked Git worktree without its own index is allowed when the project of its main checkout is. When unset, any initialized project can be routed |
+
+On an 8 GB host, start with both limits at 1. Set the same host slot count
+for every watcher, CLI and MCP service account process sharing that home.
+Restart running owners to apply changes. Check `autoSync.heavyReadLimit`
+and `autoSync.hostIndexSlots` in status. Increasing one process's slot
+count lets it use additional slots even if other processes use the default.
+
+A scan waits within its request deadline. Indexing has a separate queue
+and leaves the last complete revision available to readers. The settings
+control overlap. One project's publication can still exhaust memory.
+See [owner memory](PERF-TUNING.md#owner-memory) for measurements and limits.
 
 ## Optional LLM tiers
 

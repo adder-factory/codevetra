@@ -18,7 +18,7 @@ use codevetra_mcp::{
 use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -170,7 +170,7 @@ pub(crate) struct OwnerProxy {
     root: PathBuf,
     definitions: Vec<ToolDefinition>,
     read_only: bool,
-    owner_instance: OnceLock<String>,
+    session: Mutex<crate::mcp_handler::continuation::Session>,
     initializing: tokio::sync::Mutex<()>,
 }
 
@@ -180,7 +180,7 @@ impl OwnerProxy {
             root: root.to_path_buf(),
             definitions,
             read_only,
-            owner_instance: OnceLock::new(),
+            session: Mutex::default(),
             initializing: tokio::sync::Mutex::new(()),
         }
     }
@@ -199,7 +199,7 @@ impl ToolHandler for OwnerProxy {
         Some(&crate::mcp_handler::ADMIN_JOB_TASKS)
     }
 
-    fn call(&self, call: ToolCall, context: ToolCallContext) -> BoxToolFuture<'_> {
+    fn call(&self, mut call: ToolCall, context: ToolCallContext) -> BoxToolFuture<'_> {
         Box::pin(async move {
             if !self.definitions.iter().any(|tool| tool.name() == call.name) {
                 return Err(transport_error(
@@ -225,7 +225,8 @@ impl ToolHandler for OwnerProxy {
             };
             // Serialize only the first reply. Once pinned, independent calls
             // remain concurrent and cannot address a replacement owner's jobs.
-            let _initialization = if self.owner_instance.get().is_none() {
+            let session = || self.session.lock().map_err(|_| ToolError::internal());
+            let _initialization = if session()?.instance.is_none() {
                 Some(tokio::select! {
                     biased;
                     () = context.cancellation().cancelled() => return Err(transport_error("native owner request was cancelled")),
@@ -235,20 +236,20 @@ impl ToolHandler for OwnerProxy {
             } else {
                 None
             };
-            let expected_owner = self.owner_instance.get().cloned();
+            let snapshot = session()?.clone();
+            let forwarding = snapshot.forwarding(&mut call)?;
+            let prior = snapshot.instance;
             let client = OwnerClient::connect(&self.root)
                 .await
                 .map_err(transport_error)?
                 .ok_or_else(|| transport_error("native project owner is unavailable"))?;
             let (instance, result) = client
-                .call_owned(call, context, expected_owner.clone())
+                .inner
+                .call_forwarded(call, context, forwarding)
                 .await?;
-            if expected_owner.is_none() {
-                self.owner_instance.set(instance).map_err(|_| {
-                    transport_error("native project owner identity could not be pinned")
-                })?;
-            }
-            Ok(result)
+            let changed = prior.as_ref().is_some_and(|owner| *owner != instance);
+            let base = session()?.observe(prior.as_deref(), instance)?;
+            crate::mcp_handler::continuation::present(result, base, changed)
         })
     }
 }

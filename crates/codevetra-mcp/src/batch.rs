@@ -5,18 +5,14 @@
 //! A client that stops reading therefore stops new batches from running, and
 //! the memory its unread answers hold has a fixed bound.
 
-use std::sync::Arc;
+use std::{io::Write as _, sync::Arc};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::{
-    byte_budget::admit_bytes,
     protocol::{JsonRpcResponse, Outbound, RequestId},
+    transport::Frame,
 };
-
-/// Brackets around the answers, and the comma before each later one.
-const FRAME_BYTES: usize = 2;
-const SEPARATOR_BYTES: usize = 1;
 
 /// Admission for the batches one connection has open.
 #[derive(Clone)]
@@ -51,51 +47,29 @@ impl BatchLine {
 
 /// Answers encoded as they arrive, so no response value outlives its turn.
 pub(crate) struct BatchAnswers {
-    encoded: Vec<u8>,
+    /// The line without its closing bracket, or `None` once an answer did not fit.
+    line: Option<Frame>,
     ids: Vec<Option<RequestId>>,
     maximum_bytes: usize,
-    overflowed: bool,
 }
 
 impl BatchAnswers {
     pub(crate) const fn new(maximum_bytes: usize) -> Self {
         Self {
-            encoded: Vec::new(),
+            line: Some(Frame::new(maximum_bytes)),
             ids: Vec::new(),
             maximum_bytes,
-            overflowed: false,
         }
     }
 
     /// Keep one answer. The first one past the line's bound releases them all;
     /// the batch is then answered with one short error per request.
     pub(crate) fn push(&mut self, answer: JsonRpcResponse) {
-        if !self.overflowed && !self.append(&answer) {
-            self.overflowed = true;
-            self.encoded = Vec::new();
-        }
+        self.line = self
+            .line
+            .take()
+            .and_then(|line| append(line, &answer, self.maximum_bytes));
         self.ids.push(answer.into_id());
-    }
-
-    fn append(&mut self, answer: &JsonRpcResponse) -> bool {
-        // A JSON value always encodes; a failure is treated like an oversized one.
-        let Ok(bytes) = serde_json::to_vec(answer) else {
-            return false;
-        };
-        let separator = if self.encoded.is_empty() {
-            0
-        } else {
-            SEPARATOR_BYTES
-        };
-        let held = self.encoded.len() + FRAME_BYTES + separator;
-        if admit_bytes(held, bytes.len(), self.maximum_bytes).is_none() {
-            return false;
-        }
-        if separator > 0 {
-            self.encoded.push(b',');
-        }
-        self.encoded.extend_from_slice(&bytes);
-        true
     }
 
     /// The finished line, or `None` when nothing in the batch asked for an answer.
@@ -103,33 +77,48 @@ impl BatchAnswers {
         if self.ids.is_empty() {
             return None;
         }
-        if self.overflowed {
-            return Some(Self::too_large(self.ids, self.maximum_bytes, slot));
-        }
-        let mut bytes = Vec::with_capacity(self.encoded.len() + FRAME_BYTES);
-        bytes.push(b'[');
-        bytes.extend_from_slice(&self.encoded);
-        bytes.push(b']');
-        Some(Outbound::Batch(BatchLine { bytes, slot }))
+        let maximum_bytes = self.maximum_bytes;
+        Some(match self.close() {
+            Ok(bytes) => Outbound::Batch(BatchLine { bytes, slot }),
+            Err(ids) => too_large(ids, maximum_bytes, slot),
+        })
     }
 
-    /// One error per request, or a single one when even those do not fit.
-    fn too_large(
-        ids: Vec<Option<RequestId>>,
-        maximum_bytes: usize,
-        slot: Option<BatchSlot>,
-    ) -> Outbound {
-        let mut errors = Self::new(maximum_bytes);
-        for id in ids {
-            errors.push(JsonRpcResponse::too_large(id));
+    /// The whole array, or the requests to refuse when it could not be held.
+    fn close(self) -> Result<Vec<u8>, Vec<Option<RequestId>>> {
+        let Some(mut line) = self.line else {
+            return Err(self.ids);
+        };
+        match line.write_all(b"]") {
+            Ok(()) => Ok(line.bytes),
+            Err(_) => Err(self.ids),
         }
-        if errors.overflowed {
-            return Outbound::Response(JsonRpcResponse::too_large(None));
-        }
-        errors
-            .finish(slot)
-            .unwrap_or_else(|| Outbound::Response(JsonRpcResponse::too_large(None)))
     }
+}
+
+/// `line` with one more answer, while the closing bracket still fits after it.
+/// An answer there is no memory for is refused like an oversized one.
+fn append(mut line: Frame, answer: &JsonRpcResponse, maximum_bytes: usize) -> Option<Frame> {
+    let separator: &[u8] = if line.bytes.is_empty() { b"[" } else { b"," };
+    line.write_all(separator).ok()?;
+    serde_json::to_writer(&mut line, answer).ok()?;
+    (line.bytes.len() < maximum_bytes).then_some(line)
+}
+
+/// One error per request, or a single one when even those do not fit.
+fn too_large(
+    ids: Vec<Option<RequestId>>,
+    maximum_bytes: usize,
+    slot: Option<BatchSlot>,
+) -> Outbound {
+    let mut errors = BatchAnswers::new(maximum_bytes);
+    for id in ids {
+        errors.push(JsonRpcResponse::too_large(id));
+    }
+    errors.close().map_or_else(
+        |_| Outbound::Response(JsonRpcResponse::too_large(None)),
+        |bytes| Outbound::Batch(BatchLine { bytes, slot }),
+    )
 }
 
 /// Collect one batch's answers and queue them as one line. It always accepts
@@ -180,11 +169,15 @@ mod tests {
         for id in 0..8 {
             fitting.push(answer(id, 40));
             oversized.push(answer(id, 400));
-            for answers in [&fitting, &oversized] {
-                assert!(answers.encoded.len() <= maximum);
+            for line in [&fitting, &oversized]
+                .into_iter()
+                .filter_map(|answers| answers.line.as_ref())
+            {
+                assert!(line.bytes.capacity() <= maximum);
             }
         }
-        assert_eq!(oversized.encoded.capacity(), 0, "refused answers were kept");
+        assert!(fitting.line.is_some());
+        assert!(oversized.line.is_none(), "refused answers were kept");
         let fitting = line(fitting);
         let oversized = line(oversized);
         for (answers, succeeded) in [(&fitting, true), (&oversized, false)] {
@@ -196,6 +189,20 @@ mod tests {
             }
         }
         assert_eq!(oversized[0]["error"]["data"]["code"], "output_too_large");
+    }
+
+    #[test]
+    fn a_batch_line_may_fill_the_bound_but_not_pass_it() {
+        let batch = |maximum| {
+            let mut answers = BatchAnswers::new(maximum);
+            answers.push(answer(1, 40));
+            answers.push(answer(2, 40));
+            line(answers)
+        };
+        let exact = json!([answer(1, 40), answer(2, 40)]);
+        let bytes = exact.to_string().len();
+        assert_eq!(batch(bytes), exact);
+        assert_ne!(batch(bytes - 1), exact);
     }
 
     #[test]

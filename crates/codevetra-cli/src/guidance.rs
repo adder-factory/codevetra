@@ -168,9 +168,43 @@ impl Guidance {
         } else {
             ""
         };
+        let recovery = self.recovery();
         format!(
-            "{INTRODUCTION}{steps}\n\n## Which tool answers which question\n\n{SEARCH_RULE}\n\n{routes}{WORKTREES}{affected_tests}{DISCIPLINE}"
+            "{INTRODUCTION}{steps}\n\n{recovery}\n\n## Which tool answers which question\n\n{SEARCH_RULE}\n\n{routes}{WORKTREES}{affected_tests}{DISCIPLINE}"
         )
+    }
+
+    /// What to do when the project's owner restarts or is busy.
+    fn recovery(&self) -> String {
+        let mut restart = vec![
+            "After a Unix owner restart, keep the session open.",
+            if self.has("status") {
+                "Check `codevetra_status` on `_meta.ownerChanged`."
+            } else {
+                "The first reply from the new owner carries `_meta.ownerChanged`."
+            },
+            "Discard prior delta cursors and source handles.",
+        ];
+        if self.has("admin") {
+            restart.push("Discard prior job and task IDs: the previous job outcome is unverified.");
+            restart.push(if self.read_only {
+                "Poll only with a current session job ID."
+            } else {
+                "Poll or cancel only with a current session job ID."
+            });
+        }
+        if self.has("session") {
+            restart.push("These checks also apply to macro steps. Inspect `failedSteps`.");
+        }
+        let mut load = Vec::new();
+        if self.has("find") {
+            load.push("On `owner_busy`, wait one second before retrying the source scan.");
+        }
+        if self.has("status") {
+            load.push("Active watcher status reports `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`.");
+        }
+        load.push("Lookups can use the last complete revision during indexing.");
+        format!("{}\n\n{}", restart.join(" "), load.join(" "))
     }
 
     fn steps(&self) -> Vec<String> {
@@ -362,6 +396,44 @@ mod tests {
             assert!(!text.contains("lifecycle work"), "{text}");
             assert!(!text.contains("synchronize"), "{text}");
         }
+    }
+
+    #[test]
+    fn every_profile_learns_to_recover_from_an_owner_restart_with_its_own_tools() {
+        const FOR_ALL: [&str; 7] = [
+            "keep the session open",
+            "Check `codevetra_status` on `_meta.ownerChanged`",
+            "Discard prior delta cursors and source handles",
+            "On `owner_busy`, wait one second",
+            "`autoSync.heavyReadLimit`",
+            "`autoSync.hostIndexSlots`",
+            "Lookups can use the last complete revision during indexing",
+        ];
+        const WITH_JOBS: [&str; 2] = [
+            "the previous job outcome is unverified",
+            "Poll or cancel only with a current session job ID",
+        ];
+        const WITH_MACROS: [&str; 2] = ["also apply to macro steps", "Inspect `failedSteps`"];
+        for profile in ToolProfile::EVERY {
+            let offered = every_tool()
+                .into_iter()
+                .filter(|tool| tool.included_in(profile))
+                .collect::<Vec<_>>();
+            let has = |name: &str| offered.iter().any(|tool| tool.name() == name);
+            let playbook = Guidance::new(&offered, profile == ToolProfile::ReadOnly).playbook();
+            for (facts, expected) in [
+                (&FOR_ALL[..], true),
+                (&WITH_JOBS[..], has("codevetra_admin")),
+                (&WITH_MACROS[..], has("codevetra_session")),
+            ] {
+                for fact in facts {
+                    assert_eq!(playbook.contains(fact), expected, "{profile}: {fact}");
+                }
+            }
+        }
+        let gated = Guidance::new(&every_tool(), true).playbook();
+        assert!(gated.contains("Poll only with a current session job ID"));
+        assert!(!gated.contains("Poll or cancel"));
     }
 
     /// The skill is installed without knowing the host's profile, so its tool

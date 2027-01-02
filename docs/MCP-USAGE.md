@@ -94,6 +94,46 @@ owner's listener appears or opens the store when the lease is released.
 After admission, a server launched with SIGINT ignored continues serving
 when it receives a terminal interrupt.
 
+When the Unix owner restarts, the next successful fresh call (including
+`codevetra_status`) adopts the replacement and reports
+`result._meta.ownerChanged: "true"`. If that call started a job that is
+returned as a [task](#background-jobs-as-tasks), the task handle carries the
+same field. Keep the MCP connection open. No in-flight operation is
+replayed. While the listener is down, a call can still report unavailable.
+
+Discard prior job IDs, delta cursors and source handles. Continuing them
+returns `conflict`, even after a successful status call. A prior task ID gets
+`unknown_task`. Check `codevetra_status` before starting new work. The
+previous job outcome is unverified. Poll or cancel new jobs using the ID
+from the same MCP session. After a handoff those IDs are session-local
+because native owners can reuse the same number. Repeat delta queries
+without `since` and read source again by path or use `sourceReuse: "full"`
+without `knownSources`. Date and time filters named `since` still work.
+
+After an owner change, `codevetra_admin` also refuses `cancel` without a
+`jobId`. A new job ID from this session is required for cancellation.
+`codevetra_session` checks every `macro_run` step after positional
+substitution. A stale step fails with an explanation in its output. Other
+steps can still run. Use the session-local job ID in successful step output
+when polling. Check `failedSteps` before trusting the macro result.
+
+**Rollback to 4.0.16.** Once a surviving session has adopted a replacement,
+it refuses untagged cursors and source handles, including newly issued ones
+from a 4.0.16 owner. Use full requests. To use untagged continuations again,
+start a fresh MCP session once after rollback. A 4.0.16 owner also cannot
+decode the replacement job range sent with a macro after a handoff.
+
+Only `codevetra_find` by `content`, `env`, `sql` or `build` shares the
+owner's [source scan limit](CONFIGURATION.md#auto-sync-and-mcp-routing).
+A queued scan uses the call's deadline and honors cancellation. If time
+runs out in that queue, `result._meta.code` is `unavailable`,
+`structuredContent.error.code` is `owner_busy` and `retryable` is true.
+Wait one second before retrying the scan. Other lookups, provider calls
+and job controls bypass this queue. An active watcher reports
+`autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`. Automatic and
+explicit indexes share the host slots. Reads can still use the last
+complete generation with the usual freshness checks.
+
 A secondary project opened through `projectPath` gets its own same-user Unix
 IPC endpoint for the lifetime of that cached runtime. CLI calls and additional
 MCP hosts connect to the correct project's owner. The serving host's profile,
@@ -411,8 +451,13 @@ Other clients keep receiving the `jobId` and poll `action: "status"`; those
 actions work for everyone. While a job runs, `retainedForMs` says how long its
 report can be read after it ends; then it counts down. Without it, the report can
 be dropped as soon as eight newer jobs have finished. Tasks end with their server
-process, while the job belongs to the project owner and continues. A `tasks/*`
-request without the extension gets error `-32021`, which names it.
+process, while the job belongs to the project owner and continues. When that owner
+restarts, its earlier tasks are gone: the next `tasks/get` or `tasks/cancel` for one
+fails with `-32602`, `unknown_task` and a message that the job's outcome is
+unverified. It never reaches a job of the new owner. Check `codevetra_status` before
+starting the work again. While no owner can be reached, a read fails with an internal
+error and the task remains. A `tasks/*` request without the extension gets error
+`-32021`, which names it.
 
 `action: "embedding-status"` starts no job. It probes the configured endpoint within
 the request, for at most 45 seconds, and returns `status` and `report` at once, also

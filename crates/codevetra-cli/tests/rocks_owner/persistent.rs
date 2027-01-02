@@ -760,12 +760,7 @@ async fn wait_fresh(root: &Path, name: &str) -> Result<(), Box<dyn Error>> {
     .await?
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn headless_owner_survives_mcp_eof_and_termination_drains_storage()
--> Result<(), Box<dyn Error>> {
-    let project = tempfile::tempdir()?;
-    let root = project.path();
-    std::fs::write(root.join("lib.rs"), "pub fn original() {}\n")?;
+pub(super) async fn start_watch(root: &Path) -> Result<Child, Box<dyn Error>> {
     let mut child = command(root, &["watch"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -778,6 +773,81 @@ async fn headless_owner_survives_mcp_eof_and_termination_drains_storage()
     )
     .await??;
     assert_eq!(serde_json::from_str::<Value>(&ready)?["owner"], "ready");
+    Ok(child)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_recovers_after_watch_restart_without_adopting_old_continuations()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    std::fs::write(root.join("lib.rs"), "pub fn example() {}\n")?;
+    cli(root, &["index", "--format", "json"]).await?;
+    let mut first = start_watch(root).await?;
+    let args = &["serve", "--mcp", "--profile", "full"];
+    let mut proxy = McpProcess::open(root, args).await?;
+    let find = json!({"query":"example", "by":"name"});
+    let original = proxy.call("codevetra_find", find.clone()).await?;
+    let cursor = original["result"]["structuredContent"]["cursor"]["callId"]
+        .as_str()
+        .ok_or("cursor missing")?;
+    let job = json!({"action":"embed"});
+    let old = proxy.call("codevetra_admin", job.clone()).await?;
+    assert_eq!(old["result"]["structuredContent"]["jobId"], 1, "{old}");
+    tokio::time::timeout(Duration::from_secs(20), first.kill()).await??;
+    let mut second = start_watch(root).await?;
+    let mut other = McpProcess::open(root, args).await?;
+    let new = other.call("codevetra_admin", job).await?;
+    assert_eq!(new["result"]["structuredContent"]["jobId"], 1, "{new}");
+    let status = proxy.call("codevetra_status", json!({})).await?;
+    assert_eq!(
+        status["result"]["structuredContent"]["project"]["fresh"], true,
+        "{status}"
+    );
+    assert_eq!(status["result"]["_meta"]["ownerChanged"], "true");
+    let current = proxy.call("codevetra_find", find.clone()).await?;
+    assert_eq!(
+        current["result"]["structuredContent"]["evidence"]["rows"][0]["name"], "example",
+        "{current}"
+    );
+    assert!(current["result"]["_meta"]["ownerChanged"].is_null());
+    for action in ["status", "cancel"] {
+        let rejected = proxy
+            .call("codevetra_admin", json!({"action":action,"jobId":1}))
+            .await?;
+        assert_eq!(
+            rejected["result"]["_meta"]["code"], "conflict",
+            "{rejected}"
+        );
+        assert!(
+            rejected
+                .to_string()
+                .contains("prior job outcome is unverified")
+        );
+    }
+    let mut delta = find;
+    delta["since"] = json!(cursor);
+    let stale = proxy.call("codevetra_find", delta.clone()).await?;
+    assert_eq!(stale["result"]["_meta"]["code"], "conflict", "{stale}");
+    delta["since"] = current["result"]["structuredContent"]["cursor"]["callId"].clone();
+    let fresh = proxy.call("codevetra_find", delta).await?;
+    assert_eq!(
+        fresh["result"]["structuredContent"]["cursor"]["applied"], true,
+        "{fresh}"
+    );
+    other.close().await?;
+    proxy.close().await?;
+    assert!(sigterm(&mut second).await?.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_owner_survives_mcp_eof_and_termination_drains_storage()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    std::fs::write(root.join("lib.rs"), "pub fn original() {}\n")?;
+    let mut child = start_watch(root).await?;
     wait_fresh(root, "original").await?;
     assert_eq!(
         cli(root, &["status", "--json"]).await?["autoSync"]["active"],
@@ -887,5 +957,124 @@ async fn attached_proxy_remains_usable_across_idle_deadline_then_watcher_parks()
             .await??
             .success()
     );
+    Ok(())
+}
+
+async fn restart_with_reused_job(
+    root: &Path,
+) -> Result<(Child, McpProcess, McpProcess), Box<dyn Error>> {
+    std::fs::write(root.join("lib.rs"), "pub fn example() {}\n")?;
+    cli(root, &["index", "--format", "json"]).await?;
+    let mut first = start_watch(root).await?;
+    let args = &["serve", "--mcp", "--profile", "full"];
+    let mut proxy = McpProcess::open(root, args).await?;
+    let old = proxy
+        .call("codevetra_admin", json!({"action":"embed"}))
+        .await?;
+    assert_eq!(old["result"]["structuredContent"]["jobId"], 1, "{old}");
+    let saved = proxy
+        .call(
+            "codevetra_session",
+            json!({
+                "action":"macro_save","name":"job-control","steps":[
+                    {"tool":"codevetra_admin","args":{"action":"cancel","jobId":1}},
+                    {"tool":"codevetra_admin","args":{"action":"status","jobId":"${0}"}},
+                    {"tool":"codevetra_admin","args":{"action":"cancel"}},
+                    {"tool":"codevetra_admin","args":{"action":"status"}}
+                ]
+            }),
+        )
+        .await?;
+    assert!(saved["result"]["structuredContent"].is_object(), "{saved}");
+    tokio::time::timeout(Duration::from_secs(20), first.kill()).await??;
+    let second = start_watch(root).await?;
+    let mut other = McpProcess::open(root, args).await?;
+    let new = other
+        .call("codevetra_admin", json!({"action":"index","force":true}))
+        .await?;
+    assert_eq!(new["result"]["structuredContent"]["jobId"], 1, "{new}");
+    Ok((second, proxy, other))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn macro_after_restart_cannot_cancel_or_claim_another_clients_job()
+-> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let (mut watcher, mut proxy, mut other) = restart_with_reused_job(project.path()).await?;
+    let run = json!({"action":"macro_run","name":"job-control","args":[1]});
+    for _ in 0..2 {
+        let report = proxy.call("codevetra_session", run.clone()).await?;
+        let fields = &report["result"]["structuredContent"];
+        assert_eq!(fields["failedSteps"], 3, "{report}");
+        for index in 0..3 {
+            let step = &fields["steps"][index];
+            assert_eq!(step["success"], false);
+            assert!(
+                step["output"]
+                    .to_string()
+                    .contains("prior job outcome is unverified"),
+                "{step}"
+            );
+        }
+        let output: Value = serde_json::from_str(
+            fields["steps"][3]["output"]
+                .as_str()
+                .ok_or("missing output")?,
+        )?;
+        let job = output["jobId"].as_u64().ok_or("missing job ID")?;
+        assert!(job > 1);
+        let poll = proxy
+            .call("codevetra_admin", json!({"action":"status","jobId":job}))
+            .await?;
+        assert_eq!(poll["result"]["structuredContent"]["jobId"], job, "{poll}");
+        let nested = proxy
+            .call(
+                "codevetra_session",
+                json!({"action":"macro_run","name":"job-control","args":[job]}),
+            )
+            .await?;
+        assert_eq!(
+            nested["result"]["structuredContent"]["failedSteps"], 2,
+            "{nested}"
+        );
+    }
+    let poll = other
+        .call("codevetra_admin", json!({"action":"status","jobId":1}))
+        .await?;
+    let view = &poll["result"]["structuredContent"];
+    assert_eq!(view["jobId"], 1);
+    assert!(
+        !matches!(view["status"].as_str(), Some("cancelled" | "cancelling")),
+        "{poll}"
+    );
+    other.close().await?;
+    proxy.close().await?;
+    assert!(sigterm(&mut watcher).await?.success());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_without_id_is_refused_before_and_after_repin() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let (mut watcher, mut proxy, other) = restart_with_reused_job(project.path()).await?;
+    for _ in 0..2 {
+        let cancel = proxy
+            .call("codevetra_admin", json!({"action":"cancel"}))
+            .await?;
+        assert_eq!(cancel["result"]["_meta"]["code"], "conflict", "{cancel}");
+        assert!(
+            cancel
+                .to_string()
+                .contains("prior job outcome is unverified")
+        );
+        let status = proxy.call("codevetra_status", json!({})).await?;
+        assert_eq!(
+            status["result"]["structuredContent"]["project"]["fresh"], true,
+            "{status}"
+        );
+    }
+    other.close().await?;
+    proxy.close().await?;
+    assert!(sigterm(&mut watcher).await?.success());
     Ok(())
 }

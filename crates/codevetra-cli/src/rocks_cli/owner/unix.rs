@@ -1,3 +1,4 @@
+use crate::mcp_handler::continuation::{Forwarding, NestedDispatch};
 use std::fmt::Write as _;
 use std::{
     fs,
@@ -10,7 +11,9 @@ use std::{
     time::Duration,
 };
 
-use codevetra_mcp::{ToolCall, ToolCallContext, ToolError, ToolErrorCode, ToolHandler, ToolResult};
+#[cfg(test)]
+use codevetra_mcp::ToolErrorCode;
+use codevetra_mcp::{ToolCall, ToolCallContext, ToolError, ToolHandler, ToolResult};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -44,6 +47,8 @@ struct Request {
     version: u8,
     project: String,
     expected_owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    macro_job_base: Option<u64>,
     tool: String,
     arguments: Map<String, Value>,
     timeout_millis: u32,
@@ -67,7 +72,27 @@ enum Reply {
 
 impl Reply {
     async fn send(&self, stream: &mut UnixStream) {
-        let _ = tokio::time::timeout(IO_TIMEOUT, write_frame(stream, self, RESPONSE_BYTES)).await;
+        self.send_result(stream, false).await;
+    }
+
+    async fn send_result(&self, stream: &mut UnixStream, scoped_listing: bool) {
+        let bytes = match codevetra_mcp::encode_bounded_json(self, RESPONSE_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                let error = Self::Error(super::transport_error(if scoped_listing {
+                    "native_owner_output_too_large: scoped files exceed the owner response frame. Reduce limit or narrow dir."
+                } else {
+                    "native_owner_output_too_large: response exceeds the owner transport bound; narrow pathFilter or maxChangedFiles, or request lowTokens for a summary"
+                }));
+                let Ok(Some(bytes)) = codevetra_mcp::encode_bounded_json(&error, RESPONSE_BYTES)
+                else {
+                    return;
+                };
+                bytes
+            }
+            Err(_) => return,
+        };
+        let _ = tokio::time::timeout(IO_TIMEOUT, write_bytes(stream, &bytes)).await;
     }
 }
 
@@ -123,12 +148,22 @@ impl OwnerClient {
         context: ToolCallContext,
         expected_owner: Option<String>,
     ) -> Result<(String, ToolResult), ToolError> {
+        self.call_forwarded(call, context, Forwarding::direct(expected_owner))
+            .await
+    }
+
+    pub(crate) async fn call_forwarded(
+        self,
+        call: ToolCall,
+        context: ToolCallContext,
+        forwarding: Forwarding,
+    ) -> Result<(String, ToolResult), ToolError> {
         let version = if call.name == super::VERSION_PROBE {
             PREVIOUS_PROTOCOL_VERSION
         } else {
             PROTOCOL_VERSION
         };
-        self.exchange(call, context, expected_owner, version)
+        self.exchange(call, context, forwarding, version)
             .await?
             .ok_or_else(owner_closed_without_reply)
     }
@@ -144,7 +179,12 @@ impl OwnerClient {
             arguments: Map::new(),
         };
         if let Some((_, result)) = self
-            .exchange(status.clone(), context.clone(), None, PROTOCOL_VERSION)
+            .exchange(
+                status.clone(),
+                context.clone(),
+                Forwarding::direct(None),
+                PROTOCOL_VERSION,
+            )
             .await?
         {
             return Ok(result);
@@ -164,7 +204,12 @@ impl OwnerClient {
             return Err(owner_closed_without_reply());
         }
         legacy
-            .exchange(status, context, None, PREVIOUS_PROTOCOL_VERSION)
+            .exchange(
+                status,
+                context,
+                Forwarding::direct(None),
+                PREVIOUS_PROTOCOL_VERSION,
+            )
             .await?
             .map(|(_, result)| result)
             .ok_or_else(owner_closed_without_reply)
@@ -174,7 +219,7 @@ impl OwnerClient {
         mut self,
         call: ToolCall,
         context: ToolCallContext,
-        expected_owner: Option<String>,
+        forwarding: Forwarding,
         version: u8,
     ) -> Result<Option<(String, ToolResult)>, ToolError> {
         let remaining = context
@@ -194,7 +239,8 @@ impl OwnerClient {
         let request = Request {
             version,
             project: self.project,
-            expected_owner,
+            expected_owner: forwarding.expected_owner,
+            macro_job_base: forwarding.macro_job_base,
             tool: call.name,
             arguments: call.arguments,
             timeout_millis,
@@ -596,7 +642,11 @@ impl OwnerConnection {
         {
             return;
         }
-        if let Some(error) = request.owner_error(&owner_instance) {
+        let changed = request
+            .expected_owner
+            .as_ref()
+            .is_some_and(|expected| expected != &owner_instance);
+        if let Some(error) = request.owner_error(changed) {
             Reply::Error(error).send(&mut stream).await;
             return;
         }
@@ -617,6 +667,11 @@ impl OwnerConnection {
             }
             return;
         }
+        let Ok(scope) = NestedDispatch::new(&owner_instance, changed, request.macro_job_base)
+        else {
+            Reply::Error(ToolError::internal()).send(&mut stream).await;
+            return;
+        };
         let Some((call, context)) = request.admit(handler.as_ref()) else {
             Reply::Error(super::transport_error(
                 "The owner rejected the tool or its authorization ceiling. Check the serving host's tool profile.",
@@ -628,7 +683,8 @@ impl OwnerConnection {
             && ["scope", crate::mcp_handler::worktree_overlay::ARGUMENT]
                 .iter()
                 .any(|argument| call.arguments.contains_key(*argument));
-        let operation = handler.call(call, context.clone());
+        let operation = crate::mcp_handler::continuation::ISSUER
+            .scope(scope, handler.call(call, context.clone()));
         tokio::pin!(operation);
         let mut unexpected = [0_u8; 1];
         let result = tokio::select! {
@@ -637,26 +693,25 @@ impl OwnerConnection {
             _ = closing.changed() => { context.cancellation().cancel(); operation.await },
             () = tokio::time::sleep_until(context.deadline()) => { context.cancellation().cancel(); operation.await },
         };
-        let mut reply = match result {
+        // Older clients send their original pin even on fresh requests.
+        let result = if changed {
+            result.and_then(|result| crate::mcp_handler::continuation::present(result, 0, true))
+        } else {
+            result
+        };
+        let reply = match result {
             Ok(result) => Reply::Ok {
                 owner_instance,
                 result,
             },
             Err(error) => Reply::Error(error),
         };
-        if serde_json::to_vec(&reply).is_ok_and(|bytes| bytes.len() > RESPONSE_BYTES) {
-            reply = Reply::Error(super::transport_error(if scoped_listing {
-                "native_owner_output_too_large: scoped files exceed the owner response frame. Reduce limit or narrow dir."
-            } else {
-                "native_owner_output_too_large: response exceeds the owner transport bound; narrow pathFilter or maxChangedFiles, or request lowTokens for a summary"
-            }));
-        }
-        reply.send(&mut stream).await;
+        reply.send_result(&mut stream, scoped_listing).await;
     }
 }
 
 impl Request {
-    fn owner_error(&self, owner_instance: &str) -> Option<ToolError> {
+    fn owner_error(&self, changed: bool) -> Option<ToolError> {
         if self.version != PROTOCOL_VERSION
             && !(self.version == PREVIOUS_PROTOCOL_VERSION && self.tool == super::VERSION_PROBE)
         {
@@ -664,16 +719,10 @@ impl Request {
                 "native owner protocol versions are incompatible. Reconnect with matching owner and client binaries.",
             ));
         }
-        self.expected_owner
-            .as_ref()
-            .filter(|expected| *expected != owner_instance)
-            .map(|_| {
-                ToolError::safe(
-                    ToolErrorCode::Conflict,
-                    "native project owner changed; prior job outcome is unverified",
-                )
-                .unwrap_or_else(|_| ToolError::internal())
-            })
+        if changed {
+            return crate::mcp_handler::continuation::owner_conflict(&self.tool, &self.arguments);
+        }
+        None
     }
     fn admit(self, handler: &dyn ToolHandler) -> Option<(ToolCall, ToolCallContext)> {
         if !handler.tools().iter().any(|tool| tool.name() == self.tool) {
@@ -752,15 +801,18 @@ async fn write_frame<T: Serialize>(
     value: &T,
     limit: usize,
 ) -> Result<(), String> {
-    let bytes = serde_json::to_vec(value).map_err(|_| unavailable())?;
-    if bytes.len() > limit {
-        return Err(FRAME_LIMIT_EXCEEDED.to_owned());
-    }
+    let bytes = codevetra_mcp::encode_bounded_json(value, limit)
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| FRAME_LIMIT_EXCEEDED.to_owned())?;
+    write_bytes(output, &bytes).await
+}
+
+async fn write_bytes(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<(), String> {
     output
         .write_u32(u32::try_from(bytes.len()).map_err(|_| unavailable())?)
         .await
         .map_err(|_| unavailable())?;
-    output.write_all(&bytes).await.map_err(|_| unavailable())
+    output.write_all(bytes).await.map_err(|_| unavailable())
 }
 
 fn unavailable() -> String {
@@ -1316,6 +1368,22 @@ mod tests {
             let stale = admin(root.path(), action, Some(1), Some(first.clone())).await;
             assert!(matches!(stale, Err(error) if error.code() == ToolErrorCode::Conflict));
         }
+        let (_, status) = OwnerClient::connect(root.path())
+            .await?
+            .ok_or("missing owner")?
+            .call_owned(
+                ToolCall {
+                    name: "codevetra_status".to_owned(),
+                    arguments: Map::new(),
+                },
+                ToolCallContext::local(IO_TIMEOUT),
+                Some(first),
+            )
+            .await?;
+        assert_eq!(
+            serde_json::to_value(status)?["_meta"]["ownerChanged"],
+            "true"
+        );
         let (_, current) = admin(root.path(), "status", Some(1), Some(second)).await?;
         assert_eq!(
             current.structured_content().ok_or("job missing")?["jobId"],

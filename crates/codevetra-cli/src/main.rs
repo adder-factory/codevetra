@@ -63,6 +63,7 @@ mod install;
 mod llm_commands;
 mod mcp_budget;
 mod mcp_handler;
+mod owner_memory;
 mod project_admission;
 mod rocks_cli;
 mod supervised_index;
@@ -139,6 +140,9 @@ enum Command {
     /// Atomically publish a native source generation and report skipped canonical items.
     ///
     /// If another process holds the project store, retry for up to five minutes.
+    /// Automatic and explicit indexing share `CODEVETRA_HOST_INDEX_SLOTS`
+    /// across processes using the same home (1 to 4, default 1). Waiting
+    /// consumes the index deadline and leaves snapshot reads available.
     #[command(alias = "quickstart")]
     Index {
         /// Existing project root to index.
@@ -630,6 +634,8 @@ enum Command {
     /// Keep this project's graph current. If an owner is already serving, report the hand-off on stderr and exit successfully.
     ///
     /// During an ownership transition, wait for the owner to serve or release storage.
+    /// `CODEVETRA_OWNER_HEAVY_READS` limits source scans per owner (1 to 4, default 1).
+    /// `CODEVETRA_HOST_INDEX_SLOTS` limits index jobs sharing a home (1 to 4, default 1).
     Watch {
         /// Existing project root owned by this foreground process.
         #[arg(short = 'p', long, default_value = ".")]
@@ -637,7 +643,7 @@ enum Command {
         /// Exit cleanly after this much source and client inactivity (s, m, h).
         #[arg(long, default_value = "30m")]
         idle_exit: watch_policy::IdleExit,
-        /// Record watcher lifecycle and failures in .codevetra/logs/watch.log.
+        /// Record lifecycle, failures, scan and index stages, and sampled RSS in .codevetra/logs/watch.log.
         #[arg(long)]
         managed_log: bool,
     },
@@ -646,6 +652,11 @@ enum Command {
     /// Serve CodeVetra's bounded Model Context Protocol connection over stdio.
     ///
     /// On Unix, wait for a starting or retiring project owner to serve or release storage.
+    /// After owner replacement, fresh calls resume automatically. Discard old job IDs,
+    /// delta cursors and source handles when _meta.ownerChanged is "true".
+    /// After a handoff, cancel by current job ID only, including in macros.
+    /// Set `CODEVETRA_OWNER_HEAVY_READS` for scans and `CODEVETRA_HOST_INDEX_SLOTS`
+    /// for index jobs sharing the same home (each 1 to 4, default 1).
     /// After admission, resume ignoring SIGINT if the launching process ignored it.
     Serve {
         /// Use the CodeVetra v4 stdio MCP transport.

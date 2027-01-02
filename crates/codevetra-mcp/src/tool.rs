@@ -487,6 +487,15 @@ impl ToolResult {
         self
     }
 
+    /// Mark a successful handoff to a replacement native owner, including on text-only replies.
+    #[must_use]
+    pub fn with_owner_change(mut self) -> Self {
+        self.metadata
+            .get_or_insert_default()
+            .insert("ownerChanged".to_owned(), "true".to_owned());
+        self
+    }
+
     /// Carry secondary text blocks forward when projecting a new primary result.
     #[must_use]
     pub fn with_additional_text_from(mut self, previous: &Self) -> Self {
@@ -530,6 +539,10 @@ impl ToolResult {
             .filter(|_| self.is_error)?
             .get("code")
             .map(String::as_str)
+    }
+
+    pub(crate) const fn metadata(&self) -> Option<&BTreeMap<String, String>> {
+        self.metadata.as_ref()
     }
 
     /// Whether this result is an MCP tool-error envelope.

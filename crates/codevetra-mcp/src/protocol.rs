@@ -775,8 +775,9 @@ impl ProtocolServer {
             .await;
         };
         if !self.tool_names.contains(&call.name) {
+            let message = self.config.unknown_tool(&call.name);
             let response =
-                JsonRpcResponse::unknown_tool(request.id, self.config.unknown_tool(&call.name));
+                JsonRpcResponse::unknown(request.id, message, StableErrorCode::UnknownTool);
             return send_response(&session.output, response).await;
         }
 
@@ -812,7 +813,7 @@ impl ProtocolServer {
             None => None,
         };
         let Some(task) = task else {
-            return send_response(&session.output, unknown_task(request.id)).await;
+            return send_response(&session.output, unknown_task(request.id, None)).await;
         };
         let (call, purpose) = match method {
             TaskMethod::Get => (task.job().status.clone(), Purpose::ReadTask(task)),
@@ -1336,7 +1337,8 @@ impl JsonRpcResponse {
         }
     }
 
-    fn unknown_tool(id: RequestId, message: Cow<'static, str>) -> Self {
+    /// A request for something this connection does not have, and why.
+    fn unknown(id: RequestId, message: Cow<'static, str>, stable_code: StableErrorCode) -> Self {
         Self {
             jsonrpc: "2.0",
             id: Some(id),
@@ -1345,7 +1347,7 @@ impl JsonRpcResponse {
                 code: ErrorCode::INVALID_PARAMS,
                 message,
                 data: JsonRpcErrorData::Stable(ErrorData {
-                    code: StableErrorCode::UnknownTool.as_str(),
+                    code: stable_code.as_str(),
                 }),
             }),
         }
@@ -1508,7 +1510,7 @@ impl ToolExecution {
                 }
                 JsonRpcResponse::success(id, value)
             }
-            Err(TaskFault::Unknown) => unknown_task(id),
+            Err(TaskFault::Unknown(reason)) => unknown_task(id, reason.as_deref()),
             Err(TaskFault::Internal) => internal_error(id),
         }
     }
@@ -1527,7 +1529,13 @@ impl ToolExecution {
         let job = jobs.started(&self.pending.call, result)?;
         let readable_for = jobs.readable_for(result);
         let task = self.tasks.lock().await.create(job, readable_for)?;
-        Some(task.created(readable_for))
+        let mut handle = task.created(readable_for);
+        // The handle replaces the result, so it has to pass on what the result
+        // says about the session, such as a change of owner.
+        if let Some(metadata) = result.metadata() {
+            handle.insert("_meta".to_owned(), json!(metadata));
+        }
+        Some(handle)
     }
 
     async fn read_task(&self, task: &Task, result: ToolResult) -> Result<Value, TaskFault> {
@@ -1544,7 +1552,8 @@ impl ToolExecution {
         match jobs.progress(result) {
             JobProgress::Forgotten => {
                 self.tasks.lock().await.forget(task.id());
-                Err(TaskFault::Unknown)
+                let reason = result.primary_text().filter(|_| result.is_error());
+                Err(TaskFault::Unknown(reason.map(str::to_owned)))
             }
             JobProgress::Unavailable => Err(TaskFault::Internal),
             progress => {
@@ -1561,7 +1570,8 @@ impl ToolExecution {
 
 /// Why a result or a task could not be returned.
 enum TaskFault {
-    Unknown,
+    /// The job is gone, with what its tool said about it.
+    Unknown(Option<String>),
     Internal,
 }
 
@@ -1655,15 +1665,11 @@ fn internal_error(id: RequestId) -> JsonRpcResponse {
     )
 }
 
-fn unknown_task(id: RequestId) -> JsonRpcResponse {
-    JsonRpcResponse::error(
-        Some(id),
-        ErrorSpec::new(
-            ErrorCode::INVALID_PARAMS,
-            "Task not found",
-            StableErrorCode::UnknownTask,
-        ),
-    )
+fn unknown_task(id: RequestId, reason: Option<&str>) -> JsonRpcResponse {
+    let message = reason.map_or(Cow::Borrowed("Task not found"), |reason| {
+        Cow::Owned(format!("Task not found: {reason}"))
+    });
+    JsonRpcResponse::unknown(id, message, StableErrorCode::UnknownTask)
 }
 
 fn not_initialized(id: RequestId) -> JsonRpcResponse {

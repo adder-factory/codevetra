@@ -59,10 +59,11 @@ impl BackgroundJobs for AdminJobTasks {
 
     fn progress(&self, result: &ToolResult) -> JobProgress {
         if result.is_error() {
-            return if result.error_code() == Some("not_found") {
-                JobProgress::Forgotten
-            } else {
-                JobProgress::Unavailable
+            return match result.error_code() {
+                // A conflict means another owner answers now. It never had the
+                // job, and its own jobs can reuse the number.
+                Some("not_found" | "conflict") => JobProgress::Forgotten,
+                _ => JobProgress::Unavailable,
             };
         }
         let Some(view) = result.structured_content() else {
@@ -211,5 +212,22 @@ mod tests {
         ] {
             assert_eq!(ADMIN_JOB_TASKS.progress(&view(status)), progress);
         }
+    }
+
+    #[test]
+    fn a_job_of_a_replaced_owner_is_gone_but_an_unreachable_owner_keeps_its_jobs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (code, progress) in [
+            ("not_found", JobProgress::Forgotten),
+            ("conflict", JobProgress::Forgotten),
+            ("unavailable", JobProgress::Unavailable),
+            ("timeout", JobProgress::Unavailable),
+        ] {
+            let error: ToolResult = serde_json::from_value(json!({
+                "content": [], "isError": true, "_meta": {"code": code}
+            }))?;
+            assert_eq!(ADMIN_JOB_TASKS.progress(&error), progress, "{code}");
+        }
+        Ok(())
     }
 }

@@ -238,6 +238,15 @@ See [native extraction](EXTRACTION.md) and the
 
 ## Bounded parallel indexing
 
+Each native attempt holds a per-user host slot through publication in the
+project's retained task. The operating system releases the file lock on
+process death. Waiting consumes the job's existing deadline and honors
+cancellation. Indexing and source scans use independent admission. One
+owner shares its source scan semaphore across cached projects. Only
+`find` by `content`, `env`, `sql` and `build` consumes those permits.
+Managed watchers record the starting stage before running it and sample
+process RSS separately. See [owner memory](../PERF-TUNING.md#owner-memory).
+
 Discovery and source hashing feed native parse/resolve/reduce stages with
 bounded tasks and bytes, monotonic progress, deadlines, cancellation, and
 retained cleanup. Extraction workers admit 1..16; frozen corpus checks require
@@ -623,6 +632,14 @@ frames, replies, and deadlines. Each lazily routed Unix project binds its own
 listener after acquiring its native lease. Cached listeners share the
 process-wide connection budget and the serving host's authorization ceiling.
 Eviction and shutdown fence new calls and drain each listener.
+A Unix MCP proxy can adopt a compatible replacement listener on a fresh
+request. The reply carries `ownerChanged`. Issuer tags fence opaque source
+and delta tokens. Separate numeric ranges protect job IDs in the surviving
+session. A macro passes its expected owner and job range to each concrete
+step after argument substitution and maps job results back before rendering
+step output. After a handoff a cancellation must identify its job.
+An MCP task reads and cancels through the same job ID, so the same ranges end
+the tasks of a replaced owner.
 Completed admin job reports are retained in a
 bounded history, even while a later job runs. Cancellation/shutdown preserves
 active ownership until work actually completes.

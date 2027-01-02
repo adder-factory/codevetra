@@ -302,6 +302,62 @@ files use serial hashing. A complete index can reuse a bounded manifest from its
 initial hash scan instead of repeating discovery and source reads. Parsing and
 publication still verify source identities and the complete source fences.
 
+## Owner memory
+
+On an 8 GB host serving about a dozen projects, start with both limits at
+1 and use the same home and host setting for all CodeVetra processes.
+Park unused watchers. Reserve memory for the OS, each active RocksDB instance
+and any local model services.
+
+| Setting | Default and range | Work it bounds |
+| --- | --- | --- |
+| `CODEVETRA_OWNER_HEAVY_READS` | 1, valid 1–4 | Concurrent `find` scans by `content`, `env`, `sql` and `build` in one owner, including cached projects |
+| `CODEVETRA_HOST_INDEX_SLOTS` | 1, valid 1–4 | Concurrent automatic and explicit native index jobs across processes sharing one user's host state |
+
+The scan queue honors the caller's cancellation and deadline. If the
+deadline expires in the queue, wait one second after `owner_busy` and retry
+the scan. An individual project still admits one scan at a time, with up
+to eight workers, 1,000,000 bytes per file and 256 MiB of source in total.
+Lookups and model calls bypass scan admission. Indexing does not reserve
+read slots. Readers can use the last complete snapshot during a build.
+
+An index waits for a slot within its existing operation deadline. The
+watcher can leave the queue on shutdown without consuming a failure
+attempt. An admitted publication still drains before shutdown. Independent hosts,
+different user homes and older executables have separate budgets. A higher
+slot count can increase peak memory. No setting here reduces the peak of
+a single large publication or caps total RSS. The multi-gigabyte OOM on
+a repository of about 24,000 files has not been reproduced. If a rebuild
+alone exhausts memory, review the source set and `maxGenerationBytes`.
+A smaller ceiling can refuse publication. Always check freshness after a
+capacity failure.
+
+Managed services and `watch --managed-log` write source-free records in
+`.codevetra/logs/watch.log`. Group records by `operationId` within one
+watcher run. A record names the starting scan or index stage before work
+begins. Index records also report waiting and completion. An `owner_read`
+reports the scan code and samples RSS after releasing its permit. It logs
+a new high for that scan type. `auto_sync` and `explicit_index` sample
+about every 50 ms during the index, recording increases in each stage's
+peak. `peakRssKiB` reports sampled process RSS and `stagePeakRssKiB`
+groups index samples by stage. A null peak means no sample yet. Brief
+peaks can escape sampling. Concurrent operations observe the same process,
+so adding their values would double count memory.
+
+To reproduce the comparison, run the ignored
+`concurrent_content_scans_and_auto_sync_peak_rss` test in the CLI's
+`rocks_owner` target with output capture disabled. It generates 128 Rust
+files totaling 64 MiB, samples the watcher PID for one search, concurrent
+searches and an automatic publication, and verifies completed scan bytes.
+`CODEVETRA_RSS_CLIENTS` accepts 1 through 5 and defaults to 5.
+
+One unoptimized macOS run on this corpus measured 94,096 KiB peak RSS
+for one scan, 102,560 KiB for five concurrent requests and 240,416 KiB
+for automatic publication. All five requests scanned the full 64 MiB.
+The same host measured 87,040, 89,824 and 233,008 KiB respectively
+before owner admission. Publication dominated both runs. Measure the actual
+repository before sizing a production host.
+
 ## MCP startup payload limits
 
 A host puts the `tools/list` result into the model's context, or keeps it for its
@@ -312,13 +368,13 @@ and about four characters make one token.
 
 | Profile | Tools | v4.0.16 | v4.0.17 | Change | Limit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `full`, `core` | 36 | 99,561 | 78,307 | -21% | 86,000 |
-| `read-only` | 29 | 88,871 (35 tools) | 60,473 | -32% | 66,000 |
-| `review` | 18 | 88,871 (35 tools) | 43,770 | -51% | 48,000 |
-| `coding` | 15 | 88,871 (35 tools) | 37,534 | -58% | 41,000 |
+| `full`, `core` | 36 | 99,561 | 78,793 | -21% | 86,000 |
+| `read-only` | 29 | 88,871 (35 tools) | 60,822 | -32% | 66,000 |
+| `review` | 18 | 88,871 (35 tools) | 44,094 | -50% | 48,000 |
+| `coding` | 15 | 88,871 (35 tools) | 37,883 | -57% | 41,000 |
 
 On a host that defers tools, only the six tools marked for startup are loaded:
-19,017 characters in every profile, with a limit of 20,000. The server instructions
+19,341 characters in every profile, with a limit of 20,000. The server instructions
 take at most 921 characters, with a limit of 3,000 that is added to each profile's
 limit for the combined size. Every limit allows one more tool than the profile has.
 
@@ -335,11 +391,11 @@ of 36 tools cannot reach that value without losing arguments or validation:
 | Argument names, types, bounds and accepted values | 38,562 | 39,787 | No: this is the contract that validates every call, now for 494 arguments instead of 463 |
 | Result schemas | 1,244 | 6,689 | No: every tool with a structured result now declares it, and clients check results against it |
 | Names, titles, behavior hints and loading hints | 5,936 | 7,620 | No: hosts choose and approve tools by them |
-| Tool and argument descriptions | 53,819 | 24,211 | Partly |
+| Tool and argument descriptions | 53,819 | 24,697 | Partly |
 
 The first three rows take 54,096 characters. That leaves 10,904 below 65,000, so
 fitting would mean deleting more than half of the remaining descriptions. They average
-45 characters for each tool and argument, and about 3,000 of them repeat numeric
+47 characters for each tool and argument, and about 3,000 of them repeat numeric
 bounds for [hosts that show simplified signatures](MCP-USAGE.md#argument-limits-and-recovery).
 Three arguments that nearly every tool accepts (`projectPath`, `overlayPath` and
 `scope`) take 6,600.
