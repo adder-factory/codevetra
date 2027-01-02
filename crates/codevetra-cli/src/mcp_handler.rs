@@ -19,7 +19,7 @@ use codevetra_agent::{
     GitLineHistoryRequest, GitLineRange, GitRenameEvidence, HistoryIndexError, HistoryIndexOptions,
     ImportAuditError, ImportAuditOptions, ImportAuditRequest, ImportAuditSource, ImportAuditTarget,
     IndexFailure, IndexOptions, IssueHistoryIndexError, IssueHistoryIndexOptions,
-    IssueHistoryIndexRequest, JEV_ROLE_MODEL, LayerAnalysisError, LayerAnalysisReport,
+    IssueHistoryIndexRequest, JevRoleJudge, LayerAnalysisError, LayerAnalysisReport,
     LcovLoadOptions, MAXIMUM_UNIX_MILLISECONDS, NavigationPolicy, NavigationRequest,
     PipelineFailureReason, PipelineStage, ProjectCancellation, ProjectError, ProjectRuntime,
     ProjectStatus, RenamePlanError, RenamePlanOptions, RenamePlanRequest, RetrievalFailureCause,
@@ -67,16 +67,16 @@ use codevetra_domain::{
 use codevetra_llm::{
     ChatError, ChatMessageRequest, ChatSettings, CliBridgeConfig, CliBridgeConfigInput,
     CliBridgeInputMode, CliBridgeResponseFormat, CredentialCommand, GroundedChatRequest,
-    InstallModelsError, InstallModelsOptions, JevFeature, JevSettings, OpenAiChatClient,
-    ProjectLlmConfigError, ProjectLlmTier, ProjectLlmTierInput, ProjectSourceSettings,
-    ProjectSummaryEagerLimit, install_recommended_models, load_project_llm_tier,
-    load_project_source_settings, load_project_summary_settings, probe_openai_compatible_endpoint,
+    InstallModelsError, InstallModelsOptions, OpenAiChatClient, ProjectLlmConfigError,
+    ProjectLlmTier, ProjectLlmTierInput, ProjectSourceSettings, ProjectSummaryEagerLimit,
+    install_recommended_models, load_project_llm_tier, load_project_source_settings,
+    load_project_summary_settings, probe_openai_compatible_endpoint, recognized_jev_model,
     tune_project_llm_tier, write_project_llm_configuration, write_project_max_file_size,
 };
 use codevetra_mcp::{
-    BoxShutdownFuture, BoxToolFuture, ToolAnnotations, ToolCall, ToolCallContext,
+    BackgroundJobs, BoxShutdownFuture, BoxToolFuture, ToolAnnotations, ToolCall, ToolCallContext,
     ToolContractError, ToolDefinition, ToolDefinitionInput, ToolError, ToolErrorCode,
-    ToolErrorDiagnostic, ToolHandler, ToolProfiles, ToolResult,
+    ToolErrorDiagnostic, ToolHandler, ToolResult,
 };
 use codevetra_search::{
     AffectedTest, AffectedTestsResult, BidirectionalTraversalResult, CONTEXT_ANCHOR_MAXIMUM_BYTES,
@@ -104,6 +104,9 @@ mod argument_guidance_tests;
 mod budget_error;
 use budget_error::internal_error;
 mod decision_accounting;
+#[cfg(test)]
+mod job_retention_tests;
+mod job_tasks;
 mod mapped_paths;
 mod native_maintenance;
 mod native_reads;
@@ -113,10 +116,15 @@ mod position_tools;
 mod rocks;
 mod source_reuse;
 mod source_selection;
+mod tool_catalog;
+#[cfg(test)]
+mod tool_catalog_tests;
 pub(crate) mod worktree_overlay;
 pub(crate) mod worktree_scope;
+
 use crate::byte_format::format_binary_bytes;
 use crate::error_codes::{SecondaryFailure, index_stage_failure_code};
+use crate::guidance::Guidance;
 use crate::host::{
     DiagnosticLocation, HostInspectionError, ProjectDiscoveryRequest, detect_install_targets,
     discover_projects,
@@ -124,6 +132,7 @@ use crate::host::{
 use crate::supervised_index::{
     CancellableIndex, IndexSupervision, run_cancellable_index, with_cleanup_proof,
 };
+pub(crate) use job_tasks::ADMIN_JOB_TASKS;
 pub(super) use rocks::RocksHandler;
 
 #[cfg(test)]
@@ -255,6 +264,8 @@ const REVIEW_DEFAULT_FILES: u16 = 200;
 const REVIEW_MAXIMUM_FILES: u16 = 512;
 const NO_SOURCE_CHANGES: &str = "no_uncommitted_supported_source_changes";
 const ADMIN_JOB_TIMEOUT: Duration = Duration::from_secs(300);
+/// Bound of the inline embedding probe, inside the one-minute MCP request.
+const ADMIN_EMBEDDING_STATUS_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Job bound for one admin action. Actions that build a generation receive
 /// the index operation budget, like a direct index; every storage call inside
@@ -267,7 +278,13 @@ const fn admin_job_timeout(action: AdminAction) -> Duration {
         _ => ADMIN_JOB_TIMEOUT,
     }
 }
+/// Finished jobs kept for later reads; each report is at most 1 MiB.
 const ADMIN_RECENT_JOB_LIMIT: usize = 8;
+/// How many of them may hold a place for [`ADMIN_JOB_RETENTION`]. The others
+/// make room for newer jobs, so a long run of jobs never has to be refused.
+const ADMIN_RETAINED_JOB_LIMIT: usize = 4;
+/// How long a job that was given a stated lifetime stays readable after it ends.
+const ADMIN_JOB_RETENTION: Duration = Duration::from_mins(10);
 const EXPLORE_SOURCE_SYMBOL_LIMIT: usize = 100;
 const EXPLORE_SOURCE_BYTES: usize = 512 * 1024;
 const CONTEXT_SOURCE_SELECTION_LIMIT: usize = 100;
@@ -465,67 +482,6 @@ const STRUCTURAL_ROLE_MODEL: &str = "cartograph-structural-role-v2-2";
 const CURSOR_CACHE_MAXIMUM_ENTRIES: usize = 256;
 const CURSOR_CACHE_MAXIMUM_KEYS: usize = 50_000;
 const CURSOR_CACHE_TTL: Duration = Duration::from_mins(15);
-
-pub(crate) const AGENT_PLAYBOOK: &str = r"# CodeVetra coding-agent playbook
-
-CodeVetra is generation-scoped evidence over per-project RocksDB, code-aware BM25, model-scoped vectors, and a typed code graph. It helps you navigate and verify code; it does not replace reading current source, compiling, or testing.
-
-## Reliable default loop
-
-1. Call `codevetra_status`. If freshness is stale or unknown, synchronize before trusting graph evidence, or opt into `allowStale` and label the limitation.
-2. Call `codevetra_context` with the concrete coding task and any exact symbol, path, or reference anchors you know.
-3. Orient with `codevetra_entry_points`, then narrow with `codevetra_files`, `codevetra_at_range`, `codevetra_find`, `codevetra_node`, or `codevetra_graph`; read the exact live source before editing.
-4. Make the smallest coherent change.
-5. Call `codevetra_review` against the intended base and `codevetra_affected` for structurally related tests.
-6. Run the repository's real formatter, linter, type, test, security, and release gates.
-
-## Which tool answers which question
-
-- Project generation, counts, freshness, or job readiness: `codevetra_status`.
-- Route an unfamiliar bug, feature, refactor, architecture, docs, or test task: `codevetra_context`.
-- Find an exact qualified name, path, reference, fuzzy name, BM25 result or hybrid result with `codevetra_find`. Lexical search accepts 1 to 32 distinct terms including identifier parts. For a named read limit try fewer or rarer terms, or exact name lookup.
-- Discover typed routes, commands, MCP tools, CLI declarations, and public API boundaries: `codevetra_entry_points`.
-- List files by directory/language: `codevetra_files`.
-- Resolve symbols overlapping a diff hunk or source range: `codevetra_at_range`.
-- Use `codevetra_node` to inspect a symbol with bounded live source. It filters by `kind`, prefers exact case, then breaks ties with `scope.changedPaths`. Inspect any ambiguous symbol with a listed `symbolId`.
-- Callers, callees, symmetric/reverse blast radius, exact edge filtering, shortest dependency paths, and stored-vector peers: `codevetra_graph` (`direction: path` plus `toSymbolId`, or `direction: similar` with model/score provenance).
-- Select tests through reverse structural impact: `codevetra_affected`.
-- Review committed, staged, unstaged, and untracked changes against a ref: `codevetra_review`.
-- Start, poll, or cancel bounded index/embed lifecycle work: `codevetra_admin`.
-
-## Linked Git worktrees
-
-A worktree made with `git worktree add` needs no index of its own. Query it as usual, or name it in `overlayPath`, and do not index it. Indexed evidence then comes from the main checkout, and `worktreeOverlay` holds what the worktree changed.
-
-- Results marked `changed` describe the main checkout's version of a file. Use the evidence under `worktreeOverlay` for the worktree's version.
-- `state: scope_only` means the changed files were not read. Read them yourself.
-- `differencesComplete: false` means other files can differ too. `uncertainty` says why, and indexing the main checkout again usually resolves it.
-- `codevetra_affected` lists direct tests of changed files in `affectedTests`. A file under `withoutEvidence` has no known direct test, which does not prove it is untested.
-- If neither checkout has an index, ask the user, then index the main checkout.
-
-## Evidence discipline
-
-Preserve the generation ID, freshness, confidence, abstention, search-channel ranks, edge/reference provenance, exact-versus-coarse precision, represented site count, and truncation flags. A candidate is a reason to inspect code, not proof. Ambiguous and unresolved references stay ambiguous; do not promote them by intuition.
-
-Graph edges point source to target: caller to callee, importer to import, subtype to supertype, accessor to field, declaration to type/return type, test to subject, and container to child. Reverse impact walks incoming dependency edges.
-
-## Profiles
-
-- `coding`: lean read/review loop.
-- `core`: normal coding tools plus bounded administration.
-- `full`: every advertised tool, including administration.
-- `read-only`: retrieval only.
-- `review`: read/review-oriented surface.
-
-## Anti-patterns
-
-- Do not present stale graph evidence as current.
-- Do not use broad text scans when exact symbol/path/reference or graph evidence answers the question.
-- Do not dump large source bodies when metadata and a narrow excerpt suffice.
-- Do not retry by removing limits, deadlines, cancellation, or generation fences.
-- Do not claim a change is safe because CodeVetra found no edge; run the real gates.
-- Do not mutate the database or index merely to answer a read-only question.
-";
 
 #[derive(Clone, Copy)]
 struct NumericBounds<T> {
@@ -886,7 +842,7 @@ enum RoleClassifier {
     /// The configured classify chat tier.
     Chat(Box<OpenAiChatClient>),
     /// Jev over symbol metadata, when the decision tier opted into `roles`.
-    Jev,
+    Jev(Box<JevRoleJudge>),
 }
 
 impl RoleClassifier {
@@ -894,7 +850,7 @@ impl RoleClassifier {
         match self {
             Self::Structural => "structural",
             Self::Chat(_) => "llm",
-            Self::Jev => "jev",
+            Self::Jev(_) => "jev",
         }
     }
 }
@@ -909,17 +865,11 @@ fn role_classifier(project_root: &Path) -> Result<(RoleClassifier, String), Chat
             model,
         ));
     }
-    if jev_roles_configured(project_root) {
-        return Ok((RoleClassifier::Jev, JEV_ROLE_MODEL.to_owned()));
+    if let Some(judge) = JevRoleJudge::from_project(project_root) {
+        let model = judge.model().to_owned();
+        return Ok((RoleClassifier::Jev(Box::new(judge)), model));
     }
     Ok((RoleClassifier::Structural, STRUCTURAL_ROLE_MODEL.to_owned()))
-}
-
-fn jev_roles_configured(project_root: &Path) -> bool {
-    matches!(
-        JevSettings::try_from_project(project_root),
-        Ok(Some(settings)) if settings.allows(JevFeature::Roles)
-    )
 }
 
 struct RoleClassificationSweepRequest {
@@ -935,7 +885,7 @@ impl RoleClassificationSweepRequest {
     fn sweep_model(&self) -> RoleSweepModel<'_> {
         match self.classifier {
             RoleClassifier::Structural => RoleSweepModel::Structural(&self.model),
-            RoleClassifier::Chat(_) | RoleClassifier::Jev => RoleSweepModel::Judge(&self.model),
+            RoleClassifier::Chat(_) | RoleClassifier::Jev(_) => RoleSweepModel::Judge(&self.model),
         }
     }
 }
@@ -3106,6 +3056,10 @@ struct AdminJobView {
     progress: Option<SupervisorStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shutdown_deadline_exceeded: Option<bool>,
+    /// How much longer, at least, this job can be read. Absent when newer jobs
+    /// may displace it at any time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained_for_ms: Option<u64>,
 }
 
 impl AdminJobView {
@@ -3124,6 +3078,7 @@ impl AdminJobView {
             overlay_rollback_failure: None,
             progress: None,
             shutdown_deadline_exceeded: None,
+            retained_for_ms: None,
         }
     }
 
@@ -3205,10 +3160,79 @@ struct ActiveAdminJob {
     _handle: JoinHandle<()>,
 }
 
+struct FinishedAdminJob {
+    project: Arc<str>,
+    view: AdminJobView,
+    /// End of the lifetime this job was given when it started.
+    retained_until: Option<tokio::time::Instant>,
+}
+
+impl FinishedAdminJob {
+    fn retained_for(&self) -> Option<Duration> {
+        self.retained_until?
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|left| !left.is_zero())
+    }
+
+    fn view(&self) -> AdminJobView {
+        AdminJobView {
+            retained_for_ms: self.retained_for().map(whole_milliseconds),
+            ..self.view.clone()
+        }
+    }
+}
+
+fn whole_milliseconds(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 struct AdminJobState {
     next_id: u64,
     active: Option<ActiveAdminJob>,
-    recent: VecDeque<(Arc<str>, AdminJobView)>,
+    recent: VecDeque<FinishedAdminJob>,
+}
+
+impl AdminJobState {
+    /// Whether one more job can be promised its full retention.
+    fn can_retain(&self) -> bool {
+        let retained = self
+            .recent
+            .iter()
+            .filter(|job| job.retained_for().is_some())
+            .count();
+        retained < ADMIN_RETAINED_JOB_LIMIT
+    }
+
+    /// Keep a finished job, displacing the oldest one that was promised nothing.
+    fn keep(&mut self, job: FinishedAdminJob) {
+        self.recent.push_back(job);
+        while self.recent.len() > ADMIN_RECENT_JOB_LIMIT {
+            let displaced = self
+                .recent
+                .iter()
+                .position(|job| job.retained_for().is_none());
+            self.recent.remove(displaced.unwrap_or_default());
+        }
+    }
+
+    /// The newest finished job of `project`, or exactly `job_id`.
+    fn finished(&self, project: &str, job_id: Option<u64>) -> Result<AdminJobView, ToolError> {
+        self.recent
+            .iter()
+            .rev()
+            .find(|job| &*job.project == project && job_id.is_none_or(|id| id == job.view.job_id))
+            .map(FinishedAdminJob::view)
+            .ok_or_else(|| {
+                safe_error(
+                    if job_id.is_some() {
+                        ToolErrorCode::NotFound
+                    } else {
+                        ToolErrorCode::NotReady
+                    },
+                    "CodeVetra admin job was not found",
+                )
+            })
+    }
 }
 
 struct AdminJobShared {
@@ -3336,7 +3360,11 @@ impl AdminJobs {
             .next_id
             .checked_add(1)
             .ok_or_else(ToolError::internal)?;
-        let view = AdminJobView::running(job_id, action);
+        let retained = state.can_retain();
+        let view = AdminJobView {
+            retained_for_ms: retained.then(|| whole_milliseconds(ADMIN_JOB_RETENTION)),
+            ..AdminJobView::running(job_id, action)
+        };
         let job_timeout = admin_job_timeout(action);
         let native_control = codevetra_db::rocks::StorageRequest::operation(job_timeout)
             .map_err(|_| ToolError::internal())?;
@@ -3364,13 +3392,13 @@ impl AdminJobs {
                 state.active = Some(active);
                 return;
             }
-            state.recent.push_back((
-                active.project,
-                AdminJobView::finished(job_id, active.view.action, result),
-            ));
-            while state.recent.len() > ADMIN_RECENT_JOB_LIMIT {
-                state.recent.pop_front();
-            }
+            state.keep(FinishedAdminJob {
+                project: active.project,
+                view: AdminJobView::finished(job_id, active.view.action, result),
+                retained_until: retained
+                    .then(|| tokio::time::Instant::now().checked_add(ADMIN_JOB_RETENTION))
+                    .flatten(),
+            });
             drop(state);
         });
         state.active = Some(ActiveAdminJob {
@@ -3391,26 +3419,7 @@ impl AdminJobs {
         let (mut view, cancellation) = if let Some(active) = active {
             (active.view.clone(), Some(active.cancellation.clone()))
         } else {
-            let view = state
-                .recent
-                .iter()
-                .rev()
-                .find_map(|(project, view)| {
-                    (project == &self.project && job_id.is_none_or(|id| id == view.job_id))
-                        .then_some(view)
-                })
-                .cloned()
-                .ok_or_else(|| {
-                    safe_error(
-                        if job_id.is_some() {
-                            ToolErrorCode::NotFound
-                        } else {
-                            ToolErrorCode::NotReady
-                        },
-                        "CodeVetra admin job was not found",
-                    )
-                })?;
-            (view, None)
+            (state.finished(&self.project, job_id)?, None)
         };
         drop(state);
         if let Some(cancellation) = cancellation {
@@ -3428,25 +3437,7 @@ impl AdminJobs {
             active.view.status = AdminJobStatus::Cancelling;
             return Ok(active.view.clone());
         }
-        state
-            .recent
-            .iter()
-            .rev()
-            .find_map(|(project, view)| {
-                (project == &self.project && job_id.is_none_or(|id| id == view.job_id))
-                    .then_some(view)
-            })
-            .cloned()
-            .ok_or_else(|| {
-                safe_error(
-                    if job_id.is_some() {
-                        ToolErrorCode::NotFound
-                    } else {
-                        ToolErrorCode::NotReady
-                    },
-                    "CodeVetra admin job was not found",
-                )
-            })
+        state.finished(&self.project, job_id)
     }
 
     async fn shutdown(&self) {
@@ -3809,11 +3800,21 @@ fn project_llm_overview(project_root: &std::path::Path) -> Result<Vec<Value>, To
         if let Some(config) =
             load_project_llm_tier(project_root, tier).map_err(project_llm_error)?
         {
+            // The decision tier accepts only Jev's own endpoint and releases, so
+            // another value there may be a misplaced key and is not repeated.
+            let (endpoint, model) = if tier == ProjectLlmTier::Decision {
+                (
+                    crate::llm_commands::displayed_jev_endpoint(config.endpoint()),
+                    recognized_jev_model(config.model()),
+                )
+            } else {
+                (config.endpoint(), config.model())
+            };
             configured.push(json!({
                 "tier": tier,
                 "provider": config.provider(),
-                "endpoint": config.endpoint(),
-                "model": config.model(),
+                "endpoint": endpoint,
+                "model": model,
                 "credentialSource": config.credential_source(),
                 "timeoutMs": config.timeout_ms(),
                 "concurrency": config.concurrency(),
@@ -4729,6 +4730,16 @@ pub struct HandlerExecutionDefaults {
     pub read_only: bool,
 }
 
+impl HandlerExecutionDefaults {
+    /// A read-only caller stores nothing, so its calls are not recorded either.
+    pub(crate) const fn for_access(read_only: bool) -> Self {
+        Self {
+            trace_calls: !read_only,
+            read_only,
+        }
+    }
+}
+
 impl CodeVetraMcpHandler {
     pub fn new(runtime: Arc<ProjectRuntime>) -> Result<Self, ToolContractError> {
         let retrieval = DeterministicRetriever::new(runtime.database().clone());
@@ -4750,10 +4761,7 @@ impl CodeVetraMcpHandler {
             project_cache,
             routing: ProjectRouting::Host,
             defaults: HandlerDefaults {
-                execution: HandlerExecutionDefaults {
-                    trace_calls: true,
-                    read_only: false,
-                },
+                execution: HandlerExecutionDefaults::for_access(false),
                 ..HandlerDefaults::default()
             },
         })
@@ -4856,6 +4864,16 @@ impl CoreTools<'_> {
             ));
         }
         ensure_request_active(&context)?;
+        if context.is_read_only() && !self.defaults.execution.read_only {
+            let mut restricted = self.scoped_to(self.runtime.clone());
+            restricted.defaults.execution = HandlerExecutionDefaults::for_access(true);
+            return Box::pin(CoreTools(&restricted).execute_with_macro_stack(
+                call,
+                context,
+                macro_stack,
+            ))
+            .await;
+        }
         if self.defaults.execution.read_only && !read_only_call_allowed(&self.definitions, &call) {
             return Err(safe_error(
                 ToolErrorCode::Unavailable,
@@ -5290,7 +5308,7 @@ async fn dispatch_operation_tools(
         REVIEW_TOOL => {
             Box::pin(SummaryReviewTools(handler).review(call.arguments, cancellation)).await
         }
-        PLAYBOOK_TOOL => playbook_tool(&call.arguments),
+        PLAYBOOK_TOOL => playbook_tool(handler, &call.arguments, &context),
         ADMIN_TOOL => {
             Box::pin(AdminCoreTools(handler).admin(call.arguments, cancellation, &context)).await
         }
@@ -5420,7 +5438,7 @@ async fn admin_dispatch_analysis(
         AdminAction::EmbeddingStatus => {
             reject_present(dispatch.arguments, &["force", "workers"])?;
             AdminAnalysisTools(handler)
-                .start_embedding_status_job(dispatch.action)
+                .embedding_status(dispatch.action, dispatch.cancellation.clone())
                 .await
         }
         AdminAction::Classify => {
@@ -7607,6 +7625,14 @@ impl FindNameTools<'_> {
                 "state": "no_exact_symbol_tokens",
                 "enqueued": 0,
                 "refreshed": 0,
+            }));
+        }
+        if self.defaults.execution.read_only {
+            return Ok(json!({
+                "state": "not_queued_read_only",
+                "enqueued": 0,
+                "refreshed": 0,
+                "next": "try exact, fuzzy, source, or context search",
             }));
         }
         if branch.cancellation.is_cancelled() {
@@ -10418,9 +10444,11 @@ impl InsightTools<'_> {
         cancellation: &ProjectCancellation,
     ) -> Result<Vec<ClassifiedRole>, ToolError> {
         let mut roles = symbols.iter().map(rule_classified_role).collect::<Vec<_>>();
-        if !jev_roles_configured(self.runtime.project_root_for_host_operations()) {
+        let Some(judge) =
+            JevRoleJudge::from_project(self.runtime.project_root_for_host_operations())
+        else {
             return Ok(roles);
-        }
+        };
         let open = symbols
             .iter()
             .enumerate()
@@ -10450,9 +10478,8 @@ impl InsightTools<'_> {
             .iter()
             .map(|(_, candidate)| candidate.clone())
             .collect::<Vec<_>>();
-        let judgement = self
-            .runtime
-            .decision_judge_roles(&candidates, cancellation)
+        let judgement = judge
+            .judge(&candidates, cancellation)
             .await
             .map_err(|error| project_error(&error))?;
         for ((index, _), verdict) in open.into_iter().zip(judgement.verdicts) {
@@ -10461,7 +10488,7 @@ impl InsightTools<'_> {
                     role: judged.role.to_owned(),
                     reason: format!("jev_probability_{:.2}", judged.probability),
                     via: "jev",
-                    model: Some(JEV_ROLE_MODEL.to_owned()),
+                    model: Some(judge.model().to_owned()),
                 };
             }
         }
@@ -10716,9 +10743,13 @@ impl SessionTools<'_> {
             .await
             .map_err(internal_error)?;
         let trace_truncated = session.tool_count() > u64::from(limit);
-        TraceQueryTools(self.0)
-            .activate_trace_session(execution.project_id.clone(), session.session_id())
-            .await;
+        // Attaching later calls to the session would store them in it, and every
+        // client of this project shares the attached session.
+        if !self.defaults.execution.read_only {
+            TraceQueryTools(self.0)
+                .activate_trace_session(execution.project_id.clone(), session.session_id())
+                .await;
+        }
         json_result(&SessionResumeReport {
             session,
             calls,
@@ -14121,28 +14152,36 @@ impl AdminAnalysisTools<'_> {
         json_result(&job)
     }
 
-    async fn start_embedding_status_job(
+    /// Probe the embedding endpoint within this request and report in the form
+    /// of a finished job, which this was before. It changes nothing, so it runs
+    /// behind the write gate too, where a caller could not cancel a job.
+    async fn embedding_status(
         &self,
         action: AdminAction,
+        cancellation: ProjectCancellation,
     ) -> Result<ToolResult, ToolError> {
-        let cancellation = ProjectCancellation::new();
-        let operation_cancellation = cancellation.clone();
-        let runtime = self.runtime.clone();
-        let job = self
-            .admin_jobs
-            .start(AdminJobRequest {
-                action,
-                cancellation,
-                operation: async move {
-                    match runtime.embedding_status_with_cancellation(operation_cancellation).await {
-                        Ok(report) => serde_json::to_value(report).map_err(|_| ProjectError::EmbeddingOperationFailed),
-                        Err(ProjectError::EmbeddingConfigurationUnavailable) => Ok(json!({"state":"not_configured","reason":"embedding_configuration_unavailable"})),
-                        Err(error) => Err(error),
-                    }
-                },
-            })
-            .await?;
-        json_result(&job)
+        let probe = self
+            .runtime
+            .embedding_status_with_cancellation(cancellation);
+        let report = match tokio::time::timeout(ADMIN_EMBEDDING_STATUS_TIMEOUT, probe).await {
+            Ok(Ok(report)) => serde_json::to_value(report).map_err(internal_error)?,
+            Ok(Err(ProjectError::EmbeddingConfigurationUnavailable)) => json!({
+                "state": "not_configured",
+                "reason": "embedding_configuration_unavailable",
+            }),
+            Ok(Err(error)) => return Err(project_error(&error)),
+            Err(_) => {
+                return Err(safe_error(
+                    ToolErrorCode::Timeout,
+                    "The embedding endpoint did not answer the readiness probe in time",
+                ));
+            }
+        };
+        json_result(&json!({
+            "action": action,
+            "status": AdminJobStatus::Succeeded,
+            "report": report,
+        }))
     }
 }
 
@@ -15318,7 +15357,7 @@ async fn run_role_classification_sweep(
                 persist_llm_role_page(page, client, &mut progress).await?;
                 true
             }
-            RoleClassifier::Jev => persist_jev_role_page(page, &mut progress).await?,
+            RoleClassifier::Jev(judge) => persist_jev_role_page(page, judge, &mut progress).await?,
         };
         if !continued {
             break;
@@ -15523,6 +15562,7 @@ async fn persist_structural_role_page(
 /// ends the sweep with the page still pending instead of re-requesting it.
 async fn persist_jev_role_page(
     page: LlmRoleClassificationPage<'_>,
+    judge: &JevRoleJudge,
     stats: &mut RoleClassificationSweepStats,
 ) -> Result<bool, ProjectError> {
     if page.pending.is_empty() {
@@ -15540,11 +15580,7 @@ async fn persist_jev_role_page(
             exported: symbol.exported(),
         })
         .collect::<Vec<_>>();
-    let judgement = page
-        .context
-        .runtime
-        .decision_judge_roles(&candidates, &page.context.cancellation)
-        .await?;
+    let judgement = judge.judge(&candidates, &page.context.cancellation).await?;
     stats.jev_usage.extend(judgement.requests);
     // Only the judged prefix is persisted; an outage leaves the rest pending.
     for (symbol, verdict) in page.pending.iter().zip(&judgement.verdicts) {
@@ -15561,7 +15597,7 @@ async fn persist_jev_role_page(
             role,
             reason: &reason,
             via: "jev",
-            model: JEV_ROLE_MODEL,
+            model: judge.model(),
             generation: None,
         })
         .await?;
@@ -19649,6 +19685,10 @@ impl ToolHandler for CodeVetraMcpHandler {
         Box::pin(async move { CoreTools(self).execute(call, context).await })
     }
 
+    fn background_jobs(&self) -> Option<&dyn BackgroundJobs> {
+        Some(&ADMIN_JOB_TASKS)
+    }
+
     fn shutdown(&self) -> BoxShutdownFuture<'_> {
         Box::pin(async move { self.admin_jobs.shutdown().await })
     }
@@ -19662,22 +19702,26 @@ pub(super) fn tool_definitions() -> Result<Vec<ToolDefinition>, ToolContractErro
     let mut definitions = retrieval_tool_definitions()?;
     definitions.extend(analysis_tool_definitions()?);
     definitions.extend(workflow_tool_definitions()?);
-    Ok(definitions)
+    definitions
+        .into_iter()
+        .map(tool_catalog::describe)
+        .collect()
 }
 
 /// Retrieval, navigation, and change-impact tools.
 fn retrieval_tool_definitions() -> Result<Vec<ToolDefinition>, ToolContractError> {
     let read_only = read_only_annotations();
+    let model_read = model_read_annotations();
     Ok(vec![
-        ask_definition(external_read_annotations())?,
+        ask_definition(model_read)?,
         blame_definition(read_only)?,
         changed_since_definition(read_only)?,
         status_definition(read_only)?,
-        context_definition(read_only)?,
+        context_definition(model_read)?,
         compare_to_ref_definition(read_only)?,
         digest_definition(read_only)?,
-        explore_definition(read_only)?,
-        find_definition(read_only)?,
+        explore_definition(model_read)?,
+        find_definition(model_read)?,
         node_definition(read_only)?,
         files_definition(read_only)?,
         entry_points_definition(read_only)?,
@@ -19695,12 +19739,18 @@ fn analysis_tool_definitions() -> Result<Vec<ToolDefinition>, ToolContractError>
     Ok(vec![
         biomarkers_definition(read_only)?,
         numerical_definition(read_only)?,
-        coverage_definition(write_annotations())?,
-        dead_code_definition(external_read_annotations())?,
+        coverage_definition(write_annotations(WriteEffects {
+            idempotent: true,
+            open_world: false,
+        }))?,
+        dead_code_definition(model_read_annotations())?,
         deps_definition(read_only)?,
         hotspots_definition(read_only)?,
         host_definition(read_only)?,
-        history_definition(write_annotations())?,
+        history_definition(write_annotations(WriteEffects {
+            idempotent: true,
+            open_world: false,
+        }))?,
         imports_definition(read_only)?,
     ])
 }
@@ -19710,18 +19760,19 @@ fn workflow_tool_definitions() -> Result<Vec<ToolDefinition>, ToolContractError>
     let read_only = read_only_annotations();
     Ok(vec![
         note_definition()?,
-        propose_rename_definition(read_only)?,
+        propose_rename_definition(model_read_annotations())?,
         role_definition()?,
         session_definition()?,
         summaries_definition()?,
         trace_to_culprits_definition(read_only)?,
         verify_definition(read_only)?,
-        review_definition(read_only)?,
+        review_definition(model_read_annotations())?,
         playbook_definition(read_only)?,
         admin_definition()?,
     ])
 }
 
+/// A tool that changes nothing and only reads this machine.
 fn read_only_annotations() -> ToolAnnotations {
     ToolAnnotations {
         read_only_hint: Some(true),
@@ -19731,21 +19782,31 @@ fn read_only_annotations() -> ToolAnnotations {
     }
 }
 
-fn write_annotations() -> ToolAnnotations {
+/// A tool that changes nothing but can ask a configured model endpoint.
+fn model_read_annotations() -> ToolAnnotations {
     ToolAnnotations {
-        read_only_hint: Some(false),
-        destructive_hint: Some(false),
-        idempotent_hint: Some(true),
-        open_world_hint: Some(false),
+        open_world_hint: Some(true),
+        ..read_only_annotations()
     }
 }
 
-fn external_read_annotations() -> ToolAnnotations {
+/// What a tool that is not read-only can do at most, over all its actions.
+/// Every one of them can also delete or replace stored state. That state counts
+/// even when CodeVetra could compute it again: until then it is gone.
+#[derive(Clone, Copy)]
+struct WriteEffects {
+    /// Repeating a call with the same arguments changes nothing more.
+    idempotent: bool,
+    /// Can ask a configured model endpoint or download from one.
+    open_world: bool,
+}
+
+fn write_annotations(effects: WriteEffects) -> ToolAnnotations {
     ToolAnnotations {
-        read_only_hint: Some(true),
-        destructive_hint: Some(false),
-        idempotent_hint: Some(false),
-        open_world_hint: Some(true),
+        read_only_hint: Some(false),
+        destructive_hint: Some(true),
+        idempotent_hint: Some(effects.idempotent),
+        open_world_hint: Some(effects.open_world),
     }
 }
 
@@ -19772,38 +19833,39 @@ fn read_definition(mut input: ReadDefinition) -> Result<ToolDefinition, ToolCont
 fn status_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: STATUS_TOOL,
-        description: "Report native storage health and current-generation inventory. project.fresh compares live source. project.complete requires a published generation representing every admitted source file and canonical item. Counts report skipped items, failed and skipped parses, and unindexable files. project.snapshot.current.skipped_items contains bounded examples. Includes the last failed index attempt, feature readiness, watcher registration, idle policy and log availability, with optional bounded hotspot and biomarker rollups.",
+        description: "Index health. project.fresh compares live source with the index; project.complete means every admitted file is represented. Includes counts, skipped items, the last failed index and feature readiness.",
         schema: json!({
             "topHotspots": {
                 "type": "number",
-                "description": "Inline the top-N risk hotspots. Values below 1 suppress the rollup; positive values are floored and capped at 30."
+                "description": "Include the top hotspots, at most 30."
             },
             "topBiomarkers": {
                 "type": "number",
-                "description": "Inline the top-N warning-or-worse biomarker findings. Values below 1 suppress the rollup; positive values are floored and capped at 30."
+                "description": "Include the top findings, at most 30."
             },
             "summaryBreakdown": {
                 "type": "boolean",
-                "description": "Include exact summary coverage and its durable per-model provenance breakdown."
+                "description": "Summary coverage per model."
             },
             "verbose": {
                 "type": "boolean",
-                "description": "Enable topHotspots=5, topBiomarkers=5, and summaryBreakdown=true unless an explicit positive rollup value or summaryBreakdown boolean is supplied."
+                "description": "Top 5 of each and the summary breakdown."
             }
         }),
         required: &[],
         annotations,
     })?.with_output_schema(json!({
-        "type": "object", "required": ["project"],
-        "properties": {"project": {
+        "type": "object",
+        "anyOf": [{"required": ["project"]}, {"required": ["error"]}],
+        "properties": {"error": tool_catalog::error_schema(), "project": {
             "type": "object", "required": ["fresh", "complete", "skipped_item_count", "failed_parse_count", "skipped_parse_count", "unindexable_file_count", "snapshot"],
             "properties": {
-                "fresh": {"type": "boolean", "description":"Current source revision and extraction contract match."},
-                "complete": {"type":"boolean", "description":"A current generation exists and represents every admitted source file and canonical item."},
-                "skipped_item_count": {"type":"integer","minimum":0,"description":"Exact total, including samples omitted from the bounded report."},
-                "failed_parse_count": {"type":"integer","minimum":0,"description":"Admitted file rows whose parse failed."},
-                "skipped_parse_count": {"type":"integer","minimum":0,"description":"Admitted file rows whose parse was skipped."},
-                "unindexable_file_count": {"type":"integer","minimum":0,"description":"Admitted files whose paths could not be represented. Included in skipped_item_count."},
+                "fresh": {"type": "boolean"},
+                "complete": {"type":"boolean"},
+                "skipped_item_count": {"type":"integer","minimum":0,"description":"Exact total, including omitted items."},
+                "failed_parse_count": {"type":"integer","minimum":0},
+                "skipped_parse_count": {"type":"integer","minimum":0},
+                "unindexable_file_count": {"type":"integer","minimum":0,"description":"Included in skipped_item_count."},
                 "snapshot": {"type":["object","null"],"properties":{"current":{
                     "type":["object","null"],"properties":{"skipped_items":{
                         "type":"object","required":["items","omitted"],
@@ -19821,21 +19883,21 @@ fn ask_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolCo
             "type": "string",
             "enum": ["code", "local_chat"],
             "default": "code",
-            "description": "Use code for evidence-grounded repository Q&A or local_chat for a bounded no-index prose request."
+            "description": "code uses repository evidence; local_chat does not."
         },
-        "question": {"type": "string", "minLength": 1, "maxLength": ASK_MAXIMUM_QUESTION_BYTES, "description": "Required for mode=code; preserves the v1 4 KiB question contract."},
+        "question": {"type": "string", "minLength": 1, "maxLength": ASK_MAXIMUM_QUESTION_BYTES, "description": "Required for code."},
         "retrieveK": {"type": "integer", "minimum": ASK_MINIMUM_RETRIEVE_K, "maximum": ASK_MAXIMUM_RETRIEVE_K, "default": ASK_DEFAULT_RETRIEVE_K},
         "retrievalMode": {"type": "string", "enum": ["auto", "deterministic", "hybrid"], "default": "auto"},
-        "prompt": {"type": "string", "minLength": 1, "maxLength": ASK_MAXIMUM_LOCAL_PROMPT_BYTES, "description": "Required for mode=local_chat; never combined with project source or index evidence."},
+        "prompt": {"type": "string", "minLength": 1, "maxLength": ASK_MAXIMUM_LOCAL_PROMPT_BYTES, "description": "Required for local_chat."},
         "system": {"type": "string", "minLength": 1, "maxLength": ASK_MAXIMUM_SYSTEM_BYTES},
         "maxTokens": {"type": "integer", "minimum": 1, "maximum": ASK_MAXIMUM_OUTPUT_TOKENS},
-        "model": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Code mode only: validated per-call ask-model override; project credentials and bounds remain unchanged."},
-        "endpoint": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Code mode only: validated per-call OpenAI-compatible endpoint override."},
-        "allowStale": {"type": "boolean", "description": "Mode=code only; stale grounding remains explicitly labeled."}
+        "model": {"type": "string", "minLength": 1, "maxLength": 256, "description": "mode=code: model for this call."},
+        "endpoint": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "mode=code: OpenAI-compatible endpoint for this call."},
+        "allowStale": {"type": "boolean", "description": "mode=code only."}
     });
     read_definition(ReadDefinition {
         name: ASK_TOOL,
-        description: "LLM family: code mode answers a repository question from an intent-routed, explicitly returned CodeVetra evidence packet; local_chat sends bounded prose without reading the code index or project source.",
+        description: "Ask the configured model. mode=code answers from a CodeVetra evidence packet that is also returned; mode=local_chat sends only your prompt.",
         schema,
         required: &[],
         annotations,
@@ -19848,35 +19910,35 @@ fn blame_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Tool
             "type": "string",
             "minLength": 1,
             "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES,
-            "description": "Exact symbol name for a bounded git log -L timeline. Ambiguity lists candidate IDs and locations. Mutually exclusive with file/startLine."
+            "description": "Exact name; not with file or startLine. Ambiguity lists candidate IDs."
         },
         "limit": {
             "type": "integer",
             "minimum": 1,
             "maximum": BLAME_MAXIMUM_LIMIT,
             "default": BLAME_DEFAULT_LIMIT,
-            "description": "Newest-first symbol commit timeline cap; two additional commits are fetched for earliest/recent anchors."
+            "description": "Newest commits."
         },
         "perCommitPeers": {
             "type": "integer",
             "minimum": 0,
             "maximum": BLAME_MAXIMUM_LIMIT,
             "default": BLAME_DEFAULT_PEERS_PER_COMMIT,
-            "description": "Prefer exact current symbols modified in the same issue-tagged commit, with a separately exposed changed-path fallback; 0 disables."
+            "description": "Symbols changed in the same issue-tagged commit; 0 disables."
         },
         "allowStale": {"type": "boolean"},
         "file": {
             "type": "string",
             "minLength": 1,
             "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES,
-            "description": "Compatibility exact line-blame mode; requires startLine and is mutually exclusive with symbol."
+            "description": "Line blame; needs startLine, not with symbol."
         },
         "startLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE},
         "endLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE}
     });
     read_definition(ReadDefinition {
         name: BLAME_TOOL,
-        description: "Symbol-level git log -L history with exact author/earliest/latest rollups, rename limitations, issue-tagged same-commit symbol peers, and explicitly labeled current-generation path fallback. Also retains exact bounded line-porcelain blame via file/startLine.",
+        description: "Commit history of one symbol (git log -L) with authors and same-commit peers, or line blame with file and startLine.",
         schema,
         required: &[],
         annotations,
@@ -19897,7 +19959,7 @@ fn changed_since_definition(
     });
     read_definition(ReadDefinition {
         name: CHANGED_SINCE_TOOL,
-        description: "List supported source added, content-changed, and deleted since the current indexed generation. With since as ISO-8601 or unix milliseconds, the modified bucket instead means live mtime after that threshold. Counts are complete and path lists are explicitly bounded. This intentionally differs from Git comparison; use compare_to_ref for refs or branches.",
+        description: "Files added, changed or deleted since the indexed generation, or modified after a given time. For Git refs use compare_to_ref.",
         schema,
         required: &[],
         annotations,
@@ -19906,27 +19968,27 @@ fn changed_since_definition(
 
 fn context_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "sourceDetail": {"type":"string","enum":["adaptive","full","focused","outline"],"description":"Body allocation by resolved task identities, with explicit omitted ranges and JSON-byte accounting. Existing code/summary/lowTokens suppression still applies."},
-        "task": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "Lexical retrieval accepts 1 to 32 distinct terms including identifier parts. Shorten the task on lexical_query_terms."},
-        "query": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "Compatibility alias for task."},
-        "maxNodes": {"type": "integer", "minimum": 1, "maximum": GRAPH_MAXIMUM_NODES, "default": 20, "description": "Bound returned evidence, affected tests, source windows, and graph traversal without shrinking the intent-specific lexical/semantic candidate window."},
-        "code": {"type": "boolean", "description": "Include bounded fresh source windows for the strongest evidence (default true outside low-token, plan, and handoff modes)."},
-        "includeCode": {"type": "boolean", "description": "Compatibility alias for code; code wins when both are supplied."},
-        "explain": {"type": "boolean", "default": false, "description": "Retain the complete channel/rank/provenance trace in the response."},
+        "sourceDetail": {"type":"string","enum":["adaptive","full","focused","outline"],"description":"How much of each body to return."},
+        "task": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "1 to 32 distinct terms, counting identifier parts."},
+        "query": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "Alias of task."},
+        "maxNodes": {"type": "integer", "minimum": 1, "maximum": GRAPH_MAXIMUM_NODES, "default": 20, "description": "Bounds evidence, tests, source and traversal, not the candidate search."},
+        "code": {"type": "boolean", "description": "Include source. Default true except for lowTokens, plan and handoff."},
+        "includeCode": {"type": "boolean", "description": "Alias of code."},
+        "explain": {"type": "boolean", "default": false, "description": "Include ranks and provenance."},
         "exactName": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
         "exactPath": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
         "exactReference": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
-        "mode": {"type": "string", "enum": ["auto", "deterministic", "hybrid"], "description": "Short alias for retrievalMode."},
+        "mode": {"type": "string", "enum": ["auto", "deterministic", "hybrid"], "description": "Alias of retrievalMode."},
         "retrievalMode": {"type": "string", "enum": ["auto", "deterministic", "hybrid"], "default": "auto"},
         "format": {"type": "string", "enum": ["markdown", "json", "plan", "handoff"]},
-        "workingTree": {"type": "string", "enum": ["auto", "live", "off", "indexed"], "description": "auto overlays changed source when needed; live forces it; off/indexed retain immutable evidence only."},
-        "lowTokens": {"type": "boolean", "description": "Return a minified compact projection with generation/freshness once and follow-up identities retained."},
-        "localLearning": {"type": "string", "enum": ["auto", "off"], "description": "Include project tool-usage evidence. Omitted low-token and plan requests do not collect it; pass auto explicitly to opt in."},
-        "allowStale": {"type": "boolean", "description": "Compatibility control; stale context is always explicitly labeled and auto/live working-tree modes overlay changed source."}
+        "workingTree": {"type": "string", "enum": ["auto", "live", "off", "indexed"], "description": "auto adds changed files when needed, live always; off and indexed never."},
+        "lowTokens": {"type": "boolean", "description": "Compact result."},
+        "localLearning": {"type": "string", "enum": ["auto", "off"], "description": "auto adds this project's tool-usage evidence."},
+        "allowStale": {"type": "boolean", "description": "Stale evidence is always labeled."}
     });
     read_definition(ReadDefinition {
         name: CONTEXT_TOOL,
-        description: "Build an intent-routed coding packet with lexical/semantic provenance, graph policy, affected tests, and an isolated live working-tree overlay. plan/lowTokens returns a compact action route; handoff packages live unsynced evidence, preservation guidance, repository verification commands, and next calls. Optional local learning reports durable project tool-usage evidence rather than inventing recommendations.",
+        description: "Start a coding task here: likely edit sites, graph context, affected tests and uncommitted changes in one evidence packet. lowTokens or format=plan returns a compact route.",
         schema,
         required: &[],
         annotations,
@@ -19943,14 +20005,14 @@ fn compare_to_ref_definition(
         "includeBiomarkers": {"type": "boolean"},
         "findingsDelta": {"type": "boolean"},
         "includeEdges": {"type": "boolean"},
-        "lowTokens": {"type": "boolean", "default": false, "description": "Return comparison totals and at most 20 per-file summaries, omitting symbol, edge and finding details. Repeat without lowTokens, optionally with pathFilter, for full evidence."},
+        "lowTokens": {"type": "boolean", "default": false, "description": "Totals and at most 20 files, without symbol, edge or finding details."},
         "suppressLineRangeOnly": {"type": "boolean", "default": true},
         "maxChangedFiles": {"type": "integer", "minimum": 1, "maximum": REVIEW_MAXIMUM_FILES},
-        "allowStale": {"type": "boolean", "description": "Accepted for v1 compatibility; comparison re-extracts immutable Git blobs and does not rely on stale persisted graph facts."}
+        "allowStale": {"type": "boolean", "description": "No effect."}
     });
     read_definition(ReadDefinition {
         name: COMPARE_TO_REF_TOOL,
-        description: "Rust-native structural delta against a Git ref, or directly between base ref and head with two-dot semantics and no checkout. Re-extracts immutable blobs through all admitted language extractors, detects body-only syntax changes, optionally computes in-memory per-file findings and structural edge deltas, suppresses line-only renumber noise by default, and never trusts a stale persisted index for the delta.",
+        description: "Symbols added, removed or changed between a Git ref and the checkout, or another ref (head), with optional findings and edge changes. Reads Git blobs, not the index.",
         schema,
         required: &[],
         annotations,
@@ -19960,7 +20022,7 @@ fn compare_to_ref_definition(
 fn digest_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: DIGEST_TOOL,
-        description: "Land in an unfamiliar repository with five independently bounded sections fetched concurrently: typed entry points, structural hotspots, code health, dead-code candidates, and dependency-resolution coverage.",
+        description: "Orientation in an unfamiliar repository: entry points, hotspots, code health, dead-code candidates and dependency coverage.",
         schema: json!({"allowStale": {"type": "boolean"}}),
         required: &[],
         annotations,
@@ -19969,19 +20031,19 @@ fn digest_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Too
 
 fn explore_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "sourceDetail": {"type":"string","enum":["adaptive","full","focused","outline"],"description":"Body allocation by resolved task identities, with explicit omitted ranges and JSON-byte accounting. Existing code/summary/lowTokens suppression still applies."},
+        "sourceDetail": {"type":"string","enum":["adaptive","full","focused","outline"],"description":"How much of each body to return."},
         "query": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES},
         "maxFiles": {"type": "integer", "minimum": 1, "maximum": EXPLORE_MAXIMUM_FILES},
         "summary": {"type": "boolean"},
-        "decision": {"type": "string", "enum": ["auto", "native"], "default": "auto", "description": "auto permits bounded Jev navigation only when decisionLlm is configured. Question, candidate metadata and bounded source are sent to Typesafe. native disables decision-provider calls. Summary requests always stay native."},
+        "decision": {"type": "string", "enum": ["auto", "native"], "default": "auto", "description": "auto lets a configured Jev tier choose reads and sends it the question and bounded source; native never does."},
         "mode": {"type": "string", "enum": ["auto", "deterministic", "hybrid"]},
-        "since": {"type": "string", "minLength": 1, "maxLength": EXPLORE_CURSOR_MAXIMUM_BYTES, "description": "Opaque call id from a prior equivalent exploration; returns only newly observed evidence and source rows."},
+        "since": {"type": "string", "minLength": 1, "maxLength": EXPLORE_CURSOR_MAXIMUM_BYTES, "description": "Call id of an earlier equivalent request; returns only new rows."},
         "lowTokens": {"type": "boolean", "default": false},
         "allowStale": {"type": "boolean"}
     });
     read_definition(ReadDefinition {
         name: EXPLORE_TOOL,
-        description: "Retrieve a native architecture packet and live source. An explicitly configured Jev decision tier can select up to seven further read, graph, exact-name or outline operations; navigation reports its evidence and stop reason separately. Provider failures preserve native retrieval. summary suppresses source and Jev navigation. lowTokens returns at most eight compact evidence rows within a 16 KiB evidence budget, with explicit omissions and no source or Jev navigation.",
+        description: "Explore an architecture question: ranked evidence with live source. summary and lowTokens omit source.",
         schema,
         required: &["query"],
         annotations,
@@ -19990,10 +20052,10 @@ fn explore_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, To
 
 fn find_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "by": {"type": "string", "enum": ["name", "content", "env", "sql", "build", "path", "reference", "bm25", "hybrid", "auto"], "description": "v1 axes name/content/env/sql plus additive build-context reads and explicit v2 exact-path/reference/BM25/hybrid routes."},
-        "query": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "Exact-name mode also accepts quote-aware kind:/lang:/language:/path:/name:/sig:/signature:/callers-of:/callees-of:/depends-on:/centrality:/sort: qualifiers. Unknown or invalid qualifiers remain free text. BM25, fuzzy and intent search accept 1 to 32 distinct tokens, including identifier parts. For read or workspace limits try fewer or rarer terms."},
-        "mode": {"type": "string", "enum": ["exact", "fuzzy", "semantic", "intent"], "description": "Name axis only. Exact checks freshness after reading the returned page on each attempt. Fuzzy compares declaration-name tokens within one or two edits. Fuzzy, semantic and intent report the source check taken before retrieval."},
-        "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "Semantic name mode only: find stored-vector peers of one exact symbol."},
+        "by": {"type": "string", "enum": ["name", "content", "env", "sql", "build", "path", "reference", "bm25", "hybrid", "auto"], "description": "auto picks from the query."},
+        "query": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "Exact name also takes kind: lang: path: name: sig: callers-of: callees-of: depends-on: centrality: sort: qualifiers. Ranked, fuzzy and intent search take 1 to 32 distinct terms, counting identifier parts."},
+        "mode": {"type": "string", "enum": ["exact", "fuzzy", "semantic", "intent"], "description": "Name only. fuzzy allows one or two edits per name token."},
+        "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "Semantic name mode: find peers of this symbol."},
         "kind": {"type": "string", "enum": [
             "file", "module", "class", "struct", "union", "interface", "trait", "protocol",
             "function", "method", "property", "field", "variable", "constant", "enum",
@@ -20003,32 +20065,32 @@ fn find_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
         "sameLanguage": {"type": "boolean"},
         "differentLanguage": {"type": "boolean"},
         "languageFilter": {"type": "string", "minLength": 1, "maxLength": FIND_FILTER_MAXIMUM_BYTES},
-        "caseSensitive": {"type": "boolean", "description": "Content regex only; false by default."},
-        "pathFilter": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "Content, env, sql and build: case-sensitive literal substring of a normalized project-relative path; not a glob or regex."},
-        "language": {"type": "string", "minLength": 1, "maxLength": FIND_FILTER_MAXIMUM_BYTES, "description": "Indexed language filter for content, env, sql and build searches."},
-        "key": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "Exact environment variable, SQL relation, or build-context identifier."},
-        "op": {"type": "string", "enum": ["read", "write", "ddl"], "description": "SQL reference operation filter."},
-        "includeTests": {"type": "boolean", "default": true, "description": "Environment and SQL axes only."},
-        "limit": {"type": "integer", "minimum": 1, "maximum": FIND_SOURCE_MAXIMUM_LIMIT, "description": format!("For by=name/path/reference/bm25/hybrid/auto: 1 to {FIND_NAME_MAXIMUM_LIMIT}. For by=content/env/sql/build: 1 to {FIND_SOURCE_MAXIMUM_LIMIT}. Omit to use the mode-specific default.")},
-        "since": {"type": "string", "minLength": 1, "maxLength": FIND_CURSOR_MAXIMUM_BYTES, "description": "Delta cursor for exact name and content results."},
-        "compact": {"type": "boolean", "description": "Exact name mode only. Set compact=true when requesting fields."},
-        "fields": {"type": "array", "minItems": 1, "maxItems": FIND_MAXIMUM_FIELDS, "description": "Select columns for exact name search (by=name, mode=exact). Requires compact=true or lowTokens=true.", "items": {"type": "string", "enum": ["name", "kind", "path", "line", "signature", "id"]}},
-        "lowTokens": {"type": "boolean", "default": false, "description": "Use compact exact-name or minified BM25/hybrid output while retaining provenance. With by=name, requires mode=exact and also enables compact fields."},
+        "caseSensitive": {"type": "boolean", "description": "Content only; default false."},
+        "pathFilter": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "content, env, sql and build: literal substring of the path, not a glob or regex."},
+        "language": {"type": "string", "minLength": 1, "maxLength": FIND_FILTER_MAXIMUM_BYTES, "description": "content, env, sql and build only."},
+        "key": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "Exact env variable, SQL relation or build identifier."},
+        "op": {"type": "string", "enum": ["read", "write", "ddl"], "description": "sql only."},
+        "includeTests": {"type": "boolean", "default": true, "description": "env and sql only."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": FIND_SOURCE_MAXIMUM_LIMIT, "description": format!("At most {FIND_NAME_MAXIMUM_LIMIT}, except for content/env/sql/build.")},
+        "since": {"type": "string", "minLength": 1, "maxLength": FIND_CURSOR_MAXIMUM_BYTES, "description": "Cursor for exact name and content results."},
+        "compact": {"type": "boolean", "description": "Exact name mode only; needed for fields."},
+        "fields": {"type": "array", "minItems": 1, "maxItems": FIND_MAXIMUM_FIELDS, "description": "Columns for exact name search; needs compact=true or lowTokens=true.", "items": {"type": "string", "enum": ["name", "kind", "path", "line", "signature", "id"]}},
+        "lowTokens": {"type": "boolean", "default": false, "description": "Compact output. With by=name needs mode=exact."},
         "allowStale": {"type": "boolean"}
     });
     read_definition(ReadDefinition {
         name: FIND_TOOL,
-        description: "Find symbols by exact/fuzzy/semantic/intent evidence, search source with safe regex and enclosing-symbol attribution, or locate environment-variable, SQL-relation, and module build-context references. Native BM25/fuzzy and model-scoped vector provenance remain explicit; delta cursors are bounded and query-scoped. Source scan warnings identify partial coverage or omitted results and how to narrow with pathFilter.",
+        description: "Find symbols by name (exact, fuzzy, semantic, intent), path, reference or ranked text (bm25, hybrid). Also searches source by regex and locates env variables, SQL relations and build references.",
         schema,
         required: &["by"],
         annotations,
     })?.with_output_schema(json!({
         "type": "object",
-        "properties": {"scope": worktree_scope::summary_schema(), "evidence": {"properties": {
+        "properties": {"scope": worktree_scope::summary_schema(), "evidence": {"type": ["object", "array"], "properties": {
             "warnings": {"type": "array", "items": {"type": "string"},
-                "description": "For content, env, sql and build searches, names the bounds or omissions and gives a narrower scope or a source location to inspect."},
+                "description": "Source searches: what was bounded or omitted, and a narrower scope."},
             "truncated": {"type": "boolean",
-                "description": "For source searches, true when coverage or returned evidence is partial."}
+                "description": "Source searches: coverage or evidence is partial."}
         }}}
     }))
 }
@@ -20380,7 +20442,7 @@ fn node_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
         "kind": {
             "type": "string",
             "enum": codevetra_domain::SymbolKind::ALL.map(codevetra_domain::SymbolKind::as_str),
-            "description": "Restrict declarations to one symbol kind, such as function or type_alias, before resolving names."
+            "description": "Only this kind, such as function or type_alias."
         },
         "symbols": {
             "type": "array",
@@ -20414,7 +20476,7 @@ fn node_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
     });
     read_definition(ReadDefinition {
         name: NODE_TOOL,
-        description: "Resolve one symbol ID/name or up to 20 names. Filter by kind, then prefer exact case before breaking ties with scope.changedPaths. A single missing or ambiguous name fails (CLI exit 1). Ambiguity lists candidate IDs and locations. Deduplicate matches and return PageRank plus generation-fenced issue history and optional sampled betweenness, freshness-gated preview/full source, callers, callees, code-health findings, and affected tests. Batches keep partial results and report missing and ambiguous names. Low-token batches cap at eight with explicit omission.",
+        description: "One symbol by ID or name, or up to 20 names, with any of: source, callers, callees, findings and tests. Filters by kind, prefers exact case, then scope.changedPaths. Ambiguity lists candidate IDs.",
         schema,
         required: &[],
         annotations,
@@ -20423,12 +20485,12 @@ fn node_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
 
 fn files_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "dir": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative directory or mapped absolute client directory."},
+        "dir": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative or mapped client path."},
         "pattern": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
         "format": {"type": "string", "enum": ["tree", "flat", "grouped", "summary", "symbols", "deps", "module", "read"]},
-        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
-        "sourceHandle": {"type":"string","minLength":1,"maxLength":source_reuse::MAX_HANDLE_BYTES,"description":"Recover exact delivered bytes after revalidating generation and source hash. Mutually exclusive with file/range/stale options."},
-        "byteOffset": {"type":"integer","minimum":0,"description":"UTF-8 byte offset; use excerpt.endByte for continuation, including very long single lines."},
+        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative or mapped client path."},
+        "sourceHandle": {"type":"string","minLength":1,"maxLength":source_reuse::MAX_HANDLE_BYTES,"description":"Read the exact bytes of an earlier handle; not with file or range options."},
+        "byteOffset": {"type":"integer","minimum":0,"description":"UTF-8 byte offset; continue from excerpt.endByte."},
         "byteLimit": {"type":"integer","minimum":1,"maximum":FILE_SOURCE_MAXIMUM_BYTE_LIMIT},
         "lineOffset": {"type": "integer", "minimum": 0, "maximum": RANGE_MAXIMUM_LINE},
         "lineLimit": {"type": "integer", "minimum": 1, "maximum": FILE_SOURCE_MAXIMUM_LINE_LIMIT},
@@ -20442,14 +20504,14 @@ fn files_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Tool
         "dirPath": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
         "metadata": {"type": "boolean"},
         "maxDepth": {"type": "integer", "minimum": 1, "maximum": FILES_MAXIMUM_DEPTH},
-        "path": {"description": "Retired alias; always rejected."},
+        "path": {"description": "Retired; rejected."},
         "includeMetadata": {"type": "boolean"},
         "lowTokens": {"type": "boolean"},
         "allowStale": {"type": "boolean"}
     });
     read_definition(ReadDefinition {
         name: FILES_TOOL,
-        description: "Indexed file and directory intelligence: tree, flat, grouped, and directory summaries; one-file symbol outlines; cross-file dependencies/dependents; structural module summaries; and bounded fresh source reads. Directory/language/glob filters execute in the native traversal before the row cap, and every sampled aggregation is labeled.",
+        description: "List files (tree, flat, grouped, summary), outline one file's symbols or dependencies, summarize modules, or read bounded source.",
         schema,
         required: &[],
         annotations,
@@ -20469,7 +20531,7 @@ fn entry_points_definition(
     });
     read_definition(ReadDefinition {
         name: ENTRY_POINTS_TOOL,
-        description: "Discover typed top-of-stack routes, CLI commands, MCP tools, CLI declarations, and public API boundaries. Each bucket reports an exact total and explicit truncation; public exports include constants and type declarations, improving on v1's function/class-only heuristic.",
+        description: "Routes, CLI commands, MCP tools and public exports, with an exact total for each bucket.",
         schema,
         required: &[],
         annotations,
@@ -20479,7 +20541,7 @@ fn entry_points_definition(
 fn at_range_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
         "diff": {"type": "string", "minLength": 1, "maxLength": REVIEW_MAXIMUM_DIFF_BYTES},
-        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
+        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative or mapped client path."},
         "startLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE},
         "endLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE},
         "ranges": {
@@ -20489,7 +20551,7 @@ fn at_range_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, T
             "items": {
                 "type": "object",
                 "properties": {
-                    "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
+                    "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative or mapped client path."},
                     "startLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE},
                     "endLine": {"type": "integer", "minimum": 1, "maximum": RANGE_MAXIMUM_LINE}
                 },
@@ -20505,7 +20567,7 @@ fn at_range_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, T
     });
     read_definition(ReadDefinition {
         name: AT_RANGE_TOOL,
-        description: "Resolve smallest-first symbols for one range, up to 100 explicit ranges, or every safe post-image hunk in a bounded unified diff. Compact field projection and low-token mode preserve exact generation freshness and truncation.",
+        description: "Symbols, smallest first, in one line range, up to 100 ranges, or every hunk of a unified diff.",
         schema,
         required: &[],
         annotations,
@@ -20545,7 +20607,7 @@ fn graph_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Tool
     });
     read_definition(ReadDefinition {
         name: GRAPH_TOOL,
-        description: "Resolve names or UUIDs (including bounded batches), then traverse callers, callees, both directions, reverse impact, shortest paths, or model-scoped semantic neighbors. Ambiguity lists candidate IDs and locations. Reduce depth or roots for traversal read limits. via.from/to are traversal order; via.edge_source_symbol_id/edge_target_symbol_id retain stored edge direction. Exact edge/site/confidence provenance, PageRank ordering, optional sampled betweenness on node inspection, roles, tests, compact projection, and every truncation bound remain explicit.",
+        description: "Callers, callees, impact, shortest paths or similar symbols for up to 20 names or IDs. Ambiguity lists candidate IDs. via.from/to follow the traversal; via.edge_source_symbol_id/edge_target_symbol_id keep the stored edge direction.",
         schema,
         required: &[],
         annotations,
@@ -20566,7 +20628,7 @@ fn test_tool_definition(
     let (name, description, schema) = match kind {
         TestToolDefinitionKind::Affected => (
             AFFECTED_TOOL,
-            "File-driven affected-test selection with optional Git-derived changes, safe test glob override, complete unmatched/truncation evidence, and non-executing repository commands. Exact symbolId reverse impact remains an additive v2 route.",
+            "Tests affected by changed files (taken from Git when omitted) or by one symbolId, through reverse impact. Reports unmatched files and truncation, and can suggest commands.",
             json!({
                 "symbolId": {"type": "string"},
                 "files": {
@@ -20577,7 +20639,7 @@ fn test_tool_definition(
                 },
                 "depth": {"type": "integer", "minimum": 1, "maximum": GRAPH_MAXIMUM_DEPTH},
                 "filter": {"type": "string", "minLength": 1, "maxLength": TESTS_FOR_MAXIMUM_FILTER_BYTES},
-                "includeCommands": {"type": "boolean", "default": false, "description": "Repository command suggestions in files mode only. With symbolId, omit this field or set false; true is rejected."},
+                "includeCommands": {"type": "boolean", "default": false, "description": "Suggest repository commands. Files mode only; rejected with symbolId."},
                 "maxNodes": {"type": "integer", "minimum": 1, "maximum": GRAPH_MAXIMUM_NODES},
                 "limit": {"type": "integer", "minimum": 1, "maximum": TESTS_FOR_MAXIMUM_LIMIT},
                 "allowStale": {"type": "boolean"}
@@ -20585,7 +20647,7 @@ fn test_tool_definition(
         ),
         TestToolDefinitionKind::TestsFor => (
             TESTS_FOR_TOOL,
-            "Find tests for exactly one symbol or a non-empty changed-file set. Symbol mode resolves an unambiguous exact name and walks reverse structural impact. Ambiguity lists candidate IDs and locations. Files mode uses a bounded native graph traversal rooted at every symbol in every matched file, returns complete dependent/test counts, language-aware test classification or a safe glob override, and explicit unmatched-path, barrel-fanout, and truncation evidence.",
+            "Tests for one symbol or a set of changed files, through reverse impact. Ambiguity lists candidate IDs. Reports unmatched paths and truncation.",
             json!({
                 "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
                 "files": {
@@ -20603,14 +20665,14 @@ fn test_tool_definition(
         ),
         TestToolDefinitionKind::Verify => (
             VERIFY_TOOL,
-            "Build a post-edit verification plan: Git/current-generation review evidence, graph-selected tests, and repository-native format/lint/type/test commands. Commands are data only and are never executed.",
+            "Plan the checks after an edit: review evidence, affected tests and the repository's format, lint, type and test commands. Nothing is run.",
             json!({
                 "files": {"type": "array", "minItems": 1, "maxItems": REVIEW_DEFAULT_FILES, "items": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES}},
                 "ref": {"type": "string", "minLength": 1, "maxLength": REF_MAXIMUM_LENGTH},
                 "depth": {"type": "integer", "minimum": 1, "maximum": TESTS_FOR_MAXIMUM_DEPTH, "default": TESTS_FOR_DEFAULT_DEPTH},
                 "format": {"type": "string", "enum": ["markdown", "json"], "default": "markdown"},
                 "maxChangedFiles": {"type": "integer", "minimum": 1, "maximum": REVIEW_MAXIMUM_FILES},
-                "allowStale": {"type": "boolean", "description": "Allow explicitly labeled stale indexed impact/test evidence for explicit files."}
+                "allowStale": {"type": "boolean", "description": "For explicit files: allow labeled stale evidence."}
             }),
         ),
     };
@@ -20635,29 +20697,29 @@ fn biomarkers_definition(
     annotations: ToolAnnotations,
 ) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "mode": {"type": "string", "enum": ["ranked", "symbol", "stats", "coverage"], "description": "Default ranked. stats returns complete unfiltered counts: omit all selection and filter fields. coverage accepts only biomarker as a selection. symbol requires symbol or symbols and accepts no ranked filters."},
-        "symbol": {"description": "Symbol mode only. One exact name; mutually exclusive with symbols.", "type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+        "mode": {"type": "string", "enum": ["ranked", "symbol", "stats", "coverage"], "description": "Default ranked. stats takes no filters, coverage only biomarker. symbol needs symbol or symbols."},
+        "symbol": {"description": "Symbol mode only; not with symbols.", "type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
         "symbols": {
-            "description": "Symbol mode only. Exact names; mutually exclusive with symbol.",
+            "description": "Symbol mode only; not with symbol.",
             "type": "array",
             "minItems": 1,
             "maxItems": 20,
             "items": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES}
         },
-        "biomarker": {"description": "Ranked or coverage mode only. Omit in stats and symbol modes.", "type": "string", "enum": codevetra_domain::biomarkers::detector_capabilities().iter().map(|rule| rule.name).collect::<Vec<_>>()},
-        "minSeverity": {"description": "Ranked mode only; omit in stats, symbol and coverage modes.", "type": "string", "enum": ["info", "warning", "error"]},
-        "minCentrality": {"description": "Ranked mode only; omit in stats, symbol and coverage modes.", "type": "number", "minimum": 0.0, "maximum": 1.0},
-        "minMetric": {"description": "Ranked mode only; omit in stats, symbol and coverage modes.", "type": "number"},
-        "maxMetric": {"description": "Ranked mode only; omit in stats, symbol and coverage modes.", "type": "number"},
-        "excludeFile": {"description": "Ranked mode only; omit in stats, symbol and coverage modes.", "type": "string", "minLength": 1, "maxLength": 4096},
-        "limit": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAXIMUM_LIMIT, "default": BIOMARKER_DEFAULT_LIMIT, "description": "Ranked mode only; omit in stats, symbol and coverage modes. Result cap. Use mode=stats for complete counts; use biomarker and metric filters to narrow a truncated ranked result."},
+        "biomarker": {"description": "Ranked or coverage mode only.", "type": "string", "enum": codevetra_domain::biomarkers::detector_capabilities().iter().map(|rule| rule.name).collect::<Vec<_>>()},
+        "minSeverity": {"description": "Ranked mode only.", "type": "string", "enum": ["info", "warning", "error"]},
+        "minCentrality": {"description": "Ranked mode only.", "type": "number", "minimum": 0.0, "maximum": 1.0},
+        "minMetric": {"description": "Ranked mode only.", "type": "number"},
+        "maxMetric": {"description": "Ranked mode only.", "type": "number"},
+        "excludeFile": {"description": "Ranked mode only.", "type": "string", "minLength": 1, "maxLength": 4096},
+        "limit": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAXIMUM_LIMIT, "default": BIOMARKER_DEFAULT_LIMIT, "description": "Ranked mode only."},
         "format": {"type": "string", "enum": ["markdown", "json"]},
         "lowTokens": {"type": "boolean"},
         "allowStale": {"type": "boolean"}
     });
     read_definition(ReadDefinition {
         name: BIOMARKERS_TOOL,
-        description: "Inspect deterministic current-generation code-health findings for one or up to 20 exact symbols, rank project findings with database-side detector/severity/centrality/metric/path filters, or return an untruncated rollup. Ranked output defaults to warning-or-worse and exposes normalized incoming-edge-site degree without mislabeling it PageRank.",
+        description: "Code-health findings: ranked for the project, for up to 20 exact symbols, as complete counts (stats), or detector coverage. Ranked results start at warning.",
         schema,
         required: &[],
         annotations,
@@ -20667,7 +20729,7 @@ fn biomarkers_definition(
 fn numerical_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: NUMERICAL_TOOL,
-        description: "Inspect generation-scoped static numerical sites and hazards, report precision/range coverage gaps, explain one exact owner or path, or return a non-executing probe plan. Static heuristic evidence remains distinct from runtime observations and formal proof.",
+        description: "Static numerical sites and hazards, coverage gaps, one explained owner or path, or a probe plan that is never run. Static heuristic evidence is not formal proof.",
         schema: json!({
             "mode": {"type": "string", "enum": ["sites", "coverage", "explain", "plan"]},
             "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
@@ -20708,7 +20770,7 @@ fn coverage_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, T
     });
     read_definition(ReadDefinition {
         name: COVERAGE_TOOL,
-        description: "Load or auto-discover bounded LCOV reports, manage durable sources, inspect one symbol or project statistics, and rank under-tested symbols against normalized incoming graph pressure. Every read is generation-fenced; source loads atomically replace that source snapshot. structural remains available when no LCOV exists.",
+        description: "Test coverage: load LCOV reports, inspect one symbol or project statistics, and rank under-tested symbols by incoming calls. mode=structural needs no report.",
         schema,
         required: &[],
         annotations,
@@ -20729,7 +20791,7 @@ fn dead_code_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, 
     });
     read_definition(ReadDefinition {
         name: DEAD_CODE_TOOL,
-        description: "Find non-exported graph orphans after deterministic framework/entry-point/path/public-container exemptions, or ask the configured LLM to judge dynamic reachability from secret-safe generation-fenced metadata. rule is model-free; llm/auto use strict batched JSON, convert malformed/backend failures to uncertain, and never authorize deletion. mode static/judge remains as a compatibility alias.",
+        description: "Unreferenced, unexported symbols after framework and entry-point exemptions; via=llm has the configured model judge them. No proof that deletion is safe.",
         schema,
         required: &[],
         annotations,
@@ -20745,7 +20807,7 @@ fn deps_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
     });
     read_definition(ReadDefinition {
         name: DEPS_TOOL,
-        description: "Audit root, npm/Bun/Yarn and pnpm workspace manifests against exact current-generation imports plus bounded script, package-bin, provider, allowlist, workspace-package, and ambient-type evidence. unused is the default and labels removal candidates conservatively; coverage reports resolved/unresolved graph-reference coverage.",
+        description: "Unused package.json dependencies across workspaces (removal candidates), or how many imports the graph resolves (coverage).",
         schema,
         required: &[],
         annotations,
@@ -20764,7 +20826,7 @@ fn hotspots_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, T
     });
     read_definition(ReadDefinition {
         name: HOTSPOTS_TOOL,
-        description: "Database-side risk, maintenance, brittle, or three-section hotspot lenses. Sampled Brandes centrality, external dependents, normalized structural pressure, durable Git churn, and recency stay separately visible; every filter runs before the cap.",
+        description: "Code ranked by risk, maintenance cost or brittleness, with centrality, dependents, churn and recency shown separately.",
         schema,
         required: &[],
         annotations,
@@ -20774,7 +20836,7 @@ fn hotspots_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, T
 fn host_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: HOST_TOOL,
-        description: "Host diagnostics and bounded project discovery. diagnostics reports native version, privacy-preserving root identity, project health, tool-registry scope, and secret-free Codex/Claude/Cursor install detection. discover scans for .codevetra project roots without opening sibling database connections.",
+        description: "Diagnostics for this server (version, project health, tool scope, agent registrations), or discover CodeVetra projects under a path.",
         schema: json!({
             "mode": {"type": "string", "enum": ["diagnostics", "discover"]},
             "path": {"type": "string", "minLength": 1, "maxLength": MAX_PROJECT_PATH_BYTES},
@@ -20792,7 +20854,7 @@ fn history_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, To
     let schema = json!({
         "mode": {"type": "string", "enum": ["commits", "cochanges", "files", "refresh"]},
         "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
-        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative file or mapped absolute client file."},
+        "file": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description":"Project-relative or mapped client path."},
         "limit": {"type": "integer", "minimum": 1, "maximum": HISTORY_COMMIT_MAXIMUM_LIMIT},
         "minCount": {"type": "integer", "minimum": 1, "maximum": HISTORY_MAXIMUM_MINIMUM_COMMITS},
         "maxCommits": {"type": "integer", "minimum": 1, "maximum": HISTORY_REFRESH_MAXIMUM_COMMITS},
@@ -20800,7 +20862,7 @@ fn history_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, To
     });
     read_definition(ReadDefinition {
         name: HISTORY_TOOL,
-        description: "Mine and persist bounded Git churn, file co-change, and generation-fenced issue-tagged symbol evidence. Symbol queries prefer exact structural same-commit coupling and fall back explicitly to file-level history; path queries return file evidence. Refresh reports shallow, truncation, mass-refactor, and comparison limitations.",
+        description: "Git churn, file co-changes and issue-tagged commits of a symbol or file. mode=refresh mines Git and stores the result.",
         schema,
         required: &[],
         annotations,
@@ -20819,11 +20881,11 @@ fn imports_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, To
         "excludeFixtures": {"type": "boolean", "default": true},
         "limit": {"type": "integer", "minimum": 1, "maximum": IMPORTS_MAXIMUM_LIMIT},
         "lowTokens": {"type": "boolean"},
-        "allowStale": {"type": "boolean", "description": "Return the pinned generation with state source_changed when live lines cannot be verified."}
+        "allowStale": {"type": "boolean", "description": "Mark rows source_changed when their lines cannot be verified."}
     });
     read_definition(ReadDefinition {
         name: IMPORTS_TOOL,
-        description: "Audit real imports, dynamic import/require sites, and import-shaped string literals with exact file/line evidence; classify file, directory, bare, and unresolvable targets; filter extensionless migration hazards, language, path, and fixtures. The complete bounded corpus is filtered before response truncation.",
+        description: "Imports, dynamic imports and import-like strings with file and line, classified by target. extMissing finds extensionless imports.",
         schema,
         required: &[],
         annotations,
@@ -20839,15 +20901,20 @@ fn note_definition() -> Result<ToolDefinition, ToolContractError> {
         "author": {"type": "string", "minLength": 1, "maxLength": ARTIFACT_MAXIMUM_LABEL_BYTES},
         "since": {"type": "number", "minimum": 0},
         "limit": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAXIMUM_LIMIT},
-        "id": {"type": "integer", "minimum": 1, "description": "Monotonic compatibility id returned by add/list."},
-        "artifactId": {"type": "string", "minLength": 36, "maxLength": 36, "description": "Additive v2 UUID identity; delete accepts this instead of numeric id."}
+        "id": {"type": "integer", "minimum": 1, "description": "Number returned by add and list."},
+        "artifactId": {"type": "string", "minLength": 36, "maxLength": 36, "description": "delete: UUID instead of id."}
     });
     ToolDefinition::new(ToolDefinitionInput::new(
         NOTE_TOOL,
-        "Create, list, or delete durable project/symbol notes and bookmarks in the native project store. Symbol names must resolve unambiguously; subtype and author remain structured metadata.",
+        "Add, list or delete durable notes and bookmarks on the project or one symbol.",
         object_schema(schema, &["action"]),
     ))
-    .map(|definition| definition.with_annotations(write_annotations()))
+    .map(|definition| {
+        definition.with_annotations(write_annotations(WriteEffects {
+            idempotent: false,
+            open_world: false,
+        }))
+    })
     .map(ToolDefinition::with_read_only_carve_out)
 }
 
@@ -20859,11 +20926,11 @@ fn propose_rename_definition(
         "newName": {"type": "string", "minLength": 1, "maxLength": RENAME_MAXIMUM_NAME_BYTES},
         "limit": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAXIMUM_LIMIT},
         "docLimit": {"type": "integer", "minimum": 0, "maximum": INSIGHT_MAXIMUM_LIMIT},
-        "allowStale": {"type": "boolean", "description": "Return the indexed definition with state source_changed when source changes during planning."}
+        "allowStale": {"type": "boolean", "description": "Mark the result source_changed when source changes during planning."}
     });
     read_definition(ReadDefinition {
         name: PROPOSE_RENAME_TOOL,
-        description: "Plan, but never apply, a rename from one unambiguous exact symbol. Returns fresh exact reference spans and source lines, word-boundary doc/comment/string mentions attributed to enclosing symbols, complete pre-limit counts, large-file and truncation disclosures, plus current-name collision warnings. When the project opted Jev into `rename`, each mention also carries an advisory probability and triage label.",
+        description: "Plan a rename without applying it: exact reference spans, mentions in docs, comments and strings, complete counts and name collisions.",
         schema,
         required: &["symbol", "newName"],
         annotations,
@@ -20881,7 +20948,7 @@ fn role_definition() -> Result<ToolDefinition, ToolContractError> {
             "type": "array",
             "maxItems": 20,
             "items": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
-            "description": "Classify up to 20 exact or unambiguous symbols in one bounded call."
+            "description": "Exact names."
         },
         "via": {"type": "string", "enum": ["rule", "llm", "auto"]},
         "limit": {"type": "integer", "minimum": 1, "maximum": INSIGHT_MAXIMUM_LIMIT},
@@ -20889,10 +20956,10 @@ fn role_definition() -> Result<ToolDefinition, ToolContractError> {
     });
     ToolDefinition::new(ToolDefinitionInput::new(
         ROLE_TOOL,
-        "Classify one or up to 20 exact symbols with deterministic rules, a strict bounded OpenAI-compatible JSON classifier, or explicit automatic fallback, which uses Jev when the project opted into `roles` and no classify tier is configured. Prompts contain only literal-safe metadata and are treated as untrusted data; classifications persist with generation and provenance.",
+        "Classify up to 20 symbols by role with rules, the configured model or automatic fallback, and store the result. Without symbols, list stored roles.",
         object_schema(schema, &[]),
     ))
-    .map(|definition| definition.with_annotations(write_annotations()))
+    .map(|definition| definition.with_annotations(write_annotations(WriteEffects { idempotent: false, open_world: true })))
     .map(ToolDefinition::with_read_only_carve_out)
 }
 
@@ -20929,10 +20996,10 @@ fn session_definition() -> Result<ToolDefinition, ToolContractError> {
     });
     ToolDefinition::new(ToolDefinitionInput::new(
         SESSION_TOOL,
-        "Create and resume active durable investigation sessions; inspect ordered privacy-redacted call history, navigation audits, and aggregate latency/error usage; save, replay, list, or delete bounded tool macros with recursive positional substitution. Session state lives in the native project store and survives MCP/client restarts.",
+        "Durable investigation sessions: create, resume, audit, list or delete them, report tool usage, and save, run, list or delete tool macros.",
         object_schema(schema, &["action"]),
     ))
-    .map(|definition| definition.with_annotations(write_annotations()))
+    .map(|definition| definition.with_annotations(write_annotations(WriteEffects { idempotent: false, open_world: true })))
     .map(ToolDefinition::with_read_only_carve_out)
 }
 
@@ -20963,10 +21030,10 @@ fn summaries_definition() -> Result<ToolDefinition, ToolContractError> {
     worktree_overlay::schema(SUMMARIES_TOOL, &mut schema);
     ToolDefinition::new(ToolDefinitionInput::new(
         SUMMARIES_TOOL,
-        "Digest-fenced agent summary bridge. Pull pending current-generation symbols, then save bounded summaries only when the echoed structural hash still matches; stale items are skipped rather than overwriting evidence.",
+        "List symbols that need a summary, then save summaries whose contentHash still matches. Stale items are skipped.",
         object_schema(schema, &["action"]),
     ))
-    .map(|definition| definition.with_annotations(write_annotations()))
+    .map(|definition| definition.with_annotations(write_annotations(WriteEffects { idempotent: true, open_world: false })))
     .map(ToolDefinition::with_read_only_carve_out)
 }
 
@@ -20975,11 +21042,11 @@ fn trace_to_culprits_definition(
 ) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: TRACE_TO_CULPRITS_TOOL,
-        description: "Extract up to 50 caller-bounded project-relative path:line frames from a stack trace, blame up to eight concurrently, and return exact frame evidence plus unique candidate commits. Missing frames remain explicit.",
+        description: "Blame the project frames (path:line) of a stack trace and list the candidate commits.",
         schema: json!({
             "trace": {"type": "string", "minLength": 1, "maxLength": TRACE_MAXIMUM_BYTES},
             "limit": {"type": "integer", "minimum": 1, "maximum": TRACE_MAXIMUM_LIMIT, "default": TRACE_DEFAULT_LIMIT},
-            "allowStale": {"type": "boolean", "description": "Accepted for v1 compatibility; stack attribution reads Git directly rather than stale graph facts."}
+            "allowStale": {"type": "boolean", "description": "No effect."}
         }),
         required: &["trace"],
         annotations,
@@ -20992,52 +21059,52 @@ fn verify_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Too
 
 fn review_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let mut schema = json!({
-        "sourceDetail":{"type":"string","enum":["adaptive","full","focused","outline"],"description":"(context) Prioritize changed indexed bodies and explicitly report omitted or stale source."},
+        "sourceDetail":{"type":"string","enum":["adaptive","full","focused","outline"],"description":"How much of each body to return."},
         "mode": {
             "type": "string",
             "enum": ["context", "neighbors", "risk", "agent-audit", "numerical", "trust"],
-            "description": "Select context for Git or unified-diff impact, neighbors for semantic sister implementations, risk for project triage, agent-audit for agent-prone findings, numerical for generation-scoped static numerical hazards, or trust for live readiness. Inferred from mode-specific inputs; no-input defaults to risk."
+            "description": "Inferred from the other arguments, otherwise risk."
         },
-        "diff": {"type": "string", "maxLength": REVIEW_MAXIMUM_DIFF_BYTES, "description": "(context) Bounded unified-diff text. When omitted, compare the live checkout to baseRef."},
-        "baseRef": {"type": "string", "minLength": 1, "maxLength": REF_MAXIMUM_LENGTH, "description": "(context) Defaults to HEAD, or in a linked worktree to the commit its changes start from."},
+        "diff": {"type": "string", "maxLength": REVIEW_MAXIMUM_DIFF_BYTES, "description": "Unified diff. Omitted compares the checkout with baseRef."},
+        "baseRef": {"type": "string", "minLength": 1, "maxLength": REF_MAXIMUM_LENGTH, "description": "Default HEAD; in a linked worktree, the commit its changes start from."},
         "maxChangedFiles": {"type": "integer", "minimum": 1, "maximum": REVIEW_MAXIMUM_FILES},
         "maxCallersPerSymbol": {"type": "integer", "minimum": 0, "maximum": REVIEW_MAXIMUM_CALLERS_CALLEES_PER_SYMBOL, "default": REVIEW_DEFAULT_CALLERS_PER_SYMBOL},
         "maxCalleesPerSymbol": {"type": "integer", "minimum": 0, "maximum": REVIEW_MAXIMUM_CALLERS_CALLEES_PER_SYMBOL, "default": REVIEW_DEFAULT_CALLEES_PER_SYMBOL},
-        "maxCoChangeWarnings": {"type": "integer", "minimum": 0, "maximum": REVIEW_MAXIMUM_COCHANGE_WARNINGS, "default": REVIEW_DEFAULT_COCHANGE_WARNINGS, "description": "(context) Maximum historical partners absent from the patch, per changed file. Zero disables."},
+        "maxCoChangeWarnings": {"type": "integer", "minimum": 0, "maximum": REVIEW_MAXIMUM_COCHANGE_WARNINGS, "default": REVIEW_DEFAULT_COCHANGE_WARNINGS, "description": "Usual co-changed files missing from the patch, per file; 0 disables."},
         "minCoChangeJaccard": {"type": "number", "minimum": 0, "maximum": 1, "default": REVIEW_DEFAULT_MIN_COCHANGE_JACCARD},
-        "minDiffMagnitude": {"type": "integer", "minimum": 0, "maximum": REVIEW_MAXIMUM_DIFF_MAGNITUDE, "default": REVIEW_DEFAULT_MIN_DIFF_MAGNITUDE, "description": "(context) Suppress co-change warnings below this exact added-plus-removed body-line count. Zero disables the gate."},
+        "minDiffMagnitude": {"type": "integer", "minimum": 0, "maximum": REVIEW_MAXIMUM_DIFF_MAGNITUDE, "default": REVIEW_DEFAULT_MIN_DIFF_MAGNITUDE, "description": "No co-change warnings below this many changed lines."},
         "files": {
             "type": "array",
             "maxItems": REVIEW_MAXIMUM_ANCHORS,
             "items": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
-            "description": "(neighbors) Changed project-relative files whose symbol neighbors should be found."
+            "description": "Changed files."
         },
         "symbols": {
             "type": "array",
             "maxItems": REVIEW_MAXIMUM_ANCHORS,
             "items": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
-            "description": "(neighbors) Exact or unambiguous symbol names whose semantic neighbors should be found."
+            "description": "Exact names."
         },
         "k": {"type": "integer", "minimum": 1, "maximum": REVIEW_MAXIMUM_NEIGHBORS, "default": REVIEW_DEFAULT_NEIGHBORS},
-        "dedupeByName": {"type": "boolean", "default": true, "description": "(neighbors) Collapse same-named semantic neighbors, retaining the strongest result."},
-        "modelId": {"type": "string", "minLength": SESSION_ID_MAXIMUM_BYTES, "maxLength": SESSION_ID_MAXIMUM_BYTES, "description": "(neighbors) Exact active embedding-model UUID when multiple models are available."},
+        "dedupeByName": {"type": "boolean", "default": true, "description": "Keep the best of same-named symbols."},
+        "modelId": {"type": "string", "minLength": SESSION_ID_MAXIMUM_BYTES, "maxLength": SESSION_ID_MAXIMUM_BYTES, "description": "Embedding model, when there are several."},
         "topN": {"type": "integer", "minimum": 1, "maximum": REVIEW_MAXIMUM_LENS_ROWS, "default": REVIEW_DEFAULT_LENS_ROWS},
-        "limit": {"type": "integer", "minimum": 1, "maximum": REVIEW_MAXIMUM_LENS_ROWS, "description": "Alias for topN; topN wins."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": REVIEW_MAXIMUM_LENS_ROWS, "description": "Alias of topN."},
         "minCentrality": {"type": "number", "minimum": 0, "maximum": 1},
         "coverageSource": {"type": "string", "minLength": 1, "maxLength": ARTIFACT_MAXIMUM_LABEL_BYTES},
-        "pathFilter": {"type": "string", "minLength": 1, "maxLength": MAX_PROJECT_PATH_BYTES, "description": "Restrict path-bearing review lenses and context-mode Git or supplied-diff evidence to one canonical project-relative prefix."},
+        "pathFilter": {"type": "string", "minLength": 1, "maxLength": MAX_PROJECT_PATH_BYTES, "description": "Project-relative prefix; also limits context-mode evidence."},
         "perDetectorLimit": {"type": "integer", "minimum": 1, "maximum": REVIEW_MAXIMUM_PER_DETECTOR, "default": REVIEW_DEFAULT_PER_DETECTOR},
         "minSeverity": {"type": "string", "enum": ["info", "warning", "error"], "default": "info"},
-        "deep": {"type": "boolean", "default": false, "description": "(trust) Execute bounded live readiness probes rather than configuration checks only."},
+        "deep": {"type": "boolean", "default": false, "description": "Probe the services, not only the configuration."},
         "timeoutMs": {"type": "integer", "minimum": REVIEW_TRUST_MINIMUM_TIMEOUT_MS, "maximum": REVIEW_TRUST_MAXIMUM_TIMEOUT_MS, "default": REVIEW_TRUST_DEFAULT_TIMEOUT_MS},
-        "allowStale": {"type": "boolean", "default": false, "description": "Allow explicitly labeled stale indexed evidence for non-Git review lenses; accepted as a compatibility no-op in context mode because Git evidence already reports freshness."}
+        "allowStale": {"type": "boolean", "default": false, "description": "Allow labeled stale evidence; a compatibility no-op in context mode."}
     });
     if let Some(properties) = schema.as_object_mut() {
         argument_guidance::describe_review_modes(properties);
     }
     read_definition(ReadDefinition {
         name: REVIEW_TOOL,
-        description: "Six-mode review and triage surface: Git/unified-diff context with graph impact and tests; semantic sister implementations; project-wide risk lenses; all 16 agent-prone detectors; generation-scoped numerical hazards; or live native storage, embedding, and LLM trust checks.",
+        description: "Review a change (context), find sister implementations (neighbors), triage risk, audit agent-prone findings or numerical hazards, or check live readiness (trust).",
         schema,
         required: &[],
         annotations,
@@ -21047,8 +21114,8 @@ fn review_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Too
 fn playbook_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     read_definition(ReadDefinition {
         name: PLAYBOOK_TOOL,
-        description: "Return the complete CodeVetra coding-agent workflow, tool-routing map, evidence discipline, profiles, and anti-patterns.",
-        schema: json!({"allowStale": {"type": "boolean", "description": "Compatibility no-op; the playbook itself does not read indexed evidence."}}),
+        description: "The CodeVetra workflow for coding agents: which tool answers which question, evidence rules and profiles.",
+        schema: json!({"allowStale": {"type": "boolean", "description": "No effect."}}),
         required: &[],
         annotations,
     })
@@ -21519,15 +21586,27 @@ fn bounded_utf8_text(value: &str, maximum: usize) -> (String, bool) {
     (value[..boundary].to_owned(), boundary < value.len())
 }
 
-fn playbook_tool(arguments: &Map<String, Value>) -> Result<ToolResult, ToolError> {
+/// The guide for the tools this caller has, which its profile, the host's
+/// options and the connection can each narrow.
+fn playbook_tool(
+    handler: &CodeVetraMcpHandler,
+    arguments: &Map<String, Value>,
+    context: &ToolCallContext,
+) -> Result<ToolResult, ToolError> {
     reject_unknown(arguments, &["allowStale"])?;
     let _allow_stale = optional_bool(arguments, "allowStale")?.unwrap_or(false);
-    Ok(ToolResult::text(AGENT_PLAYBOOK))
+    let offered = handler
+        .definitions
+        .iter()
+        .filter(|tool| context.allows_tool(tool.name()));
+    Ok(ToolResult::text(
+        Guidance::new(offered, handler.defaults.execution.read_only).playbook(),
+    ))
 }
 
 fn admin_definition() -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
-        "action": {"type": "string", "description": "Index and sync report skipped source items. An ignore marker above 1 MiB stops discovery with ignore_marker_too_large and identifies the file to shorten. Doctor reports project.fresh, project.complete, counts of skipped items, failed and skipped parses and unindexable files, bounded skipped-item samples and the last failed generation. Embed requires a published generation.", "enum": [
+        "action": {"type": "string", "description": "embed needs a published index. doctor reports freshness, completeness and skipped items.", "enum": [
             "init", "sync", "biomarkers-refresh", "index",
             "embed-only", "build-similarity-edges",
             "embedding-audit", "embedding-cleanup", "scip-export",
@@ -21535,77 +21614,79 @@ fn admin_definition() -> Result<ToolDefinition, ToolContractError> {
             "doctor", "llm-plan", "llm-apply", "llm-tune", "embedding-status",
             "prune-generations", "graph-export", "status", "cancel"
         ]},
-        "path": {"type": "string", "minLength": 1, "maxLength": MAX_PROJECT_PATH_BYTES, "description": "Init target. Must be an absolute project directory; init creates it and a non-symlink .codevetra marker when absent."},
+        "path": {"type": "string", "minLength": 1, "maxLength": MAX_PROJECT_PATH_BYTES, "description": "init: absolute project directory, created when absent."},
 
-        "databaseQueryTimeoutMs": {"type": "integer", "minimum": 1, "maximum": ADMIN_BIOMARKER_REFRESH_MAXIMUM_TIMEOUT_MS, "description": "biomarkers-refresh native operation deadline, bounded to 300000 milliseconds."},
+        "databaseQueryTimeoutMs": {"type": "integer", "minimum": 1, "maximum": ADMIN_BIOMARKER_REFRESH_MAXIMUM_TIMEOUT_MS, "description": "biomarkers-refresh deadline."},
 
         "exportFormat": {"type":"string","enum":["json","dot","mermaid","cytoscape"]},
         "kinds": {"type":"string","maxLength":admin_arguments::MAXIMUM_FILTER_BYTES},
         "edgeKinds": {"type":"string","maxLength":admin_arguments::MAXIMUM_FILTER_BYTES},
         "languages": {"type":"string","maxLength":admin_arguments::MAXIMUM_FILTER_BYTES},
         "filePrefix": {"type":"string","maxLength":admin_arguments::MAXIMUM_FILTER_BYTES},
-        "index": {"type": "boolean", "description": "Init only. Build and publish the initial immutable generation before the command completes."},
+        "index": {"type": "boolean", "description": "init: also build the first index."},
         "force": {"type": "boolean"},
-        "clearParseCache": {"type": "boolean", "description": "Index only. Bypass the exact source-and-policy extraction cache and reparse a complete generation."},
-        "clearParseCacheLanguage": {"type": "string", "minLength": 1, "maxLength": ADMIN_LANGUAGE_ID_MAXIMUM_BYTES, "description": "Index only. Validates one of the 132 native language ids and forces a complete generation reparse; the response discloses deliberate over-invalidation."},
+        "clearParseCache": {"type": "boolean", "description": "index: parse every file again."},
+        "clearParseCacheLanguage": {"type": "string", "minLength": 1, "maxLength": ADMIN_LANGUAGE_ID_MAXIMUM_BYTES, "description": "index: same, for a checked language id; still parses every file."},
         "workers": {"type": "integer", "minimum": 1, "maximum": ADMIN_MAXIMUM_WORKERS},
-        "maxFileSize": {"type": "string", "minLength": 1, "maxLength": ADMIN_MAX_FILE_SIZE_TEXT_BYTES, "description": "Init/index/sync/embed-only source-file ceiling. Accepts bytes or kb/mb suffixes through 10mb; oversized supported files are skipped and counted rather than failing the generation."},
-        "profile": {"type": "boolean", "description": "Index/sync only. Include native bounded phase timing evidence."},
-        "exclude": {"type":"array","items":{"type":"string","minLength":1,"maxLength":admin_arguments::EXCLUDES.maximum_item_bytes},"maxItems":admin_arguments::EXCLUDES.maximum_items,"description":"Index/sync run-scoped exclusion globs, layered over project defaults."},
-        "preserveCurrentExcludes":{"type":"boolean","description":"Inherit current run exclusions when no replacements are provided."},
-        "singlePublication":{"type":"boolean","description":"Report source edits after a successful publication without another rebuild."},
-        "refreshHistory":{"type":"boolean","description":"Refresh independent Git and issue history after indexing."},
-        "enrich":{"type":"boolean","description":"Run configured model enrichment after structural publication."},
-        "baseOnly":{"type":"boolean","default":false,"description":"Index/sync only. Publish the base graph and requested history without structural summaries, classification, or model enrichment; used by the direct CLI for consistent owner routing."},
-        "verbose": {"type": "boolean", "description": "Init/index/embed-only only. Retain the complete native worker and generation metrics in operator output."},
+        "maxFileSize": {"type": "string", "minLength": 1, "maxLength": ADMIN_MAX_FILE_SIZE_TEXT_BYTES, "description": "init/index/sync/embed-only: bytes, or kb/mb up to 10mb. Larger files are skipped and counted."},
+        "profile": {"type": "boolean", "description": "index/sync: include phase timings."},
+        "exclude": {"type":"array","items":{"type":"string","minLength":1,"maxLength":admin_arguments::EXCLUDES.maximum_item_bytes},"maxItems":admin_arguments::EXCLUDES.maximum_items,"description":"index/sync: extra exclusion globs for this run."},
+        "preserveCurrentExcludes":{"type":"boolean","description":"Keep the last run's exclusions when none are given."},
+        "singlePublication":{"type":"boolean","description":"Report edits made during the run instead of indexing again."},
+        "refreshHistory":{"type":"boolean","description":"Also refresh Git and issue history."},
+        "enrich":{"type":"boolean","description":"Run the configured models after publication."},
+        "baseOnly":{"type":"boolean","default":false,"description":"index/sync: publish the graph without summaries, classification or models."},
+        "verbose": {"type": "boolean", "description": "init/index/embed-only: include all metrics."},
         "jobId": {"type": "integer", "minimum": 1},
-        "confirm": {"type": "boolean", "description": "Required with biomarkers-refresh when dryRun is false and for other explicitly guarded admin mutations."},
+        "confirm": {"type": "boolean", "description": "Required for biomarkers-refresh with dryRun=false and for guarded actions."},
 
-        "dryRun": {"type": "boolean", "default": true, "description": "biomarkers-refresh plans without mutation by default; set false only with confirm true."},
-        "maximumRows": {"type": "integer", "minimum": 1, "maximum": admin_arguments::SCIP_IMPORT_ROWS.maximum, "description":format!("SCIP only. scip-export maximum and default: {} rows. scip-import maximum and default: {} rows.", admin_arguments::SCIP_EXPORT_ROWS.maximum, admin_arguments::SCIP_IMPORT_ROWS.maximum)},
-        "maximumSourceBytes": {"type": "integer", "minimum": 1, "maximum": admin_arguments::SCIP_IMPORT_BYTES.maximum, "default":admin_arguments::SCIP_IMPORT_BYTES.default, "description":"scip-import only. Maximum encoded input artifact bytes."},
+        "dryRun": {"type": "boolean", "default": true, "description": "biomarkers-refresh: only plan. false also needs confirm."},
+        "maximumRows": {"type": "integer", "minimum": 1, "maximum": admin_arguments::SCIP_IMPORT_ROWS.maximum, "description":format!("scip-export: up to {} rows. scip-import: up to {} rows. Default: the maximum.", admin_arguments::SCIP_EXPORT_ROWS.maximum, admin_arguments::SCIP_IMPORT_ROWS.maximum)},
+        "maximumSourceBytes": {"type": "integer", "minimum": 1, "maximum": admin_arguments::SCIP_IMPORT_BYTES.maximum, "default":admin_arguments::SCIP_IMPORT_BYTES.default, "description":"scip-import: input size."},
         "keepSuperseded": admin_arguments::PRUNE_KEEP.schema(),
         "maximumDeletions": admin_arguments::PRUNE_GENERATIONS.schema(),
-        "maximumCascadeRows": {"type":"integer", "minimum":admin_arguments::PRUNE_VERSIONS.minimum, "maximum":admin_arguments::PRUNE_VERSIONS.maximum, "default":admin_arguments::PRUNE_VERSIONS.default, "description":"Maximum physical graph versions visited by one resumable native retention batch."},
+        "maximumCascadeRows": {"type":"integer", "minimum":admin_arguments::PRUNE_VERSIONS.minimum, "maximum":admin_arguments::PRUNE_VERSIONS.maximum, "default":admin_arguments::PRUNE_VERSIONS.default, "description":"Graph versions visited per pruning batch."},
 
         "k": {"type": "integer", "minimum": 1, "maximum": ADMIN_SIMILARITY_MAXIMUM_K},
         "minScore": {"type": "number", "minimum": 0, "maximum": 1},
         "maxAgeDays": {"type": "number", "minimum": 0},
         "concurrency": {"type": "integer", "minimum": 1, "maximum": ADMIN_MAXIMUM_WORKERS},
-        "limit": {"type": "number", "maximum": SUMMARY_MAXIMUM_SWEEP_LIMIT, "description": format!("Action-specific limit. graph-export: integer 1 to {}, default {}. classify: integer 1 to {}, default {}. summarize: legacy alias for summarizeLimit; use summarizeLimit instead. Omit for other actions.", crate::graph_export::MAXIMUM_NODE_LIMIT, crate::graph_export::DEFAULT_NODE_LIMIT, ROLE_CLASSIFICATION_MAXIMUM_LIMIT, ROLE_CLASSIFICATION_DEFAULT_LIMIT)},
-        "summarizeLimit": {"type": "number", "maximum": SUMMARY_MAXIMUM_SWEEP_LIMIT, "description": "Summarize only: omit for the importance-ranked default, 0 for ad-hoc-only, a positive cap for this pass (fractional caps preserve v1 ceiling behavior), or any negative value for an explicitly uncapped backlog drain."},
+        "limit": {"type": "number", "maximum": SUMMARY_MAXIMUM_SWEEP_LIMIT, "description": format!("graph-export: integer 1 to {}, default {}. classify: integer 1 to {}, default {}. summarize: use summarizeLimit.", crate::graph_export::MAXIMUM_NODE_LIMIT, crate::graph_export::DEFAULT_NODE_LIMIT, ROLE_CLASSIFICATION_MAXIMUM_LIMIT, ROLE_CLASSIFICATION_DEFAULT_LIMIT)},
+        "summarizeLimit": {"type": "number", "maximum": SUMMARY_MAXIMUM_SWEEP_LIMIT, "description": "summarize: omitted uses the ranked default, 0 is ad hoc only, positive caps this pass, negative removes the cap."},
         "out": {"type": "string"},
         "in": {"type": "string"},
         "preset": {"type": "string"},
         "tier": {"type": "string", "enum": ["embed", "chat", "local", "ask", "classify", "reranker"]},
         "endpoint": {"type": "string"},
         "model": {"type": "string"},
-        "command": {"type": "string", "minLength": 1, "maxLength": ADMIN_LLM_ENDPOINT_MAXIMUM_BYTES, "description": "cli-bridge only. Executable passed directly without a shell."},
-        "args": {"type": "array", "maxItems": ADMIN_LLM_CLI_ARGUMENTS_MAXIMUM, "items": {"type": "string", "minLength": 1, "maxLength": ADMIN_LLM_CLI_ARGUMENT_BYTES_MAXIMUM}, "description": "cli-bridge only. Ordered argv templates supporting only {model} and {prompt}."},
-        "input": {"type": "string", "enum": ["stdin", "arg"], "description": "cli-bridge only. Prompt delivery mode."},
-        "promptTemplate": {"type": "string", "minLength": 1, "maxLength": ADMIN_LLM_CLI_PROMPT_TEMPLATE_MAXIMUM_BYTES, "description": "cli-bridge only. Optional template containing exactly one {system} and {user}."},
-        "responseFormat": {"type": "string", "enum": ["raw", "json-path", "claude"], "description": "cli-bridge only. Bounded stdout decoder."},
-        "responsePath": {"type": "string", "minLength": 1, "maxLength": ADMIN_LLM_ENDPOINT_MAXIMUM_BYTES, "description": "cli-bridge json-path only. Validated dotted path with array indexes."},
+        "command": {"type": "string", "minLength": 1, "maxLength": ADMIN_LLM_ENDPOINT_MAXIMUM_BYTES, "description": "cli-bridge: executable, run without a shell."},
+        "args": {"type": "array", "maxItems": ADMIN_LLM_CLI_ARGUMENTS_MAXIMUM, "items": {"type": "string", "minLength": 1, "maxLength": ADMIN_LLM_CLI_ARGUMENT_BYTES_MAXIMUM}, "description": "cli-bridge: argv templates; only {model} and {prompt} are replaced."},
+        "input": {"type": "string", "enum": ["stdin", "arg"], "description": "cli-bridge: how the prompt is passed."},
+        "promptTemplate": {"type": "string", "minLength": 1, "maxLength": ADMIN_LLM_CLI_PROMPT_TEMPLATE_MAXIMUM_BYTES, "description": "cli-bridge: contains one {system} and one {user}."},
+        "responseFormat": {"type": "string", "enum": ["raw", "json-path", "claude"], "description": "cli-bridge: how stdout is decoded."},
+        "responsePath": {"type": "string", "minLength": 1, "maxLength": ADMIN_LLM_ENDPOINT_MAXIMUM_BYTES, "description": "cli-bridge json-path: dotted path with array indexes."},
         "apiKeyEnv": {"type": "string"},
-        "apiKeyCommand": {"type": "array", "minItems": 1, "maxItems": ADMIN_LLM_CREDENTIAL_ARGV_MAXIMUM, "items": {"type": "string", "minLength": 1, "maxLength": ADMIN_LLM_CLI_ARGUMENT_BYTES_MAXIMUM}, "description": "Remote llm-apply presets only; exclusive with apiKeyEnv. Credential helper argv the MCP server runs without a shell on the tier's first use; its stdout is the key and only the argv is stored."},
-        "timeoutMs": {"type": "integer", "minimum": 1, "maximum": admin_arguments::SCIP_EXPORT_TIMEOUT.maximum, "description": format!("Action-specific milliseconds: biomarkers-refresh 1 to {} (legacy alias; prefer databaseQueryTimeoutMs, and never pass both); llm-apply 1 to {}; scip-export {} to {}, default {}. Omit for other actions.", ADMIN_BIOMARKER_REFRESH_MAXIMUM_TIMEOUT_MS, ADMIN_QUERY_TIMEOUT_MAXIMUM_MS, admin_arguments::SCIP_EXPORT_TIMEOUT.minimum, admin_arguments::SCIP_EXPORT_TIMEOUT.maximum, admin_arguments::SCIP_EXPORT_TIMEOUT.default)},
+        "apiKeyCommand": {"type": "array", "minItems": 1, "maxItems": ADMIN_LLM_CREDENTIAL_ARGV_MAXIMUM, "items": {"type": "string", "minLength": 1, "maxLength": ADMIN_LLM_CLI_ARGUMENT_BYTES_MAXIMUM}, "description": "llm-apply, remote presets; not with apiKeyEnv. Argv run without a shell on first use; its stdout is the key. Only the argv is stored."},
+        "timeoutMs": {"type": "integer", "minimum": 1, "maximum": admin_arguments::SCIP_EXPORT_TIMEOUT.maximum, "description": format!("biomarkers-refresh 1 to {} (prefer databaseQueryTimeoutMs); llm-apply 1 to {}; scip-export {} to {}, default {}.", ADMIN_BIOMARKER_REFRESH_MAXIMUM_TIMEOUT_MS, ADMIN_QUERY_TIMEOUT_MAXIMUM_MS, admin_arguments::SCIP_EXPORT_TIMEOUT.minimum, admin_arguments::SCIP_EXPORT_TIMEOUT.maximum, admin_arguments::SCIP_EXPORT_TIMEOUT.default)},
         "minimal": {"type": "boolean"},
         "dir": {"type": "string"},
         "writeConfig": {"type": "boolean"},
         "fix": {"type": "boolean"},
-        "skipProjectChecks": {"type": "boolean", "description": "Doctor only: verify the Rust runtime and native storage capability plane without requiring an index, embeddings, or chat configuration."}
+        "skipProjectChecks": {"type": "boolean", "description": "doctor: check only the runtime and storage."}
     });
     let mut schema = object_schema(schema, &["action"]);
     schema["allOf"] = admin_arguments::constraints();
-    ToolDefinition::new(
-        ToolDefinitionInput::new(
-            ADMIN_TOOL,
-            "Per-project RocksDB indexing, bounded graph and derived-state retention, model pipelines, and SCIP interoperability. Long actions return an owned in-process job; poll status until terminal. Graph publication, enrichment, and maintenance outcomes remain separate.",
-            schema,
-        )
-        .with_profiles(ToolProfiles::FULL.union(ToolProfiles::CORE)),
-    )
-    .map(|definition| definition.with_annotations(write_annotations()))
+    ToolDefinition::new(ToolDefinitionInput::new(
+        ADMIN_TOOL,
+        "Index, sync, embed, enrich and maintain one project. Long actions start a job and return its jobId; poll action=status until it ends.",
+        schema,
+    ))
+    .map(|definition| {
+        definition.with_annotations(write_annotations(WriteEffects {
+            idempotent: false,
+            open_world: true,
+        }))
+    })
     .map(ToolDefinition::with_read_only_carve_out)
 }
 
@@ -21614,14 +21695,16 @@ fn object_schema(properties: Value, required: &[&str]) -> Value {
         Value::Object(properties) => properties,
         _ => Map::new(),
     };
-    properties.entry("projectPath".to_owned()).or_insert_with(|| {
-        json!({
-            "type": "string",
-            "minLength": 1,
-            "maxLength": MAX_PROJECT_PATH_BYTES,
-            "description": "Optional server directory or mapped client path to another initialized CodeVetra project. The server resolves pathMap before the allowlist check and walks upward to the nearest validated .codevetra state directory or explicit migration alias, uses a bounded LRU runtime cache, and honors CODEVETRA_ALLOWED_PROJECTS when configured."
-        })
-    });
+    properties
+        .entry("projectPath".to_owned())
+        .or_insert_with(|| {
+            json!({
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_PROJECT_PATH_BYTES,
+                "description": "Another initialized project."
+            })
+        });
     argument_guidance::describe_bounds(&mut properties);
     json!({
         "type": "object",
@@ -27107,8 +27190,7 @@ mod tests {
     use codevetra_domain::{DocumentId, DocumentKind, SymbolKind};
     use codevetra_llm::{EmbeddingSettings, OpenAiEmbeddingClient};
     use codevetra_mcp::{
-        DEFAULT_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION, ProtocolServer, ServerConfig,
-        ServerLimits, ServerMetadata, ToolProfile,
+        ProtocolRevision, ProtocolServer, ServerConfig, ServerLimits, ServerMetadata, ToolProfile,
     };
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 
@@ -27523,14 +27605,11 @@ mod tests {
     impl ToolHandler for ConfigWriteFixtureHandler {
         fn tools(&self) -> Vec<ToolDefinition> {
             vec![
-                ToolDefinition::new(
-                    ToolDefinitionInput::new(
-                        CONFIG_WRITE_FIXTURE_TOOL,
-                        "Exercise one bounded project configuration write",
-                        json!({"type": "object", "additionalProperties": false}),
-                    )
-                    .with_profiles(ToolProfiles::ALL),
-                )
+                ToolDefinition::new(ToolDefinitionInput::new(
+                    CONFIG_WRITE_FIXTURE_TOOL,
+                    "Exercise one bounded project configuration write",
+                    json!({"type": "object", "additionalProperties": false}),
+                ))
                 .unwrap_or_else(|error| panic!("config fixture definition failed: {error}")),
             ]
         }
@@ -27588,7 +27667,7 @@ mod tests {
         let mut reader = BufReader::new(client_reader);
         let mut writer = client_writer;
         let metadata = json!({
-            "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/protocolVersion": ProtocolRevision::NEWEST,
             "io.modelcontextprotocol/clientInfo": {"name": "config-fixture", "version": "1"},
             "io.modelcontextprotocol/clientCapabilities": {}
         });
@@ -27610,20 +27689,20 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("config writer blocked the only core worker before start"));
 
-        let ping = protocol_request_with_timeout(
+        let discovery = protocol_request_with_timeout(
             &mut reader,
             &mut writer,
             json!({
                 "jsonrpc": "2.0",
-                "id": "unrelated-ping",
-                "method": "ping",
+                "id": "unrelated",
+                "method": "server/discover",
                 "params": {"_meta": metadata}
             }),
             Duration::from_millis(100),
         )
         .await;
-        assert_eq!(ping["id"], "unrelated-ping");
-        assert_eq!(ping["result"]["resultType"], "complete");
+        assert_eq!(discovery["id"], "unrelated");
+        assert_eq!(discovery["result"]["resultType"], "complete");
 
         File::unlock(&lock).unwrap_or_else(|error| panic!("config unlock failed: {error}"));
         let mut line = String::new();
@@ -28063,12 +28142,6 @@ mod tests {
         }
         let invalid = Map::from_iter([("privateQuery".to_owned(), Value::Bool(true))]);
         assert!(reject_unknown(&invalid, &["query"]).is_err());
-        let playbook = playbook_tool(&Map::new())
-            .unwrap_or_else(|error| panic!("playbook tool failed: {error}"));
-        let playbook = serde_json::to_value(playbook)
-            .unwrap_or_else(|error| panic!("playbook result did not serialize: {error}"));
-        assert_eq!(playbook["content"][0]["text"], AGENT_PLAYBOOK);
-        assert!(playbook_tool(&Map::from_iter([("extra".to_owned(), json!(true))])).is_err());
     }
 
     #[test]
@@ -28984,7 +29057,7 @@ mod tests {
 
     #[test]
     fn dead_code_contract_preserves_rule_llm_auto_and_legacy_aliases() {
-        let definition = dead_code_definition(external_read_annotations())
+        let definition = dead_code_definition(model_read_annotations())
             .unwrap_or_else(|error| panic!("dead-code definition failed: {error}"));
         let definition = serde_json::to_value(definition)
             .unwrap_or_else(|error| panic!("dead-code serialization failed: {error}"));
@@ -31146,7 +31219,7 @@ pub fn target(value: u32) -> u32 {
         reader: &mut BufReader<ReadHalf<tokio::io::DuplexStream>>,
         writer: &mut WriteHalf<tokio::io::DuplexStream>,
     ) -> String {
-        exercise_modern_protocol(reader, writer).await;
+        exercise_stateless_protocol(reader, writer).await;
 
         let initialized = protocol_request_with_timeout(
             reader,
@@ -31156,7 +31229,7 @@ pub fn target(value: u32) -> u32 {
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "protocolVersion": DEFAULT_PROTOCOL_VERSION,
+                    "protocolVersion": ProtocolRevision::NEWEST_INITIALIZE,
                     "capabilities": {},
                     "clientInfo": {"name": "codevetra-live-test", "version": "1"}
                 }
@@ -31166,7 +31239,7 @@ pub fn target(value: u32) -> u32 {
         .await;
         assert_eq!(
             initialized["result"]["protocolVersion"],
-            DEFAULT_PROTOCOL_VERSION
+            ProtocolRevision::NEWEST_INITIALIZE.as_str()
         );
         protocol_notification(
             writer,
@@ -31235,12 +31308,12 @@ pub fn target(value: u32) -> u32 {
         session_id
     }
 
-    async fn exercise_modern_protocol(
+    async fn exercise_stateless_protocol(
         reader: &mut BufReader<ReadHalf<tokio::io::DuplexStream>>,
         writer: &mut WriteHalf<tokio::io::DuplexStream>,
     ) {
-        let modern_metadata = json!({
-            "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION,
+        let stateless_metadata = json!({
+            "io.modelcontextprotocol/protocolVersion": ProtocolRevision::NEWEST,
             "io.modelcontextprotocol/clientInfo": {
                 "name": "codevetra-live-test",
                 "version": "1"
@@ -31252,9 +31325,9 @@ pub fn target(value: u32) -> u32 {
             writer,
             json!({
                 "jsonrpc": "2.0",
-                "id": "discover-modern",
+                "id": "discover-stateless",
                 "method": "server/discover",
-                "params": {"_meta": modern_metadata}
+                "params": {"_meta": stateless_metadata}
             }),
             Duration::from_secs(1),
         )
@@ -31262,17 +31335,17 @@ pub fn target(value: u32) -> u32 {
         assert_eq!(discovered["result"]["resultType"], "complete");
         assert_eq!(
             discovered["result"]["supportedVersions"],
-            json!([MODERN_PROTOCOL_VERSION])
+            json!(ProtocolRevision::SUPPORTED)
         );
-        let modern_playbook = protocol_request_with_timeout(
+        let stateless_playbook = protocol_request_with_timeout(
             reader,
             writer,
             json!({
                 "jsonrpc": "2.0",
-                "id": "playbook-modern",
+                "id": "playbook-stateless",
                 "method": "tools/call",
                 "params": {
-                    "_meta": modern_metadata,
+                    "_meta": stateless_metadata,
                     "name": PLAYBOOK_TOOL,
                     "arguments": {}
                 }
@@ -31280,10 +31353,10 @@ pub fn target(value: u32) -> u32 {
             Duration::from_secs(1),
         )
         .await;
-        assert_eq!(modern_playbook["result"]["resultType"], "complete");
-        assert!(modern_playbook["result"].get("isError").is_none());
+        assert_eq!(stateless_playbook["result"]["resultType"], "complete");
+        assert!(stateless_playbook["result"].get("isError").is_none());
         assert!(
-            modern_playbook["result"]["content"][0]["text"]
+            stateless_playbook["result"]["content"][0]["text"]
                 .as_str()
                 .is_some_and(|text| text.contains("CodeVetra coding-agent playbook"))
         );

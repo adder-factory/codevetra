@@ -5,23 +5,27 @@
 //! when its probability reaches [`ACCEPT_PROBABILITY`]; everything else is left
 //! to the caller's structural fallback.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use codevetra_llm::{
-    JevAnswer, JevClient, JevDecision, JevError, JevFeature, JevQuestion, JevSettings,
-    jev_feature_enabled,
+    JevAnswer, JevClient, JevDecision, JevError, JevFeature, JevModel, JevQuestion, JevSettings,
 };
 use serde_json::{Value, json};
 
 use crate::{
-    ProjectCancellation, ProjectError, ProjectRuntime,
+    ProjectCancellation, ProjectError,
     decision_batch::{BatchInput, BatchRequest, decide_batches, truncated},
     navigation::DecisionProvider,
 };
 
-/// Model identity stored with Jev role artifacts. The suffix versions the
-/// question design, so changing it re-classifies cached roles.
-pub const JEV_ROLE_MODEL: &str = "jev-1.13.0+roles-v1";
+/// Version of the role question design, appended to the release that judged.
+const ROLE_DESIGN: &str = "roles-v1";
+
+/// Model identity stored with Jev role artifacts. Another release or question
+/// design changes it, which re-classifies cached roles.
+fn jev_role_model(model: &JevModel) -> String {
+    format!("{model}+{ROLE_DESIGN}")
+}
 
 /// Symbols judged in one request. Answer quality fell sharply for positions
 /// past about thirty in a 64-question request, so batches stay small.
@@ -113,43 +117,48 @@ pub struct RoleJudgement {
     pub requests: Vec<codevetra_domain::DecisionRequestMetrics>,
 }
 
-impl RoleJudgement {
-    fn abstained(count: usize) -> Self {
-        Self {
-            verdicts: vec![RoleVerdict::Abstained; count],
-            stopped: None,
-            requests: Vec::new(),
-        }
-    }
+/// The one Jev client a request or a sweep judges roles with, and the identity
+/// those roles are stored under. Both are fixed when it is built, so a settings
+/// change while it is in use cannot attribute a role to a release that did not
+/// judge it.
+#[derive(Clone)]
+pub struct JevRoleJudge {
+    client: JevClient,
+    model: String,
 }
 
-impl ProjectRuntime {
-    /// Judge symbol roles with Jev when the project opted in. Provider
-    /// failures are reported, not raised; only cancellation fails the call.
+impl JevRoleJudge {
+    /// The project's judge, when its decision tier is usable and opted into
+    /// `roles`. Otherwise roles come from the caller's rules.
+    #[must_use]
+    pub fn from_project(root: &Path) -> Option<Self> {
+        let settings = JevSettings::try_from_project(root)
+            .ok()
+            .flatten()
+            .filter(|settings| settings.allows(JevFeature::Roles))?;
+        let client = JevClient::new(settings).ok()?.for_background();
+        Some(Self {
+            model: jev_role_model(client.model()),
+            client,
+        })
+    }
+
+    /// The identity to store with every role this judge returns.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Judge symbol roles. Provider failures are reported, not raised; only
+    /// cancellation fails the call.
     /// # Errors
     /// Returns [`ProjectError::RequestCancelled`] when `cancellation` wins.
-    pub async fn decision_judge_roles(
+    pub async fn judge(
         &self,
         candidates: &[RoleCandidate],
         cancellation: &ProjectCancellation,
     ) -> Result<RoleJudgement, ProjectError> {
-        if !jev_feature_enabled(&self.root, JevFeature::Roles) {
-            return Ok(RoleJudgement::abstained(candidates.len()));
-        }
-        match JevSettings::try_from_project(&self.root)
-            .and_then(|settings| settings.map(JevClient::new).transpose())
-        {
-            Ok(Some(client)) => {
-                let client = client.for_background();
-                judge_with(&client, candidates, cancellation).await
-            }
-            Ok(None) => Ok(RoleJudgement::abstained(candidates.len())),
-            Err(error) => Ok(RoleJudgement {
-                verdicts: Vec::new(),
-                stopped: Some(error),
-                requests: Vec::new(),
-            }),
-        }
+        judge_with(&self.client, candidates, cancellation).await
     }
 }
 
@@ -563,7 +572,54 @@ mod tests {
     }
 
     #[test]
-    fn role_model_is_pinned_to_the_decision_model() {
-        assert!(JEV_ROLE_MODEL.starts_with(JEV_MODEL));
+    fn roles_are_stored_under_the_release_that_judged_them() {
+        let stored = ["jev-1.13.0", "jev-1.16.0"].map(|release| {
+            jev_role_model(
+                &JevModel::parse(release).unwrap_or_else(|error| panic!("{release}: {error}")),
+            )
+        });
+        assert_eq!(stored, ["jev-1.13.0+roles-v1", "jev-1.16.0+roles-v1"]);
+    }
+
+    /// Settings whose credential helper names itself in `log` and then fails, so
+    /// nothing is ever sent.
+    #[cfg(unix)]
+    fn write_settings(root: &Path, release: &str, log: &Path) {
+        let settings = json!({"llm": {"enabled": true, "decisionLlm": {
+            "provider": "typesafe",
+            "model": release,
+            "features": ["roles"],
+            "apiKeyCommand": ["/bin/sh", "-c", "echo \"$1\" >> \"$2\"; exit 1", "helper", release, log],
+        }}});
+        std::fs::create_dir_all(root.join(".codevetra"))
+            .and_then(|()| {
+                std::fs::write(root.join(".codevetra/config.json"), settings.to_string())
+            })
+            .unwrap_or_else(|error| panic!("settings: {error}"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_judge_keeps_its_release_when_the_settings_change_during_a_sweep() {
+        let root = tempfile::tempdir().unwrap_or_else(|error| panic!("fixture: {error}"));
+        let log = root.path().join("helpers.log");
+        write_settings(root.path(), "jev-1.13.0", &log);
+        let judge = JevRoleJudge::from_project(root.path())
+            .unwrap_or_else(|| panic!("the project opted into roles"));
+        write_settings(root.path(), "jev-1.16.0", &log);
+
+        let judged = judge
+            .judge(&[candidate("util@0.9")], &ProjectCancellation::new())
+            .await
+            .unwrap_or_else(|error| panic!("role judgement raised: {error}"));
+        assert_matches!(judged.stopped, Some(JevError::CredentialUnavailable(_)));
+        assert_eq!(judged.verdicts.len(), 0);
+        let consulted = std::fs::read_to_string(&log)
+            .unwrap_or_else(|error| panic!("no credential helper ran: {error}"));
+        assert!(
+            consulted.lines().all(|release| release == "jev-1.13.0"),
+            "the later settings were used: {consulted}"
+        );
+        assert_eq!(judge.model(), "jev-1.13.0+roles-v1");
     }
 }

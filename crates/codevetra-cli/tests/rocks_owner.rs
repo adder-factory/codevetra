@@ -15,10 +15,16 @@ mod unix {
     mod linked_worktree;
     #[path = "mixed_soak.rs"]
     mod mixed_soak;
+    #[path = "output_schemas.rs"]
+    mod output_schemas;
     #[path = "persistent.rs"]
     mod persistent;
+    #[path = "protocol_surface.rs"]
+    mod protocol_surface;
     #[path = "read_only.rs"]
     mod read_only;
+    #[path = "read_only_storage.rs"]
+    mod read_only_storage;
 
     #[path = "scope_sweep.rs"]
     mod scope_sweep;
@@ -68,7 +74,7 @@ mod unix {
             .spawn()?;
         let mut stdin = child.stdin.take().ok_or("owner stdin missing")?;
         let stdout = child.stdout.take().ok_or("owner stdout missing")?;
-        stdin.write_all(format!("{}\n", serde_json::json!({"jsonrpc":"2.0","id":"ready","method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":codevetra_mcp::MODERN_PROTOCOL_VERSION,"io.modelcontextprotocol/clientInfo":{"name":"owner-test","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}})).as_bytes()).await?;
+        stdin.write_all(format!("{}\n", serde_json::json!({"jsonrpc":"2.0","id":"ready","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":codevetra_mcp::ProtocolRevision::NEWEST,"io.modelcontextprotocol/clientInfo":{"name":"owner-test","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}})).as_bytes()).await?;
         let mut line = String::new();
         tokio::time::timeout(
             Duration::from_secs(20),
@@ -77,7 +83,10 @@ mod unix {
         .await??;
         let ready: Value = serde_json::from_str(&line)?;
         assert_eq!(ready["id"], "ready");
-        assert!(ready["result"].is_object(), "owner ping failed: {ready}");
+        assert!(
+            ready["result"].is_object(),
+            "owner discovery failed: {ready}"
+        );
         Ok((child, stdin))
     }
 

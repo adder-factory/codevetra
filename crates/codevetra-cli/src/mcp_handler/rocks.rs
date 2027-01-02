@@ -1,6 +1,6 @@
 //! Native ownership adapter around the complete typed CLI/MCP service.
 use super::{
-    Arc, BoxShutdownFuture, BoxToolFuture, CodeVetraMcpHandler, HandlerDefaults,
+    Arc, BackgroundJobs, BoxShutdownFuture, BoxToolFuture, CodeVetraMcpHandler, HandlerDefaults,
     HandlerExecutionDefaults, ProjectRuntime, ToolCall, ToolCallContext, ToolContractError,
     ToolDefinition, ToolHandler,
 };
@@ -57,10 +57,7 @@ impl RocksHandler {
     ) -> Result<Self, ToolContractError> {
         let handler = CodeVetraMcpHandler::new(Arc::new(ProjectRuntime::from_native(runtime)))?
             .configured(HandlerDefaults {
-                execution: HandlerExecutionDefaults {
-                    read_only,
-                    trace_calls: !read_only,
-                },
+                execution: HandlerExecutionDefaults::for_access(read_only),
                 ..HandlerDefaults::default()
             });
         Ok(Self { handler })
@@ -175,6 +172,11 @@ impl ToolHandler for RocksHandler {
     fn tools(&self) -> Vec<ToolDefinition> {
         self.handler.tools()
     }
+
+    fn background_jobs(&self) -> Option<&dyn BackgroundJobs> {
+        self.handler.background_jobs()
+    }
+
     fn call(&self, call: ToolCall, context: ToolCallContext) -> BoxToolFuture<'_> {
         Box::pin(async move {
             if !self

@@ -17,6 +17,8 @@ import time
 
 
 REQUEST_TIMEOUT_SECONDS = 90
+# A server older than `server/discover` may ignore it instead of refusing it.
+PROBE_TIMEOUT_SECONDS = 30
 READ_CHUNK_BYTES = 65_536
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 CLOSE_TIMEOUT_SECONDS = 15
@@ -32,8 +34,26 @@ MEDIAN_QUANTILE = 0.5
 TAIL_QUANTILE = 0.95
 MILLISECONDS_PER_SECOND = 1000
 PRIVATE_FILE_MODE = 0o600
+STATELESS_REVISION = "2026-07-28"
+# Revisions that open a session with `initialize`, newest first.
+SESSION_REVISIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+# Errors only a server with per-request revisions sends. Such a server is never
+# treated as an older one.
+MISSING_CAPABILITY = -32021
+UNSUPPORTED_REVISION = -32022
+CLIENT = {"name": "codevetra-retrieval-evaluation", "version": "1"}
 MODES = ("bm25", "hybrid")
 SPLITS = ("development", "held_out")
+
+
+class McpError(RuntimeError):
+    """A JSON-RPC error the server answered with."""
+
+    def __init__(self, method, error):
+        super().__init__(f"MCP {method} failed: {error}")
+        self.code = error.get("code")
+        data = error.get("data")
+        self.data = data if isinstance(data, dict) else {}
 
 
 class Mcp:
@@ -47,27 +67,71 @@ class Mcp:
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
         self.buffer = b""
         self.sequence = 0
+        self.revision = None
 
     def send(self, message):
         self.process.stdin.write(json.dumps(message).encode() + b"\n")
         self.process.stdin.flush()
 
-    def request(self, method, params):
+    def connect(self):
+        """Propose the newest revision; use an older one only if the server lacks it.
+
+        Any refusal of the probe marks a server that only knows `initialize`,
+        whatever its error code. A version refusal instead names the revisions
+        to choose from.
+        """
+        self.revision = STATELESS_REVISION
+        try:
+            server = self.request("server/discover", {}, PROBE_TIMEOUT_SECONDS)
+        except TimeoutError:
+            return self.open_session(SESSION_REVISIONS)
+        except McpError as error:
+            if error.code == UNSUPPORTED_REVISION:
+                return self.open_session(error.data.get("supported", ()))
+            if error.code == MISSING_CAPABILITY:
+                raise
+            return self.open_session(SESSION_REVISIONS)
+        supported = server.get("supportedVersions", ())
+        return server if STATELESS_REVISION in supported else self.open_session(supported)
+
+    def open_session(self, supported):
+        self.revision = next((name for name in SESSION_REVISIONS if name in supported), None)
+        if self.revision is None:
+            raise RuntimeError(f"no shared MCP revision; the server supports {supported}")
+        server = self.request("initialize", {
+            "protocolVersion": self.revision, "capabilities": {}, "clientInfo": CLIENT,
+        })
+        self.revision = server.get("protocolVersion")
+        if self.revision not in SESSION_REVISIONS:
+            raise RuntimeError(f"no shared MCP revision; the server chose {self.revision}")
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return server
+
+    def request(self, method, params, timeout=REQUEST_TIMEOUT_SECONDS):
         self.sequence += 1
-        request_id = self.sequence
-        self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-        deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
+        if self.revision == STATELESS_REVISION:
+            params = {**params, "_meta": {
+                "io.modelcontextprotocol/protocolVersion": self.revision,
+                "io.modelcontextprotocol/clientInfo": CLIENT,
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }}
+        self.send({"jsonrpc": "2.0", "id": self.sequence, "method": method, "params": params})
+        message = self.receive(self.sequence, method, timeout)
+        if "error" in message:
+            raise McpError(method, message["error"])
+        return message["result"]
+
+    def receive(self, request_id, method, timeout):
+        deadline = time.monotonic() + timeout
         while True:
             while b"\n" in self.buffer:
                 line, self.buffer = self.buffer.split(b"\n", 1)
                 message = json.loads(line)
                 if message.get("id") == request_id:
-                    if "error" in message:
-                        raise RuntimeError(f"MCP {method} failed: {message['error']}")
-                    return message["result"]
+                    return message
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not self.selector.select(remaining):
-                raise TimeoutError(f"MCP {method} exceeded {REQUEST_TIMEOUT_SECONDS} seconds")
+                raise TimeoutError(f"MCP {method} exceeded {timeout} seconds")
             chunk = os.read(self.process.stdout.fileno(), READ_CHUNK_BYTES)
             if not chunk:
                 raise RuntimeError("MCP process closed its output")
@@ -213,11 +277,7 @@ class Evaluation:
         self.generation = None
 
     def initialize(self):
-        self.report["server"] = self.client.request("initialize", {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "codevetra-retrieval-evaluation", "version": "1"},
-        })
-        self.client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.report["server"] = self.client.connect()
         self.client.request("tools/list", {})
         self.report["initial_status"] = self.client.tool("codevetra_status", self.project)
         status = self.report["initial_status"]["project"]

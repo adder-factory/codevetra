@@ -59,7 +59,7 @@ async fn cli_reuses_secondary_project_lease_and_reopens_after_mcp_exit()
         .as_u64()
         .ok_or("secondary job missing")?;
     let a_job = host
-        .call("codevetra_admin", json!({"action":"embedding-status"}))
+        .call("codevetra_admin", json!({"action":"embed"}))
         .await?;
     let a_id = a_job["result"]["structuredContent"]["jobId"]
         .as_u64()
@@ -618,7 +618,7 @@ fn mcp_ignoring_sigint(root: &Path) -> std::io::Result<Child> {
 
 async fn verify_mcp_survives_sigint(child: Child) -> Result<(), Box<dyn Error>> {
     let mut mcp = McpProcess::from_child(child)?;
-    assert!(mcp.request("ping", json!({})).await?["result"].is_object());
+    assert!(mcp.request("server/discover", json!({})).await?["result"].is_object());
     send_signal(&mcp.child, "-INT").await?;
     let reply = mcp.call("codevetra_status", json!({})).await?;
     assert!(

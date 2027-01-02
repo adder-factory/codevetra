@@ -3,7 +3,10 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{ServeError, protocol::JsonRpcResponse};
+use crate::{
+    ServeError,
+    protocol::{JsonRpcResponse, Outbound},
+};
 
 pub(crate) enum BoundedLine {
     Eof,
@@ -88,22 +91,36 @@ fn finish_line(line: Vec<u8>, overflowed: bool) -> BoundedLine {
 
 pub(crate) async fn write_responses<W>(
     mut output: W,
-    mut responses: mpsc::Receiver<JsonRpcResponse>,
+    mut responses: mpsc::Receiver<Outbound>,
     maximum_bytes: usize,
 ) -> Result<(), ServeError>
 where
     W: AsyncWrite + Unpin,
 {
-    while let Some(response) = responses.recv().await {
-        let mut encoded = encode_bounded(response, maximum_bytes)?;
-        encoded.push(b'\n');
-        output
-            .write_all(&encoded)
-            .await
-            .map_err(|_| ServeError::OutputWriteFailed)?;
+    while let Some(message) = responses.recv().await {
+        match message {
+            Outbound::Response(response) => {
+                write_line(&mut output, encode_bounded(response, maximum_bytes)?).await?;
+            }
+            Outbound::Batch(mut line) => {
+                write_line(&mut output, std::mem::take(&mut line.bytes)).await?;
+                line.written();
+            }
+        }
     }
     output
         .flush()
+        .await
+        .map_err(|_| ServeError::OutputWriteFailed)
+}
+
+async fn write_line<W>(output: &mut W, mut encoded: Vec<u8>) -> Result<(), ServeError>
+where
+    W: AsyncWrite + Unpin,
+{
+    encoded.push(b'\n');
+    output
+        .write_all(&encoded)
         .await
         .map_err(|_| ServeError::OutputWriteFailed)
 }
@@ -114,7 +131,7 @@ fn encode_bounded(response: JsonRpcResponse, maximum_bytes: usize) -> Result<Vec
         return Ok(encoded);
     }
 
-    let fallback = response.output_too_large();
+    let fallback = JsonRpcResponse::too_large(response.into_id());
     let encoded = serde_json::to_vec(&fallback).map_err(|_| ServeError::OutputWriteFailed)?;
     if encoded.len() <= maximum_bytes {
         Ok(encoded)
