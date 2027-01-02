@@ -1,5 +1,8 @@
 use super::super::*;
 
+#[path = "cli_surface.rs"]
+mod cli_surface;
+
 fn marked_section<'document>(document: &'document str, start: &str, end: &str) -> &'document str {
     document
         .split_once(start)

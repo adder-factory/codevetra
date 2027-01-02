@@ -957,9 +957,10 @@ CODEVETRA_SMOKE_FIXTURE_VERSION="$fixture_version" "$SMOKE_HELPER" "$space_binar
 # when the AWS-LC build script links a system library.
 audit_fixture="$space_binary_directory/audit"
 audit_stage="$audit_fixture/stage"
-mkdir -p "$audit_stage/bin" "$audit_stage/share/codevetra" "$audit_fixture/tools"
+mkdir -p "$audit_stage/bin" "$audit_stage/share/codevetra" "$audit_stage/share/man/man1" "$audit_fixture/tools"
 touch "$audit_stage"/{ACKNOWLEDGEMENTS.md,LICENSE,README.md,bin/codevetra} \
   "$audit_stage/share/codevetra"/{NATIVE-STORAGE-NOTICE.md,THIRD-PARTY-STORAGE-LICENSES.txt}
+printf '%s\n' '.TH CODEVETRA 1' >"$audit_stage/share/man/man1/codevetra.1"
 # The real dependency tree would download the whole registry in this job.
 cat >"$audit_fixture/tools/cargo" <<'EOF'
 #!/usr/bin/env bash
@@ -968,8 +969,14 @@ EOF
 chmod 0755 "$audit_fixture/tools/cargo"
 aws_lc_version="$(awk '$0 == "name = \"aws-lc-sys\"" { getline; gsub(/[^0-9.]/, ""); print }' "$ROOT/Cargo.lock")"
 aws_lc_prefix="aws_lc_${aws_lc_version//./_}_"
+# The audit runs `<binary> man` and scans the same file for AWS-LC strings.
 audit_result() {
-  printf '%s\0' "$@" >"$audit_fixture/binary"
+  {
+    printf '%s\n' '#!/usr/bin/env bash' \
+      '[[ "${1:-}" == man ]] && exec cat "$(dirname "$0")/stage/share/man/man1/codevetra.1"' 'exit 2'
+    printf '%s\0' "$@"
+  } >"$audit_fixture/binary"
+  chmod 0755 "$audit_fixture/binary"
   (cd "$ROOT" && PATH="$audit_fixture/tools:$PATH" scripts/audit-rust-release.sh "$audit_stage" "$audit_fixture/binary" 2>&1) || true
 }
 bundled_result="$(audit_result "${aws_lc_prefix}BN_ucmp" '/aws-lc/crypto/fipsmodule/bn/bytes.c')"

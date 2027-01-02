@@ -128,6 +128,27 @@ raw command exceeds the system limit. It then builds the fixture with sccache
 must compile with the final flag intact past the 32,767-character limit and
 execute successfully.
 
+## CLI completion dependency
+
+The exact `clap_complete` pin protects all four shells from unreviewed changes
+to the [`unstable-dynamic` engine](https://docs.rs/clap_complete/latest/clap_complete/engine/fn.complete.html).
+Even a patch update can change its API or the candidates returned to a shell.
+On each bump, rerun the dynamic completion unit test and both `cli_surface`
+suites. They check command aliases, option values, cursor handling and the
+PowerShell `--new-word` path.
+
+```sh
+python3 scripts/rust-dev.py nextest run --locked -p codevetra-cli -E 'test(/dynamic_completion|cli_surface::/)'
+```
+
+## CLI release packaging
+
+The native release builders run the staged version's `codevetra man` to
+generate `share/man/man1/codevetra.1` on every platform. The exact archive
+allowlists include this one page for the full public CLI. Generation uses
+the same command tree as help and requires no project, index, build script
+or external roff tools. It adds no step to ordinary development builds.
+
 ## Test execution
 
 ```sh

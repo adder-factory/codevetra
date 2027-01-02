@@ -132,8 +132,10 @@ if [[ "$ASSET_TARGET" == darwin-arm64 ]]; then
 fi
 
 rm -rf "$STAGE" "$ARCHIVE" "$DIRECT"
-mkdir -p "$STAGE/bin" "$STAGE/share/codevetra"
+mkdir -p "$STAGE/bin" "$STAGE/share/codevetra" "$STAGE/share/man/man1"
 install -m 0755 "$BINARY" "$STAGE/bin/codevetra"
+"$STAGE/bin/codevetra" man > "$STAGE/share/man/man1/codevetra.1"
+chmod 0644 "$STAGE/share/man/man1/codevetra.1"
 install -m 0644 "$ROOT/LICENSE" "$STAGE/LICENSE"
 install -m 0644 "$ROOT/README.md" "$STAGE/README.md"
 install -m 0644 "$ROOT/ACKNOWLEDGEMENTS.md" "$STAGE/ACKNOWLEDGEMENTS.md"

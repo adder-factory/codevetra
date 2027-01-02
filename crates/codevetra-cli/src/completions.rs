@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ffi::OsString};
 
 use clap::{Command, ValueEnum};
 
@@ -15,39 +15,48 @@ pub(super) fn render_script(shell: CompletionShell) -> &'static str {
         CompletionShell::Bash => {
             r#"# codevetra shell completion for bash
 _codevetra_completion() {
-  local completions
-  completions="$(command codevetra __complete "${COMP_WORDS[@]:1:COMP_CWORD}" 2>/dev/null)" || return 0
-  COMPREPLY=($(compgen -W "$completions" -- "${COMP_WORDS[COMP_CWORD]}"))
+  local candidate
+  local -a words
+  words=("${COMP_WORDS[@]:1:COMP_CWORD}")
+  # Bash normally splits --option=value at the equals sign.
+  if [[ $COMP_CWORD -gt 1 && ${COMP_WORDS[COMP_CWORD-1]} == = ]]; then
+    words=("${COMP_WORDS[@]:1:COMP_CWORD-2}" "${COMP_WORDS[COMP_CWORD]}")
+  elif [[ ${COMP_WORDS[COMP_CWORD]} == = ]]; then
+    words=("${COMP_WORDS[@]:1:COMP_CWORD-1}" "")
+  fi
+  COMPREPLY=()
+  while IFS= read -r candidate; do
+    COMPREPLY+=("$candidate")
+  done < <(command codevetra __complete -- "${words[@]}" 2>/dev/null)
 }
-
 complete -o default -F _codevetra_completion codevetra
 "#
         }
         CompletionShell::Zsh => {
             r#"#compdef codevetra
-# codevetra shell completion for zsh
 _codevetra_completion() {
   local -a completions
   local candidate
   while IFS= read -r candidate; do
     completions+=("$candidate")
-  done < <(command codevetra __complete "${words[@]:1}" 2>/dev/null)
+  done < <(command codevetra __complete -- "${words[@]:1:$((CURRENT-2))}" "$PREFIX" 2>/dev/null)
   compadd -- "${completions[@]}"
 }
-
-_codevetra_completion "$@"
+if [[ -n ${CURRENT-} ]]; then
+  _codevetra_completion "$@"
+else
+  compdef _codevetra_completion codevetra
+fi
 "#
         }
         CompletionShell::Fish => {
             r#"# codevetra shell completion for fish
 function __codevetra_complete
   set -l tokens (commandline -opc)
-  if test (count $tokens) -gt 0
-    set tokens $tokens[2..-1]
-  end
-  command codevetra __complete $tokens 2>/dev/null
+  set -e tokens[1]
+  set -l word (commandline -ct)
+  command codevetra __complete -- $tokens "$word" 2>/dev/null
 end
-
 complete -c codevetra -f -a "(__codevetra_complete)"
 "#
         }
@@ -55,9 +64,14 @@ complete -c codevetra -f -a "(__codevetra_complete)"
             r"# codevetra shell completion for PowerShell
 Register-ArgumentCompleter -Native -CommandName codevetra -ScriptBlock {
   param($wordToComplete, $commandAst, $cursorPosition)
-  $words = @($commandAst.CommandElements | ForEach-Object { $_.ToString() })
-  if ($words.Count -le 1) { $words = @() } else { $words = $words[1..($words.Count - 1)] }
-  $completions = & codevetra __complete @words 2>$null
+  $start = $cursorPosition - $wordToComplete.Length
+  $words = @($commandAst.CommandElements | Select-Object -Skip 1 |
+    Where-Object { $_.Extent.EndOffset -le $start } | ForEach-Object { $_.Extent.Text })
+  if ($wordToComplete.Length -eq 0) {
+    $completions = & codevetra __complete --new-word -- @words 2>$null
+  } else {
+    $completions = & codevetra __complete -- @words $wordToComplete 2>$null
+  }
   foreach ($completion in $completions) {
     [System.Management.Automation.CompletionResult]::new($completion, $completion, 'ParameterValue', $completion)
   }
@@ -67,97 +81,62 @@ Register-ArgumentCompleter -Native -CommandName codevetra -ScriptBlock {
     }
 }
 
-pub(super) fn complete(command: &Command, words: &[String]) -> Vec<String> {
+// Leave filesystem completion to the shell. Even an absolute path in an
+// unfinished argument must not cause an unbounded directory scan.
+fn command_only(command: Command) -> Command {
+    command
+        .disable_help_subcommand(true)
+        .mut_args(|arg| {
+            if arg.get_action().takes_values() {
+                arg.value_hint(clap::ValueHint::Other)
+            } else {
+                arg
+            }
+        })
+        .mut_subcommands(command_only)
+}
+
+pub(super) fn complete(command: Command, words: &[String]) -> Vec<String> {
+    let mut args = vec![OsString::from("codevetra")];
     let words = words
         .strip_prefix(&["codevetra".to_owned()])
         .unwrap_or(words);
-    let current = words.last().map_or("", String::as_str);
+    args.extend(words.iter().map(OsString::from));
+    if words.is_empty() {
+        args.push(OsString::new());
+    }
+    let index = args.len().saturating_sub(1);
+    let mut command = command_only(command);
+    let Ok(candidates) = clap_complete::engine::complete(&mut command, args, index, None) else {
+        return Vec::new();
+    };
+    let mut names = candidates
+        .iter()
+        .filter(|candidate| !candidate.is_hide_set())
+        .filter_map(|candidate| candidate.get_value().to_str())
+        .collect::<BTreeSet<_>>();
+    // The engine deduplicates command aliases by ID, sometimes keeping only
+    // the alias. Offer every matching public spelling at a command boundary.
     let previous = words
         .get(..words.len().saturating_sub(1))
         .unwrap_or_default();
-    let selected = resolve_command(command, previous);
-    if let Some(choices) = option_choices(selected, previous.last().map(String::as_str)) {
-        return filter(choices, current);
+    let mut path = previous
+        .iter()
+        .filter(|word| *word != "--no-color")
+        .peekable();
+    // clap's generated help command mirrors the root but is disabled on this tree.
+    path.next_if(|word| *word == "help");
+    if let Some(parent) = path.try_fold(&command, |cmd, word| cmd.find_subcommand(word)) {
+        let prefix = words.last().map_or("", String::as_str);
+        names.extend(
+            parent
+                .get_subcommands()
+                .filter(|child| !child.is_hide_set())
+                .flat_map(Command::get_name_and_visible_aliases)
+                .filter(|name| name.starts_with(prefix)),
+        );
     }
-    filter(command_candidates(selected, current), current)
-}
-
-fn command_candidates(selected: &Command, current: &str) -> BTreeSet<String> {
-    let mut candidates = BTreeSet::new();
-    if !current.starts_with('-') {
-        append_subcommand_candidates(selected, &mut candidates);
-    }
-    candidates.insert("--help".to_owned());
-    append_argument_candidates(selected, &mut candidates);
-    candidates
-}
-
-fn append_subcommand_candidates(selected: &Command, candidates: &mut BTreeSet<String>) {
-    for subcommand in selected.get_subcommands() {
-        if subcommand.is_hide_set() || subcommand.get_name().starts_with("__") {
-            continue;
-        }
-        candidates.insert(subcommand.get_name().to_owned());
-        candidates.extend(subcommand.get_all_aliases().map(str::to_owned));
-    }
-}
-
-fn append_argument_candidates(selected: &Command, candidates: &mut BTreeSet<String>) {
-    for argument in selected.get_arguments() {
-        if argument.is_hide_set() {
-            continue;
-        }
-        if let Some(long) = argument.get_long() {
-            candidates.insert(format!("--{long}"));
-        }
-        if let Some(short) = argument.get_short() {
-            candidates.insert(format!("-{short}"));
-        }
-    }
-}
-
-fn resolve_command<'command>(
-    mut command: &'command Command,
-    words: &[String],
-) -> &'command Command {
-    for word in words {
-        if word == "--" {
-            break;
-        }
-        if word.starts_with('-') {
-            continue;
-        }
-        let Some(next) = command.get_subcommands().find(|candidate| {
-            candidate.get_name() == word || candidate.get_all_aliases().any(|alias| alias == word)
-        }) else {
-            break;
-        };
-        command = next;
-    }
-    command
-}
-
-fn option_choices(command: &Command, previous: Option<&str>) -> Option<BTreeSet<String>> {
-    let previous = previous?.strip_prefix('-')?.trim_start_matches('-');
-    let argument = command.get_arguments().find(|argument| {
-        argument.get_long() == Some(previous)
-            || argument
-                .get_short()
-                .is_some_and(|short| previous == short.to_string())
-    })?;
-    let values = argument
-        .get_value_parser()
-        .possible_values()?
-        .map(|value| value.get_name().to_owned())
-        .collect::<BTreeSet<_>>();
-    (!values.is_empty()).then_some(values)
-}
-
-fn filter(candidates: BTreeSet<String>, current: &str) -> Vec<String> {
-    candidates
-        .into_iter()
-        .filter(|candidate| current.is_empty() || candidate.starts_with(current))
-        .collect()
+    names.into_iter().map(str::to_owned).collect()
 }
 
 #[cfg(test)]
@@ -170,14 +149,17 @@ mod tests {
         let command = Command::new("codevetra").subcommand(
             Command::new("find").arg(Arg::new("by").long("by").value_parser(["name", "content"])),
         );
-        assert_eq!(complete(&command, &[String::new()]), vec!["--help", "find"]);
         assert_eq!(
-            complete(&command, &["find".to_owned(), "--b".to_owned()]),
+            complete(command.clone(), &[String::new()]),
+            vec!["--help", "find"]
+        );
+        assert_eq!(
+            complete(command.clone(), &["find".to_owned(), "--b".to_owned()]),
             vec!["--by"]
         );
         assert_eq!(
             complete(
-                &command,
+                command,
                 &["find".to_owned(), "--by".to_owned(), "n".to_owned()]
             ),
             vec!["name"]
