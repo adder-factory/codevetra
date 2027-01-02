@@ -4,7 +4,8 @@ CodeVetra 4 changes the product name, repository, executable, Rust packages, MCP
 registration and tools. It preserves the native RocksDB durable format and project
 identity. The current generation contract is V40. Run an ordinary index after
 upgrading to refresh Rust callers and trait implementations, including calls
-through Cargo path dependencies with custom library names. Old generations,
+through Cargo path dependencies with custom library names, and the facts of files
+with syntax errors, which the updated parser can recover differently. Old generations,
 configuration, exclusions, SCIP overlays and mutable user state are preserved.
 
 ## Existing installations

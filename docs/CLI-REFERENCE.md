@@ -312,6 +312,7 @@ reported setting and run an explicit index to clear that circuit. See
 | `lease_busy` | Retryable. Another admitted native writer owns the project. Wait for it to finish or cancel its exact admin job; reads continue against the last complete revision |
 | `index_failed` with message `CodeVetra project status is unavailable` | The bounded current-publication or live-source observation failed; freshness is unverified |
 | `index_cleanup_failed` (as `code`, alone) | The pre-reservation recovery of abandoned staging generations itself failed for a reason other than contention |
+| `schema_version_ahead` | Not retryable. A newer CodeVetra wrote the project's state, and nothing was changed, `--force` included. The index stops before it starts, so the code is the `(reason: ...)` at the end of the error line in both formats. See [rollback](TROUBLESHOOTING.md#an-older-executable-cannot-open-a-project-after-a-rollback) |
 | `request_cancelled` | The index request was interrupted; see [Index cancellation](#index-cancellation) |
 | `source_changed_during_index` | An ordinary index whose checkout kept changing after it published rebuilt a bounded number of times and then failed |
 
@@ -462,6 +463,8 @@ function/class categories.
 | `projectReadiness` | Independent `database`, `index`, `freshness`, `deterministicRetrieval`, `semanticRetrieval`, `registration`, `liveTransport`, and `overall` states |
 | `nextActions` | Next steps that use placeholders rather than absolute paths or database settings |
 
+- When the store cannot be opened, the `database-native` check gives the cause,
+  for example a held lease or state from a newer CodeVetra.
 - A missing generation is `not_indexed`; a published generation can be `stale`
   without being confused with absence.
 - Optional semantic configuration does not gate deterministic retrieval.
@@ -852,7 +855,7 @@ codes; unsafe/control-character names are never echoed.
 
 ## Native storage selection
 
-Every project uses `.codevetra/data` RocksDB 11.12.0. `storageBackend` is a
+Every project uses `.codevetra/data` RocksDB 11.14.0. `storageBackend` is a
 verified migration marker, not an optional backend. Retired database flags are
 rejected, and old PostgreSQL environment variables do not choose a runtime.
 One primary owns a project; Unix CLI/MCP clients route to the active MCP owner.

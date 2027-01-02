@@ -194,8 +194,7 @@ impl<'store> StateTransaction<'store> {
             if output.len() == usize::from(limit) {
                 return Ok((output, Some(sequence.saturating_sub(1))));
             }
-            let revision: super::StoredRevision = serde_json::from_slice(&bytes)
-                .map_err(|_| RocksError::Corrupt { field: "revision" })?;
+            let revision = super::decode_revision(&bytes)?;
             if revision.sequence != sequence {
                 return Err(RocksError::Corrupt {
                     field: "revision_sequence",

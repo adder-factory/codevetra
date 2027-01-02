@@ -14,7 +14,7 @@ bootstrap is needed.
 
 ## Build and index
 
-Rust, a C/C++ compiler, and libclang are build prerequisites. RocksDB 11.12.0,
+Rust, a C/C++ compiler, and libclang are build prerequisites. RocksDB 11.14.0,
 LZ4, and Zstandard compile into the executable; no database server is needed.
 
 ```sh

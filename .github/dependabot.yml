@@ -32,6 +32,28 @@ updates:
           - minor
           - patch
 
+  # The vendored grammar facade is excluded from the root workspace, so it needs its own entry.
+  - package-ecosystem: cargo
+    directory: /vendor/tree-sitter-026-compat
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:20'
+      timezone: America/Toronto
+    open-pull-requests-limit: 5
+    groups:
+      compatible-grammar-facade-updates:
+        patterns:
+          - '*'
+        update-types:
+          - minor
+          - patch
+
+  # Dependabot does not watch these pins. Check them by hand in each dependency update:
+  # - container image digests in `.github/workflows/*.yml`, `scripts/build-linux-rust-release.sh`
+  #   and `scripts/formal-sandbox.py`: `docker buildx imagetools inspect <image>:<tag>`;
+  # - the tools and SHA-256 values in `scripts/build-tools.json`, and the Rustup, Kani and Verus
+  #   pins in `scripts/formal/setup.sh`: compare them with each project's latest stable release.
   - package-ecosystem: github-actions
     directory: /
     schedule:

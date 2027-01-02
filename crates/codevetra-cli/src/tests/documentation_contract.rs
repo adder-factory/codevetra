@@ -206,7 +206,7 @@ fn serve_help_names_the_current_stdio_transport() -> Result<(), String> {
 fn rocksdb_pin_tracks_the_actual_native_engine_contract() {
     const MANIFEST: &str = include_str!("../../../../Cargo.toml");
     const STORAGE: &str = include_str!("../../../../docs/STORAGE-BACKENDS.md");
-    assert_eq!(codevetra_db::rocks::ENGINE_VERSION, "11.12.0");
+    assert_eq!(codevetra_db::rocks::ENGINE_VERSION, "11.14.0");
     assert!(MANIFEST.contains("rocksdb ="));
     assert!(STORAGE.contains("RocksDB"));
     assert!(STORAGE.contains(codevetra_db::rocks::ENGINE_VERSION));

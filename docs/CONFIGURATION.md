@@ -863,6 +863,15 @@ the project `llm` object.
   [environment variable table](#environment-variables); anything else fails
   closed.
 
+### HTTPS connections to providers
+
+HTTPS clients use the bundled AWS-LC cryptography library, not the system's
+OpenSSL. They offer the hybrid post-quantum X25519MLKEM768 key exchange first,
+then SECP384R1, X25519 and SECP256R1, so an endpoint without post-quantum support
+still connects. There is no setting for this. A middlebox that drops large TLS
+ClientHello messages can make a remote tier time out while loopback tiers keep
+working; update or bypass that device.
+
 ### Credential sources
 
 A remote tier (`openai-compat`, `anthropic-api` or `typesafe`) takes its

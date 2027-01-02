@@ -451,7 +451,7 @@ jobs and validates the configured cache drive. See
 checks on production admission, storage, source and protocol contracts,
 alongside the Rust and live gates. Unfinished proof experiments remain explicit.
 
-The repository pins Rust 1.100.1 in `rust-toolchain.toml` and uses edition 2024.
+The repository pins Rust 1.101.0 in `rust-toolchain.toml` and uses edition 2024.
 
 ```sh
 git clone https://github.com/adder-factory/codevetra.git

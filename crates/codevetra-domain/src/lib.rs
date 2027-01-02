@@ -378,7 +378,8 @@ pub enum GenerationDigestVersion {
     V38 = 38,
     /// Rust module-scoped imports, restricted re-exports and crate-reachable receiver calls.
     V39 = 39,
-    /// Rust local value scopes, Cargo library names and trait implementation ownership.
+    /// Rust local value scopes, Cargo library names and trait implementation ownership, plus
+    /// Tree-sitter 0.27.3 error recovery in files with syntax errors.
     V40 = 40,
 }
 

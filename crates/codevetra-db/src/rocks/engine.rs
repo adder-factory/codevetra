@@ -721,14 +721,38 @@ fn snapshot_revision(
         .get_cf(meta, revision_key(sequence))
         .map_err(|_| operation("read_revision"))?
         .ok_or(RocksError::GenerationUnavailable)?;
-    let revision: StoredRevision =
-        serde_json::from_slice(&bytes).map_err(|_| RocksError::Corrupt { field: "revision" })?;
+    let revision = decode_revision(&bytes)?;
     if revision.sequence != sequence || sequence == 0 {
         return Err(RocksError::Corrupt {
             field: "revision_sequence",
         });
     }
     Ok(revision)
+}
+
+/// Decode one durable revision record. A contract that only a newer executable
+/// knows is a version problem, so it is never reported as damage.
+fn decode_revision(bytes: &[u8]) -> Result<StoredRevision> {
+    serde_json::from_slice(bytes).map_err(|_| {
+        newer_contract(bytes).map_or(RocksError::Corrupt { field: "revision" }, |contract| {
+            RocksError::NewerContract { contract }
+        })
+    })
+}
+
+/// The contract number of a revision record that a newer executable sealed.
+/// Only the exact spelling of a later contract counts; anything else is damage.
+fn newer_contract(bytes: &[u8]) -> Option<i16> {
+    #[derive(Deserialize)]
+    struct SealedContract {
+        digest_version: String,
+    }
+    let name = serde_json::from_slice::<SealedContract>(bytes)
+        .ok()?
+        .digest_version;
+    let contract = name.strip_prefix('V')?.parse::<i16>().ok()?;
+    (contract > GenerationDigestVersion::CURRENT.database_value() && name == format!("V{contract}"))
+        .then_some(contract)
 }
 
 impl StoredRevision {

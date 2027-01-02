@@ -2251,6 +2251,10 @@ enum ProjectRouteError {
     WorktreeReadOnly,
     NotAllowed,
     DatabaseUnavailable,
+    /// A newer binary wrote the selected project's state.
+    NewerState {
+        contract: i64,
+    },
     RuntimeUnavailable,
 }
 
@@ -2426,6 +2430,10 @@ impl ProjectRuntimeCache {
         };
         let runtime = Arc::new(opened.map_err(|error| match error {
             ProjectError::ProjectNotInitialized => ProjectRouteError::NotInitialized,
+            ProjectError::SchemaVersionAhead {
+                database_schema_version: contract,
+                ..
+            } => ProjectRouteError::NewerState { contract },
             _ => ProjectRouteError::DatabaseUnavailable,
         })?);
         if context.should_stop() {
@@ -15201,7 +15209,9 @@ const fn project_setup_error_reason(error: &ProjectError) -> Option<&'static str
         ProjectError::MigrationFailed => Some("migration_failed"),
         ProjectError::SchemaMigrationBlocked { .. } => Some("schema_migration_blocked"),
         ProjectError::SchemaBusy => Some(crate::error_codes::SCHEMA_BUSY_CODE),
-        ProjectError::SchemaVersionAhead { .. } => Some("schema_version_ahead"),
+        ProjectError::SchemaVersionAhead { .. } => {
+            Some(crate::error_codes::SCHEMA_VERSION_AHEAD_CODE)
+        }
         ProjectError::RegisterFailed => Some("project_registration_failed"),
         ProjectError::InvalidOptions => Some("invalid_options"),
         _ => None,
@@ -27070,7 +27080,7 @@ fn project_actionable_index_error(error: &ProjectError) -> ToolError {
         } => ToolError::safe(
             ToolErrorCode::NotReady,
             format!(
-                "This project's RocksDB schema is at version {database_schema_version}. CodeVetra {binary_version} supports up to version {supported_schema_version}. Upgrade the binary and repin this MCP registration before retrying."
+                "This project's RocksDB state was written by a newer CodeVetra (contract V{database_schema_version}). CodeVetra {binary_version} supports contracts up to V{supported_schema_version}. Upgrade and repin this MCP registration, or move this state aside and reindex."
             ),
         )
         .unwrap_or_else(|_| ToolError::internal()),
@@ -27102,6 +27112,12 @@ fn project_route_error(error: ProjectRouteError) -> ToolError {
         ProjectRouteError::DatabaseUnavailable => safe_error(
             ToolErrorCode::NotReady,
             "The selected project's native storage could not be opened or read",
+        ),
+        ProjectRouteError::NewerState { contract } => safe_error(
+            ToolErrorCode::NotReady,
+            format!(
+                "The selected project's RocksDB state was written by a newer CodeVetra (contract V{contract}). Upgrade, or move that state aside and reindex"
+            ),
         ),
         ProjectRouteError::RuntimeUnavailable => safe_error(
             ToolErrorCode::Unavailable,
@@ -28868,6 +28884,13 @@ mod tests {
         assert_eq!(routed.code(), ToolErrorCode::NotReady);
         assert!(routed.wire_message().contains("native storage"));
         assert!(!routed.wire_message().contains("PostgreSQL"));
+        let newer = project_route_error(ProjectRouteError::NewerState { contract: 41 });
+        assert_eq!(newer.code(), ToolErrorCode::NotReady);
+        assert!(
+            newer
+                .wire_message()
+                .contains("newer CodeVetra (contract V41)")
+        );
         let capacity = ProjectError::IndexStageFailedWithReason {
             stage: PipelineStage::Resolve,
             reason: PipelineFailureReason::GenerationCapacityExceeded,
@@ -29148,8 +29171,9 @@ mod tests {
                 ToolErrorCode::NotReady,
                 &[
                     "CodeVetra 4.0.0",
-                    "at version 3",
-                    "supports up to version 2",
+                    "newer CodeVetra (contract V3)",
+                    "up to V2",
+                    "move this state aside and reindex",
                 ][..],
             ),
         ] {

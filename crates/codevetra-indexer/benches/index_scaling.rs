@@ -30,7 +30,8 @@ use std::{
 
 type BenchResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 // Independent encoding of the TypeScript fixture reproduces its V39 digest
-// and yields this V40 identity with identical rows.
+// and yields this V40 identity with identical rows: neither the Rust resolution
+// changes nor Tree-sitter 0.27.3 in V40 moves a row of it.
 const EXPECTED_LOGICAL_DIGEST: &str =
     "503a522ad582473686e23620c6f0ab984fa5b9e797f991b61b2e40fd19b39f22";
 const NATIVE_WORKER_POLICY: WorkerPolicy = WorkerPolicy {
@@ -60,7 +61,7 @@ async fn main() -> BenchResult {
     }
     println!(
         "{}",
-        serde_json::json!({"storage":"rocksdb", "engine": "11.12.0",
+        serde_json::json!({"storage":"rocksdb", "engine": "11.14.0",
         "fixtureFingerprint": fixture.fixture_fingerprint, "sourceDigest": fixture.source_digest,
         "logicalDigest": EXPECTED_LOGICAL_DIGEST, "sourceBytes":fixture.source_bytes,
         "timingsAreGates":false, "observations":observations})

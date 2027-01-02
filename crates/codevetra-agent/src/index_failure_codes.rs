@@ -8,6 +8,9 @@ pub const INDEX_CLEANUP_FAILED_CODE: &str = "index_cleanup_failed";
 /// kept from applying for its whole lock-contention budget. Like `lease_busy`,
 /// it is retryable contention: nothing was applied.
 pub const SCHEMA_BUSY_CODE: &str = "schema_busy";
+/// Stable code for a project state that a newer binary wrote. It is not
+/// retryable: this binary left the state unchanged and cannot read it.
+pub const SCHEMA_VERSION_AHEAD_CODE: &str = "schema_version_ahead";
 /// Stable code for an index attempt that outlived its own whole-request
 /// deadline. Unlike `<stage>_deadline_exceeded`, no item or stage horizon was
 /// reached: the failure's stage only records where the operation budget ran
@@ -248,6 +251,7 @@ const fn index_lifecycle_failure_code(error: &ProjectError) -> Option<&'static s
         ProjectError::IndexFailed => Some("index_failed"),
         ProjectError::IndexLeaseBusy => Some("lease_busy"),
         ProjectError::SchemaBusy => Some(SCHEMA_BUSY_CODE),
+        ProjectError::SchemaVersionAhead { .. } => Some(SCHEMA_VERSION_AHEAD_CODE),
         ProjectError::IndexRetentionBacklog => Some("retention_backlog"),
         ProjectError::IndexLeaseFailed => Some("lease_failed"),
         ProjectError::IndexPublicationFailed => Some("publication_failed"),

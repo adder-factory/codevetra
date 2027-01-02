@@ -7,7 +7,7 @@ rustc-wrapper = "sccache"
 test-fast = "nextest run --locked"
 
 [env]
-# Ordinary incremental development stays enabled. sccache 0.20 passes those
+# Ordinary incremental development stays enabled. sccache 0.23 passes those
 # crates through; CI explicitly disables incremental compilation for reuse.
 RUST_TEST_THREADS = "2"
 SCCACHE_CACHE_SIZE = "8G"
@@ -22,8 +22,11 @@ CC_x86_64_unknown_linux_gnu = "sccache cc"
 CXX_x86_64_unknown_linux_gnu = "sccache c++"
 CC_aarch64_unknown_linux_gnu = "sccache cc"
 CXX_aarch64_unknown_linux_gnu = "sccache c++"
-# On MSVC, cc 1.11 discovers the full compiler path and SDK environment, then
+# On MSVC, cc 1.17 discovers the full compiler path and SDK environment, then
 # applies Cargo's RUSTC_WRAPPER. A bare cl.exe override bypasses that discovery.
+# Always compile the reviewed AWS-LC sources that Cargo.lock pins. By default the
+# build script links a suitable system AWS-LC when it finds one.
+AWS_LC_SYS_USE_SYSTEM = "0"
 
 # x86_64 Linux already uses bundled LLD on the reviewed Rust toolchain. ARM
 # Linux selects the system Clang/LLD pair explicitly (installed by our helper).
