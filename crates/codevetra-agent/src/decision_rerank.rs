@@ -9,13 +9,16 @@ use std::collections::BTreeMap;
 
 use codevetra_domain::DecisionRequestMetrics;
 use codevetra_llm::{
-    JEV_MODEL, JevAnswer, JevClient, JevError, JevFeature, JevQuestion, JevSettings, NoulCriteria,
+    JevAnswer, JevClient, JevError, JevFeature, JevQuestion, JevSettings, NoulCriteria,
     jev_feature_enabled,
 };
 use codevetra_search::{ContextPacket, DecisionRankEvidence, DecisionRankState};
 use serde_json::{Value, json};
 
-use crate::{ProjectCancellation, ProjectError, ProjectRuntime, navigation::DecisionProvider};
+use crate::{
+    ProjectCancellation, ProjectError, ProjectRuntime,
+    navigation::{DecisionProvider, configured_model},
+};
 
 /// Retrieval candidates judged in one request, well inside the provider's
 /// 64-question bound. Evaluated as a whole: the measured gains came from
@@ -63,7 +66,11 @@ impl ProjectRuntime {
                 .await
             }
             Ok(None) => Ok(packet),
-            Err(error) => Ok(packet.with_decision_rank(unavailable(0, &error))),
+            Err(error) => Ok(packet.with_decision_rank(unavailable(
+                &configured_model(&self.root),
+                0,
+                &error,
+            ))),
         }
     }
 }
@@ -82,7 +89,7 @@ impl<P: DecisionProvider> ContextRanker<'_, P> {
         let indices = packet.retrieval_evidence_indices(MAXIMUM_JUDGED);
         if indices.len() < 2 {
             return Ok(packet.with_decision_rank(DecisionRankEvidence::new(
-                JEV_MODEL,
+                self.provider.model(),
                 DecisionRankState::NoCandidates,
                 indices.len(),
             )));
@@ -90,18 +97,30 @@ impl<P: DecisionProvider> ContextRanker<'_, P> {
         let state = state(task, &packet, &indices);
         let (scores, metrics) = match self.judge(&state, indices.len()).await? {
             Ok(judged) => judged,
-            Err(error) => return Ok(packet.with_decision_rank(unavailable(indices.len(), &error))),
+            Err(error) => {
+                return Ok(packet.with_decision_rank(unavailable(
+                    self.provider.model(),
+                    indices.len(),
+                    &error,
+                )));
+            }
         };
         let ranked = indices.iter().copied().zip(scores).collect::<Vec<_>>();
         // Validation cannot fail for scores `judge` admitted; stay fail-open anyway.
         match packet.clone().with_decision_relevance(task, &ranked) {
             Ok(ranked_packet) => Ok(ranked_packet.with_decision_rank(
-                DecisionRankEvidence::new(JEV_MODEL, DecisionRankState::Applied, ranked.len())
-                    .with_request_metrics(metrics),
+                DecisionRankEvidence::new(
+                    self.provider.model(),
+                    DecisionRankState::Applied,
+                    ranked.len(),
+                )
+                .with_request_metrics(metrics),
             )),
-            Err(_) => Ok(
-                packet.with_decision_rank(unavailable(ranked.len(), &JevError::InvalidResponse))
-            ),
+            Err(_) => Ok(packet.with_decision_rank(unavailable(
+                self.provider.model(),
+                ranked.len(),
+                &JevError::InvalidResponse,
+            ))),
         }
     }
 
@@ -127,11 +146,11 @@ impl<P: DecisionProvider> ContextRanker<'_, P> {
     }
 }
 
-fn unavailable(judged: usize, error: &JevError) -> DecisionRankEvidence {
+fn unavailable(model: &str, judged: usize, error: &JevError) -> DecisionRankEvidence {
     let code = serde_json::to_value(error)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned));
-    DecisionRankEvidence::new(JEV_MODEL, DecisionRankState::ProviderUnavailable, judged)
+    DecisionRankEvidence::new(model, DecisionRankState::ProviderUnavailable, judged)
         .with_provider_error(code)
 }
 

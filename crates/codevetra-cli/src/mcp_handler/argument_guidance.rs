@@ -55,15 +55,15 @@ pub(super) fn describe_bounds(properties: &mut Map<String, Value>) {
 }
 
 fn bounds_description(property: &Value) -> Option<String> {
-    let (label, minimum, maximum) = match property["type"].as_str()? {
-        "integer" | "number" => ("Schema range", "minimum", "maximum"),
-        "array" => ("Item count", "minItems", "maxItems"),
+    let (unit, minimum, maximum) = match property["type"].as_str()? {
+        "integer" | "number" => ("", "minimum", "maximum"),
+        "array" => (" items", "minItems", "maxItems"),
         _ => return None,
     };
     let maximum = property[maximum].as_number()?;
     let mut description = match property[minimum].as_number() {
-        Some(minimum) => format!("{label}: {minimum} to {maximum} (inclusive)."),
-        None => format!("{label}: at most {maximum}."),
+        Some(minimum) => format!("{minimum} to {maximum}{unit}."),
+        None => format!("At most {maximum}{unit}."),
     };
     if let Some(default) = property["default"].as_number() {
         let _ = write!(description, " Default: {default}.");
@@ -124,10 +124,7 @@ pub(super) fn describe_review_modes(properties: &mut Map<String, Value>) {
         if modes.is_empty() {
             continue;
         }
-        let guidance = format!(
-            "Accepted review modes: {}. Omit in other modes.",
-            modes.join(", ")
-        );
+        let guidance = format!("Modes: {}.", modes.join(", "));
         let description = property["description"].as_str().unwrap_or_default();
         property["description"] = Value::String(if description.is_empty() {
             guidance

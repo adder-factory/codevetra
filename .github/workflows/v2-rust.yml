@@ -123,6 +123,14 @@ jobs:
       - name: Unit tests
         run: cargo nextest run --locked --workspace --all-features --profile ci
 
+      - name: MCP startup budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          for profile in full core coding read-only review; do
+            target/debug/codevetra mcp-budget --check --profile "$profile"
+          done
+
       - name: Doctests
         run: cargo test --locked --workspace --all-features --doc
 

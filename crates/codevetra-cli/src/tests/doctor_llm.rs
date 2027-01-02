@@ -84,6 +84,44 @@ async fn optional_tier_credentials_missing_from_this_shell_warn_without_blocking
 }
 
 #[tokio::test]
+async fn doctor_accepts_any_recorded_release_and_explains_a_moving_alias() {
+    let variable = unset_variable("RELEASE_JEV_KEY");
+    let project = |model: &str| {
+        doctor_project(&serde_json::json!({
+            "enabled": true,
+            "decisionLlm": {"provider": "typesafe", "model": model, "apiKeyEnv": variable},
+        }))
+    };
+    for release in ["jev-1.13.0", "jev-1.16.0", "jev-1.17.2"] {
+        let checks = llm_checks(project(release).path()).await;
+        assert!(
+            !checks.iter().any(|check| check.id == "llm-decision-config"),
+            "{release} was rejected: {checks:#?}"
+        );
+        assert_eq!(
+            find(&checks, "llm-decision-credential").status,
+            DoctorStatus::Warn
+        );
+    }
+    let checks = llm_checks(project("jev-latest").path()).await;
+    let decision = find(&checks, "llm-decision-config");
+    assert_eq!(decision.status, DoctorStatus::Fail);
+    assert!(decision.message.contains("jev-latest"), "{decision:#?}");
+    assert!(decision.message.contains("moving alias"), "{decision:#?}");
+
+    // A key in the wrong field is refused like any other name, without being shown.
+    let misplaced = "sk-private-fixture-token";
+    let checks = llm_checks(project(misplaced).path()).await;
+    let decision = find(&checks, "llm-decision-config");
+    assert_eq!(decision.status, DoctorStatus::Fail);
+    assert!(decision.message.contains("jev-X.Y.Z"), "{decision:#?}");
+    assert!(
+        !format!("{checks:?}").contains(misplaced),
+        "doctor repeated the value: {checks:#?}"
+    );
+}
+
+#[tokio::test]
 async fn an_invalid_decision_tier_and_a_required_tier_without_its_credential_still_fail() {
     let decision_variable = unset_variable("INVALID_JEV_KEY");
     let embedding_variable = unset_variable("EMBEDDING_KEY");

@@ -28,6 +28,8 @@ impl ErrorCode {
     pub const SERVER_BUSY: i64 = -32_013;
     /// Request was cancelled by its peer.
     pub const REQUEST_CANCELLED: i64 = -32_800;
+    /// The request needs a client capability its metadata does not declare.
+    pub const MISSING_CLIENT_CAPABILITY: i64 = -32_021;
     /// Per-request metadata names a protocol revision this server does not implement.
     pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32_022;
 }
@@ -66,9 +68,11 @@ pub enum StableErrorCode {
     UnsupportedCursor,
     /// The connection was initialized more than once.
     AlreadyInitialized,
+    /// The named task does not exist, or its job is no longer known.
+    UnknownTask,
 }
 
-const STABLE_ERROR_CODE_NAMES: [&str; 15] = [
+const STABLE_ERROR_CODE_NAMES: [&str; 16] = [
     "parse_error",
     "invalid_request",
     "method_not_found",
@@ -84,6 +88,7 @@ const STABLE_ERROR_CODE_NAMES: [&str; 15] = [
     "unknown_tool",
     "unsupported_cursor",
     "already_initialized",
+    "unknown_task",
 ];
 
 impl StableErrorCode {
@@ -313,8 +318,6 @@ pub enum ConfigError {
     InvalidServerMetadata,
     /// Advertised server instructions are invalid.
     InvalidInstructions,
-    /// The configured protocol version is invalid.
-    InvalidProtocolVersion,
     /// The configured input limit is invalid.
     InvalidInputLimit,
     /// The configured output limit is invalid.
@@ -334,7 +337,6 @@ impl fmt::Display for ConfigError {
         let message = match self {
             Self::InvalidServerMetadata => "MCP server metadata is invalid",
             Self::InvalidInstructions => "MCP server instructions are invalid",
-            Self::InvalidProtocolVersion => "MCP protocol version is invalid",
             Self::InvalidInputLimit => "MCP input byte limit is invalid",
             Self::InvalidOutputLimit => "MCP output byte limit is invalid",
             Self::InvalidInflightLimit => "MCP in-flight request limit is invalid",

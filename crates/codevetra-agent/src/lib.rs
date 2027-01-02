@@ -100,7 +100,7 @@ pub use dead_code::{
     DeadCodeJudgement, DeadCodeVerdict, judge_dead_code_candidates,
 };
 pub use decision_rename::{RenameTriageEvidence, RenameTriageState};
-pub use decision_roles::{JEV_ROLE_MODEL, JudgedRole, RoleCandidate, RoleJudgement, RoleVerdict};
+pub use decision_roles::{JevRoleJudge, JudgedRole, RoleCandidate, RoleJudgement, RoleVerdict};
 pub use dependencies::{
     DependencyAuditError, DependencyAuditReport, DependencyUseEvidence, UndeclaredDependency,
 };

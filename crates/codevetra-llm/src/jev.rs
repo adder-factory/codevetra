@@ -18,12 +18,15 @@ use crate::{
 };
 
 mod cache;
+mod model;
 mod request;
+
+pub use model::{JevModel, JevModelError, recognized_jev_model};
 
 /// Pinned decision endpoint. Jev is not an OpenAI-compatible chat model.
 pub const JEV_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
-/// Versioned model used by the reviewed retrieval policy.
-pub const JEV_MODEL: &str = "jev-1.13.0";
+/// Release the Jev preset pins; a project may pin another versioned release.
+pub const JEV_MODEL: &str = "jev-1.16.0";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAXIMUM_TIMEOUT: Duration = Duration::from_secs(30);
 const MAXIMUM_STATE_BYTES: usize = 64 * 1024;
@@ -96,6 +99,7 @@ pub fn jev_feature_enabled(root: &Path, feature: JevFeature) -> bool {
 /// Validated optional Jev configuration; debug output omits endpoint and credentials.
 #[derive(Clone)]
 pub struct JevSettings {
+    model: JevModel,
     endpoint: Url,
     credential: TierCredential,
     timeout: Duration,
@@ -106,7 +110,7 @@ pub struct JevSettings {
 impl std::fmt::Debug for JevSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JevSettings")
-            .field("model", &JEV_MODEL)
+            .field("model", &self.model.as_str())
             .field("timeout", &self.timeout)
             .field("features", &self.features)
             .finish_non_exhaustive()
@@ -135,12 +139,14 @@ impl JevSettings {
     /// Validate a loaded decision tier, retaining a missing credential's variable name.
     /// A credential command is not run here; requests run it on first use.
     /// # Errors
-    /// Rejects an unsupported model/endpoint, missing credential, a credential
+    /// Rejects an unversioned model, another endpoint, missing credential, a credential
     /// command that failed moments ago, or an invalid timeout.
     pub fn from_config(config: &ProjectLlmTierConfig) -> Result<Self, JevError> {
-        if config.provider() != ProjectLlmProvider::Typesafe || config.model() != JEV_MODEL {
+        if config.provider() != ProjectLlmProvider::Typesafe {
             return Err(JevError::ConfigurationUnavailable);
         }
+        let model =
+            JevModel::parse(config.model()).map_err(|_| JevError::ConfigurationUnavailable)?;
         let endpoint =
             Url::parse(config.endpoint()).map_err(|_| JevError::ConfigurationUnavailable)?;
         if endpoint.as_str() != JEV_ENDPOINT {
@@ -153,12 +159,19 @@ impl JevSettings {
             return Err(JevError::ConfigurationUnavailable);
         }
         Ok(Self {
+            model,
             endpoint,
             credential: decision_credential(config)?,
             timeout,
             features: configured_features(config),
             cache_scope: None,
         })
+    }
+
+    /// The release every request names and every response must come from.
+    #[must_use]
+    pub const fn model(&self) -> &JevModel {
+        &self.model
     }
 
     /// Whether this tier permits `feature` to consult the provider.
@@ -245,7 +258,7 @@ pub enum JevAnswer {
 /// Complete answer set with pinned model provenance.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct JevDecision {
-    /// Actual versioned model, checked against the configured pin.
+    /// Release that answered, checked against the configured one.
     pub model: String,
     /// Exactly one valid answer per requested question.
     #[serde(deserialize_with = "unique_map")]
@@ -306,6 +319,15 @@ pub enum JevError {
     /// Missing, duplicate, unknown or invalid answer data cannot control retrieval.
     #[error("CodeVetra Jev response is invalid")]
     InvalidResponse,
+    /// The endpoint answered with another release than the configured one, so
+    /// its answers cannot be attributed to the configured release.
+    #[error("CodeVetra Jev endpoint answered with {answered}, not the configured {configured}")]
+    ModelMismatch {
+        /// Release this project pins.
+        configured: JevModel,
+        /// Name in the response, or a fixed description of an unknown one.
+        answered: String,
+    },
 }
 
 impl CredentialedRequestError for JevError {
@@ -331,6 +353,7 @@ impl Serialize for JevError {
             Self::BackendRejected => "backend_rejected",
             Self::ResponseLimit => "response_limit",
             Self::InvalidResponse => "invalid_response",
+            Self::ModelMismatch { .. } => "model_mismatch",
         })
     }
 }
@@ -350,7 +373,7 @@ impl JevClient {
     pub fn new(settings: JevSettings) -> Result<Self, JevError> {
         let transport = model_transport(TransportSettings {
             endpoint: &settings.endpoint,
-            model: JEV_MODEL,
+            model: settings.model.as_str(),
             credential: &settings.credential,
             connect_timeout: settings.timeout.min(Duration::from_secs(5)),
             request_timeout: settings.timeout,
@@ -362,6 +385,12 @@ impl JevClient {
             priority: RequestPriority::Foreground,
         })
     }
+
+    /// The release this client requests and accepts answers from.
+    #[must_use]
+    pub const fn model(&self) -> &JevModel {
+        self.settings.model()
+    }
 }
 
 fn bounded_text(value: &str, maximum: usize) -> bool {
@@ -369,12 +398,13 @@ fn bounded_text(value: &str, maximum: usize) -> bool {
 }
 
 fn encode_request(
+    model: &JevModel,
     state: &Value,
     questions: &BTreeMap<String, JevQuestion>,
 ) -> Result<Vec<u8>, JevError> {
     #[derive(Serialize)]
     struct Request<'a> {
-        model: &'static str,
+        model: &'a str,
         state: &'a Value,
         questions: &'a BTreeMap<String, JevQuestion>,
     }
@@ -389,7 +419,7 @@ fn encode_request(
     }
     bounded_json(
         &Request {
-            model: JEV_MODEL,
+            model: model.as_str(),
             state,
             questions,
         },
@@ -454,12 +484,19 @@ fn probability(value: f64) -> bool {
 }
 
 fn decode_response(
+    configured: &JevModel,
     body: &[u8],
     questions: &BTreeMap<String, JevQuestion>,
 ) -> Result<JevDecision, JevError> {
     let response: JevDecision =
         serde_json::from_slice(body).map_err(|_| JevError::InvalidResponse)?;
-    if response.model != JEV_MODEL || !response.answers.keys().eq(questions.keys()) {
+    if response.model != configured.as_str() {
+        return Err(JevError::ModelMismatch {
+            configured: configured.clone(),
+            answered: recognized_jev_model(&response.model).to_owned(),
+        });
+    }
+    if !response.answers.keys().eq(questions.keys()) {
         return Err(JevError::InvalidResponse);
     }
     for (key, question) in questions {

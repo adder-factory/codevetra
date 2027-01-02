@@ -4,11 +4,15 @@
 //! services can be adapted later without allowing MCP transport code to reach
 //! through crate boundaries into database or indexing internals.
 
+mod batch;
 mod byte_budget;
 mod cancellation;
 mod error;
+mod legacy_text;
 mod profile;
 mod protocol;
+mod revision;
+mod tasks;
 mod tool;
 mod transport;
 
@@ -19,9 +23,10 @@ pub use error::{
 };
 pub use profile::{ToolProfile, ToolProfiles};
 pub use protocol::{
-    DEFAULT_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION, ProtocolServer, RequestId, ServerConfig,
-    ServerLimits, ServerLimitsInput, ServerMetadata,
+    ProtocolServer, RequestId, ServerConfig, ServerLimits, ServerLimitsInput, ServerMetadata,
 };
+pub use revision::ProtocolRevision;
+pub use tasks::{BackgroundJob, BackgroundJobs, JobProgress};
 pub use tool::{
     BoxShutdownFuture, BoxToolFuture, TextContent, ToolAnnotations, ToolCall, ToolCallContext,
     ToolDefinition, ToolDefinitionInput, ToolHandler, ToolResult,

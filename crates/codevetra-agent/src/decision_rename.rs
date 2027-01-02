@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use codevetra_llm::{
-    JEV_MODEL, JevAnswer, JevClient, JevDecision, JevError, JevFeature, JevQuestion, JevSettings,
+    JevAnswer, JevClient, JevDecision, JevError, JevFeature, JevQuestion, JevSettings,
     NoulCriteria, jev_feature_enabled,
 };
 use serde::Serialize;
@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::{
     ProjectCancellation, ProjectError, ProjectRuntime, RenamePlan,
     decision_batch::{BatchInput, BatchRequest, decide_batches, truncated},
-    navigation::DecisionProvider,
+    navigation::{DecisionProvider, configured_model},
     rename::RenameTextualMention,
 };
 
@@ -52,7 +52,7 @@ pub enum RenameTriageState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenameTriageEvidence {
-    model: &'static str,
+    model: String,
     state: RenameTriageState,
     judged: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,13 +62,24 @@ pub struct RenameTriageEvidence {
 }
 
 impl RenameTriageEvidence {
-    fn new(state: RenameTriageState, judged: usize, provider_error: Option<String>) -> Self {
+    fn new(model: &str, state: RenameTriageState, judged: usize) -> Self {
         Self {
-            model: JEV_MODEL,
+            model: model.to_owned(),
             state,
             judged,
-            provider_error,
+            provider_error: None,
             requests: Vec::new(),
+        }
+    }
+
+    /// The provider failed before any mention was judged.
+    fn unavailable(model: &str, error: &JevError) -> Self {
+        let code = serde_json::to_value(error)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned));
+        Self {
+            provider_error: code,
+            ..Self::new(model, RenameTriageState::ProviderUnavailable, 0)
         }
     }
 
@@ -102,7 +113,14 @@ impl ProjectRuntime {
         {
             Ok(Some(client)) => triage_with(&client, plan, cancellation).await,
             Ok(None) => Ok(plan),
-            Err(error) => Ok(with_unavailable(plan, &error)),
+            Err(error) => {
+                let mut plan = plan;
+                plan.decision_triage = Some(RenameTriageEvidence::unavailable(
+                    &configured_model(&self.root),
+                    &error,
+                ));
+                Ok(plan)
+            }
         }
     }
 }
@@ -114,9 +132,9 @@ pub(crate) async fn triage_with(
 ) -> Result<RenamePlan, ProjectError> {
     if plan.textual_mentions.is_empty() {
         plan.decision_triage = Some(RenameTriageEvidence::new(
+            provider.model(),
             RenameTriageState::NoMentions,
             0,
-            None,
         ));
         return Ok(plan);
     }
@@ -135,22 +153,33 @@ pub(crate) async fn triage_with(
     };
     let requests = outcomes.requests;
     let mut probabilities = Vec::with_capacity(plan.textual_mentions.len());
+    let mut failure = outcomes.stopped;
     for (_, judged) in outcomes.batches {
         match judged {
             Ok(judged) => probabilities.extend(judged),
-            Err(error) => return Ok(with_unavailable_requests(plan, &error, requests)),
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
         }
     }
-    if let Some(error) = outcomes.stopped {
-        return Ok(with_unavailable_requests(plan, &error, requests));
+    if let Some(error) = failure {
+        plan.decision_triage = Some(
+            RenameTriageEvidence::unavailable(provider.model(), &error).with_requests(requests),
+        );
+        return Ok(plan);
     }
     for (mention, probability) in plan.textual_mentions.iter_mut().zip(&probabilities) {
         mention.decision_probability = Some(*probability);
         mention.triage = Some(triage(*probability));
     }
     plan.decision_triage = Some(
-        RenameTriageEvidence::new(RenameTriageState::Applied, probabilities.len(), None)
-            .with_requests(requests),
+        RenameTriageEvidence::new(
+            provider.model(),
+            RenameTriageState::Applied,
+            probabilities.len(),
+        )
+        .with_requests(requests),
     );
     Ok(plan)
 }
@@ -161,30 +190,6 @@ const fn triage(probability: f64) -> &'static str {
     } else {
         "textual_review_required"
     }
-}
-
-fn with_unavailable(mut plan: RenamePlan, error: &JevError) -> RenamePlan {
-    let code = serde_json::to_value(error)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned));
-    plan.decision_triage = Some(RenameTriageEvidence::new(
-        RenameTriageState::ProviderUnavailable,
-        0,
-        code,
-    ));
-    plan
-}
-
-fn with_unavailable_requests(
-    plan: RenamePlan,
-    error: &JevError,
-    requests: Vec<codevetra_domain::DecisionRequestMetrics>,
-) -> RenamePlan {
-    let mut plan = with_unavailable(plan, error);
-    if let Some(evidence) = &mut plan.decision_triage {
-        evidence.requests = requests;
-    }
-    plan
 }
 
 fn symbol_state(plan: &RenamePlan) -> Value {
@@ -289,7 +294,7 @@ mod tests {
             std::future::ready(Ok(JevDecision {
                 usage: None,
                 metrics: Some(crate::decision_batch::fixture_request_metrics()),
-                model: JEV_MODEL.to_owned(),
+                model: codevetra_llm::JEV_MODEL.to_owned(),
                 answers,
             }))
         }

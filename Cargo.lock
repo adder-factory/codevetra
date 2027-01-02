@@ -944,6 +944,8 @@ dependencies = [
 name = "codevetra-mcp"
 version = "4.0.16"
 dependencies = [
+ "getrandom 0.4.3",
+ "jiff",
  "serde",
  "serde_json",
  "tokio",

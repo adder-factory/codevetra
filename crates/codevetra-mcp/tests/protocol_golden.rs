@@ -3,7 +3,7 @@
 use std::{error::Error, io, sync::Arc, time::Duration};
 
 use codevetra_mcp::{
-    BoxToolFuture, ConfigError, ErrorCode, MODERN_PROTOCOL_VERSION, ProtocolServer, ServerConfig,
+    BoxToolFuture, ConfigError, ErrorCode, ProtocolRevision, ProtocolServer, ServerConfig,
     ServerLimits, ServerLimitsInput, ServerMetadata, ToolAnnotations, ToolCall, ToolCallContext,
     ToolContractError, ToolDefinition, ToolDefinitionInput, ToolError, ToolErrorCode, ToolHandler,
     ToolProfile, ToolProfiles, ToolResult,
@@ -325,12 +325,12 @@ async fn initialize_initialized_and_ping_match_the_golden_wire_contract() -> Tes
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/list",
-            "params": {"_meta": {"progressToken": "legacy-progress"}}
+            "params": {"_meta": {"progressToken": "session-progress"}}
         }))
         .await?;
-    let legacy_list = connection.read_value().await?;
-    assert!(legacy_list["result"].get("resultType").is_none());
-    assert_eq!(tool_names(&legacy_list).len(), 6);
+    let session_list = connection.read_value().await?;
+    assert!(session_list["result"].get("resultType").is_none());
+    assert_eq!(tool_names(&session_list).len(), 6);
     connection.finish().await
 }
 
@@ -360,7 +360,7 @@ async fn initialize_advertises_only_explicit_validated_server_instructions() -> 
 }
 
 #[tokio::test]
-async fn modern_discovery_and_ping_are_stateless_cacheable_and_self_describing() -> TestResult {
+async fn discovery_is_stateless_cacheable_and_self_describing() -> TestResult {
     const INSTRUCTIONS: &str =
         "Check freshness first, inspect exact evidence, and run the repository gates.";
     let config = ServerConfig::new(
@@ -377,14 +377,14 @@ async fn modern_discovery_and_ping_are_stateless_cacheable_and_self_describing()
             "jsonrpc": "2.0",
             "id": "discover-1",
             "method": "server/discover",
-            "params": modern_params()
+            "params": stateless_params()
         }))
         .await?;
     let discovery = connection.read_value().await?;
     assert_eq!(discovery["result"]["resultType"], "complete");
     assert_eq!(
         discovery["result"]["supportedVersions"],
-        json!([MODERN_PROTOCOL_VERSION])
+        json!(ProtocolRevision::SUPPORTED)
     );
     assert_eq!(discovery["result"]["capabilities"], json!({"tools": {}}));
     assert_eq!(discovery["result"]["instructions"], INSTRUCTIONS);
@@ -395,30 +395,13 @@ async fn modern_discovery_and_ping_are_stateless_cacheable_and_self_describing()
         "codevetra"
     );
 
-    connection
-        .send(&json!({
-            "jsonrpc": "2.0",
-            "id": "ping-modern",
-            "method": "ping",
-            "params": {
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION,
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                }
-            }
-        }))
-        .await?;
-    let ping = connection.read_value().await?;
-    assert_eq!(ping["result"]["resultType"], "complete");
-    assert_eq!(
-        ping["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
-        "codevetra"
-    );
-
     connection.send(&initialize_request(2)).await?;
-    let legacy = connection.read_value().await?;
-    assert_eq!(legacy["result"]["protocolVersion"], DEFAULT_TEST_PROTOCOL);
-    assert!(legacy["result"].get("resultType").is_none());
+    let in_session = connection.read_value().await?;
+    assert_eq!(
+        in_session["result"]["protocolVersion"],
+        DEFAULT_TEST_PROTOCOL
+    );
+    assert!(in_session["result"].get("resultType").is_none());
     connection
         .send(&json!({
             "jsonrpc": "2.0",
@@ -433,7 +416,7 @@ async fn modern_discovery_and_ping_are_stateless_cacheable_and_self_describing()
 }
 
 #[tokio::test]
-async fn modern_tools_are_stable_cacheable_and_callable_without_initialize() -> TestResult {
+async fn stateless_tools_are_stable_cacheable_and_callable_without_initialize() -> TestResult {
     let server = test_server(
         ToolProfile::Core,
         ServerLimits::default(),
@@ -446,7 +429,7 @@ async fn modern_tools_are_stable_cacheable_and_callable_without_initialize() -> 
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/list",
-            "params": modern_params()
+            "params": stateless_params()
         }))
         .await?;
     let first = connection.read_value().await?;
@@ -465,12 +448,12 @@ async fn modern_tools_are_stable_cacheable_and_callable_without_initialize() -> 
         ]
     );
 
-    let mut call_params = modern_params();
+    let mut call_params = stateless_params();
     let call_object = call_params
         .as_object_mut()
-        .ok_or_else(|| io::Error::other("modern params were not an object"))?;
+        .ok_or_else(|| io::Error::other("stateless params were not an object"))?;
     call_object.insert("name".to_owned(), json!("codevetra_echo"));
-    call_object.insert("arguments".to_owned(), json!({"message": "modern"}));
+    call_object.insert("arguments".to_owned(), json!({"message": "stateless"}));
     connection
         .send(&json!({
             "jsonrpc": "2.0",
@@ -481,7 +464,7 @@ async fn modern_tools_are_stable_cacheable_and_callable_without_initialize() -> 
         .await?;
     let called = connection.read_value().await?;
     assert_eq!(called["result"]["resultType"], "complete");
-    assert_eq!(called["result"]["content"][0]["text"], "modern");
+    assert_eq!(called["result"]["content"][0]["text"], "stateless");
     assert_eq!(
         called["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
         "codevetra"
@@ -492,7 +475,7 @@ async fn modern_tools_are_stable_cacheable_and_callable_without_initialize() -> 
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/list",
-            "params": modern_params()
+            "params": stateless_params()
         }))
         .await?;
     let second = connection.read_value().await?;
@@ -506,7 +489,8 @@ async fn modern_tools_are_stable_cacheable_and_callable_without_initialize() -> 
 }
 
 #[tokio::test]
-async fn modern_request_metadata_and_versions_fail_closed_without_legacy_fallback() -> TestResult {
+async fn stateless_metadata_and_versions_fail_closed_without_falling_back_to_a_session()
+-> TestResult {
     let server = test_server(
         ToolProfile::Core,
         ServerLimits::default(),
@@ -521,7 +505,7 @@ async fn modern_request_metadata_and_versions_fail_closed_without_legacy_fallbac
             "method": "tools/list",
             "params": {
                 "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION
+                    "io.modelcontextprotocol/protocolVersion": ProtocolRevision::NEWEST
                 }
             }
         }))
@@ -537,7 +521,7 @@ async fn modern_request_metadata_and_versions_fail_closed_without_legacy_fallbac
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/list",
-            "params": modern_params_for("2099-01-01")
+            "params": stateless_params_for("2099-01-01")
         }))
         .await?;
     let unsupported = connection.read_value().await?;
@@ -549,7 +533,7 @@ async fn modern_request_metadata_and_versions_fail_closed_without_legacy_fallbac
     assert_eq!(unsupported["error"]["data"]["requested"], "2099-01-01");
     assert_eq!(
         unsupported["error"]["data"]["supported"],
-        json!([MODERN_PROTOCOL_VERSION])
+        json!(ProtocolRevision::SUPPORTED)
     );
 
     connection
@@ -1059,18 +1043,6 @@ fn public_configuration_and_schema_boundaries_reject_invalid_contracts() {
         Some(ConfigError::InvalidInstructions)
     );
     assert_eq!(
-        ServerConfig::default()
-            .with_protocol_version(MODERN_PROTOCOL_VERSION)
-            .err(),
-        Some(ConfigError::InvalidProtocolVersion)
-    );
-    assert_eq!(
-        ServerConfig::default()
-            .with_protocol_version("2025-11-25")
-            .err(),
-        Some(ConfigError::InvalidProtocolVersion)
-    );
-    assert_eq!(
         ServerLimits::new(
             ServerLimitsInput::new(127, 4_096, 1).with_request_deadline(Duration::from_secs(1)),
         ),
@@ -1177,11 +1149,11 @@ fn initialize_request(id: i64) -> Value {
     })
 }
 
-fn modern_params() -> Value {
-    modern_params_for(MODERN_PROTOCOL_VERSION)
+fn stateless_params() -> Value {
+    stateless_params_for(ProtocolRevision::NEWEST.as_str())
 }
 
-fn modern_params_for(protocol_version: &str) -> Value {
+fn stateless_params_for(protocol_version: &str) -> Value {
     json!({
         "_meta": {
             "io.modelcontextprotocol/protocolVersion": protocol_version,
