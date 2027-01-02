@@ -304,9 +304,15 @@ released. Packed replay destroys completed tables and returns only their freed
 allocation capacities through the original permit. Source manifests, working
 buffers, pending batches and the remaining completion reservation stay charged.
 CLI pending reservations are 512 MiB; this is not a process RSS limit.
-Cache/write-buffer policy is
-shared across column families. Snapshots preserve complete prior revisions
-while current publication proceeds.
+All project primaries in one process share one four-shard LRU cache for
+data, index and filter blocks. Existing stores pass a read-only catalog
+check with block caching disabled before joining that cache. Each database
+has a separate stalling write-buffer manager for all its column families.
+Memtables consume no block-cache capacity, and an idle project never has
+to flush for a peer.
+Snapshots preserve complete prior revisions while publication proceeds.
+RocksDB 11.14 usually creates and releases primary snapshots without the
+DB mutex. See [storage](../STORAGE-BACKENDS.md#ownership-and-concurrency).
 
 Source verification before/after publication detects concurrent edits. Watcher
 retries are bounded. Five generation capacity failures or five persistent
@@ -385,7 +391,9 @@ committed progress. Automatic failures remain visible in maintenance telemetry.
 ## BM25 and exact retrieval
 
 Exact identities, paths, references, and packed adjacency use native keyed
-records. BM25 stores exact field-aware term postings, forward document records,
+records. Point and range iterators reuse the last publication check for
+consecutive records from one sequence in the same immutable snapshot.
+BM25 stores exact field-aware term postings, forward document records,
 and complete weighted corpus statistics atomically with canonical documents.
 Sparse replacement updates only affected terms and statistics; deletion removes
 obsolete terms. Bootstrap derives postings from every canonical document. The
@@ -420,7 +428,8 @@ A shared owner cache retains readiness and at most one optional 64 MiB packed
 corpus. Its key includes the exact generation, validated model selector, and
 vector/summary epochs from one native snapshot. All corresponding mutations
 advance those epochs. Native pinned MultiGet reads batches through that same
-snapshot, with bounded native values and copied bytes. Only one builder is
+snapshot, with a single native owner for each batch and bounded native
+values and copied bytes. Only one builder is
 admitted, and a replacement waits until old readers release their corpus;
 busy or oversized acceleration falls back to exact streaming. Warm scoring
 still computes exact cosine distances with stable document-ID ties.

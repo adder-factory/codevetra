@@ -249,6 +249,8 @@ Limits and the reply format are in
 admin indexing and automatic biomarker refreshes under the same home.
 Slot waits use the existing index deadline
 and honor cancellation. Readers can still use the last complete generation.
+The process opening storage reads `CODEVETRA_ROCKSDB_MEMORY_MIB` once
+for its shared cache. See [owner memory](PERF-TUNING.md#owner-memory).
 See [persistent project owner](#persistent-project-owner) for configuration.
 
 A successful index lists omitted canonical source items in `skipped_items`.
@@ -1109,6 +1111,12 @@ and default to 1. Keep these defaults on an 8 GB host. Lookups and
 snapshot reads remain available during indexing. On `owner_busy`, retry
 the source scan after one second. Active watcher status includes
 `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`.
+Set `CODEVETRA_ROCKSDB_MEMORY_MIB` in the owner's environment to budget
+the RocksDB cache across all projects in that process (8–4096 MiB, default
+64). Invalid values warn once on stderr and use 64 MiB. Restart the owner
+to change it. Proxy settings cannot resize a live cache. `codevetra status`
+prints the serving process's cache target. In JSON use
+`autoSync.rocksdbMemoryMiB` even when auto-sync is disabled.
 See [owner memory](PERF-TUNING.md#owner-memory) for the stage and RSS
 records written by `watch --managed-log`.
 

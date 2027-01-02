@@ -205,6 +205,7 @@ impl Guidance {
             load.push("On `owner_busy`, wait one second before retrying the source scan.");
         }
         if self.has("status") {
+            load.push("Status reports the serving process's soft RocksDB block cache target in `autoSync.rocksdbMemoryMiB`.");
             load.push("Active watcher status reports `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`.");
         }
         load.push("Lookups can use the last complete revision during indexing.");
@@ -360,6 +361,11 @@ mod tests {
     fn assert_names_only(offered: &[ToolDefinition], read_only: bool, case: &str) {
         let guidance = Guidance::new(offered, read_only);
         let offered = names(offered);
+        assert_eq!(
+            guidance.playbook().contains("`autoSync.rocksdbMemoryMiB`"),
+            offered.contains("codevetra_status"),
+            "{case}"
+        );
         for text in [guidance.instructions(), guidance.playbook()] {
             let missing = named_tools(&text)
                 .difference(&offered)

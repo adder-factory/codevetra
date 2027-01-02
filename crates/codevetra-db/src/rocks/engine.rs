@@ -24,7 +24,7 @@ pub(super) const MAXIMUM_RECORD_BYTES: usize = 32 * 1_048_576;
 const META: &str = "default";
 
 // Process and on-disk resource budgets. Keep the write-buffer settings separate
-// from StorePolicy's shared cache/memtable admission limits.
+// from the process cache and each database's memtable target.
 const BACKGROUND_JOBS: i32 = 2;
 const OPEN_FILE_LIMIT: i32 = 256;
 const WAL_SIZE_LIMIT: u64 = 64 * 1_048_576;
@@ -47,6 +47,8 @@ pub(in crate::rocks) enum WalSync {
 mod writer;
 pub(in crate::rocks) use writer::RevisionSeal;
 mod lookup;
+mod memory;
+use memory::{shared_cache, write_buffers};
 mod opening;
 mod ownership;
 pub(in crate::rocks) use lookup::PointReaders;
@@ -176,6 +178,7 @@ struct Inner {
     // Fields drop in declaration order: destroy the native database before
     // explicitly unlocking, including when another process inherited the fd.
     _primary: ownership::PrimaryLock,
+    _cache: Arc<Cache>,
     identity: ContentDigest,
     mutation: RwLock<()>,
     stripes: [Mutex<()>; 256],
@@ -664,11 +667,21 @@ fn is_published(
     snapshot: &Snapshot<'_>,
     meta: &Arc<BoundColumnFamily<'_>>,
     sequence: u64,
+    last: &mut Option<(u64, bool)>,
 ) -> Result<bool> {
-    snapshot
+    // Each iterator belongs to one immutable snapshot. Hits and misses for
+    // consecutive rows of the same revision need only one native Get.
+    if let Some((cached, published)) = *last
+        && sequence == cached
+    {
+        return Ok(published);
+    }
+    let published = snapshot
         .get_cf(meta, published_key(sequence))
-        .map(|value| value.is_some())
-        .map_err(|_| operation("read_publication"))
+        .map_err(|_| operation("read_publication"))?
+        .is_some();
+    *last = Some((sequence, published));
+    Ok(published)
 }
 
 fn decode_value(bytes: &[u8]) -> Result<Option<&[u8]>> {
@@ -849,9 +862,8 @@ fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn database_options(policy: StorePolicy) -> (Options, Vec<ColumnFamilyDescriptor>) {
-    let cache = block_cache(policy.cache_bytes);
-    database_options_with_table(policy, &cache, &block_table(&cache))
+fn database_options(policy: StorePolicy, cache: &Cache) -> (Options, Vec<ColumnFamilyDescriptor>) {
+    database_options_with_table(&block_table(cache), &write_buffers(policy))
 }
 
 fn block_table(cache: &Cache) -> BlockBasedOptions {
@@ -863,15 +875,9 @@ fn block_table(cache: &Cache) -> BlockBasedOptions {
 }
 
 fn database_options_with_table(
-    policy: StorePolicy,
-    cache: &Cache,
     table: &BlockBasedOptions,
+    buffers: &WriteBufferManager,
 ) -> (Options, Vec<ColumnFamilyDescriptor>) {
-    let buffers = WriteBufferManager::new_write_buffer_manager_with_cache(
-        policy.memtable_bytes,
-        true,
-        cache.clone(),
-    );
     let mut options = Options::default();
     options.create_if_missing(true);
     options.create_missing_column_families(true);
@@ -892,19 +898,20 @@ fn database_options_with_table(
     options.set_max_log_file_size(LOG_SIZE_LIMIT);
     options.set_max_manifest_file_size(MANIFEST_SIZE_LIMIT);
     options.set_log_level(LogLevel::Warn);
-    options.set_write_buffer_manager(&buffers);
+    options.set_write_buffer_manager(buffers);
     let families = family_names()
         .map(|name| {
             let mut family = Options::default();
             if name == META {
                 family.set_merge_operator_associative("cartograph_u64_add_v1", merge_counter);
+                family.set_memtable_batch_lookup_optimization(true);
             }
             family.set_compression_type(DBCompressionType::Lz4);
             family.set_bottommost_compression_type(DBCompressionType::Zstd);
             family.set_level_compaction_dynamic_level_bytes(true);
             family.set_write_buffer_size(FAMILY_WRITE_BUFFER_BYTES);
             family.set_max_write_buffer_number(FAMILY_WRITE_BUFFERS);
-            family.set_write_buffer_manager(&buffers);
+            family.set_write_buffer_manager(buffers);
             family.set_block_based_table_factory(table);
             ColumnFamilyDescriptor::new(name, family)
         })

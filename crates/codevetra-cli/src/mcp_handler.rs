@@ -2633,7 +2633,13 @@ impl ProjectRuntimeCache {
             .runtimes
             .get(root)
             .and_then(|entry| entry.auto_sync.as_ref())
-            .map_or_default(ProjectAutoSync::status)
+            .map_or_else(
+                || AutoSyncStatus {
+                    rocksdb_memory_mib: codevetra_db::rocks::StorePolicy::default().cache_mib(),
+                    ..AutoSyncStatus::default()
+                },
+                ProjectAutoSync::status,
+            )
     }
 
     /// Resolve a client path to its project without opening or creating anything.

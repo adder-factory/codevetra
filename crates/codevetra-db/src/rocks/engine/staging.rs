@@ -117,7 +117,7 @@ impl ProjectStore {
             }
             let reader = readers
                 .entry(change.collection)
-                .or_insert_with(|| snapshot.raw_iterator_cf(&family));
+                .or_insert_with(|| snapshot.raw_iterator_cf(&family).into());
             let prior = published.read_from(reader, &change.key, &mut budget)?;
             let claim_key = claim_key(revision.sequence, change);
             if published.has_unchanged_claim(&claim_key, &mut budget)? {

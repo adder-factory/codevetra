@@ -408,6 +408,12 @@ impl<'store> RetentionPass<'store, '_> {
         let start = traversal.cursor.resume.clone().unwrap_or_default();
         let mut options = ReadOptions::default();
         options.fill_cache(false);
+        let mut reader = VersionReader {
+            snapshot: &self.snapshot,
+            meta: &meta,
+            family,
+            publication: None,
+        };
         for entry in self.snapshot.iterator_cf_opt(
             family,
             options,
@@ -428,12 +434,7 @@ impl<'store> RetentionPass<'store, '_> {
             ) {
                 return Ok(false);
             }
-            VersionReader {
-                snapshot: &self.snapshot,
-                meta: &meta,
-                family,
-            }
-            .visit(
+            reader.visit(
                 traversal,
                 VersionRecord {
                     encoded_key: &encoded_key,
@@ -542,11 +543,12 @@ struct VersionReader<'read, 'store> {
     snapshot: &'read Snapshot<'store>,
     meta: &'read Arc<BoundColumnFamily<'store>>,
     family: &'read Arc<BoundColumnFamily<'store>>,
+    publication: Option<(u64, bool)>,
 }
 
 impl VersionReader<'_, '_> {
     fn visit(
-        &self,
+        &mut self,
         traversal: &mut VersionTraversal,
         record: VersionRecord<'_>,
         budget: &mut ReadBudget,
@@ -565,7 +567,7 @@ impl VersionReader<'_, '_> {
             batch,
             decrements,
         } = traversal;
-        let published = is_published(self.snapshot, self.meta, sequence)?;
+        let published = is_published(self.snapshot, self.meta, sequence, &mut self.publication)?;
         if super::lifecycle::remove_version(published, sequence, &cursor.anchor) {
             batch.delete_cf(self.family, encoded_key);
             decrement(decrements, sequence)?;
