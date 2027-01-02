@@ -9,7 +9,7 @@ if [[ -z "$STAGE" || -z "$BINARY" || ! -d "$STAGE" || ! -f "$BINARY" ]]; then
   exit 2
 fi
 
-EXPECTED_FILES=$'ACKNOWLEDGEMENTS.md\nLICENSE\nREADME.md\nbin/codevetra\nshare/codevetra/NATIVE-STORAGE-NOTICE.md\nshare/codevetra/THIRD-PARTY-STORAGE-LICENSES.txt'
+EXPECTED_FILES=$'ACKNOWLEDGEMENTS.md\nLICENSE\nREADME.md\nbin/codevetra\nshare/codevetra/NATIVE-STORAGE-NOTICE.md\nshare/codevetra/THIRD-PARTY-STORAGE-LICENSES.txt\nshare/man/man1/codevetra.1'
 ACTUAL_FILES="$(cd "$STAGE" && find . -type f -print | sed 's#^./##' | LC_ALL=C sort)"
 if [[ "$ACTUAL_FILES" != "$EXPECTED_FILES" ]]; then
   echo "release archive allowlist mismatch" >&2
@@ -19,6 +19,12 @@ fi
 
 if find "$STAGE" -type l -print -quit | grep -q .; then
   echo "release stage contains a symbolic link" >&2
+  exit 1
+fi
+
+MANUAL="$STAGE/share/man/man1/codevetra.1"
+if ! grep -q '^\.TH ' "$MANUAL" || ! "$BINARY" man | cmp -s - "$MANUAL"; then
+  echo "release manual does not match the built command tree" >&2
   exit 1
 fi
 

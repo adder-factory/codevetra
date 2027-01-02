@@ -52,6 +52,7 @@ use url::Url;
 mod auto_sync;
 mod backend;
 mod byte_format;
+mod cli_help;
 mod completions;
 mod error_codes;
 mod generated_cli;
@@ -60,8 +61,10 @@ mod graph_export;
 mod host;
 mod install;
 mod llm_commands;
+mod manual;
 mod mcp_budget;
 mod mcp_handler;
+mod operator_args;
 mod project_admission;
 mod rocks_cli;
 mod supervised_index;
@@ -70,6 +73,7 @@ mod watch_policy;
 
 use byte_format::format_binary_bytes;
 use graph_export::{DEFAULT_NODE_LIMIT, GraphExportFormat};
+use operator_args::ProjectPath;
 use project_admission::SyncAdmission;
 use supervised_index::{CancellableIndex, IndexSupervision, InterruptForwarding};
 
@@ -113,7 +117,7 @@ enum Command {
     /// Preserve native project identity after moving its physical checkout directory.
     Relocate {
         /// Existing relocated project; migrate legacy state names first and stop its owner.
-        #[arg(long, default_value = ".")]
+        #[arg(short = 'p', long, default_value = ".")]
         project_path: PathBuf,
         /// Previous absolute canonical path, before the directory was moved.
         #[arg(long)]
@@ -125,7 +129,7 @@ enum Command {
     /// Explicitly migrate legacy project names while preserving the existing data and owner lock.
     MigrateName {
         /// Initialized project root. Stop its existing host before migration.
-        #[arg(long, default_value = ".")]
+        #[arg(short = 'p', long, default_value = ".")]
         project_path: PathBuf,
         /// Output format.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -139,11 +143,10 @@ enum Command {
     /// Atomically publish a native source generation and report skipped canonical items.
     ///
     /// If another process holds the project store, retry for up to five minutes.
-    #[command(alias = "quickstart")]
+    #[command(visible_alias = "quickstart")]
     Index {
-        /// Existing project root to index.
-        #[arg(default_value = ".")]
-        project_path: PathBuf,
+        #[command(flatten)]
+        project_path: ProjectPath,
         /// Maximum native workers; the corpus-aware selector may use fewer.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=16))]
         workers: Option<u16>,
@@ -178,7 +181,12 @@ enum Command {
         #[arg(default_value = ".")]
         project_path: PathBuf,
         /// Existing project root, as an alternative to the positional path.
-        #[arg(short = 'p', long = "project-path", conflicts_with = "project_path")]
+        #[arg(
+            short = 'p',
+            long = "project-path",
+            value_name = "PATH",
+            conflicts_with = "project_path"
+        )]
         project_path_flag: Option<PathBuf>,
         /// Also report a linked Git worktree of this project, read live next to its index.
         #[arg(long)]
@@ -204,9 +212,8 @@ enum Command {
     },
     /// Embed missing documents in a published generation through the configured endpoint.
     Embed {
-        /// Existing indexed project whose search documents should be embedded.
-        #[arg(default_value = ".")]
-        project_path: PathBuf,
+        #[command(flatten)]
+        project_path: ProjectPath,
         /// Maximum concurrent endpoint/database batches.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=16))]
         workers: Option<u16>,
@@ -216,9 +223,8 @@ enum Command {
     },
     /// Probe the configured embedding model and report native semantic readiness.
     EmbeddingStatus {
-        /// Existing indexed project whose semantic coverage should be checked.
-        #[arg(default_value = ".")]
-        project_path: PathBuf,
+        #[command(flatten)]
+        project_path: ProjectPath,
         /// Output format for humans or automation.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -389,7 +395,7 @@ enum Command {
         #[arg(long)]
         allow_stale: bool,
         /// Existing project root whose current symbol should be read.
-        #[arg(long, default_value = ".")]
+        #[arg(short = 'p', long, default_value = ".")]
         project_path: PathBuf,
         /// Output format for humans or automation.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -487,12 +493,14 @@ enum Command {
         /// Existing indexed project.
         #[arg(short = 'p', long, default_value = ".")]
         project_path: PathBuf,
+        /// Output format for humans or automation.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
     /// Re-index only when source state is dirty or the current generation is stale.
     SyncIfDirty {
-        /// Existing indexed project.
-        #[arg(default_value = ".")]
-        path: PathBuf,
+        #[command(flatten)]
+        path: ProjectPath,
         /// Suppress hook-friendly output.
         #[arg(short = 'q', long)]
         quiet: bool,
@@ -502,9 +510,8 @@ enum Command {
     },
     /// Install managed Git hooks that keep the CodeVetra index fresh.
     InstallHooks {
-        /// Existing Git working tree.
-        #[arg(default_value = ".")]
-        path: PathBuf,
+        #[command(flatten)]
+        path: ProjectPath,
         /// Comma-separated hooks: post-merge, post-checkout, post-rewrite.
         #[arg(long)]
         hooks: Option<String>,
@@ -532,25 +539,44 @@ enum Command {
         /// Number of largest tool schemas to list.
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(0..=100))]
         top: u16,
-        /// Print structured JSON.
+        /// Print structured JSON. Takes precedence over --format.
         #[arg(long)]
         json: bool,
+        /// Output format for humans or automation.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
     /// Print shell completion setup.
-    #[command(alias = "completion")]
+    #[command(visible_alias = "completion")]
     Completions {
         /// Target shell.
         #[arg(value_enum)]
         shell: completions::CompletionShell,
+        /// Output format for humans or automation.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
     /// Internal dynamic shell-completion helper.
     #[command(name = "__complete", hide = true, trailing_var_arg = true)]
     CompleteInternal {
+        /// Older PowerShell versions drop empty native arguments.
+        #[arg(long)]
+        new_word: bool,
         #[arg(allow_hyphen_values = true)]
         words: Vec<String>,
     },
     /// Print the complete coding-agent workflow and tool-routing guide.
-    Guide,
+    Guide {
+        /// Output format for humans or automation.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Write the complete section 1 manual in roff for man(1).
+    Man {
+        /// Output format for humans or automation.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
     /// Configure, install, and exercise optional OpenAI-compatible LLM tiers.
     Llm {
         #[command(subcommand)]
@@ -560,7 +586,7 @@ enum Command {
     #[command(name = "setup", hide = true)]
     Setup(llm_commands::InstallArguments),
     /// Check for a release or complete the safe project upgrade sequence.
-    #[command(alias = "update")]
+    #[command(visible_alias = "update")]
     Upgrade {
         /// Install, reconcile the project, repair owned MCP pins, and verify freshness. Restart an outdated owner and rerun to resume.
         #[arg(long)]
@@ -568,8 +594,11 @@ enum Command {
         /// Output structured JSON.
         #[arg(short = 'j', long)]
         json: bool,
+        /// Output format for humans or automation.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
         /// Existing project to audit or reconcile with the installed release.
-        #[arg(long, default_value = ".")]
+        #[arg(short = 'p', long, default_value = ".")]
         project_path: PathBuf,
     },
     /// Configure CodeVetra for one or more coding-agent hosts.
@@ -582,7 +611,7 @@ enum Command {
               default_value_if("remote", clap::builder::ArgPredicate::IsPresent, Some("local")))]
         location: InstallLocation,
         /// Existing project root to expose through the MCP server.
-        #[arg(long, default_value = ".")]
+        #[arg(short = 'p', long, default_value = ".")]
         project_path: PathBuf,
         /// Use non-interactive defaults: global, auto-detected targets, permissions enabled.
         #[arg(short = 'y', long)]
@@ -618,7 +647,7 @@ enum Command {
         #[arg(short = 'l', long, value_enum, default_value_t = InstallLocation::Global)]
         location: InstallLocation,
         /// Existing project root containing the registration.
-        #[arg(long, default_value = ".")]
+        #[arg(short = 'p', long, default_value = ".")]
         project_path: PathBuf,
         /// Output format for humans or automation.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -684,9 +713,8 @@ enum Command {
     },
     /// Verify native storage, the current graph, and retrieval readiness.
     Doctor {
-        /// Existing project root whose native storage and readiness should be checked.
-        #[arg(default_value = ".")]
-        project_path: PathBuf,
+        #[command(flatten)]
+        project_path: ProjectPath,
         /// Repair safe local gaps: create private state and install/configure missing minimal LLM tiers.
         #[arg(long)]
         fix: bool,
@@ -1007,7 +1035,8 @@ enum McpServeSync {
 
 #[derive(Debug, Args)]
 struct PruneArguments {
-    #[arg(long, default_value = ".")]
+    /// Project root.
+    #[arg(short = 'p', long, default_value = ".")]
     project_path: PathBuf,
     #[arg(long, default_value_t = 2, value_parser=clap::value_parser!(u8).range(0..=32))]
     keep_superseded: u8,
@@ -1024,7 +1053,8 @@ struct PruneArguments {
 
 #[derive(Debug, Args)]
 struct DatabaseUsageArguments {
-    #[arg(long, default_value = ".")]
+    /// Project root.
+    #[arg(short = 'p', long, default_value = ".")]
     project_path: PathBuf,
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
@@ -1172,7 +1202,7 @@ async fn run_index_command(command: Command) -> Result<ExitCode, String> {
             format,
         } => {
             run_index(IndexArguments {
-                project_path,
+                project_path: project_path.into_path(),
                 workers,
                 force,
                 exclude,
@@ -1208,11 +1238,11 @@ async fn run_index_command(command: Command) -> Result<ExitCode, String> {
             project_path,
             workers,
             format,
-        } => run_embed(project_path, workers, format).await,
+        } => run_embed(project_path.into_path(), workers, format).await,
         Command::EmbeddingStatus {
             project_path,
             format,
-        } => run_embedding_status(project_path, format).await,
+        } => run_embedding_status(project_path.into_path(), format).await,
         _ => Err("internal index command routing failed".to_owned()),
     }
 }
@@ -1520,7 +1550,7 @@ async fn run_runtime_operator_command(command: Command) -> Result<ExitCode, Stri
             format,
         } => {
             run_doctor(DoctorRunInput {
-                project_path,
+                project_path: project_path.into_path(),
                 fix,
                 skip_project_checks: no_project_checks,
                 format: if json { OutputFormat::Json } else { format },
@@ -1531,8 +1561,16 @@ async fn run_runtime_operator_command(command: Command) -> Result<ExitCode, Stri
         Command::Upgrade {
             apply,
             json,
+            format,
             project_path,
-        } => run_upgrade_command(apply, json, project_path).await,
+        } => {
+            run_upgrade_command(
+                apply,
+                json || matches!(format, OutputFormat::Json),
+                project_path,
+            )
+            .await
+        }
         command => run_auxiliary_operator_command(command).await,
     }
 }
@@ -1573,8 +1611,10 @@ async fn run_auxiliary_operator_command(command: Command) -> Result<ExitCode, St
             model_id,
             allow_stale,
             project_path,
+            format,
         } => {
             run_similar_command(SimilarCommandInput {
+                format,
                 symbol,
                 k,
                 min_score,
@@ -1589,7 +1629,7 @@ async fn run_auxiliary_operator_command(command: Command) -> Result<ExitCode, St
             path,
             quiet,
             max_file_size,
-        } => run_sync_if_dirty(path, quiet, max_file_size.as_deref()).await,
+        } => run_sync_if_dirty(path.into_path(), quiet, max_file_size.as_deref()).await,
         Command::InstallHooks {
             path,
             hooks,
@@ -1597,7 +1637,7 @@ async fn run_auxiliary_operator_command(command: Command) -> Result<ExitCode, St
             remove,
             dry_run,
         } => run_install_hooks_command(&git_hooks::InstallHooksRequest {
-            project_path: path,
+            project_path: path.into_path(),
             hooks,
             command,
             remove,
@@ -1609,31 +1649,51 @@ async fn run_auxiliary_operator_command(command: Command) -> Result<ExitCode, St
             disable_tool,
             top,
             json,
+            format,
         } => run_mcp_budget_command(&McpBudgetCommandInput {
             profile,
             no_write_tools,
             disable_tool,
             top,
-            json,
+            json: json || matches!(format, OutputFormat::Json),
         }),
-        Command::Completions { shell } => {
-            print!("{}", completions::render_script(shell));
-            Ok(ExitCode::SUCCESS)
+        Command::Llm { command } => llm_commands::run(command).await,
+        command => run_document_command(command),
+    }
+}
+
+fn run_document_command(command: Command) -> Result<ExitCode, String> {
+    match command {
+        Command::Completions { shell, format } => {
+            print_document(completions::render_script(shell), format)
         }
-        Command::CompleteInternal { words } => {
+        Command::CompleteInternal {
+            mut words,
+            new_word,
+        } => {
+            if new_word {
+                words.push(String::new());
+            }
             let command = generated_cli::command()?;
-            for candidate in completions::complete(&command, &words) {
+            for candidate in completions::complete(command, &words) {
                 println!("{candidate}");
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Guide => {
-            print!("{AGENT_PLAYBOOK}");
-            Ok(ExitCode::SUCCESS)
+        Command::Guide { format } => print_document(AGENT_PLAYBOOK, format),
+        Command::Man { format } => {
+            print_document(&manual::render(generated_cli::command()?)?, format)
         }
-        Command::Llm { command } => llm_commands::run(command).await,
         _ => Err("internal operator command routing failed".to_owned()),
     }
+}
+
+fn print_document(text: &str, format: OutputFormat) -> Result<ExitCode, String> {
+    match format {
+        OutputFormat::Text => print!("{text}"),
+        OutputFormat::Json => print_serialized(&serde_json::json!({"text": text}), format)?,
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 struct GraphExportCommandInput {
@@ -1647,6 +1707,7 @@ struct GraphExportCommandInput {
 }
 
 struct SimilarCommandInput {
+    format: OutputFormat,
     symbol: String,
     k: u16,
     min_score: f64,
@@ -1732,7 +1793,13 @@ async fn run_similar_command(input: SimilarCommandInput) -> Result<ExitCode, Str
     if let Some(model_id) = input.model_id {
         arguments.insert("modelId".to_owned(), Value::String(model_id));
     }
-    generated_cli::run_direct("codevetra_graph", input.project_path, arguments).await
+    generated_cli::run_direct(
+        "codevetra_graph",
+        input.project_path,
+        arguments,
+        input.format,
+    )
+    .await
 }
 
 fn run_install_hooks_command(request: &git_hooks::InstallHooksRequest) -> Result<ExitCode, String> {
@@ -5934,7 +6001,7 @@ mod tests {
                 supervised,
                 format,
             } => {
-                assert_eq!(project_path, PathBuf::from("workspace"));
+                assert_eq!(project_path.into_path(), PathBuf::from("workspace"));
                 assert_eq!(workers, Some(4));
                 assert!(force);
                 assert_eq!(exclude, [] as [String; 0]);
@@ -5962,7 +6029,12 @@ mod tests {
 
         let guide = Cli::try_parse_from(["codevetra", "guide"])
             .unwrap_or_else(|error| panic!("guide CLI did not parse: {error}"));
-        assert_matches!(guide.command, Command::Guide);
+        assert_matches!(
+            guide.command,
+            Command::Guide {
+                format: OutputFormat::Text
+            }
+        );
 
         let serve = Cli::try_parse_from([
             "codevetra",

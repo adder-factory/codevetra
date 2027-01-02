@@ -1,13 +1,30 @@
 use codevetra_agent::{IndexFailure, PipelineFailureReason, PipelineStage, ProjectError};
 use serde::Serialize;
 
-/// Exit statuses of the `codevetra` process, documented in `docs/CLI-REFERENCE.md`.
 /// The command line or input was rejected, or the operation failed.
 pub(crate) const EXIT_FAILURE: u8 = 1;
 /// The report of `doctor`, `setup` or `llm install` is not ready.
 pub(crate) const EXIT_NOT_READY: u8 = 2;
 /// The command needs an existing index, found none for its path and created nothing.
 pub(crate) const EXIT_NOT_INITIALIZED: u8 = 3;
+
+/// Process contract shared by the manual and the CLI reference. The entry
+/// point maps clap errors to status 1, reserving 2 for readiness reports.
+pub(crate) const EXIT_STATUSES: [(u8, &str); 4] = [
+    (0, "Success, including help and version output"),
+    (
+        EXIT_FAILURE,
+        "Rejected command line or input, or failed operation",
+    ),
+    (
+        EXIT_NOT_READY,
+        "Readiness report failed for doctor, setup or llm install",
+    ),
+    (
+        EXIT_NOT_INITIALIZED,
+        "Required index missing, no state created",
+    ),
+];
 
 pub(crate) const GENERATION_CAPACITY_LIMIT: &str = "maxGenerationBytes";
 pub(crate) const GENERATION_CAPACITY_SCOPE: &str = "codevetra_process";

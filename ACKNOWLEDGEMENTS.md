@@ -22,7 +22,9 @@ The native executable uses these principal projects:
 | [Tokio](https://tokio.rs/) | MIT | Bounded asynchronous runtime, process supervision, deadlines, and cancellation |
 | [rust-rocksdb](https://github.com/zaidoon1/rust-rocksdb) | Apache-2.0 | Rust binding for the embedded RocksDB engine |
 | [Serde](https://serde.rs/) / [serde_json](https://github.com/serde-rs/json) | MIT OR Apache-2.0 | Validated JSON protocol and persistence boundaries |
-| [clap](https://github.com/clap-rs/clap) | MIT OR Apache-2.0 | Native CLI parsing and help |
+| [clap, clap_complete and clap_mangen](https://github.com/clap-rs/clap) | MIT OR Apache-2.0 | CLI parsing, help, dynamic completion and manual generation |
+| [roff](https://github.com/rust-cli/roff-rs) | MIT OR Apache-2.0 | Section 1 manual formatting |
+| [is_executable](https://github.com/fitzgen/is_executable) | MIT OR Apache-2.0 | Dependency of the completion engine |
 | [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) | MIT | Incremental concrete syntax parsing |
 | [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | Stable identities, source revisions, and logical generation digests |
 | [reqwest](https://github.com/seanmonstar/reqwest) | MIT OR Apache-2.0 | HTTP client for optional LLM, embedding, and Jev providers and for `codevetra upgrade` release downloads |

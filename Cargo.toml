@@ -87,6 +87,10 @@ clap = { version = "4.6.10", default-features = false, features = [
   "suggestions",
   "usage",
 ] }
+# The unstable-dynamic API and candidates can change even on a patch bump.
+# Keep this exact and rerun the shell checks in docs/BUILD-PERFORMANCE.md.
+clap_complete = { version = "=4.6.12", default-features = false, features = ["unstable-dynamic"] }
+clap_mangen = "=0.3.4"
 getrandom = "0.4.3"
 ignore = "0.4.35"
 itoa = "=1.0.19"

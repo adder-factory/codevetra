@@ -1,3 +1,4 @@
+use crate::operator_args::ProjectReport;
 use std::{
     collections::BTreeMap,
     env, fmt,
@@ -52,9 +53,8 @@ pub(super) enum LlmCommand {
 
 #[derive(Args)]
 pub(super) struct SetupArguments {
-    /// Existing project root.
-    #[arg(default_value = ".")]
-    path: PathBuf,
+    #[command(flatten)]
+    report: ProjectReport,
     /// Apply a preset non-interactively; omit for the interactive detector.
     #[arg(long, value_enum)]
     preset: Option<SetupPreset>,
@@ -100,9 +100,6 @@ pub(super) struct SetupArguments {
     /// Apply the detected recommendation without prompting.
     #[arg(long)]
     yes: bool,
-    /// Print structured JSON.
-    #[arg(long)]
-    json: bool,
 }
 
 /// Redacts the endpoint, which may carry URL credentials, and counts the CLI
@@ -111,7 +108,7 @@ impl fmt::Debug for SetupArguments {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SetupArguments")
-            .field("path", &self.path)
+            .field("path", &self.report.path())
             .field("preset", &self.preset)
             .field("tier", &self.tier)
             .field("endpoint", &self.endpoint.as_ref().map(|_| "<redacted>"))
@@ -126,7 +123,7 @@ impl fmt::Debug for SetupArguments {
             .field("jev_features", &self.jev_features)
             .field("minimal", &self.minimal)
             .field("yes", &self.yes)
-            .field("json", &self.json)
+            .field("json", &self.report.json())
             .finish()
     }
 }
@@ -237,15 +234,11 @@ impl SetupCredentialArguments {
 
 #[derive(Debug, Args)]
 pub(super) struct SmokeArguments {
-    /// Existing project root.
-    #[arg(default_value = ".")]
-    path: PathBuf,
+    #[command(flatten)]
+    report: ProjectReport,
     /// Per-tier request deadline in milliseconds.
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS, value_parser = clap::value_parser!(u64).range(1..=MAXIMUM_TIMEOUT_MS))]
     timeout_ms: u64,
-    /// Print structured JSON instead of Markdown.
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -260,9 +253,8 @@ struct ModelInstallFlags {
 
 #[derive(Debug, Args)]
 pub(super) struct MigrateCredentialsArguments {
-    /// Existing project root.
-    #[arg(default_value = ".")]
-    path: PathBuf,
+    #[command(flatten)]
+    report: ProjectReport,
     /// Override a tier's target variable, for example `summarize=MY_API_KEY`.
     #[arg(long = "tier-env", value_parser = parse_tier_environment_override)]
     tier_environments: Vec<TierEnvironmentOverride>,
@@ -272,8 +264,6 @@ pub(super) struct MigrateCredentialsArguments {
     /// Exact phrase required with --apply: migrate-inline-credentials.
     #[arg(long, requires = "apply")]
     confirm: Option<String>,
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -576,8 +566,9 @@ fn run_migrate_credentials(arguments: MigrateCredentialsArguments) -> Result<Exi
         .into_iter()
         .map(|override_| (override_.tier, override_.environment))
         .collect::<Vec<_>>();
-    let report = migrate_project_inline_credentials(&arguments.path, &overrides, arguments.apply)
-        .map_err(|error| error.to_string())?;
+    let report =
+        migrate_project_inline_credentials(arguments.report.path(), &overrides, arguments.apply)
+            .map_err(|error| error.to_string())?;
     let blocked = report.candidates.iter().any(|entry| {
         matches!(
             entry.status,
@@ -586,7 +577,7 @@ fn run_migrate_credentials(arguments: MigrateCredentialsArguments) -> Result<Exi
                 | ProjectCredentialMigrationStatus::UnsupportedProvider
         )
     });
-    if arguments.json {
+    if arguments.report.json() {
         print_json(&report)?;
     } else {
         render_credential_migration(&report);
@@ -708,7 +699,7 @@ async fn run_setup(arguments: SetupArguments) -> Result<ExitCode, String> {
     let (inputs, cleared) = setup_inputs(&arguments, preset)?;
     let applied = preset != SetupPreset::Skip;
     let credential_actions = if applied {
-        write_project_llm_configuration_with_report(&arguments.path, &inputs, &cleared)
+        write_project_llm_configuration_with_report(arguments.report.path(), &inputs, &cleared)
             .map_err(|error| error.to_string())?
             .credential_actions
     } else {
@@ -724,8 +715,14 @@ async fn run_setup(arguments: SetupArguments) -> Result<ExitCode, String> {
         next_steps: if applied {
             vec![
                 "Start or restart the configured provider processes.".to_owned(),
-                format!("Run `codevetra llm smoke {}`.", arguments.path.display()),
-                format!("Run `codevetra doctor {}`.", arguments.path.display()),
+                format!(
+                    "Run `codevetra llm smoke {}`.",
+                    arguments.report.path().display()
+                ),
+                format!(
+                    "Run `codevetra doctor {}`.",
+                    arguments.report.path().display()
+                ),
             ]
         } else {
             vec![
@@ -734,7 +731,7 @@ async fn run_setup(arguments: SetupArguments) -> Result<ExitCode, String> {
             ]
         },
     };
-    if arguments.json {
+    if arguments.report.json() {
         print_json(&report)?;
     } else {
         println!(
@@ -1195,22 +1192,15 @@ fn render_detection(detected: &[DetectedEndpoint], recommended: SetupPreset) {
 async fn run_smoke(arguments: SmokeArguments) -> Result<ExitCode, String> {
     let started = Instant::now();
     let timeout = Duration::from_millis(arguments.timeout_ms);
+    let project = arguments.report.path();
     let (embedding, summarize, ask, local, classify, rerank, decision) = tokio::join!(
-        smoke_embedding(&arguments.path, timeout),
-        smoke_chat(ChatSmokeRequest::new(
-            &arguments.path,
-            SUMMARIZE_SMOKE,
-            timeout,
-        )),
-        smoke_chat(ChatSmokeRequest::new(&arguments.path, ASK_SMOKE, timeout,)),
-        smoke_chat(ChatSmokeRequest::new(&arguments.path, LOCAL_SMOKE, timeout,)),
-        smoke_chat(ChatSmokeRequest::new(
-            &arguments.path,
-            CLASSIFY_SMOKE,
-            timeout,
-        )),
-        smoke_rerank(&arguments.path, timeout),
-        smoke_jev(&arguments.path, timeout),
+        smoke_embedding(project, timeout),
+        smoke_chat(ChatSmokeRequest::new(project, SUMMARIZE_SMOKE, timeout,)),
+        smoke_chat(ChatSmokeRequest::new(project, ASK_SMOKE, timeout,)),
+        smoke_chat(ChatSmokeRequest::new(project, LOCAL_SMOKE, timeout,)),
+        smoke_chat(ChatSmokeRequest::new(project, CLASSIFY_SMOKE, timeout,)),
+        smoke_rerank(project, timeout),
+        smoke_jev(project, timeout),
     );
     let rows = vec![embedding, summarize, ask, local, classify, rerank, decision];
     let overall_status = overall_smoke_status(&rows);
@@ -1219,7 +1209,7 @@ async fn run_smoke(arguments: SmokeArguments) -> Result<ExitCode, String> {
         rows,
         duration_ms: elapsed_ms(started),
     };
-    if arguments.json {
+    if arguments.report.json() {
         print_json(&report)?;
     } else {
         render_smoke(&report);
@@ -1508,7 +1498,7 @@ async fn run_install(arguments: InstallArguments) -> Result<ExitCode, String> {
         doctor,
         next_steps: install_next_steps(&project, model_state.config_written),
     };
-    render_install_report(&report, arguments.json)?;
+    render_install_report(&report, arguments.report.json())?;
     Ok(if report.doctor.ready {
         ExitCode::SUCCESS
     } else {
@@ -1518,7 +1508,8 @@ async fn run_install(arguments: InstallArguments) -> Result<ExitCode, String> {
 
 fn prepare_install_project(arguments: &InstallArguments) -> Result<PathBuf, String> {
     let project = arguments
-        .path
+        .report
+        .path()
         .canonicalize()
         .map_err(|_| "LLM install project path must be an existing directory".to_owned())?;
     if !project.is_dir() {
@@ -1719,7 +1710,7 @@ mod tests {
 
     fn setup_arguments(path: &Path) -> SetupArguments {
         SetupArguments {
-            path: path.to_path_buf(),
+            report: ProjectReport::fixture(path, false),
             preset: None,
             tier: None,
             endpoint: None,
@@ -1739,7 +1730,6 @@ mod tests {
             jev_features: None,
             minimal: false,
             yes: false,
-            json: false,
         }
     }
 
@@ -1828,29 +1818,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir failed: {error}"));
         std::fs::create_dir(root.path().join(".codevetra"))
             .unwrap_or_else(|error| panic!("state directory failed: {error}"));
-        let arguments = SetupArguments {
-            path: root.path().to_path_buf(),
-            preset: None,
-            tier: None,
-            endpoint: None,
-            model: None,
-            command: None,
-            command_args: Vec::new(),
-            input: None,
-            prompt_template: None,
-            response_format: None,
-            response_path: None,
-            credentials: SetupCredentialArguments {
-                api_key_env: None,
-                api_key_command: None,
-                api_key_args: Vec::new(),
-                clear_credentials: false,
-            },
-            jev_features: None,
-            minimal: false,
-            yes: false,
-            json: false,
-        };
+        let arguments = setup_arguments(root.path());
         let (bridge, bridge_cleared) = hybrid_claude_inputs(&arguments)
             .unwrap_or_else(|error| panic!("bridge preset failed: {error}"));
         assert_eq!(bridge.len(), 5);
@@ -2071,7 +2039,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir failed: {error}"));
         let mut setup = setup_arguments(root.path());
         setup.preset = Some(SetupPreset::Skip);
-        setup.json = true;
+        setup.report = ProjectReport::fixture(root.path(), true);
         assert_eq!(
             run(LlmCommand::Setup(Box::new(setup))).await,
             Ok(ExitCode::SUCCESS)
@@ -2080,9 +2048,8 @@ mod tests {
 
         assert_eq!(
             run(LlmCommand::Smoke(SmokeArguments {
-                path: root.path().to_path_buf(),
+                report: ProjectReport::fixture(root.path(), false),
                 timeout_ms: 50,
-                json: false,
             }))
             .await,
             Ok(ExitCode::FAILURE)
@@ -2256,9 +2223,8 @@ mod tests {
 
 #[derive(Debug, Args)]
 pub(super) struct InstallArguments {
-    /// Existing project root.
-    #[arg(default_value = ".")]
-    path: PathBuf,
+    #[command(flatten)]
+    report: ProjectReport,
     #[command(flatten)]
     models: ModelInstallFlags,
     /// Model directory (defaults to ~/.codevetra/models).
@@ -2267,6 +2233,4 @@ pub(super) struct InstallArguments {
     /// Parallel checksum-bounded model downloads.
     #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u16).range(1..=4))]
     concurrency: u16,
-    #[arg(long)]
-    json: bool,
 }

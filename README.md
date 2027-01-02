@@ -292,9 +292,12 @@ See [MCP usage](docs/MCP-USAGE.md#modern-protocol-and-dynamic-tool-selection).
 <details>
 <summary>CLI surface — selected high-use forms</summary>
 
-These are selected high-use forms, not the complete command inventory. Run
-`codevetra --help` for the installed binary or see the
-[CLI reference](docs/CLI-REFERENCE.md) for every top-level command.
+Run `codevetra --help` to browse the installed commands and
+`codevetra find --help` for options and a working example.
+The [CLI reference](docs/CLI-REFERENCE.md) maps each MCP tool to a shell
+command and covers Bash, Zsh, Fish and PowerShell completions.
+Release archives include `share/man/man1/codevetra.1`. With just the
+binary, run `codevetra man > codevetra.1` to generate the same manual.
 
 ```text
 codevetra index [PROJECT]
@@ -316,8 +319,9 @@ codevetra install --yes --target <HOST>
 codevetra uninstall --target <HOST> [--location local]
 ```
 
-Text output is optimized for concise human diagnostics. JSON is the stable
-automation surface where exposed by command help.
+Use `--project-path PATH` to select a project and `--format json` to read
+reports in scripts. For a particular file view, use both options as in
+`codevetra files src/lib.rs --format read --json`.
 
 </details>
 
