@@ -61,15 +61,13 @@ fn parallel_answer_validation_rejects_incomplete_or_foreign_decisions() {
     let q = questions();
     assert!(
         decode_response(
+            &JevModel::preset(),
             &serde_json::to_vec(&valid_response()).unwrap_or_default(),
             &q
         )
         .is_ok()
     );
     let mut cases = Vec::new();
-    let mut response = valid_response();
-    response["model"] = "unreviewed-model".into();
-    cases.push(response);
     let mut response = valid_response();
     response["answers"]["action"]["choice"] = "delete".into();
     cases.push(response);
@@ -96,7 +94,11 @@ fn parallel_answer_validation_rejects_incomplete_or_foreign_decisions() {
     cases.push(response);
     for response in cases {
         assert_matches!(
-            decode_response(&serde_json::to_vec(&response).unwrap_or_default(), &q),
+            decode_response(
+                &JevModel::preset(),
+                &serde_json::to_vec(&response).unwrap_or_default(),
+                &q
+            ),
             Err(JevError::InvalidResponse)
         );
     }
@@ -104,14 +106,14 @@ fn parallel_answer_validation_rejects_incomplete_or_foreign_decisions() {
         r#"{{"model":"{JEV_MODEL}","answers":{{"action":{{"type":"choice","choice":"read","probabilities":{{"read":0.9,"read":0.9,"stop":0.1}},"confidence":0.8}},"sufficient":{{"type":"noul","noul":0.2}}}}}}"#
     );
     assert_matches!(
-        decode_response(duplicate.as_bytes(), &q),
+        decode_response(&JevModel::preset(), duplicate.as_bytes(), &q),
         Err(JevError::InvalidResponse)
     );
     let duplicate = format!(
         r#"{{"model":"{JEV_MODEL}","answers":{{"sufficient":{{"type":"noul","noul":0.2}},"sufficient":{{"type":"noul","noul":0.8}}}}}}"#
     );
     assert_matches!(
-        decode_response(duplicate.as_bytes(), &q),
+        decode_response(&JevModel::preset(), duplicate.as_bytes(), &q),
         Err(JevError::InvalidResponse)
     );
 }
@@ -119,11 +121,12 @@ fn parallel_answer_validation_rejects_incomplete_or_foreign_decisions() {
 #[test]
 fn request_bounds_apply_before_transport() {
     assert_matches!(
-        encode_request(&Value::Null, &BTreeMap::new()),
+        encode_request(&JevModel::preset(), &Value::Null, &BTreeMap::new()),
         Err(JevError::RequestLimit)
     );
     assert_matches!(
         encode_request(
+            &JevModel::preset(),
             &Value::String("s".repeat(MAXIMUM_STATE_BYTES)),
             &questions()
         ),
@@ -137,17 +140,22 @@ fn request_bounds_apply_before_transport() {
         },
     )]);
     assert_matches!(
-        encode_request(&Value::Null, &q),
+        encode_request(&JevModel::preset(), &Value::Null, &q),
         Err(JevError::RequestLimit)
     );
-    let body = encode_request(&serde_json::json!({"task":"find code"}), &questions())
-        .unwrap_or_else(|e| panic!("encode: {e}"));
+    let release = JevModel::parse("jev-1.17.2").unwrap_or_else(|e| panic!("release: {e}"));
+    let body = encode_request(
+        &release,
+        &serde_json::json!({"task":"find code"}),
+        &questions(),
+    )
+    .unwrap_or_else(|e| panic!("encode: {e}"));
     let value: Value = serde_json::from_slice(&body).unwrap_or_else(|e| panic!("JSON: {e}"));
     assert_eq!(
         value["questions"].as_object().map(serde_json::Map::len),
         Some(2)
     );
-    assert_eq!(value["model"], JEV_MODEL);
+    assert_eq!(value["model"], "jev-1.17.2");
 }
 
 /// Serve `responses` to consecutive connections and return each raw request.
@@ -218,6 +226,7 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
 
 fn settings_for(endpoint: Url, credential: TierCredential) -> JevSettings {
     JevSettings {
+        model: JevModel::preset(),
         endpoint,
         credential,
         timeout: Duration::from_secs(2),
@@ -271,6 +280,99 @@ async fn one_http_request_contains_all_parallel_questions_and_bearer_credential(
         Some(2)
     );
     assert!(!body.to_string().contains("private-fixture-key"));
+}
+
+#[test]
+fn only_exact_release_names_parse_and_aliases_say_why() {
+    for name in ["jev-0.0.0", "jev-1.16.0", "jev-10.200.3000"] {
+        assert_eq!(
+            JevModel::parse(name).map(|model| model.to_string()),
+            Ok(name.to_owned())
+        );
+    }
+    for alias in ["jev-latest", "jev-preview"] {
+        assert_eq!(
+            JevModel::parse(alias),
+            Err(JevModelError::MovingAlias(alias))
+        );
+        assert_eq!(recognized_jev_model(alias), alias);
+    }
+    for name in [
+        "",
+        "jev-",
+        "jev-1",
+        "jev-1.16",
+        "jev-1.16.0.1",
+        "jev-1.16.0-rc1",
+        "jev-1..0",
+        "jev-+1.16.0",
+        "jev-1.016.0",
+        "jev-1.16.0 ",
+        "JEV-1.16.0",
+        "jev-latest-2",
+        "jev-1.16.123456789012345678",
+    ] {
+        assert_eq!(
+            JevModel::parse(name),
+            Err(JevModelError::NotVersioned),
+            "{name}"
+        );
+        assert_eq!(
+            recognized_jev_model(name),
+            "an unrecognized model name",
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_configured_release_is_requested_and_another_answer_is_a_mismatch() {
+    let pinned = JevModel::parse("jev-1.17.2").unwrap_or_else(|e| panic!("release: {e}"));
+    let answer = |model: &str| {
+        let mut response = valid_response();
+        response["model"] = model.into();
+        http_response("200 OK", &response.to_string(), "")
+    };
+    let (endpoint, server) = sequence_fixture(vec![
+        answer("jev-1.17.2"),
+        answer(JEV_MODEL),
+        // Shaped like a name and like a key: neither may be repeated.
+        answer("<script>private-body</script>"),
+        answer("sk-private-fixture-token"),
+    ]);
+    let mut settings = settings_for(
+        endpoint,
+        TierCredential::Static(SecretString::from("private-fixture-key".to_owned())),
+    );
+    settings.model = pinned.clone();
+    let client = JevClient::new(settings).unwrap_or_else(|e| panic!("client: {e}"));
+    let decided = client
+        .decide(&Value::Null, &questions())
+        .await
+        .unwrap_or_else(|e| panic!("decision: {e}"));
+    assert_eq!(decided.model, "jev-1.17.2");
+    assert_eq!(
+        client.decide(&Value::Null, &questions()).await.err(),
+        Some(JevError::ModelMismatch {
+            configured: pinned,
+            answered: JEV_MODEL.to_owned(),
+        })
+    );
+    for _ in 0..2 {
+        let Err(unknown) = client.decide(&Value::Null, &questions()).await else {
+            panic!("a foreign model was accepted");
+        };
+        let message = unknown.to_string();
+        assert!(!message.contains("private"), "{message}");
+        assert!(message.contains("an unrecognized model name"), "{message}");
+        assert_eq!(
+            serde_json::to_value(&unknown).unwrap_or_default(),
+            "model_mismatch"
+        );
+    }
+    for request in server.join().unwrap_or_else(|_| panic!("fixture server")) {
+        assert!(request.contains(r#""model":"jev-1.17.2""#), "{request}");
+    }
 }
 
 #[tokio::test]
@@ -364,6 +466,47 @@ fn decision_settings_reject_unreviewed_models_endpoints_and_excessive_deadlines(
     assert!(!format!("{settings:?}").contains("synthetic-fixture-key"));
 }
 
+/// A project whose decision tier pins `model` with a synthetic credential.
+fn project_pinning(model: &str) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap_or_else(|e| panic!("project: {e}"));
+    std::fs::create_dir(root.path().join(".codevetra")).unwrap_or_else(|e| panic!("marker: {e}"));
+    let config = serde_json::json!({"version":2,"llm":{"enabled":true,"decisionLlm":{
+        "provider":"typesafe","model":model,"endpoint":JEV_ENDPOINT,"apiKey":"synthetic-fixture-key",
+    }}});
+    std::fs::write(
+        root.path().join(".codevetra/config.json"),
+        config.to_string(),
+    )
+    .unwrap_or_else(|e| panic!("config: {e}"));
+    root
+}
+
+#[test]
+fn any_versioned_release_is_usable_and_moving_aliases_are_not() {
+    assert_eq!(JEV_MODEL, "jev-1.16.0");
+    for release in ["jev-1.13.0", "jev-1.16.0", "jev-2.0.11"] {
+        let root = project_pinning(release);
+        let settings = JevSettings::try_from_project(root.path())
+            .unwrap_or_else(|e| panic!("{release} settings: {e}"))
+            .unwrap_or_else(|| panic!("{release} tier is missing"));
+        assert!(format!("{settings:?}").contains(release));
+    }
+    for alias in [
+        "jev-latest",
+        "jev-preview",
+        "jev-1.16",
+        "jev-1.16.0-rc1",
+        "jev-01.16.0",
+    ] {
+        let root = project_pinning(alias);
+        assert_matches!(
+            JevSettings::try_from_project(root.path()),
+            Err(JevError::ConfigurationUnavailable),
+            "{alias}"
+        );
+    }
+}
+
 #[test]
 fn decision_config_is_opt_in_and_never_falls_back_to_chat() {
     let root = tempfile::tempdir().unwrap_or_else(|e| panic!("project: {e}"));
@@ -433,6 +576,7 @@ fn noul_criteria_serialize_with_api_names_and_share_criterion_bounds() {
         )])
     };
     let encoded = encode_request(
+        &JevModel::preset(),
         &serde_json::json!({"task": "x"}),
         &criteria("Its body decides the behavior.".to_owned()),
     )
@@ -445,7 +589,11 @@ fn noul_criteria_serialize_with_api_names_and_share_criterion_bounds() {
     );
     for invalid in [String::new(), "x".repeat(2049), "nul\0".to_owned()] {
         assert_eq!(
-            encode_request(&serde_json::json!({"task": "x"}), &criteria(invalid)),
+            encode_request(
+                &JevModel::preset(),
+                &serde_json::json!({"task": "x"}),
+                &criteria(invalid)
+            ),
             Err(JevError::RequestLimit)
         );
     }
@@ -456,8 +604,12 @@ fn noul_criteria_serialize_with_api_names_and_share_criterion_bounds() {
             criteria: None,
         },
     )]);
-    let encoded = encode_request(&serde_json::json!({"task": "x"}), &without)
-        .unwrap_or_else(|error| panic!("criteria-free noul: {error}"));
+    let encoded = encode_request(
+        &JevModel::preset(),
+        &serde_json::json!({"task": "x"}),
+        &without,
+    )
+    .unwrap_or_else(|error| panic!("criteria-free noul: {error}"));
     let request: Value =
         serde_json::from_slice(&encoded).unwrap_or_else(|error| panic!("request json: {error}"));
     assert!(request["questions"]["sufficient"].get("criteria").is_none());

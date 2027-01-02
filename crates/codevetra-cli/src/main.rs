@@ -27,9 +27,10 @@ use codevetra_db::{
 };
 use codevetra_domain::{EdgeKind, ModelId, NormalizedPath, ProjectId, SourceLanguage, SymbolId};
 use codevetra_llm::{
-    CredentialCommand, CredentialCommandError, JevError, JevSettings, ProjectLlmConfigError,
-    ProjectLlmCredentialSource, ProjectLlmTier, ProjectLlmTierConfig, load_exact_project_llm_tier,
-    load_project_llm_credential_environment, probe_openai_compatible_endpoint,
+    CredentialCommand, CredentialCommandError, JevError, JevModel, JevSettings,
+    ProjectLlmConfigError, ProjectLlmCredentialSource, ProjectLlmTier, ProjectLlmTierConfig,
+    load_exact_project_llm_tier, load_project_llm_credential_environment,
+    probe_openai_compatible_endpoint,
 };
 use codevetra_mcp::{ServerConfig, ServerLimits, ServerMetadata, ToolProfile};
 use codevetra_search::{
@@ -44,7 +45,6 @@ use install::{
     InstallLocation as AgentInstallLocation, InstallReport, InstallRequest, InstallRequestInput,
     InstallTarget,
 };
-use mcp_handler::AGENT_PLAYBOOK;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use url::Url;
@@ -57,6 +57,7 @@ mod error_codes;
 mod generated_cli;
 mod git_hooks;
 mod graph_export;
+mod guidance;
 mod host;
 mod install;
 mod llm_commands;
@@ -93,7 +94,6 @@ const GIBIBYTE_U64: u64 = 1_024 * 1_024 * 1_024;
 const RETAINED_BYTE_WARNING: u64 = 4 * GIBIBYTE_U64;
 const MAXIMUM_SUPERSEDED_GENERATIONS_WITHOUT_ATTENTION: u64 = 34;
 const MAXIMUM_FAILED_GENERATIONS_WITHOUT_ATTENTION: u64 = 32;
-const MCP_SERVER_INSTRUCTIONS: &str = "Start with codevetra_status and do not treat stale or unknown-freshness graph evidence as current. Use codevetra_context for the concrete coding task, then narrow with entry_points, files, at_range, find, node, graph, or affected. Read live source before editing. After changes, use codevetra_review against the intended base and run the repository's real quality gates. Preserve generation, freshness, confidence, abstention, provenance, multiplicity, and truncation in your reasoning. Use codevetra_admin only for explicit bounded lifecycle work. Call codevetra_playbook when you need the full workflow and tool-routing guide.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -536,6 +536,9 @@ enum Command {
         /// Number of largest tool schemas to list.
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(0..=100))]
         top: u16,
+        /// Exit with status 1 when the profile exceeds a hard guard.
+        #[arg(long)]
+        check: bool,
         /// Print structured JSON.
         #[arg(long)]
         json: bool,
@@ -1619,12 +1622,14 @@ async fn run_auxiliary_operator_command(command: Command) -> Result<ExitCode, St
             no_write_tools,
             disable_tool,
             top,
+            check,
             json,
         } => run_mcp_budget_command(&McpBudgetCommandInput {
             profile,
             no_write_tools,
             disable_tool,
             top,
+            check,
             json,
         }),
         Command::Completions { shell } => {
@@ -1639,7 +1644,7 @@ async fn run_auxiliary_operator_command(command: Command) -> Result<ExitCode, St
             Ok(ExitCode::SUCCESS)
         }
         Command::Guide => {
-            print!("{AGENT_PLAYBOOK}");
+            print!("{}", guidance::full_playbook()?);
             Ok(ExitCode::SUCCESS)
         }
         Command::Llm { command } => llm_commands::run(command).await,
@@ -1672,6 +1677,7 @@ struct McpBudgetCommandInput {
     no_write_tools: bool,
     disable_tool: Vec<String>,
     top: u16,
+    check: bool,
     json: bool,
 }
 
@@ -1772,8 +1778,6 @@ fn run_mcp_budget_command(input: &McpBudgetCommandInput) -> Result<ExitCode, Str
         read_only_only: input.no_write_tools,
         disabled: &input.disable_tool,
         top: usize::from(input.top),
-        instructions: MCP_SERVER_INSTRUCTIONS,
-        playbook: AGENT_PLAYBOOK,
     })?;
     if input.json {
         println!(
@@ -1784,7 +1788,7 @@ fn run_mcp_budget_command(input: &McpBudgetCommandInput) -> Result<ExitCode, Str
     } else {
         print!("{}", mcp_budget::render(&report));
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(report.exit_code(input.check))
 }
 
 async fn run_upgrade_command(
@@ -2804,12 +2808,19 @@ fn mcp_server_config(
     {
         return Err(format!("--disable-tool names an unknown tool: {unknown}"));
     }
+    let profile = profile.into();
+    let offered = definitions.iter().filter(|tool| {
+        tool.offered_in(profile, read_only_mode)
+            && !disable_tool.iter().any(|name| name == tool.name())
+    });
+    let instructions = guidance::Guidance::new(offered, read_only_mode).instructions();
     ServerConfig::new(
         ServerMetadata::codevetra(),
-        profile.into(),
+        profile,
         ServerLimits::default(),
     )
-    .with_instructions(MCP_SERVER_INSTRUCTIONS)
+    .with_known_tools(&definitions)
+    .with_instructions(instructions)
     .and_then(|config| config.with_disabled_tools(disable_tool))
     .map(|config| config.with_read_only_tools_only(read_only_mode))
     .map_err(|error| error.to_string())
@@ -4900,11 +4911,15 @@ fn check_decision_tier(
             false
         }
         Err(_) => {
+            let fault = JevModel::parse(config.model()).err().map_or_else(
+                || "unexpected provider, endpoint or timeout".to_owned(),
+                |error| error.to_string(),
+            );
             checks.push(doctor_fail(
                 "llm-decision-config",
-                "The Jev decision tier is invalid (unexpected provider, model, endpoint or timeout); exploration uses native retrieval.",
+                format!("The Jev decision tier is invalid ({fault}); exploration uses native retrieval."),
                 format!(
-                    "Run `codevetra llm setup --preset jev {}` to restore the pinned model and endpoint.",
+                    "Run `codevetra llm setup --preset jev {}` to restore the preset's release and endpoint, or add --model jev-X.Y.Z to keep another release.",
                     decision_credential_flags(config)
                 ),
             ));

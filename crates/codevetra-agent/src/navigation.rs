@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     time::Duration,
 };
 
@@ -10,8 +11,8 @@ mod ledger;
 use codevetra_db::{CurrentSymbolRecord, CurrentSymbolSetLookup};
 use codevetra_domain::{GenerationId, NormalizedPath, ProjectId, SymbolId};
 use codevetra_llm::{
-    JEV_MODEL, JevAnswer, JevClient, JevDecision, JevError, JevFeature, JevQuestion, JevSettings,
-    NoulCriteria, jev_feature_enabled,
+    JEV_MODEL, JevAnswer, JevClient, JevDecision, JevError, JevFeature, JevModel, JevQuestion,
+    JevSettings, NoulCriteria, ProjectLlmTier, jev_feature_enabled, load_exact_project_llm_tier,
 };
 use codevetra_search::{
     ContextPacket, DeterministicRetriever, ExactPathQuery, ExactTextQuery, TraversalBudget,
@@ -221,7 +222,7 @@ struct NavigationStep {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavigationReport {
-    model: &'static str,
+    model: String,
     generation_id: Option<GenerationId>,
     stop: NavigationStop,
     provider_error: Option<JevError>,
@@ -244,9 +245,9 @@ impl NavigationReport {
         self.stop == NavigationStop::StaleEvidence
     }
 
-    fn new(stop: NavigationStop, generation_id: Option<GenerationId>) -> Self {
+    fn new(model: String, stop: NavigationStop, generation_id: Option<GenerationId>) -> Self {
         Self {
-            model: JEV_MODEL,
+            model,
             generation_id,
             stop,
             provider_error: None,
@@ -279,6 +280,11 @@ impl NavigationReport {
 }
 
 pub(crate) trait DecisionProvider {
+    /// Release whose judgments this provider returns.
+    fn model(&self) -> &str {
+        JEV_MODEL
+    }
+
     async fn decide(
         &self,
         state: &Value,
@@ -286,7 +292,22 @@ pub(crate) trait DecisionProvider {
     ) -> Result<JevDecision, JevError>;
 }
 
+/// The release a report names when no request was made: the configured one,
+/// or the preset's when the project configures none that is usable.
+pub(crate) fn configured_model(root: &Path) -> String {
+    load_exact_project_llm_tier(root, ProjectLlmTier::Decision)
+        .ok()
+        .flatten()
+        .and_then(|config| JevModel::parse(config.model()).ok())
+        .unwrap_or_else(JevModel::preset)
+        .to_string()
+}
+
 impl DecisionProvider for JevClient {
+    fn model(&self) -> &str {
+        self.model().as_str()
+    }
+
     async fn decide(
         &self,
         state: &Value,
@@ -333,10 +354,11 @@ impl ProjectRuntime {
         if cancellation.is_cancelled() {
             return Err(ProjectError::RequestCancelled);
         }
+        let model = configured_model(&self.root);
         if let Some(stop) = skipped {
-            return Ok(NavigationReport::new(stop, generation));
+            return Ok(NavigationReport::new(model, stop, generation));
         }
-        let mut report = NavigationReport::new(NavigationStop::NotConfigured, generation);
+        let mut report = NavigationReport::new(model, NavigationStop::NotConfigured, generation);
         if !jev_feature_enabled(&self.root, JevFeature::Explore) {
             return Ok(report);
         }
@@ -389,6 +411,7 @@ impl<'a> Navigator<'a> {
     }
 
     async fn run_bounded(&mut self, provider: &impl DecisionProvider) -> Result<(), ProjectError> {
+        provider.model().clone_into(&mut self.ledger.report.model);
         self.run_with_deadline(provider, DEADLINE).await
     }
 

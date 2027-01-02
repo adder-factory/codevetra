@@ -1,12 +1,11 @@
 use super::*;
 use codevetra_db::rocks::StorageRequest;
 use codevetra_mcp::{
-    MODERN_PROTOCOL_VERSION, ProtocolServer, ServerConfig, ServerLimits, ServerMetadata,
-    ToolProfile,
+    ProtocolRevision, ProtocolServer, ServerConfig, ServerLimits, ServerMetadata, ToolProfile,
 };
 use serde_json::{Map, Value, json};
 use std::{error::Error, fmt::Write as _, time::Duration};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 #[path = "worktree_overlay/tests.rs"]
 mod linked_worktree;
@@ -1098,6 +1097,66 @@ async fn structural_role_sweep_reports_truncation_and_completes_across_cached_pa
     Ok(())
 }
 
+/// Decision-tier settings whose credential helper always fails, so no request
+/// can leave the machine.
+#[cfg(unix)]
+fn write_role_settings(root: &std::path::Path, features: &[&str]) -> TestResult {
+    let settings = json!({"llm": {"enabled": true, "decisionLlm": {
+        "provider": "typesafe",
+        "model": "jev-1.16.0",
+        "features": features,
+        "apiKeyCommand": ["/bin/sh", "-c", "exit 1", "mid-sweep"],
+    }}});
+    std::fs::write(root.join(".codevetra/config.json"), settings.to_string())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_change_during_a_sweep_does_not_store_roles_nobody_judged() -> TestResult {
+    use super::super::{
+        ProjectCancellation, ProjectRuntime, RoleClassificationSweepRequest, role_classifier,
+        run_role_classification_sweep,
+    };
+    let root = tempfile::tempdir()?;
+    let request = StorageRequest::new(Duration::from_secs(30))?;
+    std::fs::write(
+        root.path().join("lib.rs"),
+        "pub fn settle_invoice(total: u32) -> u32 { total }\n",
+    )?;
+    let native = RocksProjectRuntime::open(root.path(), &request).await?;
+    native
+        .index(codevetra_agent::RocksIndexOptions::default(), &request)
+        .await?;
+    write_role_settings(root.path(), &["roles"])?;
+    let (classifier, model) = role_classifier(root.path())?;
+    assert_eq!(
+        (classifier.label(), model.as_str()),
+        ("jev", "jev-1.16.0+roles-v1")
+    );
+    write_role_settings(root.path(), &["explore"])?;
+    let report = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_role_classification_sweep(RoleClassificationSweepRequest {
+            runtime: Arc::new(ProjectRuntime::from_native(native.clone())),
+            classifier,
+            model,
+            cancellation: ProjectCancellation::new(),
+            limit: 10,
+            concurrency: 1,
+        }),
+    )
+    .await??;
+    assert_eq!(report["jevAbstained"], 0, "{report}");
+    assert!(report["jevError"].is_string(), "{report}");
+    assert_eq!(
+        report["truncated"], true,
+        "the symbol stays pending: {report}"
+    );
+    native.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publication_after_name_page_read_retries_the_whole_evidence_read() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -1551,15 +1610,15 @@ async fn cancel_trace_stage(stage: &'static str) -> TestResult {
     let server_task = tokio::spawn(async move { protocol.serve(server_read, server_write).await });
     let (client_read, mut writer) = tokio::io::split(client);
     let mut reader = BufReader::new(client_read);
-    let meta = json!({"io.modelcontextprotocol/protocolVersion":MODERN_PROTOCOL_VERSION,"io.modelcontextprotocol/clientInfo":{"name":"native-lifecycle","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}});
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":ProtocolRevision::NEWEST,"io.modelcontextprotocol/clientInfo":{"name":"native-lifecycle","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}});
     writer.write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":"traced","method":"tools/call","params":{"_meta":meta,"name":"codevetra_playbook","arguments":{}}})).as_bytes()).await?;
     tokio::time::timeout(Duration::from_secs(5), pause.entered.notified()).await?;
-    writer.write_all(format!("{}\n{}\n",json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"traced","reason":"test cancellation"}}),json!({"jsonrpc":"2.0","id":"ping","method":"ping","params":{"_meta":meta}})).as_bytes()).await?;
+    writer.write_all(format!("{}\n{}\n",json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"traced","reason":"test cancellation"}}),json!({"jsonrpc":"2.0","id":"barrier","method":"server/discover","params":{"_meta":meta}})).as_bytes()).await?;
     let mut line = String::new();
     tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line)).await??;
-    let ping: Value = serde_json::from_str(&line)?;
+    let barrier: Value = serde_json::from_str(&line)?;
     assert_eq!(
-        ping["id"], "ping",
+        barrier["id"], "barrier",
         "native call completed before its admitted work was released"
     );
     assert!(
@@ -1571,19 +1630,14 @@ async fn cancel_trace_stage(stage: &'static str) -> TestResult {
         .is_err()
     );
     pause.release.notify_one();
-    line.clear();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await??;
-    let actual: Value = serde_json::from_str(&line)?;
-    assert_eq!(actual["id"], "traced");
     if stage == "record" {
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await??;
+        let actual: Value = serde_json::from_str(&line)?;
+        assert_eq!(actual["id"], "traced");
         assert_ne!(
             actual["result"]["isError"], true,
             "a completed business result was lost: {actual}"
-        );
-    } else {
-        assert!(
-            actual["error"].is_object() || actual["result"]["isError"] == true,
-            "cancelled trace initialization started new business work: {actual}"
         );
     }
     let sessions = native
@@ -1596,6 +1650,12 @@ async fn cancel_trace_stage(stage: &'static str) -> TestResult {
     }
     writer.shutdown().await?;
     tokio::time::timeout(Duration::from_secs(5), server_task).await???;
+    line.clear();
+    reader.read_to_string(&mut line).await?;
+    assert_eq!(
+        line, "",
+        "cancelled trace initialization started new business work"
+    );
     handler.close().await?;
     Ok(())
 }

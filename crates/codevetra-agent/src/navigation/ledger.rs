@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use codevetra_db::CurrentSymbolRecord;
 use codevetra_domain::SymbolId;
-use codevetra_llm::{JevAnswer, JevDecision, JevQuestion};
+use codevetra_llm::{JEV_MODEL, JevAnswer, JevDecision, JevQuestion};
 use codevetra_search::TraversalResult;
 use serde_json::{Value, json};
 
@@ -46,6 +46,7 @@ impl<'a> NavigationLedger<'a> {
     /// native source windows. A complete native window counts as already read.
     pub(super) fn new(request: &NavigationRequest<'a>) -> Self {
         let mut report = NavigationReport::new(
+            JEV_MODEL.to_owned(),
             NavigationStop::NotConfigured,
             request
                 .packet

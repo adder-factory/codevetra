@@ -17,11 +17,13 @@ fallback states remain explicit.
 **On this page:** [Fast path](#fast-path) · [Registration](#registration) ·
 [Auto-sync and admin jobs](#auto-sync-and-admin-job-reporting) ·
 [Profiles](#profiles) ·
-[Modern protocol](#modern-protocol-and-dynamic-tool-selection) ·
+[Protocol revisions](#protocol-revisions) ·
+[Startup size](#startup-size-and-tool-loading) ·
 [Selected high-use tools](#selected-high-use-tools) ·
 [Reliable agent loop](#reliable-agent-loop) ·
 [Transport contract](#transport-contract) ·
-[Modernization order](#modernization-order)
+[Protocol features left out](#protocol-features-left-out) ·
+[Tool and argument details](#tool-and-argument-details)
 
 For MCP over SSH with a server-side mirror, see [Central server](CENTRAL-SERVER.md).
 
@@ -94,18 +96,19 @@ when it receives a terminal interrupt.
 
 When the Unix owner restarts, the next successful fresh call (including
 `codevetra_status`) adopts the replacement and reports
-`result._meta.ownerChanged: "true"`. Keep the MCP connection open. No
-in-flight operation is replayed. While the listener is down, a call can
-still report unavailable.
+`result._meta.ownerChanged: "true"`. If that call started a job that is
+returned as a [task](#background-jobs-as-tasks), the task handle carries the
+same field. Keep the MCP connection open. No in-flight operation is
+replayed. While the listener is down, a call can still report unavailable.
 
 Discard prior job IDs, delta cursors and source handles. Continuing them
-returns `conflict`, even after a successful status call. Check
-`codevetra_status` before starting new work. The previous job outcome is
-unverified. Poll or cancel new jobs using the ID from the same MCP session.
-After a handoff those IDs are session-local because native owners can reuse
-the same number. Repeat delta queries without `since` and read source again
-by path or use `sourceReuse: "full"` without `knownSources`. Date and time
-filters named `since` still work.
+returns `conflict`, even after a successful status call. A prior task ID gets
+`unknown_task`. Check `codevetra_status` before starting new work. The
+previous job outcome is unverified. Poll or cancel new jobs using the ID
+from the same MCP session. After a handoff those IDs are session-local
+because native owners can reuse the same number. Repeat delta queries
+without `since` and read source again by path or use `sourceReuse: "full"`
+without `knownSources`. Date and time filters named `since` still work.
 
 After an owner change, `codevetra_admin` also refuses `cancel` without a
 `jobId`. A new job ID from this session is required for cancellation.
@@ -305,21 +308,47 @@ preserve the last complete graph if an unpublished attempt stops.
 ## Profiles
 
 Select a profile with `codevetra serve --mcp --profile <PROFILE>`; `core` is
-the default. Only `codevetra_admin` is profile-restricted; every other tool
-belongs to all five profiles.
+the default. [Profile membership](cli-mcp-alignment.md#profile-membership) lists
+the exact tools.
 
 | Profile | Advertised tools | Intended use |
 | --- | --- | --- |
-| `full` | All 36, including `codevetra_admin` | Every advertised tool, including bounded administration |
-| `core` (default) | All 36, including `codevetra_admin` | Normal coding tools plus explicit bounded administration |
-| `coding` | The 35 tools other than `codevetra_admin` | Lean retrieval, source, graph, test-selection, and review loop |
-| `review` | The 35 tools other than `codevetra_admin` | Comparison and verification-oriented surface |
-| `read-only` | The 35 tools other than `codevetra_admin` | Retrieval without write/admin operations: `serve` additionally refuses every mutating call branch |
+| `full` | All 36 | Every tool, including bounded administration |
+| `core` (default) | All 36 | The same tools; the default for hosts that index and maintain the project |
+| `coding` | 15 | The minimal coding loop: context, discovery, source, graph, tests and review |
+| `review` | 18 | Comparing and verifying a change, plus navigation |
+| `read-only` | 29 | Every tool that changes nothing; `serve` also refuses every mutating call |
 
-`serve --no-write-tools` applies the same read-only call enforcement under any
-profile. A server that is read-only in either way and also runs with
-`--no-auto-sync` never creates an index. In a project without one it exits with
-status 3.
+`read-only` leaves out every tool that can change stored state: `admin`,
+`coverage`, `history`, `note`, `role`, `session` and `summaries`. To keep the
+reading actions of those tools, use `serve --no-write-tools` with another
+profile. It keeps them listed and refuses their mutating actions.
+
+The server instructions and `codevetra_playbook` name only the tools that the
+client's server lists. `codevetra guide` prints the playbook for the full list.
+
+### What a read-only server stores
+
+A server that is read-only in either way stores nothing for its client, whether it
+owns the project or forwards to another server that may write:
+
+- Calls are not recorded for `codevetra_session`, and `session` `action: resume`
+  returns the session without attaching later calls to it.
+- A search does not queue symbols for summarization. Its
+  `summaryPriority.state` is `not_queued_read_only`.
+- The cursors of `codevetra_find` and other tools stay in the server's memory, in
+  every profile: at most 256 cursors and 50,000 row keys, each for 15 minutes.
+
+Automatic sync is separate: it keeps the index current for every client. Add
+`--no-auto-sync` when the index must not change either.
+
+A server that is read-only in either way and also runs with `--no-auto-sync`
+never creates an index. In a project without one it exits with status 3.
+
+> [!NOTE]
+> Before v4.0.17, `coding`, `review` and `read-only` all advertised the same 35
+> tools. If a workflow needs a tool that its profile no longer lists, use `core`,
+> and add `--no-write-tools` when it must not change anything.
 
 Profiles are immutable authorization ceilings for one server process. Tool
 lists are deterministic, and a tool hidden by the selected profile or an exact
@@ -331,30 +360,130 @@ ceiling also applies to every saved-macro step and project-routed call. The
 proxy and owner limits intersect; forwarding cannot enable a tool hidden by
 either process. Read-only branch checks still apply before dispatch.
 
-## Modern protocol and dynamic tool selection
+## Protocol revisions
 
-CodeVetra is a dual-era stdio server:
+CodeVetra speaks these MCP revisions, and lists them in this order wherever it
+reports them:
 
-- modern clients use MCP `2026-07-28`, begin with `server/discover`, and send
-  their protocol version and capabilities on every request;
-- existing clients may continue to use the `2024-11-05` initialize handshake;
-- modern successful results carry `resultType: "complete"` and server identity;
-- modern `tools/list` is private-cacheable for one hour and returns the same
-  deterministically ordered authorization-scoped catalog for the lifetime of
-  the process.
+| Revision | How a client uses it |
+| --- | --- |
+| `2026-07-28` | Stateless: `server/discover`, then the revision and client capabilities in every request |
+| `2025-11-25` | `initialize` handshake |
+| `2025-06-18` | `initialize` handshake |
+| `2025-03-26` | `initialize` handshake; also accepts [JSON-RPC batches](#json-rpc-batches) |
+| `2024-11-05` | `initialize` handshake |
 
-MCP `2026-07-28` deliberately forbids changing `tools/list` per connection or
-as a side effect of another request. CodeVetra therefore does not implement a
-generic hidden-tool dispatcher or a session-local activate/deactivate tool.
-Those patterns would hide the selected operation's schema and annotations from
-the host and weaken host-level confirmation policy.
+- `initialize` answers with the requested revision when it is in the list and has
+  a handshake. Any other request gets `2025-11-25`, the newest revision with one.
+- A stateless request that names any other revision gets error `-32022`, whose
+  `data` holds `supported`, newest first, and `requested`.
+- Each client receives only fields its revision defines. Tool `annotations` start
+  with `2025-03-26`. Tool `title`, `outputSchema`, `_meta` and
+  `structuredContent` start with `2025-06-18`. Older clients get the answer as text
+  and, when that text is not JSON already, a second text block with the short
+  structured facts as JSON: freshness, counts, positions such as
+  `excerpt.endByte`, and cursors. The block is at most 4 KiB and leaves out lists
+  and strings above 256 bytes.
+- `ping` belongs to the four revisions with a handshake. `2026-07-28` removed it, so
+  a stateless `ping` gets error `-32601`; use `server/discover` instead.
+- Under every revision after `2024-11-05`, a cancelled request gets no answer.
+- `tools/list` may be cached privately for one hour. The list is sorted by name
+  and does not change for the lifetime of the process.
 
-Dynamic selection belongs in the agent host: it can retain CodeVetra's
-complete stable catalog, search the compact name/title/description metadata,
-and place only task-relevant full schemas in the model's working context. The
-profile remains the call-time authorization ceiling regardless of which schemas
-the host currently presents to the model. A host that does not support deferred
-schema loading can safely expose the complete profile catalog.
+MCP `2026-07-28` forbids changing `tools/list` per connection or as a side effect
+of another request. CodeVetra therefore has no hidden-tool dispatcher and no
+activate/deactivate tool. Selecting tools for one task belongs in the host, which
+can keep the complete list and put only the relevant schemas in the model's
+context. The profile stays the call-time ceiling either way.
+
+### JSON-RPC batches
+
+A batch holds at most 100 messages. Its answers come back as one line, which is
+bounded like any other response; a batch whose answers do not fit gets one short
+error per request. At most 32 batches can be open on a connection, and a batch stays
+open until its answers have been written. While a client does not read them, further
+batches are refused with `server_busy` instead of running.
+
+### Tool metadata
+
+Every tool has a `title` and all four behavior hints:
+
+| Hint | True when |
+| --- | --- |
+| `readOnlyHint` | No action of the tool changes stored state, starts a job or changes configuration |
+| `destructiveHint` | An action can delete or replace stored state, even state that CodeVetra could compute again: `admin`, `coverage`, `history`, `note`, `role`, `session`, `summaries` |
+| `idempotentHint` | Repeating a call changes nothing more. False for `admin`, `note`, `role` and `session` |
+| `openWorldHint` | The tool can contact a configured model endpoint: `admin`, `ask`, `context`, `dead_code`, `explore`, `find`, `propose_rename`, `review`, `role`, `session` |
+
+A hint covers the whole tool. `codevetra_note` is not read-only although its
+`list` action is, because hosts may approve read-only tools without asking.
+CodeVetra also records a redacted trace of every call for `codevetra_session`;
+that trace alone does not make a tool a writing one. Read-only servers
+[record nothing](#what-a-read-only-server-stores).
+
+Every tool except `codevetra_playbook`, which returns only text, has an
+`outputSchema`. It gives the type of the `structuredContent` fields a caller starts
+from, such as `freshness` and `evidence`. Results can hold more fields, and the
+content of `evidence` depends on the mode: it is an object, or an array in modes that
+return only rows. Most results hold only some of the fields, so none is required,
+except that a `codevetra_status` result has either `project` or `error`. A failed
+call (`isError: true`) holds at most an `error` object with `code`, `stage`,
+`cause`, `retryable` and `nextAction`.
+
+### Background jobs as tasks
+
+Clients that declare the `io.modelcontextprotocol/tasks` extension in a
+`2026-07-28` request get a task for a `codevetra_admin` action that starts a job,
+such as `index`. The task result has `resultType: "task"` and a `taskId`; poll
+`tasks/get` every two seconds and stop the job with `tasks/cancel`. The final
+task carries the result that `action: "status"` returns. A failed job completes
+with `isError: true`. A cancelled task has no result: when cancelling left
+something behind, its `statusMessage` names it, such as an
+`overlayRollbackFailure` with its code.
+
+`ttlMs` counts from the task's creation and states how long it can really be read:
+ten minutes after the job ends. It grows while the job runs and then stays. The
+project owner keeps four finished or running jobs for that time. A job started
+while all four places are taken runs normally, but is returned as a plain result
+with its `jobId` and no task.
+
+Other clients keep receiving the `jobId` and poll `action: "status"`; those
+actions work for everyone. While a job runs, `retainedForMs` says how long its
+report can be read after it ends; then it counts down. Without it, the report can
+be dropped as soon as eight newer jobs have finished. Tasks end with their server
+process, while the job belongs to the project owner and continues. When that owner
+restarts, its earlier tasks are gone: the next `tasks/get` or `tasks/cancel` for one
+fails with `-32602`, `unknown_task` and a message that the job's outcome is
+unverified. It never reaches a job of the new owner. Check `codevetra_status` before
+starting the work again. While no owner can be reached, a read fails with an internal
+error and the task remains. A `tasks/*` request without the extension gets error
+`-32021`, which names it.
+
+`action: "embedding-status"` starts no job. It probes the configured endpoint within
+the request, for at most 45 seconds, and returns `status` and `report` at once, also
+on a read-only server with `--no-write-tools`.
+
+## Startup size and tool loading
+
+Hosts that defer tools, such as Claude Code, show the model only tool names until
+it searches for one. CodeVetra asks them to load six navigation tools at startup:
+`codevetra_status`, `codevetra_context`, `codevetra_find`, `codevetra_node`,
+`codevetra_graph` and `codevetra_files`. Each carries this key in `tools/list`:
+
+```json
+{"name": "codevetra_find", "_meta": {"anthropic/alwaysLoad": true}}
+```
+
+The other tools stay deferred. To defer these six as well, set
+`"alwaysLoad": false` on the server entry in the Claude Code configuration
+(version 2.1.287 or later). Hosts that do not know the key ignore it. See the
+[Claude Code documentation](https://code.claude.com/docs/en/mcp#per-tool-alwaysload).
+
+`codevetra mcp-budget --profile <PROFILE>` measures a profile and names every
+value above its limit; `--check` then exits with status 1. Continuous integration
+runs that check for every profile. [Startup payload
+limits](PERF-TUNING.md#mcp-startup-payload-limits) gives the limits and the
+measurements behind them.
 
 ## Selected high-use tools
 
@@ -404,8 +533,8 @@ The `timeoutMs` range also depends on the action: `biomarkers-refresh` accepts
 `databaseQueryTimeoutMs`; passing both names is rejected. Other admin actions
 do not accept `timeoutMs`.
 
-Review field descriptions name their accepted modes using the same allowlists
-as request validation. For example, `codevetra_review` accepts `timeoutMs` and
+Review field descriptions list the modes that accept them, from the same
+allowlists as request validation. For example, `codevetra_review` accepts `timeoutMs` and
 `deep` only with `mode: "trust"`; omit both from a context review such as
 `{"mode":"context","baseRef":"HEAD"}`. The `limit` field is accepted in
 `risk` and `numerical` modes. Mode inference and numeric limits are unchanged.
@@ -868,8 +997,8 @@ truncation. They are never relabeled as durable graph evidence.
 6. Run the project's actual formatter, linter, type, test, and security gates.
 7. Re-index only when current graph evidence is needed after source changes.
 
-The modern discovery result and legacy initialize response contain the compact
-version of this loop. Call `codevetra_playbook` for the complete on-demand
+The `server/discover` and `initialize` results contain the compact version of
+this loop. Call `codevetra_playbook` for the complete on-demand
 guide, or run `codevetra guide` outside MCP.
 
 > [!IMPORTANT]
@@ -889,8 +1018,8 @@ text to stdout. It enforces:
 - cancellation with worker abort/reaping;
 - stable public error codes and redacted internal failures;
 - deterministic tool/schema ordering;
-- dual-era modern per-request metadata and legacy initialization;
-- modern private TTL caching without connection-dependent tool mutation.
+- the rules of the revision each client negotiated;
+- private one-hour caching of a tool list that never changes per connection.
 
 > [!WARNING]
 > Do not retry by removing bounds or wrapping the server with an unbounded
@@ -940,41 +1069,116 @@ If the MCP transport closes, report that limitation and use the equivalent
 native CLI as a control path. CLI success alone does not prove the host's MCP
 registration or running process was refreshed.
 
-## Modernization order
+## Protocol features left out
 
-The next protocol work should be delivered in this order:
+These parts of the protocol have no use in CodeVetra today:
 
-1. Add exact `outputSchema` contracts and validate every emitted
-   `structuredContent` payload, starting with status, find/context, review, and
-   admin job envelopes.
-2. Expose immutable-generation resources and resource links for source windows,
-   evidence packets, schemas, and durable artifacts. Resource URIs must carry
-   project/generation identity and preserve freshness and privacy boundaries.
-3. Map durable `codevetra_admin` jobs to the modern
-   `io.modelcontextprotocol/tasks` extension with bounded TTL, polling,
-   cooperative cancellation, and result retrieval; retain synchronous fallback
-   for clients that do not advertise the extension.
-4. Add rate-limited `notifications/progress` only for requests that provide a
-   progress token, with monotonic phase/total evidence and no query/source text.
-5. Add a small prompt surface for user-selected review, diagnosis, and change
-   planning workflows where host support makes prompts materially useful.
-6. Use multi-round-trip elicitation for non-secret operator choices and exact
-   destructive confirmations only when the client advertises it. Credentials,
-   tokens, and passwords must never use form elicitation.
-7. Consider Streamable HTTP, OAuth, and routing headers only for an explicitly
-   authorized remote/hosted product. Local CodeVetra remains private stdio by
-   default.
+| Feature | Reason |
+| --- | --- |
+| `notifications/progress` | A tool call ends within 60 seconds, and longer work is a job with its own progress |
+| Tasks of `2025-11-25` | Experimental there and replaced by the extension above |
+| Resources and resource links | Results already name the path and line, and `codevetra_files` reads them with freshness checks |
+| `subscriptions/listen` and list-changed notices | The tool list never changes while a process runs |
+| Elicitation | Destructive actions take an explicit `confirm` argument, which also works in scripts |
+| Completions | They cover prompts and resource templates, and CodeVetra has neither |
+| Icons | They add to every tool list and change nothing for the model |
+| Logging, roots and sampling | Deprecated in `2026-07-28`; diagnostics go to stderr |
+| Streamable HTTP and OAuth | CodeVetra is a private stdio server; [remote use](CENTRAL-SERVER.md) goes through SSH |
 
-Do not newly build on MCP roots, client sampling, or protocol logging. They are
-deprecated in `2026-07-28`; CodeVetra already has explicit project ownership,
-direct bounded LLM clients, stderr for local diagnostics, and can add
-OpenTelemetry outside the model-facing protocol when structured observability
-is needed.
-
-Protocol references: [versioning and dual-era compatibility](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
-[modern tools and stable catalogs](https://modelcontextprotocol.io/specification/2026-07-28/server/tools),
+Protocol references: [versioning](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
+[tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools),
 [tasks extension](https://modelcontextprotocol.io/extensions/tasks/overview), and
 [deprecated features](https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging).
+
+## Tool and argument details
+
+Tool schemas are part of every model request on hosts that load them, so they
+state what each tool is for, its accepted values and its bounds. This section
+holds the rest. Arguments not listed here behave as their schema says.
+
+### Arguments shared by many tools
+
+| Argument | Detail |
+| --- | --- |
+| `projectPath` | A server directory, or a client path that `pathMap` translates, of another initialized project. The server checks `CODEVETRA_ALLOWED_PROJECTS` after the translation, then walks up to the nearest validated `.codevetra` directory or migration alias. Open projects stay in a bounded cache |
+| `scope` | See [querying from a different worktree](#querying-an-indexed-checkout-from-a-different-worktree) |
+| `allowStale` | Returns indexed evidence that is labeled stale instead of an error. It has no effect on `playbook`, `compare_to_ref`, `trace_to_culprits` and the `context` mode of `review`, which do not read stale graph facts |
+| `lowTokens` | Returns a smaller projection. Omitted items are counted, and identities for follow-up calls stay |
+| `sourceReuse`, `knownSources` | See [source reuse](#explicit-source-reuse-and-byte-recovery). List only handles whose exact text the client still holds; the server keeps no history |
+| `sourceDetail` | See [source body allocation](#source-body-allocation) |
+| `limit` and other result caps | Filters run before the cap, and a cut result says so. Ask for totals with the `stats` mode where a tool has one |
+
+### Discovery and source
+
+| Tool | Detail |
+| --- | --- |
+| `codevetra_context` | `task` is the request text and `query` is its alias; `mode` is an alias of `retrievalMode`, and `code` wins over its alias `includeCode`. Source windows are on by default except in the `plan`, `handoff` and low-token forms. `maxNodes` bounds the returned evidence, tests, source windows and graph walk, not the candidates that are ranked. `workingTree: "auto"` overlays changed source when needed, `live` always does, and `off` or `indexed` keep to the index. `explain` keeps the full ranking trace. `localLearning` reports this project's recorded tool usage; plan and low-token requests collect it only for an explicit `auto` |
+| `codevetra_explore` | `summary` leaves out source and model navigation. `lowTokens` returns at most eight rows within 16 KiB. With a configured decision tier, `decision: "auto"` may run up to seven further read, graph, name or outline operations and sends the question, candidate metadata and bounded source to that provider; `native` never calls it. `since` takes the call id of an equivalent earlier exploration and returns only new rows |
+| `codevetra_find` | `by` selects names, paths, references, source text (`content`), environment variables (`env`), SQL relations (`sql`), build modules (`build`) or ranked search. Exact-name queries accept the qualifiers `kind:`, `lang:`, `path:`, `name:`, `sig:`, `callers-of:`, `callees-of:`, `depends-on:`, `centrality:` and `sort:`; an unknown qualifier is searched as text. `pathFilter` is a case-sensitive literal part of a project-relative path, not a glob. Exact names check freshness after reading the page; fuzzy, semantic and intent modes report the check made before retrieval. `symbol` finds stored-vector peers of one symbol in semantic mode. `since` continues an exact-name or content result |
+| `codevetra_node` | Batches keep the names that resolve and list the unresolved and ambiguous ones. Low-token batches return at most eight symbols and say how many were left out. Live source that no longer matches the index is refused, not relabeled |
+| `codevetra_files` | `byteOffset` is a UTF-8 byte offset; continue a long line from `excerpt.endByte`. `sourceHandle` recovers the exact delivered bytes after checking generation and hash, and cannot be combined with a file, range or stale option. `path` is a retired alias and is always rejected |
+| `codevetra_entry_points` | Public exports include constants and type declarations |
+| `codevetra_at_range` | Takes one range, up to 100 ranges, or a unified diff whose new-side hunks are resolved. The smallest enclosing symbol comes first |
+| `codevetra_navigate` | See [cursor navigation](#cursor-navigation-and-symbol-references). `focusSymbolId` marks a target in `trace` without hiding the guards on its path |
+
+### Graph, tests and review
+
+| Tool | Detail |
+| --- | --- |
+| `codevetra_graph` | In `via`, `from` and `to` are in walking order; `edge_source_symbol_id` and `edge_target_symbol_id` keep the stored edge direction |
+| `codevetra_affected` | `includeCommands` suggests repository commands and applies to `files` only; `true` together with `symbolId` is rejected |
+| `codevetra_tests_for` | Takes exactly one symbol or a list of changed files. File mode starts from every symbol in every matched file, counts all dependents and tests, and names unmatched paths |
+| `codevetra_verify` | Commands are suggestions; the tool never runs them |
+| `codevetra_review` | The mode is inferred from mode-specific arguments and defaults to `risk`. In `context`, a missing `diff` compares the live checkout with `baseRef`. `maxCoChangeWarnings` caps, per changed file, the files that usually change with it and are absent from the patch. `minDiffMagnitude` suppresses those warnings for patches with fewer added and removed body lines. Zero disables the warnings or the threshold. `dedupeByName` keeps the strongest of several neighbors with one name. `topN` wins over its alias `limit` |
+| `codevetra_compare_to_ref` | Reads both sides from immutable Git blobs with two-dot semantics and no checkout. Line-number-only changes are left out unless `suppressLineRangeOnly` is false. `lowTokens` returns totals and at most 20 file summaries |
+| `codevetra_changed_since` | Without `since`, compares content with the indexed generation. With `since` (ISO 8601 or Unix milliseconds), `modified` means a file time after it. Use `compare_to_ref` for branches |
+| `codevetra_blame` | `symbol` gives a `git log -L` timeline; two more commits than `limit` are read to anchor the earliest and latest author. `file` with `startLine` gives exact line blame. `perCommitPeers` lists symbols changed in the same issue-tagged commit, or changed paths when there are none |
+| `codevetra_trace_to_culprits` | Reads at most 50 frames and blames up to eight at a time. Missing frames are listed |
+
+### Reports and audits
+
+| Tool | Detail |
+| --- | --- |
+| `codevetra_hotspots` | Keeps sampled betweenness, external dependents, structural pressure, Git churn and recency as separate values |
+| `codevetra_biomarkers` | Ranked results start at `warning`. Their degree value counts incoming edge sites; it is not PageRank. `stats` accepts no filters, and `coverage` accepts only `biomarker` |
+| `codevetra_dead_code` | `rule` uses no model. `llm` and `auto` judge dynamic reachability from metadata without source secrets; a malformed or failed answer becomes `uncertain`. No result authorizes a deletion |
+| `codevetra_deps` | Reads root, npm, Bun, Yarn and pnpm workspace manifests. `unused` also counts scripts, package binaries, providers, allowlists and ambient types as use |
+| `codevetra_imports` | `allowStale` returns the pinned generation with state `source_changed` when live lines cannot be verified |
+| `codevetra_propose_rename` | Never applies a change. It reports counts before the limits, collisions with the current name, and skipped large files. With `rename` enabled for the decision tier, each text mention has an advisory probability |
+| `codevetra_numerical` | Static evidence; it is neither a runtime observation nor a proof. `plan` returns probes and runs nothing |
+| `codevetra_status` | `topHotspots` and `topBiomarkers` are rounded down and capped at 30; a value below 1 leaves the list out. `verbose` means five of each plus `summaryBreakdown`, unless those are given |
+| `codevetra_host` | `discover` looks for `.codevetra` directories and does not open those projects |
+
+### Stored state, models and administration
+
+| Tool | Detail |
+| --- | --- |
+| `codevetra_coverage` | Loading a report replaces the earlier snapshot of the same `source` in one step. `structural` works without a report |
+| `codevetra_history` | `refresh` reports shallow clones, truncation and very large commits. Symbol queries fall back to file history and say so |
+| `codevetra_note` | `delete` accepts the numeric `id` from `add` or `list`, or the `artifactId` UUID. A symbol name must resolve to one symbol |
+| `codevetra_role` | `auto` uses the configured classify tier, otherwise the decision tier when `roles` is enabled. Prompts contain metadata only |
+| `codevetra_session` | Sessions and macros are stored with the project and survive a restart. Macro arguments replace positional placeholders at any depth |
+| `codevetra_summaries` | `save` stores a summary only when the returned structural hash still matches; other items are skipped |
+| `codevetra_ask` | `code` answers from an evidence packet that is part of the result and needs `question`, up to 4 KiB. `local_chat` needs `prompt` and reads neither the index nor source. `endpoint` and `model` override the ask tier for one `code` call |
+
+`codevetra_admin` arguments belong to specific actions:
+
+| Argument | Actions and detail |
+| --- | --- |
+| `path`, `index` | `init`: an absolute directory, created when absent; `index` also publishes the first generation |
+| `exclude`, `preserveCurrentExcludes` | `index`, `sync`: extra exclusion globs for this run, or the ones already in use when none are given |
+| `baseOnly` | `index`, `sync`: no summaries, classification or model enrichment |
+| `singlePublication` | Reports source edits made after a successful publication instead of rebuilding again |
+| `clearParseCache`, `clearParseCacheLanguage` | `index`: parse everything again. A language id is validated, and the response says that the whole generation was parsed again |
+| `maxFileSize` | `init`, `index`, `sync`, `embed`: bytes, or a `kb` or `mb` suffix, up to `10mb`. Larger files are skipped and counted |
+| `summarizeLimit` | `summarize`: omit for the ranked default, `0` for on-demand only, a positive cap, or a negative value for no cap |
+| `dryRun`, `confirm` | `biomarkers-refresh` plans unless `dryRun` is false together with `confirm: true`. Other guarded actions need `confirm` as well |
+| `maximumCascadeRows` | Graph versions visited by one resumable retention batch |
+| `maximumRows`, `maximumSourceBytes` | `scip-export` up to 5,000,000 rows; `scip-import` up to 10,000,000 rows and 256 MiB |
+| `apiKeyCommand` | `llm-apply`, remote presets: helper argv, run without a shell on first use. Its output is the key; only the argv is stored. Exclusive with `apiKeyEnv` |
+| `command`, `args`, `input`, `promptTemplate`, `responseFormat`, `responsePath` | `cli-bridge` preset: `command` runs without a shell, `args` may contain `{model}` and `{prompt}`, and the template contains one `{system}` and one `{user}` |
+| `skipProjectChecks` | `doctor`: checks the executable and native storage only |
+| `profile`, `verbose` | `profile` adds phase timings to `index` and `sync`; `verbose` keeps the complete worker metrics of `init`, `index` and `embed` |
 
 ## Cursor navigation and symbol references
 

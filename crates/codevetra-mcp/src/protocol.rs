@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::Duration,
@@ -14,16 +15,13 @@ use tokio::{
 };
 
 use crate::{
-    CancellationToken, ConfigError, ErrorCode, ServeError, StableErrorCode, ToolCall,
-    ToolCallContext, ToolDefinition, ToolHandler, ToolProfile, ToolResult,
+    CancellationToken, ConfigError, ErrorCode, ProtocolRevision, ServeError, StableErrorCode,
+    ToolCall, ToolCallContext, ToolDefinition, ToolHandler, ToolProfile, ToolProfiles, ToolResult,
+    batch::{self, BatchAnswers, BatchLine, BatchSlots},
     error::valid_deadline,
+    tasks::{JobProgress, TASKS_EXTENSION, Task, TaskMethod, TaskReading, TaskTable},
     transport::{BoundedLine, read_bounded_line, write_responses},
 };
-
-/// Existing CodeVetra v1 wire baseline retained for the first v2 MCP slice.
-pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-/// Stateless MCP revision supported alongside the legacy initialize handshake.
-pub const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
 
 const DEFAULT_MAX_INPUT_BYTES: usize = 1_048_576;
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 4_194_304;
@@ -39,11 +37,16 @@ const MAX_METHOD_BYTES: usize = 128;
 const MAX_METADATA_BYTES: usize = 128;
 const MAX_INSTRUCTIONS_BYTES: usize = 16 * 1_024;
 const MAX_PROTOCOL_VERSION_BYTES: usize = 32;
-const MODERN_LIST_CACHE_TTL_MILLISECONDS: u64 = 3_600_000;
-const MODERN_PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
-const MODERN_CLIENT_INFO_KEY: &str = "io.modelcontextprotocol/clientInfo";
-const MODERN_CLIENT_CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
-const MODERN_SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
+/// Messages accepted in one JSON-RPC batch.
+const MAX_BATCH_MESSAGES: usize = 100;
+/// Answers between a batch's members and its collector, which always accepts
+/// the next one.
+const BATCH_ANSWER_QUEUE: usize = 1;
+const LIST_CACHE_TTL_MILLISECONDS: u64 = 3_600_000;
+const PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_INFO_KEY: &str = "io.modelcontextprotocol/clientInfo";
+const CLIENT_CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+const SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
 
 /// JSON-RPC request identifier accepted by MCP.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -213,11 +216,11 @@ impl Default for ServerLimits {
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     metadata: ServerMetadata,
-    protocol_version: String,
     instructions: Option<String>,
     profile: ToolProfile,
     disabled_tools: BTreeSet<String>,
     read_only_tools_only: bool,
+    known_tools: BTreeMap<String, ToolProfiles>,
     limits: ServerLimits,
 }
 
@@ -227,35 +230,13 @@ impl ServerConfig {
     pub fn new(metadata: ServerMetadata, profile: ToolProfile, limits: ServerLimits) -> Self {
         Self {
             metadata,
-            protocol_version: DEFAULT_PROTOCOL_VERSION.to_owned(),
             instructions: None,
             profile,
             disabled_tools: BTreeSet::new(),
             read_only_tools_only: false,
+            known_tools: BTreeMap::new(),
             limits,
         }
-    }
-
-    /// Override the legacy initialize-handshake revision.
-    ///
-    /// The stateless [`MODERN_PROTOCOL_VERSION`] remains independently
-    /// supported through per-request metadata and `server/discover`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigError::InvalidProtocolVersion`] unless the value is the
-    /// explicitly supported legacy initialize revision. Modern revisions are
-    /// negotiated only through per-request metadata and `server/discover`.
-    pub fn with_protocol_version(
-        mut self,
-        protocol_version: impl Into<String>,
-    ) -> Result<Self, ConfigError> {
-        let protocol_version = protocol_version.into();
-        if protocol_version != DEFAULT_PROTOCOL_VERSION {
-            return Err(ConfigError::InvalidProtocolVersion);
-        }
-        self.protocol_version = protocol_version;
-        Ok(self)
     }
 
     /// Advertise bounded, project-independent guidance in the initialize response.
@@ -317,6 +298,38 @@ impl ServerConfig {
         Ok(self)
     }
 
+    /// Name every tool the product has, including those its handler leaves out,
+    /// so that a call to one this connection does not offer can say where it is.
+    #[must_use]
+    pub fn with_known_tools(mut self, definitions: &[ToolDefinition]) -> Self {
+        self.known_tools = definitions
+            .iter()
+            .map(|definition| (definition.name().to_owned(), definition.profiles()))
+            .collect();
+        self
+    }
+
+    /// Why `name` is not offered here. A name the product does not have is not
+    /// repeated, because it is the client's own text.
+    fn unknown_tool(&self, name: &str) -> Cow<'static, str> {
+        let Some((name, profiles)) = self.known_tools.get_key_value(name) else {
+            return Cow::Borrowed("Unknown tool");
+        };
+        if profiles.includes(self.profile) {
+            return Cow::Owned(format!("{name} is turned off by this server's options"));
+        }
+        let offering = ToolProfile::EVERY
+            .into_iter()
+            .filter(|profile| profiles.includes(*profile))
+            .map(ToolProfile::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Cow::Owned(format!(
+            "{name} is not in this server's {} profile; profiles with it: {offering}",
+            self.profile
+        ))
+    }
+
     /// Advertise only contracts explicitly marked read-only.
     #[must_use]
     pub const fn with_read_only_tools_only(mut self, enabled: bool) -> Self {
@@ -376,13 +389,8 @@ impl ProtocolServer {
             if !all_names.insert(definition.name().to_owned()) {
                 return Err(ConfigError::DuplicateToolName);
             }
-            if definition.included_in(config.profile)
+            if definition.offered_in(config.profile, config.read_only_tools_only)
                 && !config.disabled_tools.contains(definition.name())
-                && (!config.read_only_tools_only
-                    || definition
-                        .annotations()
-                        .is_some_and(|annotations| annotations.read_only_hint == Some(true))
-                    || definition.has_read_only_carve_out())
             {
                 tool_names.insert(definition.name().to_owned());
                 tools.push(definition);
@@ -412,7 +420,7 @@ impl ProtocolServer {
         let (output_sender, output_receiver) = mpsc::channel(channel_capacity);
         let maximum_output = self.config.limits.max_output_bytes;
         let mut writer = tokio::spawn(write_responses(output, output_receiver, maximum_output));
-        let mut session = ConnectionState::new(output_sender);
+        let mut session = ConnectionState::new(output_sender, channel_capacity);
         let mut reader = BufReader::new(input);
         let outcome = {
             let messages = self.read_messages(&mut reader, &mut session);
@@ -475,17 +483,62 @@ impl ProtocolServer {
                 Ok(ReadDirective::Continue)
             }
             BoundedLine::Line(bytes) => {
-                let Some(message) = parse_message(&bytes) else {
-                    return Ok(ReadDirective::Continue);
-                };
-                match message {
-                    Ok(message) => self.dispatch(message, session).await?,
-                    Err(fault) => {
+                match parse_line(&bytes) {
+                    None => {}
+                    Some(Ok(Value::Array(members))) => {
+                        self.dispatch_batch(members, session).await?;
+                    }
+                    Some(Ok(message)) => self.dispatch_value(&message, session).await?,
+                    Some(Err(fault)) => {
                         send_response(&session.output, fault.into_response()).await?;
                     }
                 }
                 Ok(ReadDirective::Continue)
             }
+        }
+    }
+
+    /// Answer a batch with one array once its last member is done. Members are
+    /// dispatched like single messages, but into a channel of their own.
+    async fn dispatch_batch(
+        &self,
+        members: Vec<Value>,
+        session: &mut ConnectionState,
+    ) -> Result<(), ServeError> {
+        let accepted = session.phase == SessionPhase::Ready
+            && session.revision.has_batches()
+            && (1..=MAX_BATCH_MESSAGES).contains(&members.len());
+        if !accepted {
+            return send_response(&session.output, invalid_request(None).into_response()).await;
+        }
+        let answers = BatchAnswers::new(self.config.limits.max_output_bytes);
+        let Some(slot) = session.batches.admit() else {
+            return refuse_batch(&members, answers, session).await;
+        };
+        let (member_output, answered) = mpsc::channel(BATCH_ANSWER_QUEUE);
+        let output = std::mem::replace(&mut session.output, member_output);
+        session
+            .calls
+            .spawn(batch::collect(answered, output.clone(), answers, slot));
+        let mut dispatched = Ok(());
+        for member in &members {
+            dispatched = self.dispatch_value(member, session).await;
+            if dispatched.is_err() {
+                break;
+            }
+        }
+        session.output = output;
+        dispatched
+    }
+
+    async fn dispatch_value(
+        &self,
+        message: &Value,
+        session: &mut ConnectionState,
+    ) -> Result<(), ServeError> {
+        match parse_message(message) {
+            Ok(message) => self.dispatch(message, session).await,
+            Err(fault) => send_response(&session.output, fault.into_response()).await,
         }
     }
 
@@ -518,55 +571,33 @@ impl ProtocolServer {
         request: InboundRequest,
         session: &mut ConnectionState,
     ) -> Result<(), ServeError> {
-        let request_era = match classify_request_era(request.params.as_ref()) {
-            Ok(request_era) => request_era,
+        let context = match request_context(request.params.as_ref(), session.revision) {
+            Ok(context) => context,
             Err(error) => {
                 return send_response(&session.output, error.into_response(request.id)).await;
             }
         };
-
-        if request.method == "server/discover" {
-            return self
-                .dispatch_discovery_request(request, session, request_era)
-                .await;
-        }
-
-        self.dispatch_non_discovery_request(request, session, request_era)
-            .await
-    }
-
-    async fn dispatch_discovery_request(
-        &self,
-        request: InboundRequest,
-        session: &ConnectionState,
-        request_era: RequestEra,
-    ) -> Result<(), ServeError> {
-        match request_era {
-            RequestEra::Modern => self.discover(request, session).await,
-            RequestEra::Legacy => {
+        let stateless = context.revision.is_stateless();
+        match request.method.as_str() {
+            "server/discover" if stateless => self.discover(request, session).await,
+            "server/discover" => {
                 send_response(
                     &session.output,
-                    invalid_params(Some(request.id), "Missing modern request metadata"),
+                    invalid_params(Some(request.id), "Missing stateless request metadata"),
                 )
                 .await
             }
-        }
-    }
-
-    async fn dispatch_non_discovery_request(
-        &self,
-        request: InboundRequest,
-        session: &mut ConnectionState,
-        request_era: RequestEra,
-    ) -> Result<(), ServeError> {
-        match request.method.as_str() {
-            "initialize" if request_era == RequestEra::Legacy => {
-                self.initialize(request, session).await
-            }
-            "ping" => self.ping(request, session, request_era).await,
-            "tools/list" => self.list_tools(request, session, request_era).await,
-            "tools/call" => self.call_tool(request, session, request_era).await,
-            _ => send_response(&session.output, method_not_found(request.id)).await,
+            "initialize" if !stateless => self.initialize(request, session).await,
+            "ping" if !stateless => ping(request, session).await,
+            "tools/list" => self.list_tools(request, session, context).await,
+            "tools/call" => self.call_tool(request, session, context).await,
+            method => match TaskMethod::parse(method) {
+                Some(method) if stateless && self.handler.background_jobs().is_some() => {
+                    self.task_request(TaskRequest { request, method }, session, context)
+                        .await
+                }
+                _ => send_response(&session.output, method_not_found(request.id)).await,
+            },
         }
     }
 
@@ -575,18 +606,21 @@ impl ProtocolServer {
         request: InboundRequest,
         session: &ConnectionState,
     ) -> Result<(), ServeError> {
-        if !modern_discover_params(request.params.as_ref()) {
+        if !only_metadata(request.params.as_ref()) {
             return send_response(
                 &session.output,
                 invalid_params(Some(request.id), "Invalid server/discover parameters"),
             )
             .await;
         }
+        let mut capabilities = json!({ "tools": {} });
+        if self.handler.background_jobs().is_some() {
+            capabilities["extensions"] = tasks_extension();
+        }
         let mut result = json!({
-            "resultType": "complete",
-            "supportedVersions": [MODERN_PROTOCOL_VERSION],
-            "capabilities": { "tools": {} },
-            "ttlMs": MODERN_LIST_CACHE_TTL_MILLISECONDS,
+            "supportedVersions": ProtocolRevision::SUPPORTED,
+            "capabilities": capabilities,
+            "ttlMs": LIST_CACHE_TTL_MILLISECONDS,
             "cacheScope": "private",
         });
         if let Some(instructions) = &self.config.instructions
@@ -597,7 +631,7 @@ impl ProtocolServer {
                 Value::String(instructions.clone()),
             );
         }
-        add_modern_result_metadata(&mut result, &self.config.metadata);
+        add_stateless_fields(&mut result, &self.config.metadata);
         send_response(
             &session.output,
             JsonRpcResponse::success(request.id, result),
@@ -650,11 +684,7 @@ impl ProtocolServer {
             .await;
         }
 
-        let negotiated = if parsed.protocol_version == self.config.protocol_version {
-            parsed.protocol_version
-        } else {
-            self.config.protocol_version.clone()
-        };
+        let negotiated = ProtocolRevision::for_initialize(&parsed.protocol_version);
         let mut result = json!({
             "protocolVersion": negotiated,
             "capabilities": { "tools": {} },
@@ -674,40 +704,17 @@ impl ProtocolServer {
         )
         .await?;
         session.phase = SessionPhase::InitializeResponded;
+        session.revision = negotiated;
         Ok(())
-    }
-
-    async fn ping(
-        &self,
-        request: InboundRequest,
-        session: &ConnectionState,
-        request_era: RequestEra,
-    ) -> Result<(), ServeError> {
-        if !valid_optional_object(request.params.as_ref()) {
-            return send_response(
-                &session.output,
-                invalid_params(Some(request.id), "Invalid ping parameters"),
-            )
-            .await;
-        }
-        let mut result = json!({});
-        if request_era == RequestEra::Modern {
-            add_modern_result(&mut result, &self.config.metadata);
-        }
-        send_response(
-            &session.output,
-            JsonRpcResponse::success(request.id, result),
-        )
-        .await
     }
 
     async fn list_tools(
         &self,
         request: InboundRequest,
         session: &ConnectionState,
-        request_era: RequestEra,
+        context: RequestContext,
     ) -> Result<(), ServeError> {
-        if request_era == RequestEra::Legacy && session.phase != SessionPhase::Ready {
+        if !session.admits(context) {
             return send_response(&session.output, not_initialized(request.id)).await;
         }
         let Ok(cursor) = parse_cursor(request.params) else {
@@ -731,16 +738,18 @@ impl ProtocolServer {
             )
             .await;
         }
-        let mut result = json!({ "tools": self.tools.as_ref() });
-        if request_era == RequestEra::Modern
+        let tools = self
+            .tools
+            .iter()
+            .map(|tool| tool.for_revision(context.revision))
+            .collect::<Vec<_>>();
+        let mut result = json!({ "tools": tools });
+        if context.revision.is_stateless()
             && let Some(object) = result.as_object_mut()
         {
-            object.insert(
-                "ttlMs".to_owned(),
-                Value::from(MODERN_LIST_CACHE_TTL_MILLISECONDS),
-            );
+            object.insert("ttlMs".to_owned(), Value::from(LIST_CACHE_TTL_MILLISECONDS));
             object.insert("cacheScope".to_owned(), Value::String("private".to_owned()));
-            add_modern_result(&mut result, &self.config.metadata);
+            add_stateless_fields(&mut result, &self.config.metadata);
         }
         send_response(
             &session.output,
@@ -753,9 +762,9 @@ impl ProtocolServer {
         &self,
         request: InboundRequest,
         session: &mut ConnectionState,
-        request_era: RequestEra,
+        context: RequestContext,
     ) -> Result<(), ServeError> {
-        if request_era == RequestEra::Legacy && session.phase != SessionPhase::Ready {
+        if !session.admits(context) {
             return send_response(&session.output, not_initialized(request.id)).await;
         }
         let Some(call) = parse_tool_call(request.params) else {
@@ -766,55 +775,137 @@ impl ProtocolServer {
             .await;
         };
         if !self.tool_names.contains(&call.name) {
+            let message = self.config.unknown_tool(&call.name);
+            let response =
+                JsonRpcResponse::unknown(request.id, message, StableErrorCode::UnknownTool);
+            return send_response(&session.output, response).await;
+        }
+
+        self.start(
+            PendingCall {
+                id: request.id,
+                call,
+                purpose: Purpose::Answer,
+            },
+            session,
+            context,
+        )
+        .await
+    }
+
+    /// Read, cancel or update a task by calling the job tool behind it.
+    async fn task_request(
+        &self,
+        task_request: TaskRequest,
+        session: &mut ConnectionState,
+        context: RequestContext,
+    ) -> Result<(), ServeError> {
+        let TaskRequest { request, method } = task_request;
+        if !context.tasks {
             return send_response(
                 &session.output,
-                JsonRpcResponse::error(
-                    Some(request.id),
-                    ErrorSpec::new(
-                        ErrorCode::INVALID_PARAMS,
-                        "Unknown tool",
-                        StableErrorCode::UnknownTool,
-                    ),
-                ),
+                JsonRpcResponse::missing_tasks_extension(request.id),
             )
             .await;
         }
+        let task = match task_id(request.params.as_ref()) {
+            Some(id) => session.tasks.lock().await.find(id),
+            None => None,
+        };
+        let Some(task) = task else {
+            return send_response(&session.output, unknown_task(request.id, None)).await;
+        };
+        let (call, purpose) = match method {
+            TaskMethod::Get => (task.job().status.clone(), Purpose::ReadTask(task)),
+            TaskMethod::Cancel => (task.job().cancel.clone(), Purpose::CancelTask(task)),
+            TaskMethod::Update => {
+                let mut result = json!({});
+                add_stateless_fields(&mut result, &self.config.metadata);
+                let response = JsonRpcResponse::success(request.id, result);
+                return send_response(&session.output, response).await;
+            }
+        };
+        self.start(
+            PendingCall {
+                id: request.id,
+                call,
+                purpose,
+            },
+            session,
+            context,
+        )
+        .await
+    }
 
+    /// Admit one call and run it beside the reader.
+    async fn start(
+        &self,
+        pending: PendingCall,
+        session: &mut ConnectionState,
+        context: RequestContext,
+    ) -> Result<(), ServeError> {
         let cancellation = match session
-            .admit(&request.id, self.config.limits.max_inflight_requests)
+            .admit(&pending.id, self.config.limits.max_inflight_requests)
             .await
         {
             Ok(cancellation) => cancellation,
             Err(error) => {
-                return send_response(&session.output, error.into_response(request.id)).await;
+                return send_response(&session.output, error.into_response(pending.id)).await;
             }
         };
-
         let Some(deadline) = Instant::now().checked_add(self.config.limits.request_deadline) else {
-            session.active.lock().await.remove(&request.id);
-            return send_response(
-                &session.output,
-                JsonRpcResponse::error(
-                    Some(request.id),
-                    ErrorSpec::new(
-                        ErrorCode::INTERNAL_ERROR,
-                        "Internal error",
-                        StableErrorCode::InternalError,
-                    ),
-                ),
-            )
-            .await;
+            session.active.lock().await.remove(&pending.id);
+            return send_response(&session.output, internal_error(pending.id)).await;
         };
         session.spawn(ToolExecution {
             handler: self.handler.clone(),
-            id: request.id,
-            call,
+            tasks: session.tasks.clone(),
+            pending,
             cancellation,
             deadline,
-            request_era,
+            context,
             metadata: self.config.metadata.clone(),
         });
         Ok(())
+    }
+}
+
+/// Answer a handshake-era liveness check. The stateless revision removed it.
+async fn ping(request: InboundRequest, session: &ConnectionState) -> Result<(), ServeError> {
+    let response = if valid_optional_object(request.params.as_ref()) {
+        JsonRpcResponse::success(request.id, json!({}))
+    } else {
+        invalid_params(Some(request.id), "Invalid ping parameters")
+    };
+    send_response(&session.output, response).await
+}
+
+/// Refuse a batch while earlier ones are unfinished or unread. Its
+/// notifications still count, so a client can cancel its way out. Waiting for
+/// the output queue here is what stops the reader when the client stops.
+async fn refuse_batch(
+    members: &[Value],
+    mut answers: BatchAnswers,
+    session: &mut ConnectionState,
+) -> Result<(), ServeError> {
+    for member in members {
+        match parse_message(member) {
+            Ok(InboundMessage::Notification(notification)) => {
+                dispatch_notification(notification, session).await;
+            }
+            Ok(InboundMessage::Request(request)) => {
+                answers.push(AdmissionError::ServerBusy.into_response(request.id));
+            }
+            Err(fault) => answers.push(fault.into_response()),
+        }
+    }
+    match answers.finish(None) {
+        Some(line) => session
+            .output
+            .send(line)
+            .await
+            .map_err(|_| ServeError::OutputChannelClosed),
+        None => Ok(()),
     }
 }
 
@@ -825,24 +916,32 @@ enum SessionPhase {
     Ready,
 }
 
+/// What one request may use: its revision, and whether its client understands
+/// task handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RequestEra {
-    Legacy,
-    Modern,
+struct RequestContext {
+    revision: ProtocolRevision,
+    tasks: bool,
 }
 
-enum ModernMetadataError {
+/// Per-request metadata that cannot be honoured.
+enum MetadataError {
     Invalid,
     Unsupported(String),
 }
 
-impl ModernMetadataError {
+impl MetadataError {
     fn into_response(self, id: RequestId) -> JsonRpcResponse {
         match self {
-            Self::Invalid => invalid_params(Some(id), "Invalid modern request metadata"),
-            Self::Unsupported(requested) => JsonRpcResponse::unsupported_protocol(id, requested),
+            Self::Invalid => invalid_params(Some(id), "Invalid stateless request metadata"),
+            Self::Unsupported(requested) => JsonRpcResponse::unsupported_protocol(id, &requested),
         }
     }
+}
+
+struct TaskRequest {
+    request: InboundRequest,
+    method: TaskMethod,
 }
 
 enum ReadDirective {
@@ -863,9 +962,13 @@ fn join_writer(
 
 struct ConnectionState {
     phase: SessionPhase,
+    /// Negotiated by `initialize`; the oldest one until then.
+    revision: ProtocolRevision,
+    tasks: Arc<Mutex<TaskTable>>,
     active: Arc<Mutex<BTreeMap<RequestId, CancellationToken>>>,
     calls: JoinSet<()>,
-    output: mpsc::Sender<JsonRpcResponse>,
+    batches: BatchSlots,
+    output: mpsc::Sender<Outbound>,
 }
 
 #[derive(Clone, Copy)]
@@ -893,13 +996,21 @@ impl AdmissionError {
 }
 
 impl ConnectionState {
-    fn new(output: mpsc::Sender<JsonRpcResponse>) -> Self {
+    fn new(output: mpsc::Sender<Outbound>, maximum_batches: usize) -> Self {
         Self {
             phase: SessionPhase::New,
+            revision: ProtocolRevision::OLDEST,
+            tasks: Arc::new(Mutex::new(TaskTable::default())),
             active: Arc::new(Mutex::new(BTreeMap::new())),
             calls: JoinSet::new(),
+            batches: BatchSlots::new(maximum_batches),
             output,
         }
+    }
+
+    /// Stateless requests need no session; the others need an initialized one.
+    fn admits(&self, context: RequestContext) -> bool {
+        context.revision.is_stateless() || self.phase == SessionPhase::Ready
     }
 
     async fn admit(
@@ -920,12 +1031,13 @@ impl ConnectionState {
     }
 
     fn spawn(&mut self, execution: ToolExecution) {
-        let id = execution.id.clone();
+        let id = execution.pending.id.clone();
         let output = self.output.clone();
         let active = self.active.clone();
         self.calls.spawn(async move {
-            let response = execute_tool(execution).await;
-            let _send_result = output.send(response).await;
+            if let Some(response) = execute(execution).await {
+                let _send_result = output.send(Outbound::Response(response)).await;
+            }
             active.lock().await.remove(&id);
         });
     }
@@ -952,13 +1064,30 @@ struct InboundNotification {
     params: Option<Value>,
 }
 
-struct ToolExecution {
-    handler: Arc<dyn ToolHandler>,
+/// Why a call runs, which decides how its result is returned.
+enum Purpose {
+    /// The client called the tool.
+    Answer,
+    /// The client read a task; the call reads the job behind it.
+    ReadTask(Task),
+    /// The client cancelled a task; the call cancels the job behind it.
+    CancelTask(Task),
+}
+
+/// One validated call waiting for admission.
+struct PendingCall {
     id: RequestId,
     call: ToolCall,
+    purpose: Purpose,
+}
+
+struct ToolExecution {
+    handler: Arc<dyn ToolHandler>,
+    tasks: Arc<Mutex<TaskTable>>,
+    pending: PendingCall,
     cancellation: CancellationToken,
     deadline: Instant,
-    request_era: RequestEra,
+    context: RequestContext,
     metadata: ServerMetadata,
 }
 
@@ -997,54 +1126,69 @@ struct ClientInfo {
     version: String,
 }
 
-fn classify_request_era(params: Option<&Value>) -> Result<RequestEra, ModernMetadataError> {
-    let Some(params) = params.and_then(Value::as_object) else {
-        return Ok(RequestEra::Legacy);
+/// The stateless revision when the request names one in its metadata, otherwise
+/// the session's.
+fn request_context(
+    params: Option<&Value>,
+    session: ProtocolRevision,
+) -> Result<RequestContext, MetadataError> {
+    let in_session = RequestContext {
+        revision: session,
+        tasks: false,
     };
-    let Some(metadata) = params.get("_meta").and_then(Value::as_object) else {
-        return if params.contains_key("_meta") {
-            Err(ModernMetadataError::Invalid)
-        } else {
-            Ok(RequestEra::Legacy)
-        };
+    let Some(metadata) = params.and_then(|params| params.get("_meta")) else {
+        return Ok(in_session);
     };
-    let has_modern_marker = metadata.contains_key(MODERN_PROTOCOL_VERSION_KEY)
-        || metadata.contains_key(MODERN_CLIENT_INFO_KEY)
-        || metadata.contains_key(MODERN_CLIENT_CAPABILITIES_KEY);
-    if !has_modern_marker {
-        return Ok(RequestEra::Legacy);
+    let metadata = metadata.as_object().ok_or(MetadataError::Invalid)?;
+    let stateless = [
+        PROTOCOL_VERSION_KEY,
+        CLIENT_INFO_KEY,
+        CLIENT_CAPABILITIES_KEY,
+    ]
+    .iter()
+    .any(|key| metadata.contains_key(*key));
+    if !stateless {
+        return Ok(in_session);
     }
-
-    let Some(protocol_version) = metadata
-        .get(MODERN_PROTOCOL_VERSION_KEY)
+    let requested = metadata
+        .get(PROTOCOL_VERSION_KEY)
         .and_then(Value::as_str)
         .filter(|value| valid_protocol_version(value))
-    else {
-        return Err(ModernMetadataError::Invalid);
-    };
-    if !metadata
-        .get(MODERN_CLIENT_CAPABILITIES_KEY)
-        .is_some_and(Value::is_object)
+        .ok_or(MetadataError::Invalid)?;
+    let capabilities = metadata
+        .get(CLIENT_CAPABILITIES_KEY)
+        .and_then(Value::as_object)
+        .ok_or(MetadataError::Invalid)?;
+    if metadata
+        .get(CLIENT_INFO_KEY)
+        .is_some_and(|client_info| !valid_client_info(client_info))
     {
-        return Err(ModernMetadataError::Invalid);
+        return Err(MetadataError::Invalid);
     }
-    if let Some(client_info) = metadata.get(MODERN_CLIENT_INFO_KEY)
-        && !valid_client_info(client_info)
-    {
-        return Err(ModernMetadataError::Invalid);
-    }
-    if protocol_version != MODERN_PROTOCOL_VERSION {
-        return Err(ModernMetadataError::Unsupported(
-            protocol_version.to_owned(),
-        ));
-    }
-    Ok(RequestEra::Modern)
+    let revision = ProtocolRevision::SUPPORTED
+        .into_iter()
+        .find(|revision| revision.is_stateless() && revision.as_str() == requested)
+        .ok_or_else(|| MetadataError::Unsupported(requested.to_owned()))?;
+    let tasks = capabilities
+        .get("extensions")
+        .and_then(|extensions| extensions.get(TASKS_EXTENSION))
+        .is_some_and(Value::is_object);
+    Ok(RequestContext { revision, tasks })
 }
 
-fn modern_discover_params(params: Option<&Value>) -> bool {
+fn only_metadata(params: Option<&Value>) -> bool {
     params
         .and_then(Value::as_object)
         .is_some_and(|params| params.len() == 1 && params.contains_key("_meta"))
+}
+
+fn task_id(params: Option<&Value>) -> Option<&str> {
+    params?.get("taskId")?.as_str()
+}
+
+/// The tasks extension as a capability object announces or requires it.
+fn tasks_extension() -> Value {
+    json!({ TASKS_EXTENSION: {} })
 }
 
 fn valid_protocol_version(value: &str) -> bool {
@@ -1069,34 +1213,18 @@ fn valid_client_info(value: &Value) -> bool {
             .is_some_and(valid_metadata_component)
 }
 
-fn add_modern_result(result: &mut Value, metadata: &ServerMetadata) {
-    if let Some(result) = result.as_object_mut() {
-        result.insert(
-            "resultType".to_owned(),
-            Value::String("complete".to_owned()),
-        );
-    }
-    add_modern_result_metadata(result, metadata);
-}
-
-fn add_modern_result_metadata(result: &mut Value, metadata: &ServerMetadata) {
+/// Complete a stateless result: what kind it is, unless it already says so, and
+/// which server produced it.
+fn add_stateless_fields(result: &mut Value, metadata: &ServerMetadata) {
     let Some(result) = result.as_object_mut() else {
         return;
     };
-    let metadata_value = result
-        .entry("_meta".to_owned())
-        .or_insert_with(|| json!({}));
-    if !metadata_value.is_object() {
-        *metadata_value = json!({});
-    }
-    if let Some(result_metadata) = metadata_value.as_object_mut() {
-        result_metadata.insert(
-            MODERN_SERVER_INFO_KEY.to_owned(),
-            json!({
-                "name": metadata.name,
-                "version": metadata.version,
-            }),
-        );
+    result
+        .entry("resultType")
+        .or_insert_with(|| Value::from("complete"));
+    let result_metadata = result.entry("_meta").or_insert_with(|| json!({}));
+    if let Some(result_metadata) = result_metadata.as_object_mut() {
+        result_metadata.insert(SERVER_INFO_KEY.to_owned(), json!(metadata));
     }
 }
 
@@ -1117,6 +1245,13 @@ impl ErrorSpec {
     }
 }
 
+/// An error whose code and data the protocol defines.
+struct DefinedError {
+    code: i64,
+    message: &'static str,
+    data: Value,
+}
+
 struct ProtocolFault {
     id: Option<RequestId>,
     error: ErrorSpec,
@@ -1126,6 +1261,12 @@ impl ProtocolFault {
     fn into_response(self) -> JsonRpcResponse {
         JsonRpcResponse::error(self.id, self.error)
     }
+}
+
+/// One output line: a response, or the encoded answers to a batch.
+pub(crate) enum Outbound {
+    Response(JsonRpcResponse),
+    Batch(BatchLine),
 }
 
 #[derive(Serialize)]
@@ -1141,7 +1282,7 @@ pub(crate) struct JsonRpcResponse {
 #[derive(Serialize)]
 struct JsonRpcError {
     code: i64,
-    message: &'static str,
+    message: Cow<'static, str>,
     data: JsonRpcErrorData,
 }
 
@@ -1154,17 +1295,12 @@ struct ErrorData {
 #[serde(untagged)]
 enum JsonRpcErrorData {
     Stable(ErrorData),
-    UnsupportedProtocol(UnsupportedProtocolData),
-}
-
-#[derive(Serialize)]
-struct UnsupportedProtocolData {
-    supported: [&'static str; 1],
-    requested: String,
+    /// Data whose shape the protocol itself defines.
+    Defined(Value),
 }
 
 impl JsonRpcResponse {
-    fn success(id: RequestId, result: Value) -> Self {
+    pub(crate) fn success(id: RequestId, result: Value) -> Self {
         Self {
             jsonrpc: "2.0",
             id: Some(id),
@@ -1180,7 +1316,7 @@ impl JsonRpcResponse {
             result: None,
             error: Some(JsonRpcError {
                 code: error.code,
-                message: error.message,
+                message: Cow::Borrowed(error.message),
                 data: JsonRpcErrorData::Stable(ErrorData {
                     code: error.stable_code.as_str(),
                 }),
@@ -1188,25 +1324,68 @@ impl JsonRpcResponse {
         }
     }
 
-    fn unsupported_protocol(id: RequestId, requested: String) -> Self {
+    fn defined_error(id: RequestId, error: DefinedError) -> Self {
         Self {
             jsonrpc: "2.0",
             id: Some(id),
             result: None,
             error: Some(JsonRpcError {
-                code: ErrorCode::UNSUPPORTED_PROTOCOL_VERSION,
-                message: "Unsupported protocol version",
-                data: JsonRpcErrorData::UnsupportedProtocol(UnsupportedProtocolData {
-                    supported: [MODERN_PROTOCOL_VERSION],
-                    requested,
+                code: error.code,
+                message: Cow::Borrowed(error.message),
+                data: JsonRpcErrorData::Defined(error.data),
+            }),
+        }
+    }
+
+    /// A request for something this connection does not have, and why.
+    fn unknown(id: RequestId, message: Cow<'static, str>, stable_code: StableErrorCode) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id: Some(id),
+            result: None,
+            error: Some(JsonRpcError {
+                code: ErrorCode::INVALID_PARAMS,
+                message,
+                data: JsonRpcErrorData::Stable(ErrorData {
+                    code: stable_code.as_str(),
                 }),
             }),
         }
     }
 
-    pub(crate) fn output_too_large(self) -> Self {
+    fn unsupported_protocol(id: RequestId, requested: &str) -> Self {
+        Self::defined_error(
+            id,
+            DefinedError {
+                code: ErrorCode::UNSUPPORTED_PROTOCOL_VERSION,
+                message: "Unsupported protocol version",
+                data: json!({
+                    "supported": ProtocolRevision::SUPPORTED,
+                    "requested": requested,
+                }),
+            },
+        )
+    }
+
+    fn missing_tasks_extension(id: RequestId) -> Self {
+        Self::defined_error(
+            id,
+            DefinedError {
+                code: ErrorCode::MISSING_CLIENT_CAPABILITY,
+                message: "Missing required client capability",
+                data: json!({ "requiredCapabilities": { "extensions": tasks_extension() } }),
+            },
+        )
+    }
+
+    pub(crate) fn into_id(self) -> Option<RequestId> {
+        self.id
+    }
+
+    /// The answer in place of one that exceeds the output bound.
+    pub(crate) fn too_large(id: Option<RequestId>) -> Self {
         Self::error(
-            self.id,
+            id,
             ErrorSpec::new(
                 ErrorCode::OUTPUT_TOO_LARGE,
                 "Output message is too large",
@@ -1216,105 +1395,228 @@ impl JsonRpcResponse {
     }
 }
 
-async fn execute_tool(execution: ToolExecution) -> JsonRpcResponse {
-    let ToolExecution {
-        handler,
-        id,
-        call,
-        cancellation,
-        deadline,
-        request_era,
-        metadata,
-    } = execution;
-    let cooperative = handler.drain_cancelled_calls();
-    let context = ToolCallContext::new(cancellation.clone(), deadline);
+type JoinedCall = Result<Result<ToolResult, crate::ToolError>, tokio::task::JoinError>;
+
+/// How a call stopped. A call that was told to stop has a result only when its
+/// handler reconciles cancelled work.
+enum Ended {
+    Finished(JoinedCall),
+    Cancelled(Option<JoinedCall>),
+    TimedOut(Option<JoinedCall>),
+}
+
+/// Run one call to its end. `None` means the client cancelled it and expects no
+/// answer.
+async fn execute(execution: ToolExecution) -> Option<JsonRpcResponse> {
+    let ended = run(&execution).await;
+    let answers_cancelled = execution.context.revision.answers_cancelled_requests();
+    let id = execution.pending.id.clone();
+    let result = match ended {
+        Ended::Finished(joined) | Ended::TimedOut(Some(joined)) => tool_result(joined),
+        // Work that completed anyway is reported; a cancelled outcome is not.
+        Ended::Cancelled(Some(joined)) => {
+            let result = tool_result(joined);
+            if result.is_error() && !answers_cancelled {
+                return None;
+            }
+            result
+        }
+        Ended::Cancelled(None) => {
+            return answers_cancelled.then(|| {
+                JsonRpcResponse::error(
+                    Some(id),
+                    ErrorSpec::new(
+                        ErrorCode::REQUEST_CANCELLED,
+                        "Request cancelled",
+                        StableErrorCode::RequestCancelled,
+                    ),
+                )
+            });
+        }
+        Ended::TimedOut(None) => {
+            return Some(JsonRpcResponse::error(
+                Some(id),
+                ErrorSpec::new(
+                    ErrorCode::REQUEST_TIMEOUT,
+                    "Request deadline exceeded",
+                    StableErrorCode::RequestTimeout,
+                ),
+            ));
+        }
+    };
+    Some(execution.respond(result).await)
+}
+
+async fn run(execution: &ToolExecution) -> Ended {
+    let cooperative = execution.handler.drain_cancelled_calls();
+    let context = ToolCallContext::new(execution.cancellation.clone(), execution.deadline);
+    let handler = execution.handler.clone();
+    let call = execution.pending.call.clone();
     let mut worker = tokio::spawn(async move { handler.call(call, context).await });
-    let joined = tokio::select! {
+    tokio::select! {
         biased;
-        () = cancellation.cancelled() => {
-            if !cooperative {
-                worker.abort();
-                let _join_result = worker.await;
-                return JsonRpcResponse::error(Some(id), ErrorSpec::new(ErrorCode::REQUEST_CANCELLED, "Request cancelled", StableErrorCode::RequestCancelled));
-            }
-            worker.await
+        () = execution.cancellation.cancelled() => {
+            Ended::Cancelled(settle(worker, cooperative).await)
         }
-        () = sleep_until(deadline) => {
-            cancellation.cancel();
-            if !cooperative {
-                worker.abort();
-                let _join_result = worker.await;
-                return JsonRpcResponse::error(Some(id), ErrorSpec::new(ErrorCode::REQUEST_TIMEOUT, "Request deadline exceeded", StableErrorCode::RequestTimeout));
-            }
-            worker.await
+        () = sleep_until(execution.deadline) => {
+            execution.cancellation.cancel();
+            Ended::TimedOut(settle(worker, cooperative).await)
         }
-        joined = &mut worker => joined,
-    };
-    let result = match joined {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => ToolResult::from_error(&error),
-        Err(_) => ToolResult::from_error(&crate::ToolError::internal()),
-    };
-    match serde_json::to_value(result) {
-        Ok(mut value) => {
-            if request_era == RequestEra::Modern {
-                add_modern_result(&mut value, &metadata);
-            }
-            JsonRpcResponse::success(id, value)
-        }
-        Err(_) => JsonRpcResponse::error(
-            Some(id),
-            ErrorSpec::new(
-                ErrorCode::INTERNAL_ERROR,
-                "Internal error",
-                StableErrorCode::InternalError,
-            ),
-        ),
+        joined = &mut worker => Ended::Finished(joined),
     }
 }
 
-fn parse_message(bytes: &[u8]) -> Option<Result<InboundMessage, ProtocolFault>> {
+/// Wait for a stopped call: to its real end when the handler reconciles
+/// cancelled work, otherwise only until it is aborted.
+async fn settle(
+    worker: tokio::task::JoinHandle<Result<ToolResult, crate::ToolError>>,
+    cooperative: bool,
+) -> Option<JoinedCall> {
+    if cooperative {
+        return Some(worker.await);
+    }
+    worker.abort();
+    let _join_result = worker.await;
+    None
+}
+
+fn tool_result(joined: JoinedCall) -> ToolResult {
+    match joined {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => ToolResult::from_error(&error),
+        Err(_) => ToolResult::from_error(&crate::ToolError::internal()),
+    }
+}
+
+impl ToolExecution {
+    /// Return `result` the way the request's purpose and revision ask for.
+    async fn respond(self, result: ToolResult) -> JsonRpcResponse {
+        let rendered = match &self.pending.purpose {
+            Purpose::Answer => match self.created_task(&result).await {
+                Some(task) => Ok(Value::Object(task)),
+                None => self.render(result),
+            },
+            Purpose::ReadTask(task) => self.read_task(task, result).await,
+            Purpose::CancelTask(task) => match self.reading(task, &result).await {
+                Ok(_) => Ok(json!({})),
+                Err(fault) => Err(fault),
+            },
+        };
+        let id = self.pending.id;
+        match rendered {
+            Ok(mut value) => {
+                if self.context.revision.is_stateless() {
+                    add_stateless_fields(&mut value, &self.metadata);
+                }
+                JsonRpcResponse::success(id, value)
+            }
+            Err(TaskFault::Unknown(reason)) => unknown_task(id, reason.as_deref()),
+            Err(TaskFault::Internal) => internal_error(id),
+        }
+    }
+
+    fn render(&self, result: ToolResult) -> Result<Value, TaskFault> {
+        serde_json::to_value(result.for_revision(self.context.revision))
+            .map_err(|_| TaskFault::Internal)
+    }
+
+    /// A task for the job `result` left running, when the client takes tasks.
+    async fn created_task(&self, result: &ToolResult) -> Option<Map<String, Value>> {
+        if !self.context.tasks {
+            return None;
+        }
+        let jobs = self.handler.background_jobs()?;
+        let job = jobs.started(&self.pending.call, result)?;
+        let readable_for = jobs.readable_for(result);
+        let task = self.tasks.lock().await.create(job, readable_for)?;
+        let mut handle = task.created(readable_for);
+        // The handle replaces the result, so it has to pass on what the result
+        // says about the session, such as a change of owner.
+        if let Some(metadata) = result.metadata() {
+            handle.insert("_meta".to_owned(), json!(metadata));
+        }
+        Some(handle)
+    }
+
+    async fn read_task(&self, task: &Task, result: ToolResult) -> Result<Value, TaskFault> {
+        let reading = self.reading(task, &result).await?;
+        let result = self.render(result)?;
+        task.detailed(&reading, result)
+            .map(Value::Object)
+            .ok_or(TaskFault::Internal)
+    }
+
+    /// Where the task's job stands; a job the handler forgot ends the task.
+    async fn reading(&self, task: &Task, result: &ToolResult) -> Result<TaskReading, TaskFault> {
+        let jobs = self.handler.background_jobs().ok_or(TaskFault::Internal)?;
+        match jobs.progress(result) {
+            JobProgress::Forgotten => {
+                self.tasks.lock().await.forget(task.id());
+                let reason = result.primary_text().filter(|_| result.is_error());
+                Err(TaskFault::Unknown(reason.map(str::to_owned)))
+            }
+            JobProgress::Unavailable => Err(TaskFault::Internal),
+            progress => {
+                let readable_for = jobs.readable_for(result);
+                self.tasks.lock().await.renew(task.id(), readable_for);
+                Ok(TaskReading {
+                    progress,
+                    readable_for,
+                })
+            }
+        }
+    }
+}
+
+/// Why a result or a task could not be returned.
+enum TaskFault {
+    /// The job is gone, with what its tool said about it.
+    Unknown(Option<String>),
+    Internal,
+}
+
+/// The JSON value of one line, or `None` for a blank one.
+fn parse_line(bytes: &[u8]) -> Option<Result<Value, ProtocolFault>> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return None;
     }
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return Some(Err(ProtocolFault {
-            id: None,
-            error: ErrorSpec::new(
-                ErrorCode::PARSE_ERROR,
-                "Parse error",
-                StableErrorCode::ParseError,
-            ),
-        }));
-    };
-    let Some(object) = value.as_object() else {
-        return Some(Err(invalid_request(None)));
-    };
+    Some(serde_json::from_slice(bytes).map_err(|_| ProtocolFault {
+        id: None,
+        error: ErrorSpec::new(
+            ErrorCode::PARSE_ERROR,
+            "Parse error",
+            StableErrorCode::ParseError,
+        ),
+    }))
+}
+
+fn parse_message(value: &Value) -> Result<InboundMessage, ProtocolFault> {
+    let object = value.as_object().ok_or_else(|| invalid_request(None))?;
     let id = object.get("id").and_then(parse_request_id);
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(Err(invalid_request(id)));
+        return Err(invalid_request(id));
     }
-    let Some(method) = object.get("method").and_then(Value::as_str) else {
-        return Some(Err(invalid_request(id)));
+    let Some(method) = object
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|method| !method.is_empty() && method.len() <= MAX_METHOD_BYTES)
+    else {
+        return Err(invalid_request(id));
     };
-    if method.is_empty() || method.len() > MAX_METHOD_BYTES {
-        return Some(Err(invalid_request(id)));
-    }
+    let method = method.to_owned();
     let params = object.get("params").cloned();
     if object.contains_key("id") {
-        let Some(id) = id else {
-            return Some(Err(invalid_request(None)));
-        };
-        Some(Ok(InboundMessage::Request(InboundRequest {
+        let id = id.ok_or_else(|| invalid_request(None))?;
+        Ok(InboundMessage::Request(InboundRequest {
             id,
-            method: method.to_owned(),
+            method,
             params,
-        })))
+        }))
     } else {
-        Some(Ok(InboundMessage::Notification(InboundNotification {
-            method: method.to_owned(),
+        Ok(InboundMessage::Notification(InboundNotification {
+            method,
             params,
-        })))
+        }))
     }
 }
 
@@ -1350,6 +1652,24 @@ fn invalid_params(id: Option<RequestId>, message: &'static str) -> JsonRpcRespon
             StableErrorCode::InvalidParams,
         ),
     )
+}
+
+fn internal_error(id: RequestId) -> JsonRpcResponse {
+    JsonRpcResponse::error(
+        Some(id),
+        ErrorSpec::new(
+            ErrorCode::INTERNAL_ERROR,
+            "Internal error",
+            StableErrorCode::InternalError,
+        ),
+    )
+}
+
+fn unknown_task(id: RequestId, reason: Option<&str>) -> JsonRpcResponse {
+    let message = reason.map_or(Cow::Borrowed("Task not found"), |reason| {
+        Cow::Owned(format!("Task not found: {reason}"))
+    });
+    JsonRpcResponse::unknown(id, message, StableErrorCode::UnknownTask)
 }
 
 fn not_initialized(id: RequestId) -> JsonRpcResponse {
@@ -1422,11 +1742,11 @@ fn valid_metadata_component(value: &str) -> bool {
 }
 
 async fn send_response(
-    output: &mpsc::Sender<JsonRpcResponse>,
+    output: &mpsc::Sender<Outbound>,
     response: JsonRpcResponse,
 ) -> Result<(), ServeError> {
     output
-        .send(response)
+        .send(Outbound::Response(response))
         .await
         .map_err(|_| ServeError::OutputChannelClosed)
 }

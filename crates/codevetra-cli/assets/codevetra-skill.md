@@ -17,7 +17,10 @@ For legacy `.cartograph/` state, stop the existing host and run
 reinstall managed host registrations, and restart the host. Preserve the original
 state and permission restrictions; never initialize a second index beside it.
 
-When `.codevetra/` or a project-local CodeVetra MCP registration exists:
+When `.codevetra/` or a project-local CodeVetra MCP registration exists, pick the
+tool by the question. To find or trace code (symbols, callers, impact, tests),
+query CodeVetra before a text search. Use text search for exact text it did not
+return, non-code files, or when CodeVetra is stale or unavailable.
 
 1. Call `codevetra_status` before trusting graph evidence.
 2. Use `codevetra_context` for a coding task. It classifies a typed intent,
@@ -30,6 +33,9 @@ When `.codevetra/` or a project-local CodeVetra MCP registration exists:
 5. Run the repository's real test/quality commands; CodeVetra evidence guides
    verification but does not replace it.
 
+Skip a step whose tool your server does not list: its profile or options leave
+that tool out.
+
 In a linked Git worktree without its own `.codevetra/data`, query as usual and do
 not index it. Replies come from the main checkout's index. Changes in the worktree
 are returned separately in `worktreeOverlay`, and indexed results from changed
@@ -41,12 +47,13 @@ changed files read `worktreeOverlay.affectedTests`. A file listed there under
 `withoutEvidence` has no known direct test, which does not prove it is untested.
 
 Never present stale or unknown-freshness evidence as current. If the index is
-stale, use the explicit `codevetra_admin` index/sync action and poll its job
-status. Do not delete locks or database state while an owner is alive.
+stale, use the explicit index/sync action of `codevetra_admin` (`core` and
+`full` only) and poll its job status, or ask for a `codevetra index` run. Do not
+delete locks or database state while an owner is alive.
 
 When a Unix owner restarts, keep the MCP session open. On
-`_meta.ownerChanged: "true"`, discard earlier job IDs, delta cursors and
-source handles. Check `codevetra_status` before starting work again. The
+`_meta.ownerChanged: "true"`, discard earlier job and task IDs, delta cursors
+and source handles. Check `codevetra_status` before starting work again. The
 previous job outcome is unverified.
 Use a current session job ID to cancel after a handoff. Macro steps check
 continuations after substitution. Check `failedSteps` before using results.
@@ -54,17 +61,17 @@ On `owner_busy`, wait one second and retry the source scan. Check status for
 freshness, `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`. Lookups
 remain available during indexing.
 
-| Tool | Use |
-| --- | --- |
-| `codevetra_status` | Current generation, counts, and live-source freshness |
-| `codevetra_context` | Intent-aware exact/BM25/hybrid evidence, graph context, affected tests, and live overlay |
-| `codevetra_find` | Exact name/path/reference, fuzzy name tokens, BM25, or hybrid candidates |
-| `codevetra_node` | Select a declaration by ID or name, with optional `kind` and worktree path preferences |
-| `codevetra_graph` | Bounded callers, callees, or reverse impact |
-| `codevetra_affected` | Tests reachable through bounded reverse impact |
-| `codevetra_numerical` | Generation-scoped static numerical evidence, coverage, explanation, and non-executing probe plans |
-| `codevetra_review` | Git-ref plus staged/unstaged/untracked review evidence |
-| `codevetra_admin` | Explicit index/sync/embed job start, status, and cancellation |
+| Tool | Use | Profiles |
+| --- | --- | --- |
+| `codevetra_status` | Current generation, counts, and live-source freshness | all |
+| `codevetra_context` | Intent-aware exact/BM25/hybrid evidence, graph context, affected tests, and live overlay | all |
+| `codevetra_find` | Exact name/path/reference, fuzzy name tokens, BM25, or hybrid candidates | all |
+| `codevetra_node` | Select a declaration by ID or name, with optional `kind` and worktree path preferences | all |
+| `codevetra_graph` | Bounded callers, callees, or reverse impact | all |
+| `codevetra_affected` | Tests reachable through bounded reverse impact | all |
+| `codevetra_numerical` | Generation-scoped static numerical evidence, coverage, explanation, and non-executing probe plans | `full`, `core`, `read-only`, `review` |
+| `codevetra_review` | Git-ref plus staged/unstaged/untracked review evidence | all |
+| `codevetra_admin` | Explicit index/sync/embed job start, status, and cancellation | `full`, `core` |
 
 For single or batch names, `codevetra_node` filters by `kind`, prefers
 exact case, then breaks ties with `scope.changedPaths`. For example, use
@@ -79,8 +86,10 @@ name lookup. For graph reads reduce depth or roots. Follow `nextAction`
 on native limit diagnostics. Retry `finding_computation` after the active
 computation finishes.
 
-The MCP profiles are `coding`, `core`, `full`, `read-only`, and `review`. Use the
-narrowest profile that supports the task. MCP requests have hard input/output
+The MCP profiles are `coding` (context, discovery, source, graph, tests and
+review), `core` and `full` (every tool), `read-only` (every tool that changes
+nothing), and `review` (comparing and verifying a change, plus navigation). Use
+the narrowest profile that supports the task. MCP requests have hard input/output
 limits, deadlines, cancellation, and stable error codes; preserve those errors
 rather than retrying an unbounded variant.
 

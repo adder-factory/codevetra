@@ -47,7 +47,7 @@ work, so an interrupted index leaves evidence of its last stage.
 See [troubleshooting](TROUBLESHOOTING.md#memory-peak-or-oom-kill).
 
 After a compatible watcher restarts, keep the MCP session open. On
-`_meta.ownerChanged`, discard prior job IDs, delta cursors and source
+`_meta.ownerChanged`, discard prior job and task IDs, delta cursors and source
 handles. Check `codevetra_status` before starting work again. For
 `owner_busy`, wait one second and retry only the source scan.
 
