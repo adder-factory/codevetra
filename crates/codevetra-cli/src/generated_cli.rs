@@ -308,14 +308,23 @@ const COMMAND_LINE_NOTES: [(&str, &str); 1] = [(
     "A name matches by exact case before changed paths break a tie. A single missing or ambiguous name exits with status 1.",
 )];
 
-fn base_tool_command(definition: &ToolDefinition, spec: &GeneratedSpec) -> clap::Command {
-    let note = COMMAND_LINE_NOTES
+/// The long help: the tool's description, then any command-line-only note.
+/// The note belongs here, not in `after_help`: `--help` shows the example in
+/// `after_long_help` instead of `after_help`.
+fn long_about(definition: &ToolDefinition, spec: &GeneratedSpec) -> String {
+    let description = definition.description();
+    COMMAND_LINE_NOTES
         .iter()
         .find(|(command, _)| *command == spec.command_name)
-        .map(|(_, note)| *note);
+        .map_or_else(
+            || description.to_owned(),
+            |(_, note)| format!("{description}\n\n{note}"),
+        )
+}
+
+fn base_tool_command(definition: &ToolDefinition, spec: &GeneratedSpec) -> clap::Command {
     clap::Command::new(spec.command_name.clone())
-        .after_help(note)
-        .long_about(definition.description().to_owned())
+        .long_about(long_about(definition, spec))
         .arg(
             Arg::new(PROJECT_PATH_ARGUMENT)
                 .short('p')
