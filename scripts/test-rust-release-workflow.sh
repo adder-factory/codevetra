@@ -233,8 +233,8 @@ contract_failure("ordinary tests must have a separate required job") unless unit
 contract_failure("unit tests must depend only on classification") unless unit["needs"] == "classify"
 contract_failure("unit tests must run for every full gate") unless \
   unit["if"] == "needs.classify.outputs.full == 'true'"
-contract_failure("ordinary tests must keep a 40-minute and quality a 25-minute time limit") unless \
-  unit["timeout-minutes"] == 40 && quality["timeout-minutes"] == 25
+contract_failure("ordinary tests must keep a 45-minute and quality a 35-minute time limit") unless \
+  unit["timeout-minutes"] == 45 && quality["timeout-minutes"] == 35
 contract_failure("quality must require the ordinary test result") unless \
   quality["needs"] == ["classify", "unit-tests"] && quality["if"] == "always()"
 unit_steps = unit.fetch("steps")
@@ -275,10 +275,10 @@ guard = prerequisite.fetch("run")
 end
 windows = document.fetch("jobs").fetch("windows-checks")
 windows_gate = document.fetch("jobs").fetch("windows-portability")
-contract_failure("Windows checks must retain independent 25-minute Windows jobs") unless \
+contract_failure("Windows checks must retain independent 40-minute Windows jobs") unless \
   windows["needs"] == "classify" &&
   windows["if"] == "needs.classify.outputs.full == 'true'" &&
-  windows["runs-on"] == "windows-latest" && windows["timeout-minutes"] == 25 &&
+  windows["runs-on"] == "windows-latest" && windows["timeout-minutes"] == 40 &&
   windows["strategy"] == {"fail-fast" => false, "matrix" => {"check" => ["clippy", "migration"]}}
 contract_failure("protected Windows context must require the complete check matrix") unless \
   windows_gate["name"] == "Windows strict compile portability" &&
