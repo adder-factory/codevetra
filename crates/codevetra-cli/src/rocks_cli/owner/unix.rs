@@ -109,8 +109,21 @@ pub(crate) struct OwnerClient {
     pub(super) peer: super::OwnerPeer,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnectPurpose {
+    Client,
+    WatcherIdentity,
+}
+
 impl OwnerClient {
     pub(crate) async fn connect(root: &Path) -> Result<Option<Self>, String> {
+        Self::connect_for(root, ConnectPurpose::Client).await
+    }
+
+    pub(super) async fn connect_for(
+        root: &Path,
+        purpose: ConnectPurpose,
+    ) -> Result<Option<Self>, String> {
         let (path, project, uid) = endpoint(root)?;
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -120,6 +133,10 @@ impl OwnerClient {
         if !metadata.file_type().is_socket() || metadata.uid() != uid {
             return Err("native project owner endpoint is unsafe".to_owned());
         }
+        // A listener can retire with our connection still queued. Linux reports
+        // a reset at connect and macOS loses the peer at credential lookup.
+        // Only defer a watcher probe. Other clients may open storage on None.
+        let watcher_probe = purpose == ConnectPurpose::WatcherIdentity;
         let stream = match tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(path)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(error))
@@ -130,9 +147,18 @@ impl OwnerClient {
             {
                 return Ok(None);
             }
+            Ok(Err(error)) if watcher_probe && error.kind() == io::ErrorKind::ConnectionReset => {
+                return Ok(None);
+            }
             _ => return Err(unavailable()),
         };
-        let credentials = stream.peer_cred().map_err(|_| unavailable())?;
+        let credentials = match stream.peer_cred() {
+            Ok(credentials) => credentials,
+            Err(error) if watcher_probe && error.kind() == io::ErrorKind::NotConnected => {
+                return Ok(None);
+            }
+            Err(_) => return Err(unavailable()),
+        };
         if credentials.uid() != uid {
             return Err("native project owner identity could not be verified".to_owned());
         }

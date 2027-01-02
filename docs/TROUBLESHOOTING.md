@@ -109,6 +109,15 @@ Use `service status` to distinguish the service manager's top-level `running`
 from `watcherService.running` and socket availability (`ownerAvailable`).
 An older or unresponsive owner may provide no watcher evidence.
 
+## Upgrade reports `watcher_pending`
+
+If a managed watcher closes its socket during a restart, upgrade keeps checking
+the replacement within the original five-second wait. If verification is still
+pending, run `codevetra service status --project-path . --format json`.
+Once the watcher is serving or parked, rerun
+[`codevetra upgrade --apply --project-path .`](CLI-REFERENCE.md#upgrade).
+Leave the socket and storage lock files in place.
+
 ## A watcher reports `status_failed` while the index is fresh
 
 Check `autoSync.recentFailures` in `codevetra status --json`. A watcher

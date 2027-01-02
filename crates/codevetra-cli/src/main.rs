@@ -606,7 +606,11 @@ enum Command {
     /// Check for a release or complete the safe project upgrade sequence.
     #[command(visible_alias = "update")]
     Upgrade {
-        /// Install, reconcile the project, repair owned MCP pins, and verify freshness. Restart an outdated owner and rerun to resume.
+        /// Install, reconcile the project, repair owned MCP pins, and verify freshness.
+        ///
+        /// Upgrade rechecks the managed watcher if its socket closes during restart.
+        /// For `watcher_pending`, rerun once the watcher starts or parks. Restart an
+        /// outdated external owner before retrying.
         #[arg(long)]
         apply: bool,
         /// Output structured JSON.

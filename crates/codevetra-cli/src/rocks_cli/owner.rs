@@ -132,6 +132,13 @@ impl OwnerClient {
         connection.map(|result| result.map(|client| client.map(|inner| Self { inner })))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) async fn connect_for_watcher(root: &Path) -> Result<Option<Self>, String> {
+        let client =
+            unix::OwnerClient::connect_for(root, unix::ConnectPurpose::WatcherIdentity).await?;
+        Ok(client.map(|inner| Self { inner }))
+    }
+
     pub(super) async fn connect_for_startup(
         root: &Path,
         request: &StorageRequest,

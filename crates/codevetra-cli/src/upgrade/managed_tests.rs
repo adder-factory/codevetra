@@ -321,6 +321,20 @@ async fn a_manager_pid_change_during_the_legacy_status_check_prevents_a_restart(
 }
 
 #[tokio::test]
+async fn unsafe_owner_endpoint_blocks_a_managed_restart() -> TestResult {
+    let fixture = Fixture::new("4.0.11", "V37")?;
+    let watcher = FixtureWatcher::running(fixture.root(), fixture.root(), std::process::id())?;
+    fs::write(fixture.socket(), "preserve")?;
+    assert_eq!(
+        watcher.repin(&fixture.executable, TARGET).await,
+        Err("native project owner endpoint is unsafe".to_owned())
+    );
+    assert_eq!(fs::read_to_string(fixture.socket())?, "preserve");
+    assert_eq!(fixture.mutations()?, Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test]
 async fn running_managed_watcher_without_a_socket_defers_database_and_index() -> TestResult {
     let fixture = Fixture::new("4.0.11", "V37")?;
     let watcher = FixtureWatcher::running(fixture.root(), fixture.root(), std::process::id())?;
