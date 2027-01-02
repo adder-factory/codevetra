@@ -39,6 +39,7 @@ Every key is optional. Byte values are plain integers in the file.
 | `maxSpillRows` | legacy input | Retired spill setting; no effect in native generation construction | [Generation storage](#generation-storage) |
 | `extractDocstrings`, `trackCallSites`, `indexSubmodules`, `indexEmbeddedRepos` | `true` | boolean | [Source policy](#source-and-evidence-policy) |
 | `enableCentrality`, `enableBetweenness`, `enableChurn`, `enableCoChange`, `enableBiomarkers`, `enableIssueHistory` | `true` | boolean | [Source policy](#source-and-evidence-policy) |
+| `biomarkerAutoRefresh` | off | Object with `publications`, `minutes` or both. Each accepts 1 through 65,535. | [Auto-sync and MCP routing](#auto-sync-and-mcp-routing) |
 | `enableConfigRefs`, `enableSqlRefs`, `enableBuildContextRefs`, `enableStringImports` | `true` | boolean | [Source policy](#source-and-evidence-policy) |
 | `duplicateCodePartialClones` | `false` | boolean | [Source policy](#source-and-evidence-policy) |
 | `duplicateCodeAllowlist` | `[]` | At most 4,096 globs of at most 4,096 bytes each | [Source policy](#source-and-evidence-policy) |
@@ -61,7 +62,9 @@ Every key is optional. Byte values are plain integers in the file.
 
 | Variable | Default | Accepted values | Details |
 | --- | --- | --- | --- |
-| `CODEVETRA_ROCKSDB_MEMORY_MIB` | 64 | 8..4096 MiB per process | [Owner memory](PERF-TUNING.md#owner-memory) |
+| `CODEVETRA_OWNER_HEAVY_READS` | 1 | 1..4 source scans per owner | [Owner memory](PERF-TUNING.md#owner-memory) |
+| `CODEVETRA_HOST_INDEX_SLOTS` | 1 | 1..4 slots shared by indexing and automatic biomarker refreshes under the same home | [Owner memory](PERF-TUNING.md#owner-memory) |
+| `CODEVETRA_ROCKSDB_MEMORY_MIB` | 64 | 8..4096 MiB for the shared block cache per process | [Owner memory](PERF-TUNING.md#owner-memory) |
 | `CODEVETRA_WATCH_DEBOUNCE_MS` | 150 | 50..60000 ms; an invalid value uses 150 | [Auto-sync and MCP routing](#auto-sync-and-mcp-routing) |
 | `CODEVETRA_DISABLE_TIERS` | unset | Comma-separated tier names, up to 128 bytes; applied before provider credentials, endpoint overrides and summarize fallback | [Central server](CENTRAL-SERVER.md#disable-optional-tiers-on-the-server) |
 | `CODEVETRA_ALLOWED_PROJECTS` | unset (no extra restriction) | OS path list of project directories | [Auto-sync and MCP routing](#auto-sync-and-mcp-routing) |
@@ -289,6 +292,28 @@ walk. These limits are independent of `maxFileSize` and `maxGenerationBytes`.
 
 ## Auto-sync and MCP routing
 
+Automatic biomarker refresh is off by default. To enable it, set
+`biomarkerAutoRefresh` in `.codevetra/config.json` with either or both
+positive integer thresholds, each between 1 and 65,535.
+
+```json
+{"biomarkerAutoRefresh":{"publications":5,"minutes":30}}
+```
+
+An active watcher checks after each new graph publication, including an
+explicit index through the owner. The first publication with no saved
+computation triggers a refresh. Subsequently the example refreshes after
+five publications since computation or on the next publication at least
+30 minutes after computation, whichever comes first. A no-op, failed
+reservation or time passing alone does not trigger work. The watcher waits
+for two seconds without a publication and for automatic embedding catch-up
+to settle. It then shares a host index slot with native indexing. A newer
+publication resets the quiet window, cancels an unfinished refresh and
+uses the newest policy. Setting
+`enableBiomarkers` to `false` disables reads and automatic work. Remove
+`biomarkerAutoRefresh` to turn automatic work off for future publications.
+See [refresh limits](PERF-TUNING.md#persistent-autosync-and-longer-workloads).
+
 When the filesystem watcher reports missed events, the owner reloads the
 project's source filters and queues a project-wide source check, even if the
 notification carries no paths. Repeated notifications share the existing
@@ -305,7 +330,7 @@ retain one previous file beside `.codevetra/logs/watch.log`.
 | Variable | Effect |
 | --- | --- |
 | `CODEVETRA_OWNER_HEAVY_READS` | Concurrent source scans (`find` by `content`, `env`, `sql` or `build`) across one owner's projects. Accepts 1 through 4. Missing or invalid values use 1. Each project still runs one source scan at a time. |
-| `CODEVETRA_HOST_INDEX_SLOTS` | Concurrent native index jobs across processes sharing one user's home on the host. Accepts 1 through 4. Missing or invalid values use 1. Applies to automatic and explicit indexing, including forced publication. |
+| `CODEVETRA_HOST_INDEX_SLOTS` | Concurrent native index jobs and automatic biomarker refreshes across processes sharing one user's home on the host. Accepts 1 through 4. Missing or invalid values use 1. Covers automatic and explicit indexing, including forced publication. |
 | `CODEVETRA_ROCKSDB_MEMORY_MIB` | Soft target for the process's shared block cache only (data, index and Bloom filter blocks). Accepts whole MiB from 8 through 4096. Unset uses 64. Invalid values warn once on stderr and use 64. Each database manages memtables separately with a target of half the configured cache size, up to 32 MiB per database. |
 | `CODEVETRA_WATCH_DEBOUNCE_MS` | MCP auto-sync quiet window, 50 through 60,000 ms; an unset, unparsable, or out-of-range value uses the 150 ms default. See [Performance tuning](PERF-TUNING.md#auto-sync-watcher) for the coalescing deadline |
 | `CODEVETRA_ALLOWED_PROJECTS` | Restricts the MCP `projectPath` argument. When set, it is an OS path list (`:`-separated on Unix, `;` on Windows) of directories; a routed project must be the server's own project, a directory below it, or one of the listed directories or below it. Entries that do not resolve to an existing directory are ignored. Other projects fail with `projectPath is outside CODEVETRA_ALLOWED_PROJECTS`. `codevetra_admin` `init` is checked before it creates a directory or changes a setting. A linked Git worktree without its own index is allowed when the project of its main checkout is. When unset, any initialized project can be routed |

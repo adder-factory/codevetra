@@ -81,6 +81,41 @@ pub struct ProjectSourceSettings {
     excludes: Vec<String>,
     features: SourceFeatureFlags,
     duplicate_code_allowlist: Vec<String>,
+    biomarker_refresh: Option<BiomarkerRefreshPolicy>,
+}
+
+/// Optional refresh thresholds evaluated only after a successful publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BiomarkerRefreshPolicy {
+    publications: Option<u64>,
+    minutes: Option<u64>,
+}
+
+impl BiomarkerRefreshPolicy {
+    fn parse(value: &Value) -> Result<Self, ProjectConfigError> {
+        let object = value.as_object().ok_or(ProjectConfigError::InvalidConfig)?;
+        if object.is_empty()
+            || object
+                .keys()
+                .any(|key| !matches!(key.as_str(), "publications" | "minutes"))
+        {
+            return Err(ProjectConfigError::InvalidConfig);
+        }
+        let maximum = u64::from(u16::MAX);
+        Ok(Self {
+            publications: optional_named_bounded_u64(object, "publications", maximum)?,
+            minutes: optional_named_bounded_u64(object, "minutes", maximum)?,
+        })
+    }
+
+    /// Either threshold can trigger a refresh on a new publication.
+    #[must_use]
+    pub fn due(self, publications: u64, elapsed: std::time::Duration) -> bool {
+        self.publications.is_some_and(|n| publications >= n)
+            || self
+                .minutes
+                .is_some_and(|minutes| elapsed >= std::time::Duration::from_mins(minutes))
+    }
 }
 
 /// Legacy generation-storage preference retained only for configuration compatibility.
@@ -199,6 +234,7 @@ impl ProjectSourceSettings {
             .field("enable_churn", &self.enable_churn())
             .field("enable_co_change", &self.enable_co_change())
             .field("enable_biomarkers", &self.enable_biomarkers())
+            .field("biomarker_refresh", &self.biomarker_refresh)
             .field("enable_issue_history", &self.enable_issue_history())
             .field("enable_config_refs", &self.enable_config_refs())
             .field("enable_sql_refs", &self.enable_sql_refs())
@@ -334,8 +370,18 @@ impl ProjectSourceSettings {
         self.features.enabled(SourceFeature::CoChange)
     }
 
+    /// Active watcher thresholds. Disabling biomarkers also disables automatic work.
     #[must_use]
+    pub const fn biomarker_refresh(&self) -> Option<BiomarkerRefreshPolicy> {
+        if self.enable_biomarkers() {
+            self.biomarker_refresh
+        } else {
+            None
+        }
+    }
+
     /// Whether static code-health biomarkers are derived.
+    #[must_use]
     pub const fn enable_biomarkers(&self) -> bool {
         self.features.enabled(SourceFeature::Biomarkers)
     }
@@ -474,6 +520,10 @@ fn parse_project_source_settings(
         excludes,
         features,
         duplicate_code_allowlist,
+        biomarker_refresh: root
+            .get("biomarkerAutoRefresh")
+            .map(BiomarkerRefreshPolicy::parse)
+            .transpose()?,
     })
 }
 
@@ -1167,6 +1217,38 @@ mod tests {
             .unwrap_or_else(|| panic!("config missing"));
         assert_eq!(value["externalEdit"], true);
         assert!(value.get("maxFileSize").is_none());
+    }
+
+    #[test]
+    fn biomarker_refresh_is_opt_in_and_either_threshold_can_trigger()
+    -> Result<(), ProjectConfigError> {
+        let parse = |value: Value| {
+            super::parse_project_source_settings(
+                value.as_object().ok_or(ProjectConfigError::InvalidConfig)?,
+            )
+            .map(|settings| settings.biomarker_refresh())
+        };
+        assert_eq!(parse(json!({}))?, None);
+        assert_eq!(
+            parse(json!({"enableBiomarkers":false,"biomarkerAutoRefresh":{"minutes":1}}))?,
+            None
+        );
+        let policy = parse(json!({"biomarkerAutoRefresh":{"publications":3,"minutes":2}}))?
+            .ok_or(ProjectConfigError::InvalidConfig)?;
+        assert!(!policy.due(2, std::time::Duration::from_secs(119)));
+        assert!(policy.due(3, std::time::Duration::ZERO));
+        assert!(policy.due(1, std::time::Duration::from_secs(120)));
+        for invalid in [
+            json!({}),
+            json!({"minutes":0}),
+            json!({"minutes":65536}),
+            json!({"publications":-1}),
+            json!({"hours":1}),
+            json!(true),
+        ] {
+            assert!(parse(json!({"biomarkerAutoRefresh":invalid})).is_err());
+        }
+        Ok(())
     }
 
     #[test]

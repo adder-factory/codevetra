@@ -88,7 +88,14 @@ Assert-NoReleaseBuildRoots -Path $Binary -Roots @($AuditedEnvironmentRoots + $St
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Stage, $Archive, $Direct
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'bin') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'share/codevetra') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'share/man/man1') | Out-Null
 Copy-Item $Binary (Join-Path $Stage 'bin/codevetra.exe')
+$Manual = (& $Binary man) -join "`n"
+if ($LASTEXITCODE -ne 0 -or -not $Manual.StartsWith('.TH ')) {
+  throw 'release manual generation failed'
+}
+$ManualPath = Join-Path $Stage 'share/man/man1/codevetra.1'
+[System.IO.File]::WriteAllText($ManualPath, "$Manual`n", [System.Text.UTF8Encoding]::new($false))
 Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $Stage 'LICENSE')
 Copy-Item (Join-Path $Root 'README.md') (Join-Path $Stage 'README.md')
 Copy-Item (Join-Path $Root 'ACKNOWLEDGEMENTS.md') (Join-Path $Stage 'ACKNOWLEDGEMENTS.md')
@@ -117,7 +124,8 @@ $ExpectedFiles = @(
   'README.md',
   'bin/codevetra.exe',
   'share/codevetra/NATIVE-STORAGE-NOTICE.md',
-  'share/codevetra/THIRD-PARTY-STORAGE-LICENSES.txt'
+  'share/codevetra/THIRD-PARTY-STORAGE-LICENSES.txt',
+  'share/man/man1/codevetra.1'
 )
 $ActualFiles = Get-ChildItem -Recurse -File $Stage |
   ForEach-Object { $_.FullName.Substring($Stage.Length + 1).Replace('\', '/') } |

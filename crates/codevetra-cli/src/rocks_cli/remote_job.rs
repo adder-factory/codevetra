@@ -1,6 +1,6 @@
 //! Poll and cancel an explicitly started job on the existing project owner.
 
-use super::owner::OwnerClient;
+use super::owner::{OwnerClient, REPLY_HEADROOM_MILLIS};
 use codevetra_mcp::{ToolCall, ToolCallContext, ToolError, ToolErrorCode, ToolResult};
 use serde_json::{Map, Value};
 use std::{path::Path, time::Duration};
@@ -66,7 +66,9 @@ impl<'a> RemoteJobs<'a> {
                 .map(|(_, result)| result);
             let result = match outcome {
                 Ok(result) => result,
-                Err(_) if context.should_stop() => return self.stop(job, &owner).await,
+                Err(_) if should_stop_after_poll_error(&context) => {
+                    return self.stop(job, &owner).await;
+                }
                 Err(error) => return Err(error.wire_message().to_owned()),
             };
             let value = payload(&result)?;
@@ -83,6 +85,16 @@ impl<'a> RemoteJobs<'a> {
             }
         }
     }
+}
+
+fn should_stop_after_poll_error(context: &ToolCallContext) -> bool {
+    // The owner can report either timeout or unavailability at its work
+    // deadline. Compare the time left at the same precision as the wire.
+    let remaining = context
+        .deadline()
+        .saturating_duration_since(tokio::time::Instant::now());
+    context.cancellation().is_cancelled()
+        || remaining.as_millis() <= u128::from(REPLY_HEADROOM_MILLIS)
 }
 
 pub(crate) fn is_status_request(call: &ToolCall) -> bool {

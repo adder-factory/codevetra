@@ -316,7 +316,14 @@ DB mutex. See [storage](../STORAGE-BACKENDS.md#ownership-and-concurrency).
 
 Source verification before/after publication detects concurrent edits. Watcher
 retries are bounded and report capacity suppression separately from ordinary
-source changes. Native async scheduling does not enable engine AsyncIO or
+source changes. File-local diagnostics retain a normalized path and the typed
+read cause through hashing and parse revalidation. The host stage observer
+counts reads recovered within a complete scan and correlates failed index
+attempts with their managed log records. The native report's
+`source_verification_error` carries a stable code. Post-publication probe
+failures retain their typed cause separately from the source-drift retry
+policy. Verified drift that resolves on retry has an independent counter.
+Native async scheduling does not enable engine AsyncIO or
 io_uring automatically.
 
 ## SCIP interchange without a visual viewer
@@ -549,6 +556,10 @@ implicitly.
 
 After a publication the indexer records the commit and uncommitted paths of the
 indexed checkout under the generation (`NativeDatabase::record_indexed_checkout`).
+Git observation runs alongside the graph write. A successful write notifies
+the biomarker watcher immediately, even while Git is still running. Only a
+fresh post-publication check permits recording the checkout. A failed check
+keeps its typed cause for watcher diagnostics.
 `ProjectRuntime::linked_worktree_overlay` takes that commit as its baseline, lists
 the files changed since the merge base and parses them for one request with the
 normal extractors. Hashes, names and rows are read from that one generation, and a
@@ -578,6 +589,22 @@ partial stage results never become a visible relation. One computation admission
 is retained through publication, while ordinary cached reads remain available.
 The 24 MiB document inventory, 8 MiB reference aggregate, 16 MiB clone/finding
 workspaces, and native per-request read limits remain bounded independently.
+
+The detector head survives graph pruning. Status and dedicated biomarker
+reads label a superseded head with its generation, stale reason and changed
+paths. An auxiliary input change on the same graph leaves the saved run
+visible with an empty change list. The native writer commits a bounded path
+history and publication count with the graph pointer. A gap marks the path
+list partial. A lost counter starts a distinct window. Every other consumer
+retains the exact current fingerprint check.
+
+The optional watcher refresh follows a coalescing publication channel.
+After two seconds without another publication and once embedding catch-up
+settles, it acquires a host index slot under the original request deadline.
+Cancellation drains work before releasing the slot. A newer publication
+supersedes the old request. Manual and automatic refreshes retry a changed
+input fence once on the original generation and deadline. The generation and
+input fences still guard publication of each complete dataset.
 
 ## MCP and CLI boundary
 
@@ -640,6 +667,10 @@ Unix owner IPC validates same-user peers, private paths, bounded connections,
 frames, replies, and deadlines. Each lazily routed Unix project binds its own
 listener after acquiring its native lease. Cached listeners share the
 process-wide connection budget and the serving host's authorization ceiling.
+Both primary and cached listeners [reserve time for the reply](../PERF-TUNING.md#owner-memory)
+when deriving a tool's deadline from the client's remaining budget.
+The client signals cancellation by closing its write half and continues
+reading until the owner returns the actual outcome or the transport fails.
 Eviction and shutdown fence new calls and drain each listener.
 A Unix MCP proxy can adopt a compatible replacement listener on a fresh
 request. The reply carries `ownerChanged`. Issuer tags fence opaque source

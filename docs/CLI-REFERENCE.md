@@ -15,6 +15,8 @@ subcommand help remains the authority for every option and default.
 **On this page:** [Find the right surface](#find-the-right-surface) ·
 [High-use coding forms](#high-use-coding-forms) ·
 [Command inventory](#complete-top-level-command-inventory) ·
+[Shell setup and manual](#command-help-and-shell-setup) ·
+[MCP equivalents](#mcp-tools-and-cli-equivalents) ·
 [MCP and agent configuration](#mcp-and-agent-configuration) ·
 [Upgrade](#upgrade) · [Database lifecycle](#database-lifecycle) ·
 [LLM credentials](#llm-credentials-and-local-backend-state) ·
@@ -47,6 +49,7 @@ codevetra service list [--format json]
 codevetra embedding-status [PROJECT]
 codevetra embed [PROJECT]
 codevetra find <QUERY> --by auto|name|content|env|sql|build|path|reference|bm25|hybrid
+  [--mode exact|fuzzy|semantic|intent]  # --mode applies to --by name
   [--format text|json] [--compact]
 codevetra find EXAMPLE_SETTING --by env --path-filter src --language typescript
 codevetra context <TASK> [--exact-name NAME] [--exact-path PATH] [--exact-reference TEXT]
@@ -54,7 +57,7 @@ codevetra entry-points [--bucket routes|cli|cli-commands|mcp-tools|cli-files|pub
   [--limit 20]
 codevetra graph <SYMBOL_ID> --direction callers|callees|both|impact
 codevetra graph <SYMBOL_ID> --direction path --to <TARGET_SYMBOL_ID>
-  [--edge-kind calls|imports|references|implements|extends|tests|type-of|returns|instantiates|overrides|decorates|field-access|def-use|exports|contains]
+  [--edge-kind calls|imports|references|implements|extends|tests|type-of|returns|instantiates|overrides|decorates|field-access|def-use|exports|contains|http-request|queue-dispatch|event-dispatch|navigates]
 codevetra graph <SYMBOL_ID> --direction similar
   [--k 5] [--min-score 0.3] [--same-language] [--model-id <UUID>]
   [--edge-kind similar-to]   # similar-to is valid only with --direction similar
@@ -79,6 +82,33 @@ typed task intent and can use exact anchors, native BM25, a ready matching
 semantic model, graph expansion, affected tests, and a separate stale
 working-tree overlay. JSON is the stable automation format; text favors concise
 operator output.
+
+Pass `--project-path PATH` or `-p PATH` on commands that select a project.
+The positional project remains available on `status`, `doctor`, `index`,
+`embed`, `embedding-status`, `sync-if-dirty`, `install-hooks` and the
+`backend` and `llm` subcommands. Use one spelling per invocation.
+`export` retains its existing rule that a named project wins.
+
+Use `--format json` for queries and structured reports. The Git hook commands
+have fixed output, and the long-running `watch` and `serve` commands have no
+`--format` option. Output defaults are unchanged. Where supported, `--json`
+takes precedence over `--format text`.
+`--format text` selects the command's normal display, which may itself be
+JSON on tools with no separate text view. Existing view selectors still work.
+
+| Command | Format behavior |
+| --- | --- |
+| `files` | `--format json` requests structured output for the default view (tree, or summary with `--low-tokens`). For another view, use e.g. `--format read --json`. |
+| `context`, `verify`, `biomarkers` | `text` selects `markdown`. `context` also accepts `plan` and `handoff`. |
+| `export` | The format selects the artifact. Use `json`, `dot`, `mermaid` or `cytoscape`. |
+| `guide`, `playbook`, `completions`, `man` | Text is the document or script. JSON wraps the same content in a `text` field. |
+| `install-hooks --dry-run` | No `--format` option. The preview lists planned hook changes as text. |
+| `sync-if-dirty` | No `--format` option. Use `--quiet` to suppress successful hook output. |
+
+The CLI keeps presentation flags local unless the tool defines the
+corresponding field. For search, use `--by name --mode fuzzy` for fuzzy
+matching and `--by bm25` for lexical retrieval. If the two selectors are
+swapped, the diagnostic suggests the correct flag.
 
 `find` retains JSON as its compatibility default and accepts the uniform
 `--format json|text` selector. `--format text` renders bounded name/kind/path
@@ -178,6 +208,12 @@ appears in
 `worktreeOverlay`, separate from the indexed results, and indexed results from
 changed files are marked `changed`. Nothing is written in the worktree.
 
+`status --json` reports the main checkout's watcher, including
+`autoSync.recentFailures`. The paths in those failures are relative to the
+main checkout. For [stale biomarkers](#biomarker-statistics), `changedFiles`
+tracks indexed changes since the last computation. Read `worktreeOverlay`
+for the worktree's changes. Run `admin biomarkers-refresh` in the main checkout.
+
 ```sh
 cd /srv/projects/app-topic
 codevetra node new_function
@@ -209,8 +245,9 @@ Limits and the reply format are in
 
 ### Index failure reporting
 
-`index` shares `CODEVETRA_HOST_INDEX_SLOTS` with automatic indexing and
-admin jobs under the same home. Slot waits use the existing index deadline
+`index` shares `CODEVETRA_HOST_INDEX_SLOTS` with automatic indexing,
+admin indexing and automatic biomarker refreshes under the same home.
+Slot waits use the existing index deadline
 and honor cancellation. Readers can still use the last complete generation.
 The process opening storage reads `CODEVETRA_ROCKSDB_MEMORY_MIB` once
 for its shared cache. See [owner memory](PERF-TUNING.md#owner-memory).
@@ -380,7 +417,12 @@ minutes after they end, however many jobs follow. `embedding-status` is not a jo
 answers within its own request.
 
 Unix CLI polling and cancellation bind to the owner instance that started the
-job. Owner replacement is a conflict with an unverified prior result. It cannot
+job. If a status poll fails with only the [reply reserve](PERF-TUNING.md#owner-memory)
+left before the CLI deadline, the CLI requests cancellation and waits for
+the job's terminal report under a 30-second cleanup budget. A standalone
+`codevetra admin status` only observes the job.
+
+Owner replacement is a conflict with an unverified prior result. It cannot
 redirect an old cancellation to a new job with the same numeric ID.
 
 ### Embedding sweeps
@@ -475,7 +517,7 @@ by `codevetra --help`. Hidden compatibility adapters and Clap's generated
 
 - Project and runtime: `index`, `status`, `embed`, `embedding-status`, `show`,
   `export`, `similar`, `sync-if-dirty`, `install-hooks`, `mcp-budget`,
-  `completions`, `guide`, `doctor`.
+  `completions`, `man`, `guide`, `doctor`.
 - Code intelligence and agent state: `ask`, `blame`, `changed-since`, `context`,
   `compare-to-ref`, `digest`, `explore`, `find`, `node`, `files`,
   `entry-points`, `at-range`, `graph`, `affected`, `tests-for`, `biomarkers`,
@@ -486,6 +528,141 @@ by `codevetra --help`. Hidden compatibility adapters and Clap's generated
   `uninstall`, `serve`, `watch`, `service`, `db`, `migrate-name`, `relocate`.
 
 <!-- CODEVETRA_TOP_LEVEL_COMMANDS_END -->
+
+### Command help and shell setup
+
+Run `codevetra --help` to browse commands and `codevetra db usage --help`
+for a specific example, flags and defaults. The command list also shows the
+existing aliases `quickstart` for `index`, `completion` for `completions`
+and `update` for `upgrade`. Help and parser diagnostics are
+plain text at a stable width, including with `--no-color`, `NO_COLOR` or
+`CLICOLOR=0`. Redirecting either stream never enables color. CLI flags have
+no implicit environment defaults. Project and provider configuration still
+use their documented [environment variables](CONFIGURATION.md).
+
+Generate a completion script with the binary on your PATH. Each script asks
+that binary for candidates as you type. This includes subcommands, options
+and values such as `find --by`, `find --mode` and `serve --profile`. Press Tab
+after `codevetra help` and a space to see command names and aliases. Loading
+or using completions does not open a project. Reload the script after an
+upgrade to pick up shell integration changes.
+
+| Shell | Load in the current session |
+| --- | --- |
+| Bash | `codevetra completions bash > codevetra.bash && source ./codevetra.bash` |
+| Zsh (after `compinit`) | `source <(codevetra completions zsh)` |
+| Fish | `codevetra completions fish \| source` |
+| PowerShell | `codevetra completions powershell > ./codevetra-completions.ps1` then `. ./codevetra-completions.ps1` |
+
+`codevetra man` writes one section 1 manual covering the public command tree,
+short and long flags, visible aliases and exit statuses. Its date comes from
+the matching [release index](RELEASES.md#release-index) entry and stays blank
+for an unlisted version. View it with `codevetra man | man -l -` on systems with
+man-db, or write `codevetra man > codevetra.1` and open `man ./codevetra.1`.
+Archives include the same page at `share/man/man1/codevetra.1`. No manual
+viewer is needed to generate it.
+
+### Operator examples
+
+These examples match long help. Replace the example ID and paths with
+values from your project. Commands such as `db prune`, `uninstall` and
+`service stop` change state. Only use them for intended maintenance.
+
+| Command | Example |
+| --- | --- |
+| `codevetra` | `codevetra status --format json` |
+| `codevetra index` | `codevetra index . --workers 4` |
+| `codevetra embed` | `codevetra embed . --workers 2` |
+| `codevetra embedding-status` | `codevetra embedding-status --project-path . --format json` |
+| `codevetra show` | `codevetra show 11111111-1111-4111-8111-111111111111 --context-lines 5` |
+| `codevetra export` | `codevetra export --format dot --limit 100` |
+| `codevetra similar` | `codevetra similar entry --top-k 3` |
+| `codevetra sync-if-dirty` | `codevetra sync-if-dirty . --quiet` |
+| `codevetra install-hooks` | `codevetra install-hooks --dry-run` |
+| `codevetra mcp-budget` | `codevetra mcp-budget --profile coding --format json` |
+| `codevetra completions` | `codevetra completions bash` |
+| `codevetra man` | `codevetra man` |
+| `codevetra guide` | `codevetra guide --format text` |
+| `codevetra doctor` | `codevetra doctor --project-path . --format json` |
+| `codevetra backend` | `codevetra backend status` |
+| `codevetra backend status` | `codevetra backend status --project-path . --format json` |
+| `codevetra backend start` | `codevetra backend start --dry-run` |
+| `codevetra backend restart` | `codevetra backend restart --dry-run --tier embed` |
+| `codevetra backend stop` | `codevetra backend stop --project-path .` |
+| `codevetra backend logs` | `codevetra backend logs --lines 20 --tier embed` |
+| `codevetra backend cleanup` | `codevetra backend cleanup --minimum-age-hours 24` |
+| `codevetra llm` | `codevetra llm smoke --format json` |
+| `codevetra llm setup` | `codevetra llm setup --preset skip` |
+| `codevetra llm smoke` | `codevetra llm smoke --project-path . --format json` |
+| `codevetra llm install` | `codevetra llm install --minimal` |
+| `codevetra llm migrate-credentials` | `codevetra llm migrate-credentials --format json` |
+| `codevetra upgrade` | `codevetra upgrade --project-path . --format json` |
+| `codevetra install` | `codevetra install --print-config codex --location local` |
+| `codevetra uninstall` | `codevetra uninstall --target codex --location local` |
+| `codevetra serve` | `codevetra serve --mcp --project-path . --profile coding` |
+| `codevetra watch` | `codevetra watch --project-path . --idle-exit 30m` |
+| `codevetra service` | `codevetra service list` |
+| `codevetra service install` | `codevetra service install --project-path . --idle-exit 30m` |
+| `codevetra service start` | `codevetra service start --project-path .` |
+| `codevetra service stop` | `codevetra service stop --project-path .` |
+| `codevetra service disable` | `codevetra service disable --project-path .` |
+| `codevetra service status` | `codevetra service status --project-path . --format json` |
+| `codevetra service list` | `codevetra service list --format json` |
+| `codevetra db` | `codevetra db usage` |
+| `codevetra db usage` | `codevetra db usage --project-path . --format json` |
+| `codevetra db migrate` | `codevetra db migrate --to rocksdb --project-path .` |
+| `codevetra db prune` | `codevetra db prune --maximum-deletions 1 --confirm prune-old-generations` |
+| `codevetra migrate-name` | `codevetra migrate-name --project-path .` |
+| `codevetra relocate` | `codevetra relocate --project-path . --from-project-path /srv/projects/app` |
+
+### MCP tools and CLI equivalents
+
+The full catalog has 36 tools. The CLI exposes each independently of the
+profile a host advertises. `status` has a dedicated renderer. The other
+commands derive their arguments from the tool schemas. Use
+`--project-path` for `projectPath`, `--overlay-path` for `overlayPath`,
+and the [scope options](#worktree-scope) for `scope.changedPaths` and
+`scope.label` where advertised. Multiword options use hyphens. For enum
+values such as `type_alias`, both the wire spelling and `type-alias` work.
+
+| MCP tool | CLI command | Example |
+| --- | --- | --- |
+| `codevetra_admin` | `codevetra admin` | `codevetra admin embedding-status --format json` |
+| `codevetra_affected` | `codevetra affected` | `codevetra affected src/lib.rs --format json` |
+| `codevetra_ask` | `codevetra ask` | `codevetra ask entry --retrieval-mode deterministic` |
+| `codevetra_at_range` | `codevetra at-range` | `codevetra at-range src/lib.rs 1 20` |
+| `codevetra_biomarkers` | `codevetra biomarkers` | `codevetra biomarkers --mode stats --format json` |
+| `codevetra_blame` | `codevetra blame` | `codevetra blame entry --limit 5` |
+| `codevetra_changed_since` | `codevetra changed-since` | `codevetra changed-since --format json` |
+| `codevetra_compare_to_ref` | `codevetra compare-to-ref` | `codevetra compare-to-ref --ref HEAD` |
+| `codevetra_context` | `codevetra context` | `codevetra context entry --mode deterministic --format json` |
+| `codevetra_coverage` | `codevetra coverage` | `codevetra coverage --mode stats` |
+| `codevetra_dead_code` | `codevetra dead-code` | `codevetra dead-code --via rule --limit 10` |
+| `codevetra_deps` | `codevetra deps` | `codevetra deps --mode coverage` |
+| `codevetra_digest` | `codevetra digest` | `codevetra digest --format json` |
+| `codevetra_entry_points` | `codevetra entry-points` | `codevetra entry-points --bucket public-exports --limit 10` |
+| `codevetra_explore` | `codevetra explore` | `codevetra explore entry` |
+| `codevetra_files` | `codevetra files` | `codevetra files src/lib.rs --format read --json` |
+| `codevetra_find` | `codevetra find` | `codevetra find entry --by name --mode fuzzy --format text` |
+| `codevetra_graph` | `codevetra graph` | `codevetra graph entry --direction callers --depth 2` |
+| `codevetra_history` | `codevetra history` | `codevetra history --file src/lib.rs --mode commits` |
+| `codevetra_host` | `codevetra host` | `codevetra host --mode diagnostics` |
+| `codevetra_hotspots` | `codevetra hotspots` | `codevetra hotspots --category risk --limit 10` |
+| `codevetra_imports` | `codevetra imports` | `codevetra imports --target unresolvable` |
+| `codevetra_navigate` | `codevetra navigate` | `codevetra navigate definition --file src/lib.rs --line 1 --column 1` |
+| `codevetra_node` | `codevetra node` | `codevetra node entry --kind function --format json` |
+| `codevetra_note` | `codevetra note` | `codevetra note list` |
+| `codevetra_numerical` | `codevetra numerical` | `codevetra numerical sites --limit 10` |
+| `codevetra_playbook` | `codevetra playbook` | `codevetra playbook --format text` |
+| `codevetra_propose_rename` | `codevetra propose-rename` | `codevetra propose-rename entry start` |
+| `codevetra_review` | `codevetra review` | `codevetra review context --ref HEAD --format json` |
+| `codevetra_role` | `codevetra role` | `codevetra role --symbol entry --via rule` |
+| `codevetra_session` | `codevetra session` | `codevetra session list` |
+| `codevetra_status` | `codevetra status` | `codevetra status --project-path . --format json` |
+| `codevetra_summaries` | `codevetra summaries` | `codevetra summaries pending --limit 5` |
+| `codevetra_tests_for` | `codevetra tests-for` | `codevetra tests-for entry --limit 10` |
+| `codevetra_trace_to_culprits` | `codevetra trace-to-culprits` | `codevetra trace-to-culprits src/lib.rs:12` |
+| `codevetra_verify` | `codevetra verify` | `codevetra verify --ref HEAD --format json` |
 
 ## MCP and agent configuration
 
@@ -698,16 +875,30 @@ its five-second deadline. The fingerprint covers:
 - the current generation;
 - the superseded generation the growth detector compares against;
 - imported coverage;
-- materialised similarity;
+- materialised similarity, embedding vectors and summaries;
 - the calendar day bounding the growth window;
 - the detector contract compiled into the binary.
 
-Any change marks the stored relation uncomputed until an explicit refresh
-replaces it.
+When the graph or detector inputs change, `codevetra biomarkers` and
+`status` keep the earlier detector results, labeled `stale`. JSON includes
+`stale: true`, `generationId`, `currentGenerationId`, `changedFiles` and
+`changedFilesTruncated`. Text includes a stale warning. On active watchers,
+`autoSync` reports `biomarkerRefreshes`,
+`biomarkerRefreshFailures`, `lastBiomarkerErrorClass` and
+`biomarkerRefreshCancellations`. `biomarkerRefreshRetries` counts successful
+refreshes that needed a second attempt. `biomarkerRefreshAlreadyRunning`
+counts overlaps with another detector run. The path list covers indexed additions,
+edits and deletions since computation, including edits later reverted. Symbol mode filters historical finding names and returns matching
+rows without resolving current symbols. Layer findings are omitted.
+`reason: generation_changed` identifies a newer graph. For
+`reason: inputs_changed` both generation IDs are equal and the changed-file
+list is empty. An embedding sweep can cause this even with a fresh graph.
+[Automatic refresh](CONFIGURATION.md#auto-sync-and-mcp-routing) is opt-in.
 
 | State | Meaning |
 | --- | --- |
-| `featureReadiness.biomarkers` `state: pending`, `reason: not_computed` | Before the first computation. `codevetra biomarkers` returns the same typed state without mutation, and requested status rollups return `biomarkers: []` plus `biomarkerRollupState: not_computed` instead of failing |
+| `featureReadiness.biomarkers` `state: pending`, `reason: not_computed` | No saved computation. `codevetra biomarkers` returns `state: not_computed` and `findings: []` without mutation. Requested status rollups return `biomarkers: []` and `biomarkerRollupState: not_computed`. |
+| `featureReadiness.biomarkers` `state: stale` | The previous computation remains available. Requested rollups include `biomarkerRollupState: stale` and `biomarkerProvenance`. Review and audit require current findings. |
 | `featureReadiness.biomarkers` `state: unavailable` with `reason: timeout` or `reason: database_error` | Remains reserved for a storage read that genuinely failed |
 | `featureReadiness.biomarkers.projectLayerAnalysis` `state: unavailable`, `reason: source_changed` | Source changed during the layer check. Status still returns the indexed biomarker data and the other readiness fields |
 
@@ -715,6 +906,8 @@ When a CLI biomarker query needs an index or a refresh, its hint includes a
 shell-quoted `--project-path` for the selected project. The `admin` command
 accepts `--format json`. The same project-qualified refresh command appears
 in pending biomarker details from `status`, `review risk` and `review agent-audit`.
+For historical output, the CLI keeps the findings and supplies the same
+project-qualified refresh command.
 
 `codevetra admin biomarkers-refresh` is dry-run-first. Execute mode requires
 `--no-dry-run --confirm` and accepts a native operation deadline through
@@ -722,15 +915,20 @@ in pending biomarker details from `status`, `review risk` and `review agent-audi
 `--timeout-ms` spelling remains an exclusive compatibility alias. Dry-run and
 execution output report `statementTimeoutMs` and `statementTimeoutSource`; the
 caller deadline bounds the operation even when the selected inner timeout is longer.
+An executed refresh waits for the watcher's current sync and embedding
+catch-up within that deadline. A dry run only inspects the current cache.
 
 Refresh keeps packed document identities, reference counts, and clone keys in
 bounded inventories. Input, reference, and clone stages receive separate native
 read allowances; detector evaluation advances in batches of at most 4096 symbols.
 Every stage requires the original generation, and publication rechecks the full
-input fingerprint. One overall deadline and one retained computation admission
-cover the stages and publication; concurrent computations report capacity rather
-than accumulating inventories. Existing per-request read and workspace limits
-remain enforced. Embedded script metrics in Svelte, Vue, and Astro use their
+input fingerprint. A changed auxiliary input triggers one retry with the
+same generation and deadline. The response reports
+`refreshOutcome: recomputedAfterRetry` when it succeeds. A concurrent
+computation returns `refreshOutcome: alreadyRunning` without statistics.
+Wait for it to finish and recheck status. Each attempt retains the project's
+single detector admission through publication. Existing per-request read
+and workspace limits remain enforced. Embedded script metrics in Svelte, Vue, and Astro use their
 JavaScript/TypeScript dialect for source-detector coverage while keeping host-file
 locations. The CLI and MCP preserve distinct failures:
 
@@ -740,7 +938,8 @@ locations. The CLI and MCP preserve distinct failures:
   during computation; retry against the current generation.
 - `biomarker_refresh_invalid_record`: detector inputs failed validation;
   no complete result was published.
-- `biomarker_refresh_timeout`: the selected native deadline expired.
+- `biomarker_refresh_timeout`: the selected native deadline expired, including
+  any wait for embedding catch-up.
 
 An uncomputed relation is not a zero-finding result. Internal storage details
 remain redacted, and refresh output identifies its detector authority as
@@ -839,10 +1038,14 @@ that project. Never delete locks or state to bypass ownership.
 
 | Exit status | Meaning |
 | --- | --- |
-| 0 | The command succeeded |
-| 1 | The command line or input was rejected, or the operation failed |
-| 2 | The report of `doctor`, `setup` or `llm install` is not ready |
-| 3 | The command needs an existing index, found none for its path and created nothing |
+| 0 | Success, including help and version output |
+| 1 | Rejected command line or input, or failed operation |
+| 2 | Readiness report failed for `doctor`, `setup` or `llm install` |
+| 3 | Required index missing, no state created |
+
+The [CLI exit status definitions](../crates/codevetra-cli/src/error_codes.rs)
+also supply the manual. In particular, an invalid option exits with status
+1 and sends its diagnostic to standard error, even with `--format json`.
 
 Read-only commands such as `status`, `context`, `find`, `node`, `graph`, `files`,
 `affected` and `review` use the nearest initialized project at or above their
@@ -898,8 +1101,8 @@ enforce the same check on each step. See [MCP usage](MCP-USAGE.md) for
 rollback to older owners.
 
 Set `CODEVETRA_OWNER_HEAVY_READS` for source scans per owner and
-`CODEVETRA_HOST_INDEX_SLOTS` for concurrent automatic and explicit index
-jobs across projects sharing the user's home. Both accept 1 through 4
+`CODEVETRA_HOST_INDEX_SLOTS` for concurrent index jobs and automatic
+biomarker refreshes across projects sharing the user's home. Both accept 1 through 4
 and default to 1. Keep these defaults on an 8 GB host. Lookups and
 snapshot reads remain available during indexing. On `owner_busy`, retry
 the source scan after one second. Active watcher status includes
@@ -915,7 +1118,12 @@ records written by `watch --managed-log`.
 
 During an upgrade, plain `codevetra status --format json` can read a protocol
 v4 owner's status and identify the responding process. This compatibility read
-accepts the unfiltered status request only.
+accepts the unfiltered status request only. For this read the CLI
+[reserves up to 25 ms for the reply](PERF-TUNING.md#owner-memory) before
+sending the request. With protocol 5, owners from this release on reserve
+the time when admitting a forwarded tool call. A running v4.0.16 owner
+already speaks protocol 5 and uses the full wire timeout. Restart it with
+the updated binary to get the reserve.
 
 | Service command | Effect on this user's project watcher |
 | --- | --- |
@@ -946,6 +1154,23 @@ lifecycle events and redacted synchronization failures go to
 continues serving and parks at its normal idle deadline. While it is running,
 status and doctor report the intended log path and
 `watcherService.logUnavailableReason` of `log_write_failed`.
+
+Text status shows the latest failure and recovered read count while the watcher is active.
+Use `status --json` to inspect the 16 latest `autoSync.recentFailures`
+in chronological order. Embedding failures expose a separate
+`lastEmbeddingErrorCode` and `lastEmbeddingErrorClass`.
+If the project status read before a sweep hits a native limit, the code
+stays `status_failed`. The class distinguishes `native_capacity_exceeded`
+from `storage_timeout`.
+Each history entry includes the stage, a relative path when
+known, the typed `errorClass` and `retrySucceeded`. Compare `errors` with
+`transientReadFailures` for reads recovered within a scan or within
+60 seconds of the first interrupted read and
+`recoveredSourceChanges` for source changes resolved on retry. Both include
+recovered attempts beyond the 16 displayed events. An outage that lasts
+longer stays in `errors` even after `retrySucceeded` becomes true.
+Managed logs record one JSON warning per failed attempt. Other watchers
+write the warning to stderr. The status history reflects subsequent retries.
 
 ### Cursor navigation
 

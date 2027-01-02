@@ -38,6 +38,7 @@ pub(super) fn stable_query_source<T>(
 // A listed regular file was within the byte ceiling. An absence or replacement
 // at its actual read is source drift, even if the pathname is restored.
 fn listed_source<T>(
+    path: &NormalizedPath,
     source: Result<Option<T>, SourceReadError>,
     query: bool,
 ) -> Result<Option<T>, ProjectError> {
@@ -50,7 +51,10 @@ fn listed_source<T>(
             Err(ProjectError::QuerySourceChanged)
         }
         Err(SourceReadError::Cancelled) if query => Err(ProjectError::RequestCancelled),
-        Ok(None) | Err(_) => Err(ProjectError::SourceScanFailed),
+        Ok(None) | Err(_) => Err(ProjectError::SourceReadFailed {
+            path: path.clone(),
+            cause: source.err().unwrap_or(SourceReadError::Missing),
+        }),
     }
 }
 
@@ -61,7 +65,7 @@ pub(crate) fn discovery_error(
         codevetra_extract::SourceDiscoveryError::IgnoreMarkerTooLarge(marker) => {
             crate::ProjectError::IgnoreMarkerTooLarge(marker)
         }
-        _ => crate::ProjectError::SourceScanFailed,
+        other => crate::ProjectError::SourceDiscoveryFailed(other),
     }
 }
 
@@ -129,12 +133,30 @@ impl Observation {
 /// Discard incomplete observations and rediscover after a concurrent edit.
 /// The caller retains the original deadline/cancellation across all attempts.
 pub(super) fn retry_complete_scan<T>(
+    scan: impl FnMut() -> Result<T, ProjectError>,
+) -> Result<T, ProjectError> {
+    observed_scan(None, scan)
+}
+
+pub(super) fn observed_scan<T>(
+    observer: Option<&dyn crate::NativeIndexObserver>,
     mut scan: impl FnMut() -> Result<T, ProjectError>,
 ) -> Result<T, ProjectError> {
+    let mut interrupted = 0;
     for attempt in 0..3 {
         match scan() {
-            Err(ProjectError::SourceScanFailed) if attempt < 2 => {}
-            result => return result,
+            Err(ProjectError::SourceReadFailed { cause, .. }) if attempt < 2 => {
+                interrupted += u64::from(cause.may_be_edit());
+            }
+            Err(ProjectError::SourceScanFailed | ProjectError::SourceDiscoveryFailed(_))
+                if attempt < 2 => {}
+            Ok(value) => {
+                if let Some(observer) = observer {
+                    observer.recovered_reads(interrupted);
+                }
+                return Ok(value);
+            }
+            Err(error) => return Err(error),
         }
     }
     Err(ProjectError::SourceScanFailed)
@@ -268,6 +290,7 @@ impl HashScan<'_> {
             }));
         }
         let Some(snapshot) = listed_source(
+            file.path(),
             self.root.read_listed_with_cancellation(
                 file.path(),
                 SourceReadOptions::new(self.limits, &mut cancelled),
@@ -366,6 +389,21 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Default)]
+    struct Recovered(std::sync::atomic::AtomicU64);
+    impl crate::NativeIndexObserver for Recovered {
+        fn observe(
+            &self,
+            _: crate::NativeIndexPhase,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(std::future::ready(()))
+        }
+        fn recovered_reads(&self, count: u64) {
+            self.0
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     #[test]
     fn complete_scan_restarts_after_a_discovered_file_disappears()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -375,7 +413,8 @@ mod tests {
         }
         let source_root = SourceRoot::open(root.path())?;
         let mut attempts = 0;
-        let paths = super::retry_complete_scan(|| {
+        let recovered = Recovered::default();
+        let paths = super::observed_scan(Some(&recovered), || {
             attempts += 1;
             let files = source_root
                 .discover(discovery_limits()?)
@@ -407,6 +446,7 @@ mod tests {
             Ok(paths)
         })?;
         assert_eq!(attempts, 2);
+        assert_eq!(recovered.0.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(
             paths.iter().map(NormalizedPath::as_str).collect::<Vec<_>>(),
             ["a.rs", "b.rs"]

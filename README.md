@@ -276,7 +276,7 @@ generation atomically.
 | `codevetra_graph` | Callers, callees, reverse impact, paths, and symbol similarity |
 | `codevetra_affected` | Bounded affected-test selection |
 | `codevetra_navigate` | Cursor navigation and bounded possible static JS/TS execution paths |
-| `codevetra_biomarkers` | Current-generation code-health findings, rankings, and rule coverage |
+| `codevetra_biomarkers` | Code-health findings, rankings and rule coverage with explicit provenance for stale results |
 | `codevetra_numerical` | Generation-scoped static numerical hazards, coverage, explanations, and non-executing probe plans |
 | `codevetra_review` | Git-ref plus staged, unstaged, and untracked evidence |
 | `codevetra_admin` | Explicit index, sync, embedding, and maintenance jobs |
@@ -292,9 +292,12 @@ See [MCP usage](docs/MCP-USAGE.md#profiles).
 <details>
 <summary>CLI surface — selected high-use forms</summary>
 
-These are selected high-use forms, not the complete command inventory. Run
-`codevetra --help` for the installed binary or see the
-[CLI reference](docs/CLI-REFERENCE.md) for every top-level command.
+Run `codevetra --help` to browse the installed commands and
+`codevetra find --help` for options and a working example.
+The [CLI reference](docs/CLI-REFERENCE.md) maps each MCP tool to a shell
+command and covers Bash, Zsh, Fish and PowerShell completions.
+Release archives include `share/man/man1/codevetra.1`. With just the
+binary, run `codevetra man > codevetra.1` to generate the same manual.
 
 ```text
 codevetra index [PROJECT]
@@ -316,8 +319,9 @@ codevetra install --yes --target <HOST>
 codevetra uninstall --target <HOST> [--location local]
 ```
 
-Text output is optimized for concise human diagnostics. JSON is the stable
-automation surface where exposed by command help.
+Use `--project-path PATH` to select a project and `--format json` to read
+reports in scripts. For a particular file view, use both options as in
+`codevetra files src/lib.rs --format read --json`.
 
 </details>
 

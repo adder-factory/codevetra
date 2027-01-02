@@ -827,6 +827,44 @@ pub struct StructuralFinding {
     detail: Option<Value>,
 }
 
+/// Structural totals and a bounded page read from one immutable dataset.
+pub struct FindingPage {
+    /// Full detector totals from this dataset.
+    pub stats: StructuralFindingStats,
+    /// Ranked results after the requested filters.
+    pub rows: Vec<StructuralFinding>,
+    /// Filtered count before the page limit.
+    pub matched: u64,
+    /// Present only for historical evidence. Never combine it with live facts.
+    pub superseded: Option<SupersededFindings>,
+}
+
+/// Why a complete detector run can be shown only as historical evidence.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingStaleReason {
+    /// The graph has a newer publication.
+    GenerationChanged,
+    /// The graph is unchanged but the detector fingerprint has moved.
+    InputsChanged,
+}
+
+/// Provenance for a complete earlier detector run.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupersededFindings {
+    /// Which fence changed since this run.
+    pub reason: FindingStaleReason,
+    /// Generation on which the detectors ran.
+    pub generation_id: GenerationId,
+    /// Current graph, possibly the same generation with new auxiliary inputs.
+    pub current_generation_id: GenerationId,
+    /// Validated relative paths touched since the detector run.
+    pub changed_files: Vec<NormalizedPath>,
+    /// Whether the bounded path history has a gap.
+    pub changed_files_truncated: bool,
+}
+
 /// Minimum severity accepted by a structural-finding query.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]

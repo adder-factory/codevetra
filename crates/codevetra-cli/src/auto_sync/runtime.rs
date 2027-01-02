@@ -6,7 +6,7 @@ use codevetra_agent::{
     AutomaticEmbeddingOutcome, EmbeddingOptions, IndexFailure, IndexOptions, ProjectCancellation,
     ProjectError, ProjectRuntime, RocksIndexOptions, RocksProjectError, RocksProjectRuntime,
 };
-use codevetra_db::rocks::{RocksError, StorageRequest};
+use codevetra_db::rocks::StorageRequest;
 use codevetra_domain::ContentDigest;
 
 type SyncFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -25,6 +25,9 @@ pub(crate) struct SyncIndexReport {
 
 pub(crate) trait SyncProject: Send + Sync {
     fn sync_root(&self) -> &Path;
+    fn biomarker_updates(&self) -> Option<super::biomarkers::Subscription> {
+        None
+    }
     fn sync_status(self: Arc<Self>) -> SyncFuture<Result<SyncObservation, ProjectError>>;
     fn sync_index(self: Arc<Self>) -> SyncFuture<Result<SyncIndexReport, IndexFailure>>;
     fn sync_retention(self: Arc<Self>) -> SyncFuture<bool>;
@@ -38,6 +41,13 @@ pub(crate) trait SyncProject: Send + Sync {
 impl SyncProject for ProjectRuntime {
     fn sync_root(&self) -> &Path {
         self.project_root_for_host_operations()
+    }
+
+    fn biomarker_updates(&self) -> Option<super::biomarkers::Subscription> {
+        Some(super::biomarkers::Subscription {
+            database: self.database().clone(),
+            updates: self.biomarker_publications(),
+        })
     }
 
     fn sync_status(self: Arc<Self>) -> SyncFuture<Result<SyncObservation, ProjectError>> {
@@ -89,10 +99,20 @@ impl SyncProject for RocksProjectRuntime {
         self.project_root_for_host_operations()
     }
 
+    fn biomarker_updates(&self) -> Option<super::biomarkers::Subscription> {
+        Some(super::biomarkers::Subscription {
+            database: self.database().clone(),
+            updates: self.biomarker_publications(),
+        })
+    }
+
     fn sync_status(self: Arc<Self>) -> SyncFuture<Result<SyncObservation, ProjectError>> {
         Box::pin(async move {
-            let request = request().map_err(project_error)?;
-            let status = self.status(&request).await.map_err(project_error)?;
+            let request = request().map_err(|error| error.status_error())?;
+            let status = self
+                .status(&request)
+                .await
+                .map_err(|error| error.status_error())?;
             Ok(SyncObservation {
                 fresh: status.fresh,
                 live_source_revision: status.live_source_revision,
@@ -103,11 +123,14 @@ impl SyncProject for RocksProjectRuntime {
     fn sync_index(self: Arc<Self>) -> SyncFuture<Result<SyncIndexReport, IndexFailure>> {
         Box::pin(async move {
             let request = StorageRequest::operation(codevetra_agent::INDEX_OPERATION_TIMEOUT)
-                .map_err(|error| project_error(error.into()))?;
+                .map_err(|error| RocksProjectError::from(error).into_index_failure())?;
             let report = self
                 .index(RocksIndexOptions::default(), &request)
                 .await
-                .map_err(project_error)?;
+                .map_err(RocksProjectError::into_index_failure)?;
+            if let Some(failure) = report.verification_failure() {
+                return Err(failure);
+            }
             Ok(SyncIndexReport {
                 published: !report.unchanged,
                 incremental_files: report.incremental_files,
@@ -149,24 +172,4 @@ impl SyncProject for RocksProjectRuntime {
 
 fn request() -> Result<StorageRequest, RocksProjectError> {
     StorageRequest::new(Duration::from_secs(300)).map_err(Into::into)
-}
-
-fn project_error(error: RocksProjectError) -> ProjectError {
-    match error {
-        RocksProjectError::Source(error) => error,
-        // The index attempt already named the stage and bound it reached.
-        error @ RocksProjectError::IndexStage { .. } => error.project_error(),
-        RocksProjectError::SourceChanged => ProjectError::SourceChangedDuringIndex,
-        RocksProjectError::Storage(RocksError::WriterBusy) => ProjectError::IndexLeaseBusy,
-        RocksProjectError::Storage(RocksError::Cancelled | RocksError::Closed) => {
-            ProjectError::RequestCancelled
-        }
-        RocksProjectError::Storage(RocksError::Limit {
-            resource: "operation_deadline",
-        }) => ProjectError::IndexStageFailedWithReason {
-            stage: codevetra_agent::PipelineStage::Publish,
-            reason: codevetra_agent::PipelineFailureReason::DeadlineExceeded,
-        },
-        _ => ProjectError::IndexFailed,
-    }
 }

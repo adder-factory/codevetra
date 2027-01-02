@@ -7,11 +7,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(test)]
-use codevetra_agent::PipelineStage;
-use codevetra_agent::{IndexFailure, PipelineFailureReason, ProjectError, ProjectWatchFilter};
+use codevetra_agent::{IndexFailure, ProjectError, ProjectWatchFilter};
 #[cfg(test)]
 use codevetra_agent::{IndexOptions, ProjectRuntime};
+#[cfg(test)]
+use codevetra_agent::{PipelineFailureReason, PipelineStage};
 use codevetra_domain::ContentDigest;
 use notify::{Config, Event, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
@@ -27,7 +27,9 @@ use crate::error_codes::{
     INDEX_CLEANUP_FAILED_CODE, is_generation_capacity_failure, project_index_failure_code,
 };
 
+mod biomarkers;
 mod embedding;
+mod failure;
 mod runtime;
 use embedding::AutoSyncEmbeddingStatus;
 use runtime::SyncProject;
@@ -133,7 +135,7 @@ impl ProjectAutoSync {
             |failure| {
                 (
                     failure.status,
-                    failure.recent.iter().copied().collect::<Vec<_>>(),
+                    failure.recent.iter().cloned().collect::<Vec<_>>(),
                 )
             },
         );
@@ -156,6 +158,8 @@ impl ProjectAutoSync {
             publications: self.state.publications.load(Ordering::Acquire),
             noops: self.state.noops.load(Ordering::Acquire),
             errors: self.state.errors.load(Ordering::Acquire),
+            transient_read_failures: self.state.transient_read_failures.load(Ordering::Acquire),
+            recovered_source_changes: self.state.recovered_source_changes.load(Ordering::Acquire),
             retention_attempts: self.state.retention_attempts.load(Ordering::Acquire),
             retention_failures: self.state.retention_failures.load(Ordering::Acquire),
             next_retention_at: nonzero(self.state.next_retention_at.load(Ordering::Acquire)),
@@ -192,7 +196,12 @@ impl ProjectAutoSync {
             capacity_next_action: capacity_failure_active
                 .then_some(GENERATION_CAPACITY_NEXT_ACTION),
             embedding: self.state.embedding.status(),
+            biomarkers: self.state.biomarkers.status(),
         }
+    }
+
+    pub(crate) fn embeddings_settled(&self) -> impl Future<Output = ()> + use<> {
+        self.state.embedding.settled()
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -200,11 +209,7 @@ impl ProjectAutoSync {
         let _ = self.cancellation.send(true);
         let mut task = self.task.lock().await;
         if let Some(handle) = task.as_mut() {
-            // Native request work remains in its project operation owner until
-            // runtime shutdown drains it. Reap this watcher task explicitly.
-            if self.state.watch_policy.is_none() {
-                handle.abort();
-            }
+            // A detector owns its host slot through cancellation and drain.
             let _ = handle.await;
         }
         *task = None;
@@ -233,6 +238,8 @@ struct AutoSyncState {
     publications: AtomicU64,
     noops: AtomicU64,
     errors: AtomicU64,
+    transient_read_failures: AtomicU64,
+    recovered_source_changes: AtomicU64,
     retention_attempts: AtomicU64,
     retention_failures: AtomicU64,
     next_retention_at: AtomicU64,
@@ -242,6 +249,7 @@ struct AutoSyncState {
     last_index_profile: RwLock<Option<codevetra_agent::IndexProfile>>,
     failure: RwLock<AutoSyncFailureState>,
     embedding: embedding::EmbeddingFollower,
+    biomarkers: biomarkers::Refreshes,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -264,13 +272,24 @@ struct AutoSyncFailureState {
     failed_revision: Option<FailedRevision>,
     persistent_revision_attempts: u8,
     status: AutoSyncFailureStatus,
+    first_interrupted_read: Option<u64>,
+    unresolved_reads: u64,
+    unresolved_changes: u64,
     recent: std::collections::VecDeque<AutoSyncFailureEvent>,
 }
 
 /// A bounded, source-free record survives successful recovery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AutoSyncFailureEvent {
+    stage: &'static str,
+    path: Option<codevetra_domain::NormalizedPath>,
+    error_class: &'static str,
+    retry_succeeded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<u64>,
+    #[serde(skip)]
+    recovery: failure::Recovery,
     code: &'static str,
     cleanup_code: Option<&'static str>,
     at: u64,
@@ -344,7 +363,7 @@ impl AutoSyncState {
     fn recent_failures(&self) -> Vec<AutoSyncFailureEvent> {
         self.failure.read().map_or_else(
             |_| Vec::new(),
-            |failure| failure.recent.iter().copied().collect(),
+            |failure| failure.recent.iter().cloned().collect(),
         )
     }
 
@@ -388,38 +407,62 @@ impl AutoSyncState {
     }
 
     fn record_index_success(&self) {
+        self.record_recovery(None);
+    }
+
+    fn record_recovery(&self, rechecked: Option<AutoSyncFailureEvent>) {
         if let Ok(mut failure) = self.failure.write() {
+            if let Some(event) = rechecked {
+                self.errors.fetch_add(1, Ordering::AcqRel);
+                failure.remember(event);
+            }
+            self.recovered(&mut failure, unix_millis());
             failure.failed_revision = None;
             failure.persistent_revision_attempts = 0;
             failure.status = AutoSyncFailureStatus::default();
         }
     }
 
+    #[cfg(test)]
     fn record_index_failure(&self, revision: ContentDigest, failure: &IndexFailure, now: u64) {
-        self.record_failure(FailedRevision::Known(revision), failure, now);
+        self.record_failure(
+            FailedRevision::Known(revision),
+            failure.error(),
+            AutoSyncFailureEvent::index(failure, &crate::watch_policy::Observation::default(), now),
+        );
     }
 
+    #[cfg(test)]
     fn record_unknown_failure(&self, failure: &IndexFailure, now: u64) {
-        self.record_failure(FailedRevision::Unknown, failure, now);
+        self.record_failure(
+            FailedRevision::Unknown,
+            failure.error(),
+            AutoSyncFailureEvent::index(failure, &crate::watch_policy::Observation::default(), now),
+        );
     }
 
-    /// Record one failed automatic attempt. Its primary error decides the
-    /// code and retry policy; a cleanup that also failed is reported beside it.
-    fn record_failure(&self, revision: FailedRevision, attempt: &IndexFailure, now: u64) {
-        let error = attempt.error();
+    /// The primary error decides the retry policy independently of cleanup.
+    fn record_failure(
+        &self,
+        revision: FailedRevision,
+        error: &ProjectError,
+        event: AutoSyncFailureEvent,
+    ) {
+        let now = event.at;
+        let cleanup_code = event.cleanup_code;
         self.errors.fetch_add(1, Ordering::AcqRel);
         let Ok(mut failure) = self.failure.write() else {
             return;
         };
         let (attempts, persistent_revision_attempts) =
             failure.next_revision_attempts(&revision, error);
-        let error_code = project_error_code(error);
+        let error_code = event.code;
         let transient = recoverable_index_interruption(error);
         let (
             repeated_failure_error_code,
             repeated_failure_attempts,
             repeated_failure_retry_suppressed,
-        ) = if transient || matches!(error, ProjectError::StatusFailed) {
+        ) = if transient || error_code == failure::STATUS_FAILED {
             (
                 failure.status.repeated_failure_error_code,
                 failure.status.repeated_failure_attempts,
@@ -460,36 +503,21 @@ impl AutoSyncState {
         };
         let next_retry_at = (!retry_suppressed)
             .then(|| now.saturating_add(interval.as_millis().try_into().unwrap_or(u64::MAX)));
-        let mut recent = std::mem::take(&mut failure.recent);
-        if recent.len() == 16 {
-            recent.pop_front();
-        }
-        recent.push_back(AutoSyncFailureEvent {
-            code: error_code,
-            cleanup_code: attempt
-                .cleanup_failed()
-                .then_some(INDEX_CLEANUP_FAILED_CODE),
-            at: now,
-        });
-        *failure = AutoSyncFailureState {
-            failed_revision: Some(revision),
-            persistent_revision_attempts,
-            recent,
-            status: AutoSyncFailureStatus {
-                last_error_code: Some(error_code),
-                last_cleanup_failure_code: attempt
-                    .cleanup_failed()
-                    .then_some(INDEX_CLEANUP_FAILED_CODE),
-                last_failure_at: Some(now),
-                next_retry_at,
-                attempts,
-                retry_suppressed,
-                repeated_failure_error_code,
-                repeated_failure_attempts,
-                repeated_failure_retry_suppressed,
-                capacity_failure_attempts,
-                capacity_retry_suppressed,
-            },
+        failure.remember(event);
+        failure.failed_revision = Some(revision);
+        failure.persistent_revision_attempts = persistent_revision_attempts;
+        failure.status = AutoSyncFailureStatus {
+            last_error_code: Some(error_code),
+            last_cleanup_failure_code: cleanup_code,
+            last_failure_at: Some(now),
+            next_retry_at,
+            attempts,
+            retry_suppressed,
+            repeated_failure_error_code,
+            repeated_failure_attempts,
+            repeated_failure_retry_suppressed,
+            capacity_failure_attempts,
+            capacity_retry_suppressed,
         };
     }
 }
@@ -499,11 +527,15 @@ fn recoverable_index_interruption(error: &ProjectError) -> bool {
         ProjectError::IndexLeaseBusy
         | ProjectError::IndexRetentionBacklog
         | ProjectError::SourceChangedDuringIndex => true,
-        ProjectError::IndexStageFailedWithReason { reason, .. } => {
-            *reason == PipelineFailureReason::SourceChangedDuringParse
-        }
+        // A missing listed path or an exceeded exact manifest size proves
+        // drift. Invalid bytes alone can persist and keep normal backoff.
+        ProjectError::SourceReadFailed { cause, .. } => failure::changed_file(*cause),
         ProjectError::IndexStageFileFailed { failure, .. } => {
-            failure.reason() == PipelineFailureReason::SourceChangedDuringParse
+            failure.reason() == codevetra_agent::PipelineFailureReason::SourceChangedDuringParse
+                || failure.read_error().is_some_and(failure::changed_file)
+        }
+        ProjectError::IndexStageFailedWithReason { reason, .. } => {
+            *reason == codevetra_agent::PipelineFailureReason::SourceChangedDuringParse
         }
         _ => false,
     }
@@ -513,7 +545,7 @@ fn retry_allowed(status: AutoSyncFailureStatus, now: u64) -> bool {
     !status.retry_suppressed && status.next_retry_at.is_none_or(|deadline| now >= deadline)
 }
 
-/// Privacy-safe watcher health exposed through status without project paths.
+/// Watcher health with validated project-relative file diagnostics.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AutoSyncStatus {
@@ -536,6 +568,10 @@ pub(crate) struct AutoSyncStatus {
     pub publications: u64,
     pub noops: u64,
     pub errors: u64,
+    /// Edit-interrupted reads recovered in a scan or within the retry window.
+    pub transient_read_failures: u64,
+    /// Verified source drift that resolved on the next watcher attempt.
+    pub recovered_source_changes: u64,
     /// Bounded retention attempts, including successful index reconciliation.
     pub retention_attempts: u64,
     /// Consecutive maintenance failures; independent from source/index retries.
@@ -588,6 +624,8 @@ pub(crate) struct AutoSyncStatus {
     /// Opt-in semantic coverage catch-up after each sync, apart from index retries.
     #[serde(flatten)]
     pub embedding: AutoSyncEmbeddingStatus,
+    #[serde(flatten)]
+    pub biomarkers: biomarkers::RefreshStatus,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -722,32 +760,41 @@ struct EventDebounce {
     maximum_latency: Duration,
 }
 
-async fn run_auto_sync(project: Arc<WatchTarget>, input: AutoSyncTask) {
-    let state = input.state.clone();
-    // Both futures belong to this single supervised task. Completing or
-    // cancelling either drops the other; no maintenance work is detached.
-    let maintenance = input.state.clone().run_retention(
-        &project.runtime,
-        input.cancellation.clone(),
-        input.startup_reconciliation_enabled,
-    );
-    let embedding =
-        embedding::follow_synchronization(&project.runtime, &state, input.cancellation.clone());
-    if state.watch_policy.is_some() {
-        // A parked watcher finishes every admitted operation before releasing storage.
-        tokio::join!(
-            run_watch_sync(&project.runtime, input),
-            maintenance,
-            embedding
+fn run_auto_sync(project: Arc<WatchTarget>, input: AutoSyncTask) -> impl Future<Output = ()> {
+    // Subscribe before spawning so an immediate publication cannot be lost.
+    let updates = project.runtime.biomarker_updates();
+    async move {
+        let state = input.state.clone();
+        let biomarkers = biomarkers::follow(updates, &state, input.cancellation.clone());
+        let maintenance = input.state.clone().run_retention(
+            &project.runtime,
+            input.cancellation.clone(),
+            input.startup_reconciliation_enabled,
         );
-    } else {
-        tokio::select! {
-            () = run_watch_sync(&project.runtime, input) => {},
-            () = maintenance => {},
-            () = embedding => {},
+        let embedding =
+            embedding::follow_synchronization(&project.runtime, &state, input.cancellation.clone());
+        if state.watch_policy.is_some() {
+            // A parked watcher finishes every admitted operation before releasing storage.
+            tokio::join!(
+                run_watch_sync(&project.runtime, input),
+                maintenance,
+                embedding,
+                biomarkers
+            );
+        } else {
+            // Native source operations have a separate project owner. Join
+            // the detector follower as it owns its own admission guard.
+            let service = async {
+                tokio::select! {
+                    () = run_watch_sync(&project.runtime, input) => {},
+                    () = maintenance => {},
+                    () = embedding => {},
+                }
+            };
+            tokio::join!(service, biomarkers);
         }
+        state.active.store(false, Ordering::Release);
     }
-    state.active.store(false, Ordering::Release);
 }
 
 impl AutoSyncState {
@@ -855,12 +902,28 @@ async fn reconcile<Project: SyncProject + ?Sized>(runtime: &Arc<Project>, state:
     }
 }
 
+async fn probe<Project: SyncProject + ?Sized>(
+    runtime: &Arc<Project>,
+    state: &AutoSyncState,
+) -> Result<runtime::SyncObservation, ProjectError> {
+    let (result, observed) = crate::watch_policy::measure_sync(
+        None,
+        crate::watch_policy::IndexJob::Status,
+        runtime.clone().sync_status(),
+    )
+    .await;
+    state
+        .transient_read_failures
+        .fetch_add(observed.recovered_reads, Ordering::AcqRel);
+    result
+}
+
 async fn synchronize_if_stale<Project: SyncProject + ?Sized>(
     runtime: &Arc<Project>,
     state: &AutoSyncState,
 ) {
     let now = unix_millis();
-    match runtime.clone().sync_status().await {
+    match probe(runtime, state).await {
         Ok(status)
             if !status.fresh
                 && state.automatic_attempt_allowed(&status.live_source_revision, now) =>
@@ -872,12 +935,7 @@ async fn synchronize_if_stale<Project: SyncProject + ?Sized>(
                 state.record_index_success();
             }
         }
-        Err(_) => {
-            state.record_unknown_failure(&ProjectError::StatusFailed.into(), now);
-            if let Some(policy) = &state.watch_policy {
-                policy.record("sync_failure", Some("status_failed")).await;
-            }
-        }
+        Err(error) => state.status_failure(&error, true).await,
     }
 }
 
@@ -927,20 +985,25 @@ async fn synchronize<Project: SyncProject + ?Sized>(
     revision: Option<ContentDigest>,
 ) {
     state.sync_attempts.fetch_add(1, Ordering::AcqRel);
+    state.embedding.synchronizing(true);
     let started = Instant::now();
-    let result = crate::watch_policy::measure_index(
+    let (result, observed) = crate::watch_policy::measure_sync(
         state.watch_policy.as_ref(),
         crate::watch_policy::IndexJob::Automatic(state.shutdown.clone()),
         runtime.clone().sync_index(),
     )
     .await;
+    state
+        .transient_read_failures
+        .fetch_add(observed.recovered_reads, Ordering::AcqRel);
     match result {
         Ok(report) => record_sync_success(state, report, started),
         Err(failure)
             if matches!(failure.error(), ProjectError::RequestCancelled)
                 && state.shutdown.as_ref().is_some_and(|stop| *stop.borrow()) => {}
-        Err(failure) => record_sync_failure(runtime, state, revision, &failure).await,
+        Err(failure) => record_sync_failure(runtime, state, revision, &failure, &observed).await,
     }
+    state.embedding.synchronizing(false);
 }
 
 fn record_sync_success(state: &AutoSyncState, report: runtime::SyncIndexReport, started: Instant) {
@@ -975,27 +1038,32 @@ async fn record_sync_failure<Project: SyncProject + ?Sized>(
     state: &AutoSyncState,
     revision: Option<ContentDigest>,
     failure: &IndexFailure,
+    observed: &crate::watch_policy::Observation,
 ) {
-    if let Some(policy) = &state.watch_policy {
-        policy
-            .record("index_failure", Some(project_error_code(failure.error())))
-            .await;
-    }
-    let failed_revision = match revision {
-        Some(revision) => Some(revision),
-        None => match runtime.clone().sync_status().await {
+    let mut event = AutoSyncFailureEvent::index(failure, observed, unix_millis());
+    let mut probe_error = None;
+    let revision = match revision {
+        Some(revision) => FailedRevision::Known(revision),
+        None => match probe(runtime, state).await {
             Ok(status) if status.fresh => {
-                state.record_index_success();
-                return;
+                event.retry_succeeded = true;
+                FailedRevision::Unknown
             }
-            Ok(status) => Some(status.live_source_revision),
-            Err(_) => None,
+            Ok(status) => FailedRevision::Known(status.live_source_revision),
+            Err(error) => {
+                probe_error = Some(error);
+                FailedRevision::Unknown
+            }
         },
     };
-    if let Some(failed_revision) = failed_revision {
-        state.record_index_failure(failed_revision, failure, unix_millis());
+    if event.retry_succeeded {
+        state.record_recovery(Some(event.clone()));
     } else {
-        state.record_unknown_failure(failure, unix_millis());
+        state.record_failure(revision, failure.error(), event.clone());
+    }
+    crate::watch_policy::warn(state.watch_policy.as_ref(), "index_failure", &event).await;
+    if let Some(error) = probe_error {
+        state.status_failure(&error, false).await;
     }
 }
 
@@ -1013,7 +1081,7 @@ fn retry_interval(attempts: u8) -> Duration {
 
 const fn project_error_code(error: &ProjectError) -> &'static str {
     match error {
-        ProjectError::StatusFailed => "status_failed",
+        ProjectError::StatusFailed | ProjectError::StatusReadFailed(_) => failure::STATUS_FAILED,
         other => match project_index_failure_code(other) {
             Some(code) => code,
             None => "index_failed",

@@ -244,7 +244,9 @@ const fn index_lifecycle_failure_code(error: &ProjectError) -> Option<&'static s
     match error {
         ProjectError::BeginGenerationFailed => Some("generation_start_failed"),
         ProjectError::IgnoreMarkerTooLarge(_) => Some(crate::IgnoreMarkerLimit::CODE),
-        ProjectError::SourceScanFailed => Some("source_scan_failed"),
+        ProjectError::SourceScanFailed
+        | ProjectError::SourceDiscoveryFailed(_)
+        | ProjectError::SourceReadFailed { .. } => Some("source_scan_failed"),
         ProjectError::SourceChangedDuringIndex => Some("source_changed_during_index"),
         ProjectError::IndexFailed => Some("index_failed"),
         ProjectError::IndexLeaseBusy => Some("lease_busy"),

@@ -29,7 +29,7 @@ pub(super) struct MigrationArguments {
     #[arg(long, value_enum)]
     to: MigrationTarget,
     /// Existing project root to rebuild with `RocksDB`.
-    #[arg(long, default_value = ".")]
+    #[arg(short = 'p', long, default_value = ".")]
     project_path: std::path::PathBuf,
     /// Maximum native workers.
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=16))]

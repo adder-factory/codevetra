@@ -26,16 +26,28 @@ codevetra admin biomarkers-refresh --no-dry-run --confirm \
 ```
 
 - The first command reports whether the exact relation would be recomputed.
-- The second is the explicit confirmed mutation. Its timeout is caller-bounded
-  from 1 through 1800000 milliseconds and is applied as the native storage work deadline. The response reports both `statementTimeoutMs` and
-  `statementTimeoutSource`; the caller deadline must be longer.
+- The second is the explicit confirmed mutation. Its deadline covers watcher
+  catch-up and native work. It accepts 1 through 300,000 milliseconds and
+  defaults to 240,000. The response reports both `statementTimeoutMs` and
+  `statementTimeoutSource`. The caller deadline must be longer.
 - The legacy `--timeout-ms`/`timeoutMs` spelling remains accepted when the
   explicit field is absent, and passing both is rejected.
-- Indexing publishes canonical graph facts but does not implicitly compute this
-  optional derived relation.
+- By default, publishing a graph leaves detector computation to the operator.
+  A watcher can [refresh after publication](CONFIGURATION.md#auto-sync-and-mcp-routing)
+  when either configured threshold is reached. It waits for two seconds
+  without another publication and for embedding catch-up, then uses a host
+  index slot. A confirmed manual refresh also waits for watcher catch-up
+  within the requested deadline. Both paths retry an input change once on
+  the same graph and deadline. A concurrent refresh reports `alreadyRunning`.
 
-Before the exact relation has been computed, reads report it as missing instead
-of computing it:
+After a publication or an input change, status and biomarker queries can return the previous
+computation with `stale: true`, both generation IDs and a bounded list of
+files changed since computation. No live symbol or layer evidence is added.
+A new graph gives `reason: generation_changed`. A different fingerprint on
+the same graph gives `reason: inputs_changed`, equal generation IDs and an
+empty file list. A stale finding cannot verify the current state of a file.
+
+Before the first computation, reads report missing evidence.
 
 | Read | Before computation |
 | --- | --- |
@@ -56,12 +68,12 @@ fingerprint covers:
 - the current generation;
 - the superseded generation the growth detector compares against;
 - imported coverage;
-- materialised similarity;
+- materialised similarity, embedding vectors and summaries;
 - the calendar day bounding the `recently_grew` window;
 - the detector contract compiled into the binary.
 
-A detector-contract change therefore invalidates every stored relation instead of
-serving findings the shipped rules no longer produce.
+A detector-contract change invalidates current readiness. Historical results
+describe only the run that produced them.
 
 </details>
 

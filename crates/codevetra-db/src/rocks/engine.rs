@@ -60,8 +60,10 @@ mod retention;
 mod scan;
 pub use scan::PrefixScan;
 pub(in crate::rocks) use scan::ScanReader;
+mod publications;
 mod staging;
 mod state;
+pub(super) use publications::FileEdits;
 
 #[cfg(test)]
 mod tests;
@@ -432,7 +434,7 @@ impl ProjectStore {
     /// # Errors
     /// Returns a fence, lifecycle, base-generation, or storage failure.
     pub fn publish(&self, writer: &RevisionWriter) -> Result<StoredRevision> {
-        writer.publish(self)
+        writer.publish(self, FileEdits::default())
     }
 
     /// Terminalize owned staging/ready work. Published generations are immutable.

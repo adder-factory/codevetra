@@ -242,8 +242,10 @@ fn admit_status(path: &mut PathBuf, overlay: &mut Option<PathBuf>) -> Result<(),
 /// Commands that initialize or configure a directory keep using exactly that directory.
 fn project_request(command: &mut Command) -> Option<(&mut PathBuf, Access)> {
     match command {
-        Command::EmbeddingStatus { project_path, .. }
-        | Command::Find { project_path, .. }
+        Command::EmbeddingStatus { project_path, .. } => {
+            Some((project_path.selected_mut(), Access::Read))
+        }
+        Command::Find { project_path, .. }
         | Command::Context { project_path, .. }
         | Command::Files { project_path, .. }
         | Command::EntryPoints { project_path, .. }
@@ -259,7 +261,7 @@ fn project_request(command: &mut Command) -> Option<(&mut PathBuf, Access)> {
         Command::Doctor {
             project_path, fix, ..
         } => Some((
-            project_path,
+            project_path.selected_mut(),
             if *fix {
                 Access::Configure
             } else {
@@ -272,7 +274,7 @@ fn project_request(command: &mut Command) -> Option<(&mut PathBuf, Access)> {
         Command::Db {
             command: DatabaseCommand::Prune(arguments),
         } => Some((&mut arguments.project_path, Access::Change)),
-        Command::Embed { project_path, .. } => Some((project_path, Access::Change)),
+        Command::Embed { project_path, .. } => Some((project_path.selected_mut(), Access::Change)),
         Command::Watch { project_path, .. } => Some((project_path, Access::Watch)),
         Command::Service(arguments) => arguments
             .watched_project_mut()

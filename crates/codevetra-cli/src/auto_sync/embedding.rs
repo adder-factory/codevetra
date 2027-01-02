@@ -39,9 +39,26 @@ const EMBEDDING_DEADLINE_CODE: &str = "embedding_deadline_exceeded";
 #[derive(Default)]
 pub(super) struct EmbeddingFollower {
     requested: Notify,
+    activity: watch::Sender<Activity>,
     /// Finished checks, including those that found nothing to send.
     checks: AtomicU64,
     status: RwLock<AutoSyncEmbeddingStatus>,
+}
+
+// The graph pointer can advance before sync returns and enqueues its sweep.
+// Cover that interval as well as requests received during an active sweep.
+#[derive(Default)]
+struct Activity {
+    synchronizing: bool,
+    catch_up: CatchUp,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum CatchUp {
+    #[default]
+    Idle,
+    Queued,
+    Running,
 }
 
 /// Opt-in embedding catch-up health, independent from index failures and retries.
@@ -56,6 +73,8 @@ pub(crate) struct AutoSyncEmbeddingStatus {
     pub next_embedding_at: Option<u64>,
     /// Stable code of the latest failed automatic sweep, retained after recovery.
     pub last_embedding_error_code: Option<&'static str>,
+    /// Safe underlying class, including failed status reads before a sweep.
+    pub last_embedding_error_class: Option<&'static str>,
     /// Documents the latest successful automatic sweep sent to the endpoint.
     pub last_embedding_endpoint_documents: Option<u64>,
 }
@@ -64,7 +83,7 @@ pub(crate) struct AutoSyncEmbeddingStatus {
 #[derive(Debug, PartialEq, Eq)]
 enum Attempt {
     Outcome(AutomaticEmbeddingOutcome),
-    Failed(&'static str),
+    Failed(super::AutoSyncFailureEvent),
     Stopped,
 }
 
@@ -72,7 +91,36 @@ impl EmbeddingFollower {
     /// Ask for one catch-up. Requests made before it starts share it, and
     /// requests made while it runs share exactly one follow-up.
     pub(super) fn request(&self) {
+        self.activity
+            .send_modify(|activity| activity.catch_up = CatchUp::Queued);
         self.requested.notify_one();
+    }
+
+    pub(super) fn synchronizing(&self, active: bool) {
+        self.activity
+            .send_modify(|activity| activity.synchronizing = active);
+    }
+
+    pub(super) fn settled(&self) -> impl Future<Output = ()> + use<> {
+        let mut activity = self.activity.subscribe();
+        async move {
+            let _ = activity
+                .wait_for(|state| !state.synchronizing && state.catch_up == CatchUp::Idle)
+                .await;
+        }
+    }
+
+    fn finished(&self) {
+        let retry = self.status().next_embedding_at.is_some();
+        self.activity.send_modify(|activity| {
+            if activity.catch_up == CatchUp::Running {
+                activity.catch_up = if retry {
+                    CatchUp::Queued
+                } else {
+                    CatchUp::Idle
+                };
+            }
+        });
     }
 
     pub(super) fn status(&self) -> AutoSyncEmbeddingStatus {
@@ -114,11 +162,12 @@ impl EmbeddingFollower {
         });
     }
 
-    pub(super) fn record_failure(&self, code: &'static str, now: u64) {
+    pub(super) fn record_failure(&self, code: &'static str, class: &'static str, now: u64) {
         self.update(|status| {
             status.embedding_attempts = status.embedding_attempts.saturating_add(1);
             status.embedding_failures = status.embedding_failures.saturating_add(1);
             status.last_embedding_error_code = Some(code);
+            status.last_embedding_error_class = Some(class);
             status.next_embedding_at =
                 (status.embedding_failures < MAXIMUM_SCHEDULED_EMBEDDING_RETRIES).then(|| {
                     let failures = u8::try_from(status.embedding_failures).unwrap_or(u8::MAX);
@@ -161,6 +210,9 @@ pub(super) async fn follow_synchronization<Project: SyncProject + ?Sized>(
         if settle(follower, &mut cancellation).await {
             return;
         }
+        follower
+            .activity
+            .send_modify(|activity| activity.catch_up = CatchUp::Running);
         let result = attempt(runtime, &mut cancellation).await;
         drop(work);
         match result {
@@ -171,13 +223,13 @@ pub(super) async fn follow_synchronization<Project: SyncProject + ?Sized>(
                     follower.request();
                 }
             }
-            Attempt::Failed(code) => {
-                follower.record_failure(code, unix_millis());
-                if let Some(policy) = &state.watch_policy {
-                    policy.record("embedding_failure", Some(code)).await;
-                }
+            Attempt::Failed(event) => {
+                follower.record_failure(event.code, event.error_class, event.at);
+                crate::watch_policy::warn(state.watch_policy.as_ref(), "embedding_failure", &event)
+                    .await;
             }
         }
+        follower.finished();
         follower.checks.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -204,7 +256,7 @@ async fn attempt<Project: SyncProject + ?Sized>(
     cancellation: &mut watch::Receiver<bool>,
 ) -> Attempt {
     let Ok(control) = StorageRequest::operation(EMBEDDING_OPERATION_TIMEOUT) else {
-        return Attempt::Failed(embedding_error_code(&ProjectError::InvalidOptions));
+        return classify(Err(ProjectError::InvalidOptions));
     };
     let sweep = ProjectCancellation::new();
     let operation = NativeDatabase::with_request(
@@ -226,7 +278,7 @@ async fn attempt<Project: SyncProject + ?Sized>(
             control.cancel();
             match operation.await {
                 Ok(outcome) => Attempt::Outcome(outcome),
-                Err(_) => Attempt::Failed(EMBEDDING_DEADLINE_CODE),
+                Err(_) => Attempt::Failed(super::AutoSyncFailureEvent::new(&ProjectError::EmbeddingOperationFailed, EMBEDDING_DEADLINE_CODE, "embedding", unix_millis())),
             }
         }
     }
@@ -235,18 +287,32 @@ async fn attempt<Project: SyncProject + ?Sized>(
 fn classify(result: Result<AutomaticEmbeddingOutcome, ProjectError>) -> Attempt {
     match result {
         Ok(outcome) => Attempt::Outcome(outcome),
-        Err(error) => Attempt::Failed(embedding_error_code(&error)),
+        Err(error) => Attempt::Failed(super::AutoSyncFailureEvent::new(
+            &error,
+            embedding_error_code(&error),
+            "embedding",
+            unix_millis(),
+        )),
     }
 }
 
 /// Stable, credential-safe codes matching the admin job's embedding reasons.
 const fn embedding_error_code(error: &ProjectError) -> &'static str {
+    use codevetra_agent::{RetrievalFailureCause, RetrievalFailureStage};
     match error {
         ProjectError::EmbeddingConfigurationUnavailable => "embedding_configuration_unavailable",
         ProjectError::EmbeddingOperationFailed => "embedding_operation_failed",
         ProjectError::HnswCreateSharedMemoryUnavailable => "hnsw_shared_memory_unavailable",
         ProjectError::NoPublishedGeneration => "no_published_generation",
-        ProjectError::StatusFailed => "status_failed",
+        // Embedding reads the project status before it starts a sweep.
+        ProjectError::StatusFailed
+        | ProjectError::StatusReadFailed(_)
+        | ProjectError::RetrievalFailed {
+            stage: RetrievalFailureStage::Retrieval,
+            cause:
+                RetrievalFailureCause::NativeCapacityExceeded { .. }
+                | RetrievalFailureCause::StorageTimeout,
+        } => super::failure::STATUS_FAILED,
         ProjectError::RequestCancelled => "request_cancelled",
         ProjectError::InvalidOptions => "invalid_options",
         _ => "embedding_failed",
@@ -263,4 +329,20 @@ async fn stopped(cancellation: &mut watch::Receiver<bool>) {
 
 fn delay_until(deadline: u64) -> Duration {
     Duration::from_millis(deadline.saturating_sub(unix_millis()))
+}
+
+#[test]
+fn embedding_status_read_deadline_keeps_its_code_and_cause() {
+    let error = ProjectError::status_read_error(&codevetra_db::StorageError::StatementTimeout {
+        operation: "read_deadline",
+    });
+    assert!(matches!(
+        classify(Err(error)),
+        Attempt::Failed(super::AutoSyncFailureEvent {
+            code: "status_failed",
+            stage: "embedding",
+            error_class: "storage_timeout",
+            ..
+        })
+    ));
 }

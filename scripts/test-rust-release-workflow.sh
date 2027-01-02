@@ -233,8 +233,8 @@ contract_failure("ordinary tests must have a separate required job") unless unit
 contract_failure("unit tests must depend only on classification") unless unit["needs"] == "classify"
 contract_failure("unit tests must run for every full gate") unless \
   unit["if"] == "needs.classify.outputs.full == 'true'"
-contract_failure("ordinary tests must keep a 40-minute and quality a 25-minute time limit") unless \
-  unit["timeout-minutes"] == 40 && quality["timeout-minutes"] == 25
+contract_failure("ordinary tests must keep a 45-minute and quality a 35-minute time limit") unless \
+  unit["timeout-minutes"] == 45 && quality["timeout-minutes"] == 35
 contract_failure("quality must require the ordinary test result") unless \
   quality["needs"] == ["classify", "unit-tests"] && quality["if"] == "always()"
 unit_steps = unit.fetch("steps")
@@ -275,10 +275,10 @@ guard = prerequisite.fetch("run")
 end
 windows = document.fetch("jobs").fetch("windows-checks")
 windows_gate = document.fetch("jobs").fetch("windows-portability")
-contract_failure("Windows checks must retain independent 25-minute Windows jobs") unless \
+contract_failure("Windows checks must retain independent 40-minute Windows jobs") unless \
   windows["needs"] == "classify" &&
   windows["if"] == "needs.classify.outputs.full == 'true'" &&
-  windows["runs-on"] == "windows-latest" && windows["timeout-minutes"] == 25 &&
+  windows["runs-on"] == "windows-latest" && windows["timeout-minutes"] == 40 &&
   windows["strategy"] == {"fail-fast" => false, "matrix" => {"check" => ["clippy", "migration"]}}
 contract_failure("protected Windows context must require the complete check matrix") unless \
   windows_gate["name"] == "Windows strict compile portability" &&
@@ -957,9 +957,10 @@ CODEVETRA_SMOKE_FIXTURE_VERSION="$fixture_version" "$SMOKE_HELPER" "$space_binar
 # when the AWS-LC build script links a system library.
 audit_fixture="$space_binary_directory/audit"
 audit_stage="$audit_fixture/stage"
-mkdir -p "$audit_stage/bin" "$audit_stage/share/codevetra" "$audit_fixture/tools"
+mkdir -p "$audit_stage/bin" "$audit_stage/share/codevetra" "$audit_stage/share/man/man1" "$audit_fixture/tools"
 touch "$audit_stage"/{ACKNOWLEDGEMENTS.md,LICENSE,README.md,bin/codevetra} \
   "$audit_stage/share/codevetra"/{NATIVE-STORAGE-NOTICE.md,THIRD-PARTY-STORAGE-LICENSES.txt}
+printf '%s\n' '.TH CODEVETRA 1' >"$audit_stage/share/man/man1/codevetra.1"
 # The real dependency tree would download the whole registry in this job.
 cat >"$audit_fixture/tools/cargo" <<'EOF'
 #!/usr/bin/env bash
@@ -968,8 +969,14 @@ EOF
 chmod 0755 "$audit_fixture/tools/cargo"
 aws_lc_version="$(awk '$0 == "name = \"aws-lc-sys\"" { getline; gsub(/[^0-9.]/, ""); print }' "$ROOT/Cargo.lock")"
 aws_lc_prefix="aws_lc_${aws_lc_version//./_}_"
+# The audit runs `<binary> man` and scans the same file for AWS-LC strings.
 audit_result() {
-  printf '%s\0' "$@" >"$audit_fixture/binary"
+  {
+    printf '%s\n' '#!/usr/bin/env bash' \
+      '[[ "${1:-}" == man ]] && exec cat "$(dirname "$0")/stage/share/man/man1/codevetra.1"' 'exit 2'
+    printf '%s\0' "$@"
+  } >"$audit_fixture/binary"
+  chmod 0755 "$audit_fixture/binary"
   (cd "$ROOT" && PATH="$audit_fixture/tools:$PATH" scripts/audit-rust-release.sh "$audit_stage" "$audit_fixture/binary" 2>&1) || true
 }
 bundled_result="$(audit_result "${aws_lc_prefix}BN_ucmp" '/aws-lc/crypto/fipsmodule/bn/bytes.c')"

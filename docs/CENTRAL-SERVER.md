@@ -30,7 +30,8 @@ For about a dozen projects under one service account, start with
 `CODEVETRA_HOST_INDEX_SLOTS=1` and `CODEVETRA_OWNER_HEAVY_READS=1`.
 Use the same home and settings in service units and noninteractive shells.
 Restart the owners after changing settings. The first limit serializes
-automatic and explicit index jobs across those processes. The second
+automatic and explicit index jobs and automatic biomarker refreshes
+across those processes. The second
 allows one content or source-reference scan per owner. Multiple owners
 can still scan at once. Lookups continue against the last complete
 snapshot during indexing.
@@ -69,6 +70,11 @@ Use `--managed-log` on foreground watchers. Inspect
 `.codevetra/logs/watch.log` and its rotated predecessor `watch.log.1`
 for `owner_read`, `auto_sync` and `explicit_index`. Stage records precede
 work, so an interrupted index leaves evidence of its last stage.
+For `sync_failure`, `index_failure`, `embedding_failure` and
+`biomarker_failure`, the warning
+includes a typed `errorClass`, `stage` and a project-relative `path` when known.
+Use `operationId` to locate the managed index stages. Watchers without a
+managed log send warnings to stderr.
 See [troubleshooting](TROUBLESHOOTING.md#memory-peak-or-oom-kill).
 
 After a compatible watcher restarts, keep the MCP session open. On
@@ -124,6 +130,11 @@ usual format. The CLI prints the warning on stderr. A macro retains the warning
 with the affected step, including when the step's output preview is truncated.
 
 ## Querying from another worktree
+
+When a linked worktree shares an index, the main checkout owns auto-sync and
+biomarker refreshes. Match `recentFailures` paths against the main checkout.
+The files changed since a saved biomarker run and the worktree's live changes
+are separate lists. See [biomarker provenance](MCP-USAGE.md#biomarkers).
 
 A server that can read the worktree's files answers for a linked Git worktree
 directly, see

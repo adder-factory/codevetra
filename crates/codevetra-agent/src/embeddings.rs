@@ -258,7 +258,7 @@ impl ProjectRuntime {
             self.database()
                 .project_snapshot_by_root(self.root_identity())
                 .await
-                .map_err(|_| ProjectError::StatusFailed)
+                .map_err(|error| ProjectError::status_read_error(&error))
         })
         .await;
         match current {
@@ -390,7 +390,7 @@ impl ProjectRuntime {
             self.database()
                 .root_has_current_generation(self.root_identity(), SEMANTIC_STATEMENT_TIMEOUT)
                 .await
-                .map_err(|_| ProjectError::StatusFailed)
+                .map_err(|error| ProjectError::status_read_error(&error))
         })
         .await?;
         if published {
@@ -592,7 +592,7 @@ impl ProjectRuntime {
             self.database()
                 .project_snapshot_by_root(self.root_identity())
                 .await
-                .map_err(|_| ProjectError::StatusFailed)
+                .map_err(|error| ProjectError::status_read_error(&error))
         })
         .await?;
         snapshot

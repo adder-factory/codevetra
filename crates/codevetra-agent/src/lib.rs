@@ -30,7 +30,9 @@ use codevetra_extract::{
     DiscoveryLimits, DiscoveryPolicy, NestedRepositoryPolicy, SourceDiscoveryOptions, SourceLimits,
     SourceRoot,
 };
-pub use codevetra_extract::{ExtractedReference, ExtractedSymbol, IgnoreMarkerLimit};
+pub use codevetra_extract::{
+    ExtractedReference, ExtractedSymbol, IgnoreMarkerLimit, SourceDiscoveryError, SourceReadError,
+};
 pub use codevetra_indexer::{
     NATIVE_PROGRESS_TIMEOUT, NativeIndexObserver, NativeIndexPhase, PipelineFailureReason,
     PipelineFileFailure, PipelineStage, SupervisorState, SupervisorStatus,
@@ -71,9 +73,9 @@ mod retrieval;
 mod review;
 mod rocks;
 pub use rocks::{
-    IndexStopBound, RocksIndexOptions, RocksIndexReport, RocksMaintenanceReport, RocksProjectError,
-    RocksProjectRuntime, RocksQuery, RocksQueryResult, RocksStatus, host_index_slots,
-    with_index_host,
+    BiomarkerPublication, HostIndexSlot, IndexStopBound, RocksIndexOptions, RocksIndexReport,
+    RocksMaintenanceReport, RocksProjectError, RocksProjectRuntime, RocksQuery, RocksQueryResult,
+    RocksStatus, acquire_host_index_slot, host_index_slots, with_index_host,
 };
 mod scip_interchange;
 mod source_context;
@@ -1812,6 +1814,17 @@ pub enum ProjectError {
     /// Live source discovery or hashing failed closed.
     #[error("CodeVetra could not build a complete supported-source manifest")]
     SourceScanFailed,
+    /// The discovery stage failed before the complete source inventory was known.
+    #[error("CodeVetra could not build a complete supported-source manifest")]
+    SourceDiscoveryFailed(SourceDiscoveryError),
+    /// A listed input failed the bounded source read.
+    #[error("CodeVetra could not build a complete supported-source manifest")]
+    SourceReadFailed {
+        /// Validated project-relative file identity.
+        path: NormalizedPath,
+        /// Source-free reason for rejecting the file.
+        cause: SourceReadError,
+    },
     /// Every bounded post-build reconciliation observed another source change.
     #[error("CodeVetra source changed during every bounded index reconciliation attempt")]
     SourceChangedDuringIndex,
@@ -1821,6 +1834,9 @@ pub enum ProjectError {
     /// Durable project status could not be read.
     #[error("CodeVetra project status is unavailable")]
     StatusFailed,
+    /// The storage read backing a status or coverage check failed.
+    #[error("CodeVetra project status is unavailable")]
+    StatusReadFailed(RetrievalFailureCause),
     /// A bounded extraction/COPY/publication stage failed.
     #[error("CodeVetra index operation failed; the previous generation remains visible")]
     IndexFailed,

@@ -37,7 +37,7 @@ pub(crate) struct Manifest {
     bytes: u64,
     parts: u32,
     digest: ContentDigest,
-    created: String,
+    pub(crate) created: String,
 }
 
 /// Exact metadata read set captured while computing a derived dataset.

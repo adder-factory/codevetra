@@ -62,6 +62,24 @@ Use a current session job ID to cancel after a handoff. Macro steps use
 the same checks. On `owner_busy`, wait one second and retry the source scan.
 Check `autoSync.rocksdbMemoryMiB` for the serving process's cache target.
 Active watchers also report `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`.
+
+Inspect `autoSync.recentFailures` for `stage`, relative `path`, `errorClass` and
+`retrySucceeded`. `transientReadFailures` counts reads recovered in a scan
+or within 60 seconds of the first interrupted read. Later recoveries stay in `errors`.
+`recoveredSourceChanges` counts verification drift resolved on retry.
+
+For stale biomarkers, check `reason`, `generationId`, `currentGenerationId`, `changedFiles` and
+`changedFilesTruncated`. With `inputs_changed` the graph can be unchanged.
+Refresh before using findings as current evidence. Opt-in `biomarkerAutoRefresh`
+waits for two quiet seconds and embedding catch-up, then shares a host index slot.
+A successful input retry reports `recomputedAfterRetry`. On `alreadyRunning`,
+wait for completion and recheck status. Automatic counts are
+`biomarkerRefreshRetries` and `biomarkerRefreshAlreadyRunning`.
+On failure check `lastEmbeddingErrorClass` or `lastBiomarkerErrorClass`
+under `autoSync`. A new publication cancels an unfinished detector refresh.
+In a linked worktree sharing the main index, the watcher and findings belong
+to the main checkout. Keep its `changedFiles` separate from `worktreeOverlay`.
+
 `codevetra_node` filters by `kind` (CLI `node --kind`), prefers exact case,
 then uses `scope.changedPaths` to break ties. Inspect ambiguity candidates
 with a listed `symbolId`. Lexical search accepts 1 to 32 distinct terms

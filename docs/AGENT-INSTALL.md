@@ -87,6 +87,12 @@ primary owns each project. Unix clients reuse it through private same-user IPC;
 Windows currently requires closing another primary process for that project.
 Do not delete lock files or state to bypass ownership.
 
+The installed skill lists the profiles that offer each tool. For watcher
+failures and stale biomarker results, use the guidance in
+[`codevetra_playbook`](MCP-USAGE.md#profiles) for the connected client.
+When a linked worktree shares the main index, check the main checkout's
+watcher and refresh findings there.
+
 ## Keep the graph current
 
 Use the owner's watcher and check status after edits. Explicitly reconcile with

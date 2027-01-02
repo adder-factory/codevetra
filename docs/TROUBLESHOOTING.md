@@ -24,6 +24,9 @@ failure, generation, freshness, truncation, and cleanup fields.
 
 | Symptom | Action |
 | --- | --- |
+| `find` rejects a search selector | Use `--by name --mode fuzzy` for approximate names or `--by bm25` for lexical queries. See `codevetra find --help` for valid combinations. |
+| The CLI rejects a second project path | Pass the root once, either as a positional where supported or with `--project-path`. Use `--overlay-path` for a linked worktree. |
+| Completion misses values after an upgrade | Reload the [completion script](CLI-REFERENCE.md#command-help-and-shell-setup) from the same executable on your PATH. |
 | `db start`, SQL, or managed-port options are unknown | Use the native CLI built from this checkout; server/container/SQL commands are retired |
 | Native primary is occupied | On Unix CLI routes to the same-user project owner; otherwise wait for that process to close. Windows currently supports one process per project |
 | A command exits with status 3 and says the project is not initialized | Run it in an indexed project, or ask the owner of the checkout and run `codevetra admin init -i` in its root. In a linked Git worktree, index the main checkout. Queries and maintenance commands such as `embed` and `db prune` create nothing. See [exit statuses](CLI-REFERENCE.md#exit-and-error-behavior) for scripts |
@@ -78,6 +81,51 @@ and capacity suppression. Five repeated failures may suppress automatic work;
 correct the reported condition and run one explicit index. `--no-auto-sync`
 disables the watcher; `--no-startup-sync` disables the startup reconciliation.
 
+## A watcher reports `status_failed` while the index is fresh
+
+Check `autoSync.recentFailures` in `codevetra status --json`. A watcher
+can fail before an index attempt if it reads a partially written file.
+A later check can find the complete published bytes again. Discovery uses
+live files, skips missing tracked entries and reapplies ignore rules.
+A dirty Git checkout alone does not indicate a scan failure.
+
+For `status_failed` and `parse_source_read_failed`, inspect `stage`,
+`errorClass` and `path`. Check encoding for persistent `invalid_snapshot`,
+access for `file_unavailable`, and owner load for `storage_timeout`.
+For `file_missing`, check whether a writer is replacing the file. If possible,
+publish complete files by atomic rename. Check `retrySucceeded` and
+`autoSync.transientReadFailures` before intervening. Each failure emits one
+JSON warning with the outcome known at that point. Later recovery appears
+in status. A successful retry after 60 seconds leaves the interrupted reads
+in `errors`. Check for a persistent file or encoding problem. Paths are
+project-relative and can be null for a project-wide error.
+For `verify_source`, `recoveredSourceChanges` counts changes that settled on
+retry. Check the error class for a failed verification read, which can have
+a different cause even with the same retry code.
+
+## Biomarkers show stale findings
+
+Check `reason`, the two generation IDs and `changedFilesTruncated`. When
+`reason` is `inputs_changed`, the files can be unchanged while vectors,
+coverage or other detector inputs have changed. Wait for an active embedding
+sweep to finish. For `generation_changed`, an incomplete path list can
+indicate pruning of old paths or a gap after a rollback. Refresh with
+`codevetra admin biomarkers-refresh --no-dry-run --confirm` before acting
+on current code. Automatic refresh defaults off. If enabled, check
+`featureReadiness.biomarkerAutoRefresh`, `autoSync.biomarkerRefreshFailures`
+and `autoSync.biomarkerRefreshCancellations`. Check `lastBiomarkerErrorClass`
+and the `biomarker_failure` warning for storage or admission issues.
+`biomarkerRefreshAlreadyRunning` or a manual `refreshOutcome: alreadyRunning`
+means another computation has the per-project slot. Check status again
+after that run finishes. A manual refresh waits for watcher catch-up. If
+it times out, inspect `nextEmbeddingAt` and `lastEmbeddingErrorClass`,
+resolve any provider failure and retry after the sweep. A changed input triggers one retry under the
+original deadline. If inputs change again, wait for catch-up to settle
+and refresh. A new publication cancels work for the earlier generation.
+During continuous edits, a manual refresh after
+writes settle can complete the analysis. Detector failures leave the published
+graph and last complete findings intact.
+
 ## Index reports `lease_busy` or `index_cleanup_failed`
 
 `lease_busy` is the retained public category for another admitted native writer.
@@ -122,8 +170,10 @@ See [engine updates and rollback](STORAGE-BACKENDS.md#engine-updates-and-rollbac
 
 ## Source scan reports `owner_busy`
 
-The scan waited for its owner's source scan slot until its request budget
-ran out. The MCP error is retryable. Wait one second, then retry the scan.
+The scan ran out of time waiting for its owner's source scan slot.
+For a forwarded call this can happen just before the caller's timeout
+because the owner [reserves up to 25 ms for the reply](PERF-TUNING.md#owner-memory).
+The MCP error is retryable. Wait one second, then retry the scan.
 Use `pathFilter` or `language` to narrow it. Exact and BM25 lookups,
 `node`, `graph`, `files`, `context` and `status` bypass scan admission.
 Check `autoSync.heavyReadLimit` on an active watcher. Index jobs wait

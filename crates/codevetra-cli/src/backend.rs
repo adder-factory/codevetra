@@ -1,3 +1,4 @@
+use crate::operator_args::ProjectReport;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -64,30 +65,26 @@ pub(super) enum BackendCommand {
 
 #[derive(Debug, Args)]
 pub(super) struct StatusArguments {
-    #[arg(default_value = ".")]
-    path: PathBuf,
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    report: ProjectReport,
 }
 
 #[derive(Debug, Args)]
 pub(super) struct StartArguments {
-    #[arg(default_value = ".")]
-    path: PathBuf,
+    #[command(flatten)]
+    report: ProjectReport,
     /// llama-server executable path.
     #[arg(long = "bin", default_value = "llama-server")]
     binary: String,
     /// Report eligible processes without spawning them.
     #[arg(long)]
     dry_run: bool,
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Args)]
 pub(super) struct RestartArguments {
-    #[arg(default_value = ".")]
-    path: PathBuf,
+    #[command(flatten)]
+    report: ProjectReport,
     #[arg(long = "bin", default_value = "llama-server")]
     binary: String,
     /// Restrict the operation to one stable tier label.
@@ -99,37 +96,31 @@ pub(super) struct RestartArguments {
     /// Report eligible processes without changing them.
     #[arg(long)]
     dry_run: bool,
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Args)]
 pub(super) struct StopArguments {
-    #[arg(default_value = ".")]
-    path: PathBuf,
+    #[command(flatten)]
+    report: ProjectReport,
     /// Force-kill a verified managed process after the graceful deadline.
     #[arg(long)]
     force: bool,
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Args)]
 pub(super) struct LogsArguments {
-    #[arg(default_value = ".")]
-    path: PathBuf,
+    #[command(flatten)]
+    report: ProjectReport,
     #[arg(long, value_enum)]
     tier: Option<BackendTier>,
     #[arg(long, default_value_t = DEFAULT_LOG_LINES, value_parser = clap::value_parser!(u16).range(1..=10_000))]
     lines: u16,
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Args)]
 pub(super) struct CleanupArguments {
-    #[arg(default_value = ".")]
-    path: PathBuf,
+    #[command(flatten)]
+    report: ProjectReport,
     /// Remove eligible junk. Without this flag the command is a dry run.
     #[arg(long)]
     apply: bool,
@@ -140,8 +131,6 @@ pub(super) struct CleanupArguments {
     minimum_age_hours: u16,
     #[arg(long, default_value_t = DEFAULT_CLEANUP_MAXIMUM_DELETIONS, value_parser = clap::value_parser!(u16).range(1..=MAXIMUM_CLEANUP_DELETIONS as i64))]
     maximum_deletions: u16,
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -416,8 +405,8 @@ struct StatePaths {
 pub(super) async fn run(command: BackendCommand) -> Result<ExitCode, String> {
     match command {
         BackendCommand::Status(arguments) => {
-            let status = backend_status(&arguments.path, "llama-server").await?;
-            render_status(&status, arguments.json)?;
+            let status = backend_status(arguments.report.path(), "llama-server").await?;
+            render_status(&status, arguments.report.json())?;
             Ok(ExitCode::SUCCESS)
         }
         BackendCommand::Start(arguments) => run_start(arguments).await,
@@ -1011,8 +1000,8 @@ fn disposition(row: &BackendRow, reason: impl Into<String>) -> ActionDisposition
 }
 
 async fn run_start(arguments: StartArguments) -> Result<ExitCode, String> {
-    let before = backend_status(&arguments.path, &arguments.binary).await?;
-    let paths = state_paths(&arguments.path)?;
+    let before = backend_status(arguments.report.path(), &arguments.binary).await?;
+    let paths = state_paths(arguments.report.path())?;
     let mut changed = Vec::new();
     let mut skipped = Vec::new();
     if !arguments.dry_run {
@@ -1047,7 +1036,7 @@ async fn run_start(arguments: StartArguments) -> Result<ExitCode, String> {
     let status = if arguments.dry_run {
         before
     } else {
-        backend_status(&arguments.path, &arguments.binary).await?
+        backend_status(arguments.report.path(), &arguments.binary).await?
     };
     let failed = no_usable_backends(&status) || (!arguments.dry_run && changed.is_empty());
     let report = BackendActionReport {
@@ -1056,7 +1045,7 @@ async fn run_start(arguments: StartArguments) -> Result<ExitCode, String> {
         skipped,
         dry_run: arguments.dry_run,
     };
-    render_action("start", &report, arguments.json)?;
+    render_action("start", &report, arguments.report.json())?;
     Ok(if failed {
         ExitCode::FAILURE
     } else {
@@ -1216,7 +1205,7 @@ fn set_private_file(file: &File) -> Result<(), String> {
 }
 
 async fn run_stop(arguments: StopArguments) -> Result<ExitCode, String> {
-    let before = backend_status(&arguments.path, "llama-server").await?;
+    let before = backend_status(arguments.report.path(), "llama-server").await?;
     let mut changed = Vec::new();
     let mut skipped = Vec::new();
     for row in &before.rows {
@@ -1226,14 +1215,14 @@ async fn run_stop(arguments: StopArguments) -> Result<ExitCode, String> {
             Err(error) => skipped.push(disposition(row, error)),
         }
     }
-    let status = backend_status(&arguments.path, "llama-server").await?;
+    let status = backend_status(arguments.report.path(), "llama-server").await?;
     let report = BackendActionReport {
         status,
         changed,
         skipped,
         dry_run: false,
     };
-    render_action("stop", &report, arguments.json)?;
+    render_action("stop", &report, arguments.report.json())?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1407,8 +1396,8 @@ fn row_matches_tier(row: &BackendRow, tier: Option<BackendTier>) -> bool {
 }
 
 async fn run_restart(arguments: RestartArguments) -> Result<ExitCode, String> {
-    let before = backend_status(&arguments.path, &arguments.binary).await?;
-    let paths = state_paths(&arguments.path)?;
+    let before = backend_status(arguments.report.path(), &arguments.binary).await?;
+    let paths = state_paths(arguments.report.path())?;
     let mut changed = Vec::new();
     let mut skipped = Vec::new();
     if !arguments.dry_run {
@@ -1431,7 +1420,7 @@ async fn run_restart(arguments: RestartArguments) -> Result<ExitCode, String> {
     let status = if arguments.dry_run {
         before
     } else {
-        backend_status(&arguments.path, &arguments.binary).await?
+        backend_status(arguments.report.path(), &arguments.binary).await?
     };
     let failed = no_usable_backends(&status) || changed.is_empty();
     let report = BackendActionReport {
@@ -1440,7 +1429,7 @@ async fn run_restart(arguments: RestartArguments) -> Result<ExitCode, String> {
         skipped,
         dry_run: arguments.dry_run,
     };
-    render_action("restart", &report, arguments.json)?;
+    render_action("restart", &report, arguments.report.json())?;
     Ok(if failed {
         ExitCode::FAILURE
     } else {
@@ -1449,7 +1438,7 @@ async fn run_restart(arguments: RestartArguments) -> Result<ExitCode, String> {
 }
 
 async fn run_logs(arguments: LogsArguments) -> Result<ExitCode, String> {
-    let status = backend_status(&arguments.path, "llama-server").await?;
+    let status = backend_status(arguments.report.path(), "llama-server").await?;
     let selected = status.rows.iter().filter(|row| {
         arguments
             .tier
@@ -1482,7 +1471,7 @@ async fn run_logs(arguments: LogsArguments) -> Result<ExitCode, String> {
         .collect::<Vec<_>>();
     let failed = arguments.tier.is_some() && logs.is_empty();
     let report = BackendLogsReport { status, logs };
-    if arguments.json {
+    if arguments.report.json() {
         print_json(&report)?;
     } else {
         render_logs(&report);
@@ -1517,7 +1506,7 @@ struct BackendCleanupExecution {
 
 fn run_cleanup(arguments: &CleanupArguments) -> Result<ExitCode, String> {
     let report = backend_cleanup_report(arguments)?;
-    if arguments.json {
+    if arguments.report.json() {
         print_json(&report)?;
     } else {
         render_cleanup(&report);
@@ -1527,7 +1516,7 @@ fn run_cleanup(arguments: &CleanupArguments) -> Result<ExitCode, String> {
 
 fn backend_cleanup_report(arguments: &CleanupArguments) -> Result<BackendCleanupReport, String> {
     validate_cleanup_confirmation(arguments)?;
-    let paths = state_paths(&arguments.path)?;
+    let paths = state_paths(arguments.report.path())?;
     let minimum_age = Duration::from_secs(u64::from(arguments.minimum_age_hours) * 60 * 60);
     let mut scan = scan_backend_cleanup(&paths.directory, minimum_age)?;
     limit_cleanup_candidates(&mut scan, arguments.maximum_deletions);
@@ -2142,71 +2131,64 @@ mod tests {
 
         assert_eq!(
             run(BackendCommand::Status(StatusArguments {
-                path: root.path().to_path_buf(),
-                json: true,
+                report: ProjectReport::fixture(root.path(), true),
             }))
             .await,
             Ok(ExitCode::SUCCESS)
         );
         assert_eq!(
             run(BackendCommand::Start(StartArguments {
-                path: root.path().to_path_buf(),
+                report: ProjectReport::fixture(root.path(), false),
                 binary: "llama-server".to_owned(),
                 dry_run: true,
-                json: false,
             }))
             .await,
             Ok(ExitCode::FAILURE)
         );
         assert_eq!(
             run(BackendCommand::Restart(RestartArguments {
-                path: root.path().to_path_buf(),
+                report: ProjectReport::fixture(root.path(), true),
                 binary: "llama-server".to_owned(),
                 tier: None,
                 force: false,
                 dry_run: true,
-                json: true,
             }))
             .await,
             Ok(ExitCode::FAILURE)
         );
         assert_eq!(
             run(BackendCommand::Stop(StopArguments {
-                path: root.path().to_path_buf(),
+                report: ProjectReport::fixture(root.path(), true),
                 force: false,
-                json: true,
             }))
             .await,
             Ok(ExitCode::SUCCESS)
         );
         assert_eq!(
             run(BackendCommand::Logs(LogsArguments {
-                path: root.path().to_path_buf(),
+                report: ProjectReport::fixture(root.path(), false),
                 tier: None,
                 lines: 20,
-                json: false,
             }))
             .await,
             Ok(ExitCode::SUCCESS)
         );
         assert_eq!(
             run(BackendCommand::Logs(LogsArguments {
-                path: root.path().to_path_buf(),
+                report: ProjectReport::fixture(root.path(), true),
                 tier: Some(BackendTier::Embed),
                 lines: 20,
-                json: true,
             }))
             .await,
             Ok(ExitCode::FAILURE)
         );
         assert_eq!(
             run(BackendCommand::Cleanup(CleanupArguments {
-                path: root.path().to_path_buf(),
+                report: ProjectReport::fixture(root.path(), true),
                 apply: false,
                 confirm: None,
                 minimum_age_hours: 0,
                 maximum_deletions: 8,
-                json: true,
             }))
             .await,
             Ok(ExitCode::SUCCESS)
@@ -2289,12 +2271,11 @@ mod tests {
             unsafe_entry,
         } = cleanup_fixture();
         let dry_run_arguments = CleanupArguments {
-            path: root.path().to_path_buf(),
+            report: ProjectReport::fixture(root.path(), true),
             apply: false,
             confirm: None,
             minimum_age_hours: 0,
             maximum_deletions: 8,
-            json: true,
         };
         let report = backend_cleanup_report(&dry_run_arguments)
             .unwrap_or_else(|error| panic!("cleanup report failed: {error}"));
@@ -2328,23 +2309,21 @@ mod tests {
         assert!(future.exists());
         assert!(
             run_cleanup(&CleanupArguments {
-                path: root.path().to_path_buf(),
+                report: ProjectReport::fixture(root.path(), true),
                 apply: true,
                 confirm: Some("wrong".to_owned()),
                 minimum_age_hours: 0,
                 maximum_deletions: 8,
-                json: true,
             })
             .is_err()
         );
         assert_eq!(
             run_cleanup(&CleanupArguments {
-                path: root.path().to_path_buf(),
+                report: ProjectReport::fixture(root.path(), true),
                 apply: true,
                 confirm: Some(CLEANUP_CONFIRMATION.to_owned()),
                 minimum_age_hours: 0,
                 maximum_deletions: 8,
-                json: true,
             }),
             Ok(ExitCode::SUCCESS)
         );

@@ -10,10 +10,14 @@ const PREFIX: &str = "codevetra_";
 const NARROWING: [&str; 6] = ["entry_points", "files", "at_range", "find", "node", "graph"];
 
 /// The question each tool answers.
-const ROUTES: [(&str, &str); 10] = [
+const ROUTES: [(&str, &str); 11] = [
     (
         "status",
         "Project generation, counts, freshness, or job readiness: `codevetra_status`.",
+    ),
+    (
+        "biomarkers",
+        "Use `codevetra_biomarkers` for ranked findings, symbols, stats or coverage. Ranked results use normalized incoming edge site counts. Historical results omit live layer analysis and match only stored finding names in symbol mode. `allowStale` applies to the source index separately.",
     ),
     (
         "context",
@@ -153,7 +157,7 @@ impl Guidance {
                 if self.read_only {
                     "Read index, model and job diagnostics: `codevetra_admin`."
                 } else {
-                    "Start, poll, or cancel bounded index/embed lifecycle work: `codevetra_admin`."
+                    "Use `codevetra_admin` to start, poll or cancel bounded index and embedding jobs. Its `biomarkers-refresh` action plans by default. Execution requires `dryRun: false` and `confirm: true`. For `refreshOutcome: alreadyRunning`, wait for completion and recheck the result. `recomputedAfterRetry` means a changed input was retried within the original deadline."
                 }
                 .to_owned(),
             );
@@ -174,7 +178,7 @@ impl Guidance {
         )
     }
 
-    /// What to do when the project's owner restarts or is busy.
+    /// What to do when the owner restarts, is busy or reports stale evidence.
     fn recovery(&self) -> String {
         let mut restart = vec![
             "After a Unix owner restart, keep the session open.",
@@ -205,7 +209,14 @@ impl Guidance {
             load.push("Active watcher status reports `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`.");
         }
         load.push("Lookups can use the last complete revision during indexing.");
-        format!("{}\n\n{}", restart.join(" "), load.join(" "))
+        let mut recovery = format!("{}\n\n{}", restart.join(" "), load.join(" "));
+        if self.has("status") {
+            recovery.push_str(WATCHER_STATUS);
+        }
+        if self.has("status") || self.has("biomarkers") {
+            recovery.push_str(SAVED_FINDINGS);
+        }
+        recovery
     }
 
     fn steps(&self) -> Vec<String> {
@@ -272,6 +283,16 @@ CodeVetra is generation-scoped evidence over per-project RocksDB, code-aware BM2
 ## Reliable default loop
 
 ";
+
+const WATCHER_STATUS: &str = r"
+
+Inspect `autoSync.recentFailures` for `stage`, project-relative `path`, `errorClass` and `retrySucceeded`. Check `operationId` against the managed log when present. `transientReadFailures` counts reads recovered during a scan or within 60 seconds of the first interrupted read. Later recoveries stay in `errors`. `recoveredSourceChanges` counts verification drift resolved on retry.
+
+Check `featureReadiness.biomarkers` before using a rollup. `featureReadiness.biomarkerAutoRefresh` shows the publication or minute thresholds (off by default). When due, the watcher waits for two quiet seconds and embedding catch-up before taking a host index slot. A new publication cancels an unfinished refresh. Check `autoSync` for `biomarkerRefreshes`, `biomarkerRefreshRetries`, `biomarkerRefreshAlreadyRunning`, `biomarkerRefreshFailures`, `biomarkerRefreshCancellations`, `lastBiomarkerErrorClass` and `lastEmbeddingErrorClass`.";
+
+const SAVED_FINDINGS: &str = r"
+
+Biomarkers can be stale even on a fresh index. When `stale: true`, keep the saved `generationId` separate from `currentGenerationId`. Check `reason` (`generation_changed` or `inputs_changed`), `changedFiles` and `changedFilesTruncated`. Inputs can change on the same graph. Use findings as current evidence only after refresh. In a linked worktree, the findings describe the main checkout. Read `worktreeOverlay` for worktree changes.";
 
 const WORKTREES: &str = r"
 ## Linked Git worktrees
@@ -405,6 +426,48 @@ mod tests {
     }
 
     #[test]
+    fn watcher_and_biomarker_guidance_follows_the_offered_tools() {
+        let all = every_tool();
+        for profile in ToolProfile::EVERY {
+            let offered = all.iter().filter(|tool| tool.included_in(profile));
+            check_watcher_guidance(&Guidance::new(offered, profile == ToolProfile::ReadOnly));
+        }
+        for hidden in [
+            "codevetra_status",
+            "codevetra_biomarkers",
+            "codevetra_admin",
+        ] {
+            let offered = all.iter().filter(|tool| tool.name() != hidden);
+            check_watcher_guidance(&Guidance::new(offered, false));
+        }
+        check_watcher_guidance(&Guidance::new(&all, true));
+    }
+
+    fn check_watcher_guidance(guide: &Guidance) {
+        let playbook = guide.playbook();
+        let instructions = guide.instructions();
+        for (fact, visible) in [
+            ("autoSync.recentFailures", guide.has("status")),
+            ("retrySucceeded", guide.has("status")),
+            ("transientReadFailures", guide.has("status")),
+            ("recoveredSourceChanges", guide.has("status")),
+            ("biomarkerAutoRefresh", guide.has("status")),
+            ("lastBiomarkerErrorClass", guide.has("status")),
+            ("codevetra_biomarkers", guide.has("biomarkers")),
+            ("stored finding names", guide.has("biomarkers")),
+            ("biomarkers-refresh", guide.has("admin") && !guide.read_only),
+            (
+                "recomputedAfterRetry",
+                guide.has("admin") && !guide.read_only,
+            ),
+            ("alreadyRunning", guide.has("admin") && !guide.read_only),
+        ] {
+            assert_eq!(playbook.contains(fact), visible, "{fact}");
+            assert!(!instructions.contains(fact), "{fact}");
+        }
+    }
+
+    #[test]
     fn every_profile_learns_to_recover_from_an_owner_restart_with_its_own_tools() {
         const FOR_ALL: [&str; 7] = [
             "keep the session open",
@@ -464,7 +527,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("unknown tool in {row}"));
             assert_eq!(cells[3], profiles_cell(tool), "{row}");
         }
-        assert_eq!(rows.len(), 9, "{rows:?}");
+        assert_eq!(rows.len(), 10, "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("| `codevetra_biomarkers` |"))
+        );
         let conditional = BTreeSet::from(["codevetra_admin".to_owned()]);
         let elsewhere = named_tools(&prose.join("\n"));
         assert!(

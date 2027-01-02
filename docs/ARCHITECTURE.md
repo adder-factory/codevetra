@@ -22,11 +22,16 @@ repository rules for contributors.
   persistence. Optional LLM clients do not own structural truth.
 - Validate every filesystem, Git, HTTP, database, CLI, MCP, and config boundary.
   Expected failures use typed/redacted outcomes and stable public codes.
+  Watcher diagnostics use the observed pipeline stage, typed error class and
+  validated project-relative paths. Count recovered reads separately.
 - Keep work bounded: bytes, rows, recursion, tasks, workers, deadlines,
-  cancellation, subprocess output, and serialized responses.
+  cancellation, subprocess output, and serialized responses. Budget for
+  Unix owner replies within the caller's deadline and retain the actual
+  outcome of admitted work on cancellation.
 - Parallel work must reduce deterministically. Supported worker counts must
   produce identical logical facts, digests, and ordered retrieval evidence.
-- Share native index slots across processes using the same home. Keep
+- Share native index slots across processes using the same home, including
+  automatic detector refreshes. Keep
   source scan admission independent so readers retain the last complete
   snapshot. Check owner-scoped continuations at every concrete macro step.
 - Keep declaration ownership, reference location and resolution provenance
@@ -35,6 +40,9 @@ repository rules for contributors.
   [resolution contract](v2/EXTRACTION.md#resolution).
 - A visible generation is immutable and atomic. Derived BM25/vector state is
   validated before publication and never substitutes for canonical rows.
+  Only explicitly stale biomarker views can use an older finding head,
+  including when the graph is unchanged and its auxiliary inputs differ. Keep
+  those results separate from live layer, symbol, review and audit evidence.
 - Indexed lexical scoring retains compact candidates within its workspace.
   Any replay for exact scoring shares the snapshot and remaining read
   budget. The `node` lookup applies kind and case before worktree preferences.
