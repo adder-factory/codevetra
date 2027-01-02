@@ -67,7 +67,7 @@ pub(super) fn schema(name: &str, properties: &mut Value) {
                 "changedPaths":{"type":"array","maxItems":MAX_ENTRIES,"items":{"type":"string","minLength":1,"maxLength":MAX_PATH_BYTES}},
                 "label":{"type":"string","maxLength":MAX_LABEL_BYTES}
             },
-            "description":"Paths relative to the indexed project root, with Git's case and Unicode spelling. A trailing / covers descendants. 32 KiB compact JSON. Path and label limits use UTF-8 bytes. Read marked files locally."
+            "description":"Locally changed project-relative paths; end a directory with /. Their evidence comes back marked."
         });
     }
 }

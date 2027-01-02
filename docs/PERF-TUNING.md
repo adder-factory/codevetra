@@ -379,6 +379,53 @@ The same host measured 87,040, 89,824 and 233,008 KiB respectively
 before owner admission. Publication dominated both runs. Measure the actual
 repository before sizing a production host.
 
+## MCP startup payload limits
+
+A host puts the `tools/list` result into the model's context, or keeps it for its
+tool search. Its size therefore costs context in the client in every session, not
+memory in the server. Measure it with
+`codevetra mcp-budget --profile <PROFILE>`; sizes are in characters of compact JSON,
+and about four characters make one token.
+
+| Profile | Tools | v4.0.16 | v4.0.17 | Change | Limit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `full`, `core` | 36 | 99,561 | 78,793 | -21% | 86,000 |
+| `read-only` | 29 | 88,871 (35 tools) | 60,822 | -32% | 66,000 |
+| `review` | 18 | 88,871 (35 tools) | 44,094 | -50% | 48,000 |
+| `coding` | 15 | 88,871 (35 tools) | 37,883 | -57% | 41,000 |
+
+On a host that defers tools, only the six tools marked for startup are loaded:
+19,341 characters in every profile, with a limit of 20,000. The server instructions
+take at most 921 characters, with a limit of 3,000 that is added to each profile's
+limit for the combined size. Every limit allows one more tool than the profile has.
+
+The profile limits are the measured sizes plus about a tenth. They live in
+`profile_limits` in `crates/codevetra-cli/src/mcp_budget.rs`, and both a unit test and
+the `mcp-budget --check` step in continuous integration enforce them.
+
+Before v4.0.17 the report printed a limit of 65,000 characters for every profile but
+never compared the size with it, and the real list was half as large again. The list
+of 36 tools cannot reach that value without losing arguments or validation:
+
+| Part of the `full` list | v4.0.16 | v4.0.17 | Can it shrink? |
+| --- | ---: | ---: | --- |
+| Argument names, types, bounds and accepted values | 38,562 | 39,787 | No: this is the contract that validates every call, now for 494 arguments instead of 463 |
+| Result schemas | 1,244 | 6,689 | No: every tool with a structured result now declares it, and clients check results against it |
+| Names, titles, behavior hints and loading hints | 5,936 | 7,620 | No: hosts choose and approve tools by them |
+| Tool and argument descriptions | 53,819 | 24,697 | Partly |
+
+The first three rows take 54,096 characters. That leaves 10,904 below 65,000, so
+fitting would mean deleting more than half of the remaining descriptions. They average
+47 characters for each tool and argument, and about 3,000 of them repeat numeric
+bounds for [hosts that show simplified signatures](MCP-USAGE.md#argument-limits-and-recovery).
+Three arguments that nearly every tool accepts (`projectPath`, `overlayPath` and
+`scope`) take 6,600.
+
+To stay within a limit, shorten a description and move the detail to
+[tool and argument details](MCP-USAGE.md#tool-and-argument-details). Do not remove an
+argument or a bound. Raise a limit only for a part that cannot be shortened, and
+record the new measurement here.
+
 ## Persistent autosync and longer workloads
 
 Headless watchers run independently of MCP stdin. On macOS and Linux

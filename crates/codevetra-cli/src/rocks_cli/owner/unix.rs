@@ -60,6 +60,11 @@ struct Request {
     arguments: Map<String, Value>,
     timeout_millis: u32,
     tool_ceiling: Option<Vec<String>>,
+    /// The caller may store nothing. It is sent only when set: an owner that does
+    /// not know the field closes the connection, so a read-only client never
+    /// runs on an owner that would record its calls.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read_only: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -254,6 +259,7 @@ impl OwnerClient {
                 timeout_millis
             },
             tool_ceiling: context.tool_ceiling().map(<[String]>::to_vec),
+            read_only: context.is_read_only(),
         };
         // Framing is bounded before admission. Once a complete request is sent,
         // a stop must notify the owner and retain its actual terminal reply.
@@ -742,6 +748,11 @@ impl Request {
             context
                 .with_tool_ceiling(ceiling.iter().map(String::as_str))
                 .ok()?
+        } else {
+            context
+        };
+        let context = if self.read_only {
+            context.with_read_only()
         } else {
             context
         };
@@ -1513,7 +1524,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let (handler, stop, task) = start_owner(root.path()).await?;
-        let (first, started) = admin(root.path(), "embedding-status", None, None).await?;
+        let (first, started) = admin(root.path(), "embed", None, None).await?;
         assert_eq!(
             started.structured_content().ok_or("job missing")?["jobId"],
             1
@@ -1522,7 +1533,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), task).await???;
         handler.close().await?;
         let (handler, stop, task) = start_owner(root.path()).await?;
-        let (second, started) = admin(root.path(), "embedding-status", None, None).await?;
+        let (second, started) = admin(root.path(), "embed", None, None).await?;
         assert_ne!(first, second);
         assert_eq!(
             started.structured_content().ok_or("job missing")?["jobId"],

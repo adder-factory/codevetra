@@ -572,18 +572,31 @@ workspaces, and native per-request read limits remain bounded independently.
 
 ## MCP and CLI boundary
 
-The MCP crate serves newline-delimited JSON-RPC over stdio as a dual-era server.
-Modern MCP `2026-07-28` uses stateless `server/discover`, required per-request
-version/capability metadata, explicit result discriminators/server identity,
-and private TTL-cached stable tool lists. Legacy clients retain the exact
-`2024-11-05` initialize path. Deterministic profiles are immutable
+The MCP crate serves newline-delimited JSON-RPC over stdio. `ProtocolRevision` in
+`codevetra-mcp` is the only list of supported revisions, newest first: stateless
+`2026-07-28`, then the `initialize`-based `2025-11-25`, `2025-06-18`, `2025-03-26`
+and `2024-11-05`. Each revision says which fields and behavior it has, and every
+response is reduced to the revision of its request. Revisions without structured
+results get its short facts as a second, bounded text block. The `2024-11-05` wire
+format is frozen by golden fixtures. Admin jobs are also offered through the MCP tasks
+extension: the owner's job table reserves a place for each report a task promises,
+so `ttlMs` is never longer than the report lives. The `guidance` module of the CLI
+crate writes the server instructions and the playbook for the tools a client has.
+The `tool_catalog` module of the CLI crate holds each tool's title,
+profiles, startup hint and result fields; the definitions keep descriptions,
+arguments and behavior hints. Deterministic profiles are immutable
 process-lifetime authorization ceilings; task-local schema selection belongs in
-the host because modern MCP forbids connection-dependent tool-list mutation.
-Both eras retain bounded input/output/concurrency, hard request deadlines,
+the host because MCP forbids connection-dependent tool-list mutation.
+An open batch holds a slot of its connection until the writer has written its answers,
+so a client that stops reading stops new batches from running.
+All revisions retain bounded input/output/concurrency, hard request deadlines,
 cancellation and worker reaping, redacted internal failures, and stable errors.
 The same-user owner transport preserves a bounded, validated request tool
 ceiling. Nested macros and project-scoped handlers intersect it with their own
 immutable definitions without replacing the original deadline or cancellation.
+A read-only client marks each request it forwards. The owner then answers it with
+read-only defaults, which record no session and queue no work; an owner too old to
+know the mark refuses the request.
 Product handlers call the agent/search services; transport never reaches
 through to SQL or filesystem internals.
 
@@ -629,6 +642,8 @@ and delta tokens. Separate numeric ranges protect job IDs in the surviving
 session. A macro passes its expected owner and job range to each concrete
 step after argument substitution and maps job results back before rendering
 step output. After a handoff a cancellation must identify its job.
+An MCP task reads and cancels through the same job ID, so the same ranges end
+the tasks of a replaced owner.
 Completed admin job reports are retained in a
 bounded history, even while a later job runs. Cancellation/shutdown preserves
 active ownership until work actually completes.

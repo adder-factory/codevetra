@@ -38,6 +38,11 @@ failure, generation, freshness, truncation, and cleanup fields.
 | Missing `CURRENT` or no published generation | Run the explicit native migration or first index |
 | `operation_deadline` or byte/row budget reached | Inspect the specific bound and reduce the requested work; never remove all bounds |
 | Native ownership or format check fails | Preserve `.codevetra`; use the matching binary and inspect the safe error. Do not remove locks or edit RocksDB files |
+| A tool call returns `unknown_tool` | The message says whether the server's `--profile` or its options leave that tool out, and which profiles have it. Since v4.0.17 `coding`, `review` and `read-only` list fewer tools; choose a [profile](MCP-USAGE.md#profiles) that has it, such as `core`, and add `--no-write-tools` if it must not change anything |
+| A read-only server says the owner closed without a frame | The project's owner runs an older version that cannot promise to store nothing, so the call is refused. Update CodeVetra and restart the process that owns the project |
+| A batch gets `server_busy` | The client has 32 batches whose answers it has not read; read them first. See [JSON-RPC batches](MCP-USAGE.md#json-rpc-batches) |
+| A strict MCP client reports an unsupported protocol version | Error `-32022` lists the supported revisions, newest first; see [protocol revisions](MCP-USAGE.md#protocol-revisions) |
+| `mcp-budget --check` exits with status 1 | The `OVER LIMIT` line names each value and its limit. Shorten descriptions or move detail to the docs; see [startup payload limits](PERF-TUNING.md#mcp-startup-payload-limits) |
 | Vectors are unavailable | Configure the intended model and run an explicit embedding sweep; structural retrieval remains useful |
 
 ## Doctor works in a shell but MCP cannot connect
@@ -118,7 +123,7 @@ verify that each process can create and lock private files under
 `~/.codevetra/index-slots`. Never delete live lock files. If one publication
 alone exhausts memory, review the admitted sources and generation budget.
 After restart, check `codevetra_status`. A surviving session can make fresh
-calls. Discard old job IDs, cursor and source tokens on `ownerChanged`.
+calls. Discard old job and task IDs, cursor and source tokens on `ownerChanged`.
 A previous job's outcome is unverified. Check [rollback guidance](MCP-USAGE.md)
 if the replacement owner is 4.0.16.
 
@@ -346,7 +351,7 @@ environment. A variable that is unset in doctor's shell is reported as
 | --- | --- |
 | `llm-<tier>-credential` for an optional tier (decision/Jev, summarize, local, ask, classify, reranker) | Warning; never makes doctor or onboarding unready. The message names the configured variable. |
 | `llm-<tier>-credential` for the required embedding tier | Failure. |
-| Invalid tier, for example `llm-decision-config` for an unexpected Jev model, endpoint or timeout | Failure. |
+| Invalid tier, for example `llm-decision-config` for an unversioned Jev model (such as `jev-latest`), another endpoint or an excessive timeout | Failure. Any exact release `jev-X.Y.Z` is valid; the message says why another name is not. |
 
 <details>
 <summary>Details: how the credential command runs</summary>
@@ -357,6 +362,10 @@ status on failure. The server runs the same command on the tier's first use. If
 it fails there, Jev reports `providerError: "credential_unavailable"` and
 explore keeps native retrieval. The server tries the command again 30 seconds
 later, without a host restart.
+
+`providerError: "model_mismatch"` means the endpoint answered with another Jev
+release than the configured one. `codevetra llm smoke` names both. Configure the
+release you want with `codevetra llm setup . --preset jev --model jev-X.Y.Z`.
 
 </details>
 

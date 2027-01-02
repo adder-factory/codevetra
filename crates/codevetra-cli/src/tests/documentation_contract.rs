@@ -139,6 +139,39 @@ fn public_mcp_inventory_and_bundled_skill_track_current_contracts() {
 }
 
 #[test]
+fn documented_profile_members_are_the_advertised_tools() {
+    const MCP_ALIGNMENT: &str = include_str!("../../../../docs/cli-mcp-alignment.md");
+    let definitions = mcp_handler::tool_definitions()
+        .unwrap_or_else(|error| panic!("MCP definitions failed: {error}"));
+    let section = marked_section(
+        MCP_ALIGNMENT,
+        "<!-- CODEVETRA_MCP_PROFILES_START -->",
+        "<!-- CODEVETRA_MCP_PROFILES_END -->",
+    );
+    for (profile, lists_members) in [
+        (McpProfile::Coding, true),
+        (McpProfile::Review, true),
+        (McpProfile::ReadOnly, false),
+    ] {
+        let spelling = profile
+            .to_possible_value()
+            .unwrap_or_else(|| panic!("MCP profile had no CLI spelling"));
+        let prefix = format!("| `{}` |", spelling.get_name());
+        let listed = section
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("no members documented for {prefix}"));
+        let expected = definitions
+            .iter()
+            .filter(|definition| definition.included_in(profile.into()) == lists_members)
+            .filter_map(|definition| definition.name().strip_prefix("codevetra_"))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(backtick_values(listed), expected, "{prefix}");
+    }
+}
+
+#[test]
 fn package_descriptions_name_the_current_codevetra_major() -> Result<(), Box<dyn std::error::Error>>
 {
     let mcp: toml_edit::DocumentMut = include_str!("../../../codevetra-mcp/Cargo.toml").parse()?;

@@ -357,7 +357,7 @@ CLI jobs routed to a Unix owner cancel and poll the same job on the same owner
 instance. If that owner restarts, the old job outcome is unverified; a reused
 numeric job ID cannot authorize cancellation on the replacement process.
 MCP cancellation retains admission and drains actual native completion while
-unrelated ping requests remain available. Background jobs have their own finite
+unrelated requests remain available. Background jobs have their own finite
 controls, and cancelling the request that started a job does not replace the
 explicit job cancellation action.
 
@@ -371,7 +371,10 @@ operation budget; each storage call inside a job keeps its own five-minute
 bound, and shorter request and stage budgets still apply. Cancellation changes a running job to `cancelling`
 until its actual work drains. A bounded shutdown wait that expires reports
 unverified cleanup and retains the admitted operation instead of marking it
-finished. Completed reports are retained in a bounded eight-job history.
+finished. Completed reports are retained in a bounded eight-job history. Up to four
+jobs at a time also carry `retainedForMs`: their reports stay readable for ten
+minutes after they end, however many jobs follow. `embedding-status` is not a job; it
+answers within its own request.
 
 Unix CLI polling and cancellation bind to the owner instance that started the
 job. If a status poll fails with only the [reply reserve](PERF-TUNING.md#owner-memory)
@@ -560,13 +563,29 @@ registration, uninstall first.
 
 ### Stdio protocol and profiles
 
-The stdio server is dual-era: MCP `2026-07-28` clients use stateless
-`server/discover` and per-request metadata, while existing clients can continue
-using the `2024-11-05` initialize handshake. Profiles and exact disabled tools
-form a process-lifetime authorization ceiling (see
-[MCP profiles](MCP-USAGE.md#profiles)). Modern `tools/list` is stable,
-deterministically ordered, and private-cacheable for one hour; task-local schema
-selection belongs in the host rather than a connection-mutating dispatcher.
+The stdio server speaks MCP `2026-07-28` (stateless) and, through `initialize`,
+`2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`. See
+[Protocol revisions](MCP-USAGE.md#protocol-revisions). Profiles and exact disabled
+tools form a process-lifetime authorization ceiling (see
+[MCP profiles](MCP-USAGE.md#profiles)). `tools/list` is stable, sorted by name and
+privately cacheable for one hour. Selecting tools for one task belongs in the host.
+
+### Measuring the startup payload
+
+```text
+codevetra mcp-budget [--profile coding|core|full|read-only|review] [--check] [--json]
+                     [--no-write-tools] [--disable-tool <TOOL>...] [--top <N>]
+```
+
+The report gives the size of `tools/list`, of the tools that hosts are asked to
+load at startup, of the deferred tools, and of the server instructions. Values
+above a limit appear on an `OVER LIMIT` line and in the JSON array `overLimit`
+(`measure`, `measured`, `limit`). The JSON objects `upFrontTools` and
+`deferredTools` hold `toolCount`, `chars` and `estimatedTokens`.
+
+Without `--check` the command reports and exits with status 0. With `--check` it
+exits with status 1 when a value is above its limit. The limits are in
+[MCP startup payload limits](PERF-TUNING.md#mcp-startup-payload-limits).
 
 ## Upgrade
 
@@ -752,7 +771,7 @@ codevetra llm migrate-credentials [PROJECT] [--tier-env TIER=ENV]
   [--apply --confirm migrate-inline-credentials]
 codevetra llm setup [PROJECT] --preset custom --tier <TIER> --endpoint URL --model MODEL
   [--api-key-env ENV | --api-key-command EXE [--api-key-arg ARG]... | --clear-credentials]
-codevetra llm setup [PROJECT] --preset jev
+codevetra llm setup [PROJECT] --preset jev [--model jev-X.Y.Z]
   [--api-key-env ENV | --api-key-command EXE [--api-key-arg ARG]...]
   [--jev-features explore,context,roles,rename] | [--clear-credentials]
 codevetra llm setup [PROJECT] --preset cli-bridge --tier <chat|local|ask|classify>
@@ -785,7 +804,14 @@ aborts if the config bytes changed after the proof was made.
 - `doctor` and `llm smoke` run a configured command and report only whether it
   produced a credential.
 
-### Jev features
+### Jev release and features
+
+`--preset jev` pins the decision tier to `jev-1.16.0`; `--model jev-X.Y.Z` pins
+another exact release. The moving aliases `jev-latest` and `jev-preview`, and any
+other unversioned name, are refused with the reason. `llm smoke` reports the
+release that answered as `answeredModel` in the decision row and exits non-zero
+when it is not the configured one. See
+[choosing the Jev release](CONFIGURATION.md#choosing-the-jev-release).
 
 `--jev-features` applies only to the Jev preset and writes the decision tier's
 `features` list; without it an existing list is preserved and a new tier permits

@@ -288,8 +288,20 @@ fn command_for_tool(
     add_compatibility_arguments(command, spec, properties)
 }
 
+/// Help that only the command line shows. The tool's description leaves it out,
+/// because MCP clients would carry it in every session.
+const COMMAND_LINE_NOTES: [(&str, &str); 1] = [(
+    "node",
+    "A name matches by exact case before changed paths break a tie. A single missing or ambiguous name exits with status 1.",
+)];
+
 fn base_tool_command(definition: &ToolDefinition, spec: &GeneratedSpec) -> clap::Command {
+    let note = COMMAND_LINE_NOTES
+        .iter()
+        .find(|(command, _)| *command == spec.command_name)
+        .map(|(_, note)| *note);
     clap::Command::new(spec.command_name.clone())
+        .after_help(note)
         .about(
             definition
                 .description()

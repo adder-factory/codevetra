@@ -9,7 +9,10 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 
-use crate::{CancellationToken, ToolContractError, ToolError, ToolProfile, ToolProfiles};
+use crate::{
+    BackgroundJobs, CancellationToken, ProtocolRevision, ToolContractError, ToolError, ToolProfile,
+    ToolProfiles, legacy_text,
+};
 
 const MAX_TOOL_NAME_BYTES: usize = 128;
 const MAX_TOOL_DESCRIPTION_BYTES: usize = 4_096;
@@ -36,6 +39,12 @@ pub trait ToolHandler: Send + Sync + 'static {
     /// Execute one already envelope-validated call.
     fn call(&self, call: ToolCall, context: ToolCallContext) -> BoxToolFuture<'_>;
 
+    /// The jobs this handler's calls can leave running, when it has any. They
+    /// are offered as MCP tasks to clients that understand them.
+    fn background_jobs(&self) -> Option<&dyn BackgroundJobs> {
+        None
+    }
+
     /// Cancel and reconcile adapter-owned background work before connection exit.
     fn shutdown(&self) -> BoxShutdownFuture<'_> {
         Box::pin(std::future::ready(()))
@@ -55,10 +64,20 @@ pub struct ToolDefinition {
     output_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     annotations: Option<ToolAnnotations>,
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    metadata: Option<ToolMetadata>,
     #[serde(skip)]
     profiles: ToolProfiles,
     #[serde(skip)]
     read_only_carve_out: bool,
+}
+
+/// Client-specific loading hints.
+#[derive(Clone, Copy, Debug, Serialize)]
+struct ToolMetadata {
+    /// Claude Code loads the tool at startup instead of on first search.
+    #[serde(rename = "anthropic/alwaysLoad")]
+    always_load: bool,
 }
 
 /// Raw tool contract collected before validation at the transport boundary.
@@ -122,9 +141,23 @@ impl ToolDefinition {
             input_schema,
             output_schema: None,
             annotations: None,
+            metadata: None,
             profiles,
             read_only_carve_out: false,
         })
+    }
+
+    /// Replace the profile membership of an already validated tool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolContractError::EmptyProfiles`] for an empty membership.
+    pub fn with_profiles(mut self, profiles: ToolProfiles) -> Result<Self, ToolContractError> {
+        if profiles.is_empty() {
+            return Err(ToolContractError::EmptyProfiles);
+        }
+        self.profiles = profiles;
+        Ok(self)
     }
 
     /// Attach a compact human-facing title.
@@ -167,6 +200,47 @@ impl ToolDefinition {
         self
     }
 
+    /// Ask hosts that defer tools to load this one at startup.
+    #[must_use]
+    pub const fn with_always_load(mut self) -> Self {
+        self.metadata = Some(ToolMetadata { always_load: true });
+        self
+    }
+
+    /// The contract as `revision` defines it: fields of later revisions are
+    /// left out.
+    #[must_use]
+    pub fn for_revision(&self, revision: ProtocolRevision) -> Self {
+        let mut tool = self.clone();
+        if !revision.has_tool_annotations() {
+            tool.annotations = None;
+        }
+        if !revision.has_structured_tools() {
+            tool.title = None;
+            tool.output_schema = None;
+            tool.metadata = None;
+        }
+        tool
+    }
+
+    /// Whether hosts are asked to load this tool at startup.
+    #[must_use]
+    pub const fn always_load(&self) -> bool {
+        self.metadata.is_some()
+    }
+
+    /// Human-facing title, when the tool has one.
+    #[must_use]
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// Schema of the structured result, when the tool declares one.
+    #[must_use]
+    pub const fn output_schema(&self) -> Option<&Value> {
+        self.output_schema.as_ref()
+    }
+
     /// Canonical programmatic tool name.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -191,10 +265,28 @@ impl ToolDefinition {
         self.annotations
     }
 
+    /// The profiles that hold this tool.
+    #[must_use]
+    pub const fn profiles(&self) -> ToolProfiles {
+        self.profiles
+    }
+
     /// Whether this definition belongs to one advertised tool profile.
     #[must_use]
     pub const fn included_in(&self, profile: ToolProfile) -> bool {
         self.profiles.includes(profile)
+    }
+
+    /// Whether a server with this profile lists the tool. One that `only_reads`
+    /// keeps the tools that change nothing and those with a read-only part.
+    #[must_use]
+    pub fn offered_in(&self, profile: ToolProfile, only_reads: bool) -> bool {
+        self.included_in(profile)
+            && (!only_reads
+                || self
+                    .annotations()
+                    .is_some_and(|annotations| annotations.read_only_hint == Some(true))
+                || self.has_read_only_carve_out())
     }
 
     /// Whether this mixed family has a product-enforced read-only branch.
@@ -237,6 +329,7 @@ pub struct ToolCallContext {
     cancellation: CancellationToken,
     deadline: Instant,
     tool_ceiling: Option<Arc<[String]>>,
+    read_only: bool,
 }
 
 impl ToolCallContext {
@@ -245,6 +338,7 @@ impl ToolCallContext {
             cancellation,
             deadline,
             tool_ceiling: None,
+            read_only: false,
         }
     }
 
@@ -294,6 +388,21 @@ impl ToolCallContext {
         }
         self.tool_ceiling = Some(allowed.into_iter().collect::<Vec<_>>().into());
         Ok(self)
+    }
+
+    /// Forbid this request and every nested call to write stored state. Like
+    /// the tool ceiling it only narrows: nothing turns it off again.
+    #[must_use]
+    pub const fn with_read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    /// Whether the caller may not change stored state, not even the records an
+    /// adapter keeps about its own calls.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// The immutable sorted ceiling to preserve across an owner transport.
@@ -422,10 +531,45 @@ impl ToolResult {
         self.structured_content.as_mut()
     }
 
+    /// Stable code of a tool error, such as `not_found`.
+    #[must_use]
+    pub fn error_code(&self) -> Option<&str> {
+        self.metadata
+            .as_ref()
+            .filter(|_| self.is_error)?
+            .get("code")
+            .map(String::as_str)
+    }
+
+    pub(crate) const fn metadata(&self) -> Option<&BTreeMap<String, String>> {
+        self.metadata.as_ref()
+    }
+
     /// Whether this result is an MCP tool-error envelope.
     #[must_use]
     pub const fn is_error(&self) -> bool {
         self.is_error
+    }
+
+    /// The result as `revision` defines it. Where the revision has no structured
+    /// content, the facts a client needs to continue or to judge freshness move
+    /// into a second text block, unless the first one is the same JSON already.
+    pub(crate) fn for_revision(mut self, revision: ProtocolRevision) -> Self {
+        if revision.has_structured_tools() {
+            return self;
+        }
+        let Some(structured) = self.structured_content.take() else {
+            return self;
+        };
+        let complete = self
+            .primary_text()
+            .is_some_and(|text| serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok());
+        let facts = legacy_text::facts(&structured);
+        if complete || facts.is_empty() {
+            self
+        } else {
+            self.with_additional_text(Value::Object(facts).to_string())
+        }
     }
 
     pub(crate) fn from_error(error: &ToolError) -> Self {

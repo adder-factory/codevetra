@@ -145,16 +145,10 @@ fn argument_guidance_retains_schema_constraints_and_existing_descriptions() {
     argument_guidance::describe_bounds(&mut properties);
     assert_eq!(
         properties["ratio"]["description"],
-        "Minimum score. Schema range: 0.25 to 1.0 (inclusive). Default: 0.5."
+        "Minimum score. 0.25 to 1.0. Default: 0.5."
     );
-    assert_eq!(
-        properties["symbols"]["description"],
-        "Item count: 1 to 20 (inclusive)."
-    );
-    assert_eq!(
-        properties["handles"]["description"],
-        "Item count: at most 64."
-    );
+    assert_eq!(properties["symbols"]["description"], "1 to 20 items.");
+    assert_eq!(properties["handles"]["description"], "At most 64 items.");
     assert_eq!(properties["query"], original["query"]);
     assert_eq!(properties["offset"], original["offset"]);
     for (key, property) in &properties {
@@ -485,10 +479,9 @@ fn argument_guidance_review_timeout_names_its_actual_mode_without_echoing_input(
         ("limit", "risk, numerical"),
     ] {
         assert!(
-            properties[field]["description"]
-                .as_str()
-                .is_some_and(|description| description
-                    .contains(&format!("Accepted review modes: {expected_modes}."))),
+            properties[field]["description"].as_str().is_some_and(
+                |description| description.contains(&format!("Modes: {expected_modes}."))
+            ),
             "{field}"
         );
     }
