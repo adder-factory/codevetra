@@ -41,6 +41,13 @@ const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const PRIVATE_SOCKET_MODE: u32 = 0o600;
 const GROUP_AND_OTHER_PERMISSIONS: u32 = 0o077;
 
+// The client samples a relative timeout before transit and half-closes on
+// expiry. Leave time for the owner's deadline result to reach it first.
+fn owner_work_millis(timeout_millis: u32) -> u32 {
+    let reserve = super::REPLY_HEADROOM_MILLIS.min(timeout_millis / 2);
+    timeout_millis.saturating_sub(reserve)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -243,7 +250,14 @@ impl OwnerClient {
             macro_job_base: forwarding.macro_job_base,
             tool: call.name,
             arguments: call.arguments,
-            timeout_millis,
+            // Protocol 4 needs a client-side reserve. Protocol 5 owners from
+            // this release on reserve in Request::admit. Restart a v4.0.16
+            // owner after upgrading because it uses the full wire timeout.
+            timeout_millis: if version == PREVIOUS_PROTOCOL_VERSION {
+                owner_work_millis(timeout_millis)
+            } else {
+                timeout_millis
+            },
             tool_ceiling: context.tool_ceiling().map(<[String]>::to_vec),
             read_only: context.is_read_only(),
         };
@@ -728,7 +742,8 @@ impl Request {
         if !handler.tools().iter().any(|tool| tool.name() == self.tool) {
             return None;
         }
-        let context = ToolCallContext::local(Duration::from_millis(u64::from(self.timeout_millis)));
+        let work_millis = owner_work_millis(self.timeout_millis);
+        let context = ToolCallContext::local(Duration::from_millis(u64::from(work_millis)));
         let context = if let Some(ceiling) = self.tool_ceiling {
             context
                 .with_tool_ceiling(ceiling.iter().map(String::as_str))
@@ -861,6 +876,95 @@ mod tests {
     use codevetra_db::rocks::StorageRequest;
     use serde_json::json;
 
+    fn admitted_scan(timeout_millis: u32) -> Result<ToolCallContext, Box<dyn std::error::Error>> {
+        let tools = RocksHandler::definitions(false)?;
+        let handler = super::super::OwnerProxy::new(Path::new("example"), tools, false);
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            project: "example".to_owned(),
+            expected_owner: None,
+            macro_job_base: None,
+            tool: "codevetra_find".to_owned(),
+            arguments: serde_json::from_value(json!({"by":"content", "query":"example"}))?,
+            timeout_millis,
+            tool_ceiling: None,
+            read_only: false,
+        };
+        let (_, context) = request.admit(&handler).ok_or("scan rejected")?;
+        Ok(context)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_scan_reports_busy_before_client_half_close_after_transit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let budget = crate::owner_memory::Budget::default();
+        let client = ToolCallContext::local(Duration::from_millis(500));
+        let _held = budget.read(&client).await?;
+        // The wire timeout was sampled before the request reached the owner.
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let owner = admitted_scan(500)?;
+        let read = budget.read(&owner);
+        tokio::pin!(read);
+        let result = tokio::select! {
+            result = &mut read => result,
+            () = tokio::time::sleep_until(client.deadline()) => {
+                owner.cancellation().cancel();
+                read.await
+            }
+        };
+        let error = result.err().ok_or("scan unexpectedly admitted")?;
+        let diagnostic = error.diagnostic().ok_or("missing retry guidance")?;
+        assert_eq!(diagnostic.code, "owner_busy");
+        assert!(diagnostic.retryable);
+        assert_eq!(diagnostic.next_action, "Retry after 1 second.");
+        assert!(tokio::time::Instant::now() < client.deadline());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_keeps_at_least_half_of_even_the_shortest_request_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (sent, work) in [(1, 1), (2, 1), (9, 5), (500, 475), (60_000, 59_975)] {
+            let now = tokio::time::Instant::now();
+            let owner = admitted_scan(sent)?;
+            assert_eq!(owner.deadline() - now, Duration::from_millis(work));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn status_reserves_reply_time_on_the_wire_only_for_the_previous_protocol()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The CLI budget exceeds the wire cap, so these values are independent of wall time.
+        for (version, sent) in [
+            (PROTOCOL_VERSION, 300_000),
+            (PREVIOUS_PROTOCOL_VERSION, 299_975),
+        ] {
+            let (stream, mut peer) = UnixStream::pair()?;
+            let client = OwnerClient {
+                stream,
+                project: "example".to_owned(),
+                peer: super::super::OwnerPeer { pid: None },
+            };
+            let status = ToolCall {
+                name: "codevetra_status".to_owned(),
+                arguments: Map::new(),
+            };
+            let calling = client.exchange(
+                status,
+                ToolCallContext::local(Duration::from_mins(10)),
+                Forwarding::direct(None),
+                version,
+            );
+            let receive = async move { read_frame::<Request>(&mut peer, REQUEST_BYTES).await };
+            let (request, reply) =
+                tokio::time::timeout(IO_TIMEOUT, async { tokio::join!(receive, calling) }).await?;
+            assert_eq!(request?.timeout_millis, sent);
+            assert!(reply?.is_none());
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn waiting_index_switches_to_ipc_when_the_primary_finishes_binding()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -914,15 +1018,40 @@ mod tests {
         Ok(())
     }
 
+    enum StatusReply {
+        Running,
+        FailImmediately,
+        FailAtDeadline(ToolErrorCode),
+    }
+
     struct RetainedJobHandler {
         definition: codevetra_mcp::ToolDefinition,
         actions: std::sync::Mutex<Vec<String>>,
+        status_reply: StatusReply,
     }
+
+    fn retained_job_handler(
+        status_reply: StatusReply,
+    ) -> Result<Arc<RetainedJobHandler>, Box<dyn std::error::Error>> {
+        Ok(Arc::new(RetainedJobHandler {
+            definition: RocksHandler::definitions(false)?
+                .into_iter()
+                .find(|definition| definition.name() == "codevetra_admin")
+                .ok_or("admin missing")?,
+            actions: std::sync::Mutex::new(Vec::new()),
+            status_reply,
+        }))
+    }
+
     impl ToolHandler for RetainedJobHandler {
         fn tools(&self) -> Vec<codevetra_mcp::ToolDefinition> {
             vec![self.definition.clone()]
         }
-        fn call(&self, call: ToolCall, _: ToolCallContext) -> codevetra_mcp::BoxToolFuture<'_> {
+        fn call(
+            &self,
+            call: ToolCall,
+            context: ToolCallContext,
+        ) -> codevetra_mcp::BoxToolFuture<'_> {
             Box::pin(async move {
                 let action = call
                     .arguments
@@ -935,6 +1064,18 @@ mod tests {
                     .push(action.to_owned());
                 if action == "oversized" {
                     return Ok(ToolResult::text("x".repeat(RESPONSE_BYTES)));
+                }
+                if action == "status" {
+                    match self.status_reply {
+                        StatusReply::Running => {}
+                        StatusReply::FailImmediately => {
+                            return Err(super::super::transport_error("status unavailable"));
+                        }
+                        StatusReply::FailAtDeadline(code) => {
+                            tokio::time::sleep_until(context.deadline()).await;
+                            return Err(crate::mcp_handler::safe_error(code, "status expired"));
+                        }
+                    }
                 }
                 let status = if action == "cancel" {
                     "cancelled"
@@ -961,13 +1102,7 @@ mod tests {
         fs::DirBuilder::new()
             .mode(PRIVATE_DIRECTORY_MODE)
             .create(root.path().join(".codevetra"))?;
-        let handler = Arc::new(RetainedJobHandler {
-            definition: RocksHandler::definitions(false)?
-                .into_iter()
-                .find(|definition| definition.name() == "codevetra_admin")
-                .ok_or("admin missing")?,
-            actions: std::sync::Mutex::new(Vec::new()),
-        });
+        let handler = retained_job_handler(StatusReply::Running)?;
         let mut listener = OwnerListener::bind(root.path()).await?;
         let (stop, stopped) = watch::channel(false);
         let task = tokio::spawn(async move { listener.run(handler, stopped).await });
@@ -992,13 +1127,7 @@ mod tests {
         fs::DirBuilder::new()
             .mode(PRIVATE_DIRECTORY_MODE)
             .create(root.path().join(".codevetra"))?;
-        let handler = Arc::new(RetainedJobHandler {
-            definition: RocksHandler::definitions(false)?
-                .into_iter()
-                .find(|definition| definition.name() == "codevetra_admin")
-                .ok_or("admin missing")?,
-            actions: std::sync::Mutex::new(Vec::new()),
-        });
+        let handler = retained_job_handler(StatusReply::Running)?;
         let mut listener = OwnerListener::bind(root.path()).await?;
         let (stop, stopped) = watch::channel(false);
         let serving = handler.clone();
@@ -1029,6 +1158,53 @@ mod tests {
         stop.send(true)?;
         tokio::time::timeout(Duration::from_secs(3), task).await???;
         assert_eq!(observed_actions, ["status"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_status_poll_cancels_the_job_only_near_the_client_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for reply in [
+            StatusReply::FailImmediately,
+            StatusReply::FailAtDeadline(ToolErrorCode::Unavailable),
+            StatusReply::FailAtDeadline(ToolErrorCode::Timeout),
+        ] {
+            let root = tempfile::tempdir()?;
+            fs::DirBuilder::new()
+                .mode(PRIVATE_DIRECTORY_MODE)
+                .create(root.path().join(".codevetra"))?;
+            let handler = retained_job_handler(reply)?;
+            let mut listener = OwnerListener::bind(root.path()).await?;
+            let (stop, stopped) = watch::channel(false);
+            let call = ToolCall {
+                name: "codevetra_admin".to_owned(),
+                arguments: serde_json::from_value(json!({"action":"index"}))?,
+            };
+            let client = async {
+                let context = ToolCallContext::local(Duration::from_millis(500));
+                let result = crate::rocks_cli::remote_job::RemoteJobs::new(root.path())
+                    .run(call, context, |_| {})
+                    .await;
+                stop.send_replace(true);
+                result
+            };
+            let (served, result) = tokio::time::timeout(IO_TIMEOUT, async {
+                tokio::join!(listener.run(handler.clone(), stopped), client)
+            })
+            .await?;
+            served?;
+            let actions = handler.actions.lock().map_err(|_| "actions poisoned")?;
+            if matches!(handler.status_reply, StatusReply::FailImmediately) {
+                assert_eq!(actions.as_slice(), ["index", "status"]);
+                assert_eq!(result.err().as_deref(), Some("status unavailable"));
+            } else {
+                assert_eq!(actions.as_slice(), ["index", "status", "cancel"]);
+                let report = result?;
+                let data = report.structured_content().ok_or("missing job report")?;
+                assert_eq!(data["jobId"], 7);
+                assert_eq!(data["status"], "cancelled");
+            }
+        }
         Ok(())
     }
 

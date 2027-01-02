@@ -5,6 +5,8 @@
 
 use blake3 as _;
 use clap as _;
+use clap_complete as _;
+use clap_mangen as _;
 use codevetra_agent as _;
 use codevetra_config as _;
 use codevetra_db as _;

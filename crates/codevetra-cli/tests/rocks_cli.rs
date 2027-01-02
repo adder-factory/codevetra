@@ -1,5 +1,7 @@
 //! Black-box native CLI proof. Invalid PostgreSQL/Docker settings catch cross-routing.
 
+#[path = "rocks_cli/cli_surface.rs"]
+mod cli_surface;
 mod dependency_ownership;
 #[path = "rocks_cli/linked_worktree.rs"]
 mod linked_worktree;

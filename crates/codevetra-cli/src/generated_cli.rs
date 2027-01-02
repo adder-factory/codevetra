@@ -20,7 +20,7 @@ use codevetra_mcp::{ToolCall, ToolCallContext, ToolDefinition, ToolHandler as _,
 use serde_json::{Map, Number, Value};
 
 use crate::rocks_cli::owner::{OwnerClient, OwnerPeer};
-use crate::{Cli, mcp_handler};
+use crate::{Cli, OutputFormat, cli_help, mcp_handler};
 
 const LOCAL_TOOL_TIMEOUT: Duration = Duration::from_mins(10);
 /// Delay between in-process admin job status polls.
@@ -201,10 +201,10 @@ where
         ParseFailure::Contract("generated CLI tool contracts are invalid".to_owned())
     })?;
     let specs = generated_specs(&definitions);
-    let command = command_from(&definitions, &specs)?;
+    let mut command = command_from(&definitions, &specs)?;
     let matches = command
-        .try_get_matches_from(arguments)
-        .map_err(ParseFailure::Clap)?;
+        .try_get_matches_from_mut(arguments)
+        .map_err(|error| ParseFailure::Clap(cli_help::parse_error(&command, error)))?;
     if let Some((name, submatches)) = matches.subcommand()
         && let Some(spec) = specs.iter().find(|spec| spec.command_name == name)
     {
@@ -228,7 +228,7 @@ fn command_from(
     definitions: &[ToolDefinition],
     specs: &[GeneratedSpec],
 ) -> Result<clap::Command, String> {
-    let mut command = Cli::command();
+    let mut command = cli_help::operator(Cli::command());
     for spec in specs {
         let definition = definitions
             .iter()
@@ -285,7 +285,20 @@ fn command_for_tool(
             positional: positional.get(name).copied(),
         })?);
     }
-    add_compatibility_arguments(command, spec, properties)
+    if !properties.contains_key("format") {
+        let mut format = Arg::new(COMPAT_FORMAT)
+            .long("format")
+            .value_name("FORMAT")
+            .value_parser(clap::value_parser!(OutputFormat))
+            .help("Select the normal command output or structured JSON.");
+        if spec.command_name == "find" {
+            format = format
+                .default_value("json")
+                .help("Print text rows or JSON evidence.");
+        }
+        command = command.arg(format);
+    }
+    add_compatibility_arguments(command, spec, properties).map(cli_help::tool)
 }
 
 /// Help that only the command line shows. The tool's description leaves it out,
@@ -305,25 +318,28 @@ const COMMAND_LINE_NOTES: [(&str, &str); 3] = [
     ),
 ];
 
-fn base_tool_command(definition: &ToolDefinition, spec: &GeneratedSpec) -> clap::Command {
-    let note = COMMAND_LINE_NOTES
+/// The long help: the tool's description, then any command-line-only note.
+/// The note belongs here, not in `after_help`: `--help` shows the example in
+/// `after_long_help` instead of `after_help`.
+fn long_about(definition: &ToolDefinition, spec: &GeneratedSpec) -> String {
+    let description = definition.description();
+    COMMAND_LINE_NOTES
         .iter()
         .find(|(command, _)| *command == spec.command_name)
-        .map(|(_, note)| *note);
-    clap::Command::new(spec.command_name.clone())
-        .after_help(note)
-        .about(
-            definition
-                .description()
-                .lines()
-                .next()
-                .unwrap_or("CodeVetra tool")
-                .to_owned(),
+        .map_or_else(
+            || description.to_owned(),
+            |(_, note)| format!("{description}\n\n{note}"),
         )
+}
+
+fn base_tool_command(definition: &ToolDefinition, spec: &GeneratedSpec) -> clap::Command {
+    clap::Command::new(spec.command_name.clone())
+        .long_about(long_about(definition, spec))
         .arg(
             Arg::new(PROJECT_PATH_ARGUMENT)
                 .short('p')
                 .long(PROJECT_PATH_LONG)
+                .value_name("PATH")
                 .default_value(".")
                 .value_hint(ValueHint::DirPath)
                 .help("Existing project root served by this in-process tool call."),
@@ -346,12 +362,14 @@ fn tool_property_argument(input: ToolPropertyInput<'_>) -> Result<Arg, String> {
         positional,
     } = input;
     let kind = property_kind(property)?;
-    let help = property
+    let mut argument = Arg::new(name.to_owned());
+    if let Some(help) = property
         .get("description")
         .and_then(Value::as_str)
-        .unwrap_or("CodeVetra tool argument")
-        .to_owned();
-    let mut argument = Arg::new(name.to_owned()).help(help);
+        .or_else(|| cli_help::argument(&spec.command_name, name))
+    {
+        argument = argument.help(help.to_owned());
+    }
     argument = match positional {
         Some(mode) => configure_positional_argument(argument, mode),
         None => configure_option_argument(OptionArgumentInput {
@@ -379,6 +397,20 @@ fn tool_property_argument(input: ToolPropertyInput<'_>) -> Result<Arg, String> {
             },
         )
     };
+    if name == "format" {
+        let mut values = argument.get_possible_values();
+        values.push(PossibleValue::new("text"));
+        let help = if spec.command_name == "files" {
+            values.push(PossibleValue::new("json"));
+            "Choose a file view, or text/json for the default view. Combine a specific view with --json for structured output."
+        } else {
+            "Select an output format. Use text for Markdown."
+        };
+        argument = argument
+            .value_name("FORMAT")
+            .value_parser(PossibleValuesParser::new(values))
+            .help(help);
+    }
     Ok(apply_v1_short_alias(&spec.command_name, name, argument))
 }
 
@@ -493,6 +525,7 @@ fn add_compatibility_positional_alias(
         let mut argument = configure_argument(
             Arg::new(COMPAT_ALIAS_VALUE)
                 .long(long)
+                .value_name(long.to_ascii_uppercase())
                 .help(format!("Compatibility alias for {property_name}."))
                 .conflicts_with(property_name),
             &ArgumentConfiguration {
@@ -532,13 +565,6 @@ fn add_secondary_compatibility_arguments(
     command_name: &str,
 ) -> clap::Command {
     match command_name {
-        "find" => command.arg(
-            Arg::new(COMPAT_FORMAT)
-                .long("format")
-                .default_value("json")
-                .value_parser(PossibleValuesParser::new(["text", "json"]))
-                .help("Output format. JSON remains the compatibility default."),
-        ),
         "host" => command.arg(positive_default_argument(
             "include-install-targets",
             "includeInstallTargets",
@@ -561,6 +587,7 @@ fn add_ask_compatibility_arguments(command: clap::Command) -> clap::Command {
         .arg(
             Arg::new(COMPAT_ASK_PATH)
                 .index(2)
+                .value_name("PATH")
                 .value_hint(ValueHint::DirPath)
                 .help("Compatibility project-path positional."),
         )
@@ -578,6 +605,7 @@ fn add_affected_compatibility_arguments(command: clap::Command) -> clap::Command
         .arg(
             Arg::new(COMPAT_FILES)
                 .long("files")
+                .value_name("FILE")
                 .num_args(1..)
                 .action(ArgAction::Append)
                 .conflicts_with("files")
@@ -606,17 +634,20 @@ fn add_files_compatibility_arguments(command: clap::Command) -> clap::Command {
         .arg(
             Arg::new(COMPAT_FILES_TARGET)
                 .index(1)
+                .value_name("TARGET")
                 .help("Directory or file target selected by --format."),
         )
         .arg(
             Arg::new(COMPAT_NO_SYMBOLS)
                 .long("no-symbols")
+                .help("Omit symbols from file listings.")
                 .action(ArgAction::SetTrue)
                 .conflicts_with("symbols"),
         )
         .arg(
             Arg::new(COMPAT_NO_METADATA)
                 .long("no-metadata")
+                .help("Omit file metadata.")
                 .action(ArgAction::SetTrue)
                 .conflicts_with_all(["metadata", "includeMetadata"]),
         )
@@ -627,6 +658,7 @@ fn add_context_compatibility_arguments(command: clap::Command) -> clap::Command 
     command.arg(
         Arg::new(COMPAT_NO_CODE)
             .long("no-code")
+            .help("Omit source excerpts.")
             .action(ArgAction::SetTrue)
             .conflicts_with_all(["code", "includeCode"]),
     )
@@ -637,12 +669,14 @@ fn add_graph_compatibility_arguments(command: clap::Command) -> clap::Command {
         .arg(
             Arg::new(COMPAT_NO_COMPACT)
                 .long("no-compact")
+                .help("Request graph results with full fields.")
                 .action(ArgAction::SetTrue)
                 .conflicts_with("compact"),
         )
         .arg(
             Arg::new(COMPAT_NO_INCLUDE_TESTS)
                 .long("no-include-tests")
+                .help("Omit related tests.")
                 .action(ArgAction::SetTrue)
                 .conflicts_with("includeTests"),
         )
@@ -651,14 +685,9 @@ fn add_graph_compatibility_arguments(command: clap::Command) -> clap::Command {
 fn add_admin_compatibility_arguments(command: clap::Command) -> clap::Command {
     command
         .arg(
-            Arg::new(COMPAT_FORMAT)
-                .long("format")
-                .value_parser(["json"])
-                .help("Render the admin report as JSON."),
-        )
-        .arg(
             Arg::new(COMPAT_SECOND_POSITIONAL)
                 .index(2)
+                .value_name("PATH")
                 .value_hint(ValueHint::DirPath)
                 .help("Compatibility project path for the selected admin action."),
         )
@@ -676,6 +705,7 @@ fn add_review_compatibility_arguments(command: clap::Command) -> clap::Command {
     command.arg(
         Arg::new(COMPAT_SECOND_POSITIONAL)
             .index(2)
+            .value_name("DIFF_FILE")
             .value_hint(ValueHint::FilePath)
             .conflicts_with("diff")
             .help("Compatibility unified-diff file for review context."),
@@ -686,6 +716,7 @@ fn add_session_compatibility_arguments(command: clap::Command) -> clap::Command 
     command.arg(
         Arg::new(COMPAT_SECOND_POSITIONAL)
             .index(2)
+            .value_name("ID")
             .conflicts_with("id")
             .help("Compatibility session id for resume or audit."),
     )
@@ -695,6 +726,7 @@ fn add_summaries_compatibility_arguments(command: clap::Command) -> clap::Comman
     command.arg(
         Arg::new(COMPAT_SECOND_POSITIONAL)
             .index(2)
+            .value_name("JSON_FILE")
             .value_hint(ValueHint::FilePath)
             .conflicts_with("items")
             .help("Compatibility JSON input file for summaries save."),
@@ -954,6 +986,18 @@ fn append_invocation_argument(
     if !invocation_argument_supplied(input) {
         return Ok(());
     }
+    // On files, format selects a view on the wire. Leave its default (including
+    // the low-token summary) to the handler when only a renderer was requested.
+    if input.name == "format" {
+        let format = compatibility_one(input.matches, "format").map(String::as_str);
+        if input.spec.command_name == "files" && matches!(format, Some("text" | "json")) {
+            return Ok(());
+        }
+        if format == Some("text") {
+            arguments.insert("format".to_owned(), Value::from("markdown"));
+            return Ok(());
+        }
+    }
     if append_clear_parse_cache_argument(arguments, input)? {
         return Ok(());
     }
@@ -1158,27 +1202,38 @@ fn compatibility_render_mode(
     matches: &ArgMatches,
     arguments: &Map<String, Value>,
 ) -> CliRenderMode {
-    if spec.command_name == "find"
-        && matches.get_one::<String>(COMPAT_FORMAT).map(String::as_str) == Some("text")
+    let format = matches
+        .try_get_one::<OutputFormat>(COMPAT_FORMAT)
+        .ok()
+        .flatten();
+    let name = spec.command_name.as_str();
+    // Find already emits JSON, including its compact representation. Preserve
+    // those bytes for both the default and an explicit JSON request.
+    if name == "find" {
+        return match format {
+            Some(OutputFormat::Text) => CliRenderMode::FindText,
+            Some(OutputFormat::Json) | None => CliRenderMode::Standard,
+        };
+    }
+    let files_json = name == "files"
+        && compatibility_one(matches, "format").is_some_and(|value| value == "json");
+    if files_json
+        || matches!(format, Some(OutputFormat::Json))
+        || compatibility_flag(matches, COMPAT_JSON)
     {
-        CliRenderMode::FindText
-    } else if compatibility_flag(matches, COMPAT_JSON)
-        || (spec.command_name == "admin" && matches.contains_id(COMPAT_FORMAT))
-    {
-        CliRenderMode::Json
-    } else if compatibility_flag(matches, COMPAT_QUIET)
-        && spec.command_name == "admin"
-        && arguments.get("profile") == Some(&Value::Bool(true))
-    {
-        CliRenderMode::AdminProfile
-    } else if compatibility_flag(matches, COMPAT_QUIET) && spec.command_name == "ask" {
-        CliRenderMode::QuietAsk
-    } else if compatibility_flag(matches, COMPAT_QUIET) && spec.command_name == "affected" {
-        CliRenderMode::QuietAffected
-    } else if compatibility_flag(matches, COMPAT_QUIET) && spec.command_name == "admin" {
-        CliRenderMode::Suppress
-    } else {
-        CliRenderMode::Standard
+        return CliRenderMode::Json;
+    }
+    if !compatibility_flag(matches, COMPAT_QUIET) {
+        return CliRenderMode::Standard;
+    }
+    match name {
+        "admin" if arguments.get("profile") == Some(&Value::Bool(true)) => {
+            CliRenderMode::AdminProfile
+        }
+        "admin" => CliRenderMode::Suppress,
+        "ask" => CliRenderMode::QuietAsk,
+        "affected" => CliRenderMode::QuietAffected,
+        _ => CliRenderMode::Standard,
     }
 }
 
@@ -1780,6 +1835,7 @@ pub(super) async fn run_direct(
     tool_name: &str,
     project_path: PathBuf,
     arguments: Map<String, Value>,
+    format: OutputFormat,
 ) -> Result<std::process::ExitCode, String> {
     if !mcp_handler::tool_definitions()
         .map_err(|_| "generated CLI tool contracts are invalid".to_owned())?
@@ -1792,7 +1848,10 @@ pub(super) async fn run_direct(
         tool_name: tool_name.to_owned(),
         project_path,
         arguments,
-        render_mode: CliRenderMode::Standard,
+        render_mode: match format {
+            OutputFormat::Text => CliRenderMode::Standard,
+            OutputFormat::Json => CliRenderMode::Json,
+        },
     })
     .await
 }
@@ -2137,9 +2196,13 @@ fn render_admin_profile(result: &ToolResult) -> bool {
 
 fn render_structured_json(result: &ToolResult) -> bool {
     let Some(structured) = result.structured_content() else {
-        return false;
+        // The playbook is a text-only document, just like the local guide.
+        return result.primary_text().is_some_and(|text| {
+            println!("{}", serde_json::json!({ "text": text }));
+            true
+        });
     };
-    let Ok(rendered) = serde_json::to_string_pretty(&Value::Object(structured.clone())) else {
+    let Ok(rendered) = serde_json::to_string_pretty(structured) else {
         return false;
     };
     println!("{rendered}");

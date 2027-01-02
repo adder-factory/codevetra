@@ -658,6 +658,10 @@ Unix owner IPC validates same-user peers, private paths, bounded connections,
 frames, replies, and deadlines. Each lazily routed Unix project binds its own
 listener after acquiring its native lease. Cached listeners share the
 process-wide connection budget and the serving host's authorization ceiling.
+Both primary and cached listeners [reserve time for the reply](../PERF-TUNING.md#owner-memory)
+when deriving a tool's deadline from the client's remaining budget.
+The client signals cancellation by closing its write half and continues
+reading until the owner returns the actual outcome or the transport fails.
 Eviction and shutdown fence new calls and drain each listener.
 A Unix MCP proxy can adopt a compatible replacement listener on a fresh
 request. The reply carries `ownerChanged`. Issuer tags fence opaque source

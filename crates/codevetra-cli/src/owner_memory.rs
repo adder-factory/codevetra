@@ -48,8 +48,14 @@ impl Budget {
         tokio::select! {
             biased;
             () = tokio::time::sleep_until(context.deadline()) => Err(busy()),
-            () = context.cancellation().cancelled() => Err(crate::mcp_handler::safe_error(
-                ToolErrorCode::Unavailable, "Owner read cancelled before admission")),
+            () = context.cancellation().cancelled() => {
+                // The deadline can pass before the timer wakes the waiter.
+                if tokio::time::Instant::now() >= context.deadline() {
+                    return Err(busy());
+                }
+                Err(crate::mcp_handler::safe_error(
+                    ToolErrorCode::Unavailable, "Owner read cancelled before admission"))
+            }
             permit = self.slots.acquire() => permit.map_err(|_| ToolError::internal()),
         }
     }
@@ -86,6 +92,30 @@ mod tests {
         };
         let (permit, ()) = tokio::join!(budget.read(&context), release);
         drop(permit?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_at_the_queue_deadline_preserves_busy_guidance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let budget = Budget::default();
+        let holder = ToolCallContext::local(Duration::from_secs(5));
+        let _held = budget.read(&holder).await?;
+        // Start between timer ticks so the deadline elapses before sleep_until wakes.
+        tokio::time::advance(Duration::from_micros(500)).await;
+        let timeout = Duration::from_millis(500);
+        let context = ToolCallContext::local(timeout);
+        let read = budget.read(&context);
+        tokio::pin!(read);
+        assert!(futures_util::poll!(read.as_mut()).is_pending());
+        tokio::time::advance(timeout).await;
+        assert_eq!(tokio::time::Instant::now(), context.deadline());
+        context.cancellation().cancel();
+        let error = read.await.err().ok_or("scan unexpectedly admitted")?;
+        let diagnostic = error.diagnostic().ok_or("missing retry guidance")?;
+        assert_eq!(diagnostic.code, "owner_busy");
+        assert!(diagnostic.retryable);
+        assert_eq!(diagnostic.next_action, "Retry after 1 second.");
         Ok(())
     }
 

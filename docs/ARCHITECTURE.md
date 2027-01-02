@@ -23,7 +23,9 @@ repository rules for contributors.
   Watcher diagnostics use the observed pipeline stage, typed error class and
   validated project-relative paths. Count recovered reads separately.
 - Keep work bounded: bytes, rows, recursion, tasks, workers, deadlines,
-  cancellation, subprocess output, and serialized responses.
+  cancellation, subprocess output, and serialized responses. Budget for
+  Unix owner replies within the caller's deadline and retain the actual
+  outcome of admitted work on cancellation.
 - Parallel work must reduce deterministically. Supported worker counts must
   produce identical logical facts, digests, and ordered retrieval evidence.
 - Share native index slots across processes using the same home, including

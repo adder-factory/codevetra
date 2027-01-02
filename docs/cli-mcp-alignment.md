@@ -48,7 +48,9 @@ tests_for          trace_to_culprits    verify
 
 <!-- CODEVETRA_MCP_TOOLS_END -->
 
-Each appears on the wire with the `codevetra_` prefix.
+Each appears on the wire with the `codevetra_` prefix. The
+[CLI mapping table](CLI-REFERENCE.md#mcp-tools-and-cli-equivalents) lists
+all 36 commands with examples checked against the parser and long help.
 
 ### Profile membership
 
@@ -97,10 +99,10 @@ retention, embedding-readiness, SCIP, and agent-workflow operations.
   application through `llm-plan`/`llm-apply` and the model download (with an
   optional config write) of `llm install` through `install-models`;
   `llm migrate-credentials` has no MCP action.
-- `export` writes capped JSON, DOT, Mermaid, or Cytoscape graph artifacts; MCP
-  has no export tool, while graph and SCIP interchange data remain available
-  through `codevetra_graph` and the `codevetra_admin` `scip-export` action.
-- `doctor`, `guide`, `mcp-budget`, `completions`, and `upgrade` are operator
+- `export` writes capped JSON, DOT, Mermaid, or Cytoscape graph artifacts.
+  It uses the `codevetra_admin` action `graph-export` and can write the
+  returned artifact to a local file with `--out`.
+- `doctor`, `guide`, `mcp-budget`, `completions`, `man`, and `upgrade` are operator
   workflows; MCP uses admin/playbook/status equivalents where appropriate.
 - `sync-if-dirty` is the Git-hook compatibility entry point. It never indexes a
   linked Git worktree that has no index of its own.

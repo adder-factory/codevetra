@@ -26,6 +26,9 @@ use std::{
 // unregistered name before dispatching any tool.
 const VERSION_PROBE: &str = "__codevetra_owner_version";
 
+/// Maximum time reserved for the owner to return its deadline result.
+pub(super) const REPLY_HEADROOM_MILLIS: u32 = 25;
+
 /// Identity of the authenticated socket peer that answered this request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct OwnerPeer {

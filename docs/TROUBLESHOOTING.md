@@ -24,6 +24,9 @@ failure, generation, freshness, truncation, and cleanup fields.
 
 | Symptom | Action |
 | --- | --- |
+| `find` rejects a search selector | Use `--by name --mode fuzzy` for approximate names or `--by bm25` for lexical queries. See `codevetra find --help` for valid combinations. |
+| The CLI rejects a second project path | Pass the root once, either as a positional where supported or with `--project-path`. Use `--overlay-path` for a linked worktree. |
+| Completion misses values after an upgrade | Reload the [completion script](CLI-REFERENCE.md#command-help-and-shell-setup) from the same executable on your PATH. |
 | `db start`, SQL, or managed-port options are unknown | Use the native CLI built from this checkout; server/container/SQL commands are retired |
 | Native primary is occupied | On Unix CLI routes to the same-user project owner; otherwise wait for that process to close. Windows currently supports one process per project |
 | A command exits with status 3 and says the project is not initialized | Run it in an indexed project, or ask the owner of the checkout and run `codevetra admin init -i` in its root. In a linked Git worktree, index the main checkout. Queries and maintenance commands such as `embed` and `db prune` create nothing. See [exit statuses](CLI-REFERENCE.md#exit-and-error-behavior) for scripts |
@@ -167,8 +170,10 @@ See [engine updates and rollback](STORAGE-BACKENDS.md#engine-updates-and-rollbac
 
 ## Source scan reports `owner_busy`
 
-The scan waited for its owner's source scan slot until its request budget
-ran out. The MCP error is retryable. Wait one second, then retry the scan.
+The scan ran out of time waiting for its owner's source scan slot.
+For a forwarded call this can happen just before the caller's timeout
+because the owner [reserves up to 25 ms for the reply](PERF-TUNING.md#owner-memory).
+The MCP error is retryable. Wait one second, then retry the scan.
 Use `pathFilter` or `language` to narrow it. Exact and BM25 lookups,
 `node`, `graph`, `files`, `context` and `status` bypass scan admission.
 Check `autoSync.heavyReadLimit` on an active watcher. Index jobs wait

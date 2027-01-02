@@ -125,8 +125,8 @@ decode the replacement job range sent with a macro after a handoff.
 
 Only `codevetra_find` by `content`, `env`, `sql` or `build` shares the
 owner's [source scan limit](CONFIGURATION.md#auto-sync-and-mcp-routing).
-A queued scan uses the call's deadline and honors cancellation. If time
-runs out in that queue, `result._meta.code` is `unavailable`,
+A queued scan honors cancellation and shares the tool's work deadline.
+If time runs out in that queue, `result._meta.code` is `unavailable`,
 `structuredContent.error.code` is `owner_busy` and `retryable` is true.
 Wait one second before retrying the scan. Other lookups, provider calls
 and job controls bypass this queue. An active watcher reports
@@ -1090,6 +1090,12 @@ text to stdout. It enforces:
 - deterministic tool/schema ordering;
 - the rules of the revision each client negotiated;
 - private one-hour caching of a tool list that never changes per connection.
+
+The default tool deadline is 60 seconds. From this release on, Unix owners
+[reserve up to 25 ms](PERF-TUNING.md#owner-memory) of a forwarded call's
+remaining budget to return the result before the client signals a timeout.
+Restart a v4.0.16 owner with the updated binary to get the reserve. The client
+forwards explicit cancellation immediately and waits for the owner's final reply.
 
 > [!WARNING]
 > Do not retry by removing bounds or wrapping the server with an unbounded

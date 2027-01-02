@@ -23,8 +23,8 @@ reused across models.
 
 ## Decision
 
-- The release archive contains only CodeVetra's native Rust executable and
-  allowlisted notices. It does not bundle llama.cpp, MLX, Python, model files,
+- The release archive contains CodeVetra's native Rust executable, the manual
+  and allowlisted notices. It does not bundle llama.cpp, MLX, Python, model files,
   or provider SDKs.
 - `llama-server` remains the only local process family that `codevetra
   backend` may explicitly start/stop/inspect. It is installed separately and

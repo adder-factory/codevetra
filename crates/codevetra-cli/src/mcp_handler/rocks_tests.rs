@@ -2657,12 +2657,17 @@ async fn proxy_admits_lookups_and_reports_busy_only_for_a_scan_out_of_time() -> 
             context(),
         )
         .await;
+    let started = tokio::time::Instant::now();
     let busy = proxy
         .call(
             find("content")?,
             ToolCallContext::local(Duration::from_millis(500)),
         )
         .await;
+    eprintln!(
+        "queued scan round trip: {} us",
+        started.elapsed().as_micros()
+    );
     drop(permit);
     let after = proxy.call(find("content")?, context()).await;
     listener.close().await?;
