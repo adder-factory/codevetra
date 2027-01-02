@@ -10,14 +10,20 @@ const FILE_BYTES: usize = 512 * 1024;
 const WATCHDOG: Duration = Duration::from_secs(180);
 const LOG: &str = ".codevetra/logs/watch.log";
 
-fn source(index: usize, revision: usize) -> Result<String> {
-    let mut source = String::with_capacity(FILE_BYTES);
+fn declarations(index: usize, revision: usize) -> Result<String> {
+    let mut source = String::new();
     for item in 0..32 {
         writeln!(
             source,
             "pub fn engine_{index}_{item}_{revision}(n: u32) -> u32 {{ n.wrapping_add({item}) }}"
         )?;
     }
+    Ok(source)
+}
+
+fn source(index: usize, revision: usize) -> Result<String> {
+    let mut source = declarations(index, revision)?;
+    source.reserve(FILE_BYTES - source.len());
     source.push_str("/*");
     let padding = "example source data ".repeat(25) + "\n";
     while source.len() + padding.len() + 3 < FILE_BYTES {
@@ -28,9 +34,9 @@ fn source(index: usize, revision: usize) -> Result<String> {
     Ok(source)
 }
 
-async fn seed(root: &Path) -> Result {
+async fn seed(root: &Path, generate: fn(usize, usize) -> Result<String>) -> Result {
     for index in 0..FILES {
-        fs::write(root.join(format!("engine_{index}.rs")), source(index, 0)?)?;
+        fs::write(root.join(format!("engine_{index}.rs")), generate(index, 0)?)?;
     }
     let output = timeout(
         WATCHDOG,
@@ -172,7 +178,7 @@ async fn concurrent_content_scans_and_auto_sync_peak_rss() -> Result {
     assert!((1..=5).contains(&count));
     let project = tempfile::tempdir()?;
     let root = project.path();
-    seed(root).await?;
+    seed(root, source).await?;
     let mut owner = managed_watch(root).await?;
     let pid = owner.id().ok_or("watcher exited")?;
     let mut clients = Vec::with_capacity(count);
@@ -274,6 +280,63 @@ async fn mixed_lookup(client: &mut McpProcess, by: &str) -> Result {
         "{reply}"
     );
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "manual RSS measurement of one native owner serving twelve generated projects"]
+async fn concurrent_project_lookups_peak_rss() -> Result {
+    const PROJECTS: usize = 12;
+    let mut projects = Vec::with_capacity(PROJECTS);
+    for _ in 0..PROJECTS {
+        let project = tempfile::tempdir()?;
+        seed(project.path(), declarations).await?;
+        projects.push(project);
+    }
+    // Only the primary stdio host can route to another project. Each proxy
+    // then attaches to that project's already-held listener in the same PID.
+    let mut host = McpProcess::open(
+        projects[0].path(),
+        &["serve", "--mcp", "--profile", "full", "--no-auto-sync"],
+    )
+    .await?;
+    let pid = host.child.id().ok_or("owner exited")?;
+    let mut clients = Vec::with_capacity(PROJECTS);
+    measure(pid, "open_projects", async {
+        for project in &projects {
+            let status = host
+                .call("codevetra_status", json!({"projectPath":project.path()}))
+                .await?;
+            assert_eq!(
+                status["result"]["structuredContent"]["project"]["fresh"], true,
+                "{status}"
+            );
+            clients.push(client(project.path()).await?);
+        }
+        Ok(())
+    })
+    .await?;
+    let start = std::time::Instant::now();
+    measure(pid, "project_reads", async {
+        for by in ["name", "bm25", "name", "bm25"] {
+            // Stay inside the owner's eight shared IPC connection permits.
+            for group in clients.chunks_mut(4) {
+                let reads = group.iter_mut().map(|proxy| mixed_lookup(proxy, by));
+                for read in futures_util::future::join_all(reads).await {
+                    read?;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    println!(
+        "OWNER_PROJECTS projects={PROJECTS} filesPerProject={FILES} readsPerProject=4 concurrent=4 elapsedMs={}",
+        start.elapsed().as_millis()
+    );
+    for proxy in clients {
+        proxy.close().await?;
+    }
+    host.close().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -457,5 +520,92 @@ async fn terminating_a_watcher_cancels_queued_publication_without_a_failure() ->
         "{log}"
     );
     drop(holder);
+    Ok(())
+}
+
+async fn owner_memory_setting(setting: &str) -> Result<(Value, String)> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt as _;
+
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    fs::write(root.join("example.rs"), "pub fn example() {}\n")?;
+    super::cli(root, &["index", "--format", "json"]).await?;
+    let mut child = command(root, &["serve", "--mcp", "--profile", "full"])
+        .env("CODEVETRA_ROCKSDB_MEMORY_MIB", setting)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = child.stderr.take().ok_or("missing owner stderr")?;
+    let mut owner = McpProcess::from_child(child)?;
+    let first = owner.call("codevetra_status", json!({})).await?;
+    let second = super::cli(root, &["status", "--json"]).await?;
+    owner.close().await?;
+    let mut log = String::new();
+    timeout(
+        Duration::from_secs(5),
+        stderr.take(8192).read_to_string(&mut log),
+    )
+    .await??;
+    let sync = &first["result"]["structuredContent"]["autoSync"];
+    assert_eq!(sync["active"], true, "{first}");
+    assert_eq!(
+        sync["rocksdbMemoryMiB"],
+        second["autoSync"]["rocksdbMemoryMiB"]
+    );
+    Ok((sync["rocksdbMemoryMiB"].clone(), log))
+}
+
+#[tokio::test]
+async fn invalid_rocksdb_budget_warns_once_and_reports_the_fallback() -> Result {
+    for setting in ["64MB", "8192"] {
+        let (budget, log) = owner_memory_setting(setting).await?;
+        assert_eq!(
+            log.matches("CODEVETRA_ROCKSDB_MEMORY_MIB").count(),
+            1,
+            "{log}"
+        );
+        assert!(log.contains("warning") && log.contains("64 MiB"), "{log}");
+        assert!(!log.contains(setting));
+        assert_eq!(budget, 64);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_reports_the_owners_configured_rocksdb_budget() -> Result {
+    let (budget, log) = owner_memory_setting("16").await?;
+    assert_eq!(budget, 16);
+    assert!(!log.contains("CODEVETRA_ROCKSDB_MEMORY_MIB"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_status_reports_the_rocksdb_budget_without_auto_sync() -> Result {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    fs::write(root.join("example.rs"), "pub fn example() {}\n")?;
+    super::cli(root, &["index", "--format", "json"]).await?;
+    for arguments in [&["status", "--json"][..], &["status"][..]] {
+        let output = timeout(
+            Duration::from_secs(30),
+            command(root, arguments)
+                .env("CODEVETRA_ROCKSDB_MEMORY_MIB", "8")
+                .output(),
+        )
+        .await??;
+        assert!(output.status.success());
+        if arguments.contains(&"--json") {
+            let status: Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(status["autoSync"]["active"], false);
+            assert_eq!(status["autoSync"]["rocksdbMemoryMiB"], 8);
+        } else {
+            assert!(
+                std::str::from_utf8(&output.stdout)?
+                    .contains("RocksDB cache target per process is 8 MiB")
+            );
+        }
+    }
     Ok(())
 }

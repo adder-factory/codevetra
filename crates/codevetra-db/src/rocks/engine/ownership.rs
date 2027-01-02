@@ -5,9 +5,9 @@ use std::{
 };
 
 use super::{
-    ACTIVE_KEY, CURRENT_KEY, ContentDigest, DB, FORMAT_KEY, FORMAT_VERSION, IteratorMode, Options,
-    PROJECT_KEY, Result, RocksError, decode_sequence, family_names, merge_counter, newer_contract,
-    operation, revision_key,
+    ACTIVE_KEY, BlockBasedOptions, CURRENT_KEY, ContentDigest, DB, FORMAT_KEY, FORMAT_VERSION,
+    IteratorMode, Options, PROJECT_KEY, Result, RocksError, StorePolicy, decode_sequence,
+    family_names, merge_counter, newer_contract, operation, revision_key,
 };
 
 #[cfg(unix)]
@@ -129,7 +129,11 @@ pub(super) fn admit(directory: &Path, identity: &ContentDigest) -> Result<()> {
 
 /// Validate an existing native catalog without recovering or modifying it in
 /// writable mode. A valid outer marker cannot conceal incompatible inner data.
-pub(super) fn validate_native(directory: &Path, identity: &ContentDigest) -> Result<()> {
+pub(super) fn validate_native(
+    directory: &Path,
+    identity: &ContentDigest,
+    policy: StorePolicy,
+) -> Result<()> {
     #[cfg(windows)]
     let directory = dunce::simplified(directory);
     if !directory
@@ -139,7 +143,14 @@ pub(super) fn validate_native(directory: &Path, identity: &ContentDigest) -> Res
     {
         return Ok(());
     }
+    // A catalog probe must leave no blocks behind, even if it refuses the
+    // store. Disable the implicit cache as well as omitting the primary's.
+    let mut table = BlockBasedOptions::default();
+    table.disable_cache();
     let mut options = Options::default();
+    options.set_max_open_files(super::OPEN_FILE_LIMIT);
+    options.set_write_buffer_manager(&super::write_buffers(policy));
+    options.set_block_based_table_factory(&table);
     options.set_merge_operator_associative("cartograph_u64_add_v1", merge_counter);
     let mut names = DB::list_cf(&options, directory).map_err(|_| operation("read_format"))?;
     names.sort();
@@ -291,7 +302,7 @@ mod primary_tests {
         let native_identity = fs::read(state.join("data/IDENTITY"))?;
         let checkpoint = canonical.join("checkpoint");
         store.checkpoint(&checkpoint)?;
-        validate_native(&checkpoint, &identity)?;
+        validate_native(&checkpoint, &identity, store.batch_policy())?;
         drop(store);
         fs::rename(&state, canonical.join(".cartograph"))?;
         let migrated = codevetra_config::migrate_project_name(&canonical)?;

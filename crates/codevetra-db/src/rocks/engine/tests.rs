@@ -225,7 +225,7 @@ fn reused_lookup_keeps_exact_keys_and_versions_across_reverse_and_missing_seeks(
     let snapshot = store.inner.database.snapshot();
     let family = store.family(Collection::Graph)?;
     let meta = store.meta()?;
-    let mut iterator = snapshot.raw_iterator_cf(&family);
+    let mut iterator = snapshot.raw_iterator_cf(&family).into();
     let mut budget = ReadBudget::new(100, 1_048_576, Duration::from_secs(10))?;
     for (sequence, key, expected) in [
         (3, b"z".as_slice(), None),

@@ -11,6 +11,8 @@ repository rules for contributors.
   TypeScript, Python, or shell runtime dependency.
 - Each project stores its graph in an embedded RocksDB database at
   `.codevetra/data`. PostgreSQL and SQLite are excluded as runtimes and fallbacks.
+  All open projects in one process share one block cache. Each database has
+  its own write-buffer manager, writer fences and snapshots.
 - The browser visual-graph viewer is the only allowed v1 capability removal.
   Graph traversal, paths, impact, similarity, import/export, language and
   framework coverage, LLM tiers, configuration, install, and agent workflows

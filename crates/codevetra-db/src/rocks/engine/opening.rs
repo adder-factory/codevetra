@@ -1,9 +1,10 @@
 //! One requested native opening carries its path, identity and resource policy.
 
 use super::{
-    ACTIVE_KEY, ContentDigest, DB, FORMAT_KEY, FORMAT_VERSION, Inner, IteratorMode, PROJECT_KEY,
-    ProjectStore, Result, RevisionState, RocksError, StorePolicy, WriteBatch, database_options,
-    family_names, operation, ownership, private_directory, put_revision, staging,
+    ACTIVE_KEY, Cache, ContentDigest, DB, FORMAT_KEY, FORMAT_VERSION, Inner, IteratorMode,
+    PROJECT_KEY, ProjectStore, Result, RevisionState, RocksError, StorePolicy, WriteBatch,
+    database_options, family_names, operation, ownership, private_directory, put_revision,
+    shared_cache, staging,
 };
 use crate::rocks::StorageRequest;
 use std::{
@@ -52,14 +53,16 @@ impl ProjectOpening {
     }
 
     pub(in crate::rocks) fn open(&self, control: Option<StorageRequest>) -> Result<ProjectStore> {
-        self.open_with_options(control, database_options)
+        self.open_with_options(control, shared_cache, database_options)
     }
 
     pub(super) fn open_with_options(
         &self,
         control: Option<StorageRequest>,
+        cache_for: impl Fn(StorePolicy) -> Result<Arc<Cache>>,
         options_for: impl FnOnce(
             StorePolicy,
+            &Cache,
         ) -> (rocksdb::Options, Vec<rocksdb::ColumnFamilyDescriptor>),
     ) -> Result<ProjectStore> {
         if let Some(control) = &control {
@@ -90,7 +93,16 @@ impl ProjectOpening {
             control.check()?;
         }
         let state = codevetra_config::prepare_project_state(&root)?;
-        self.admit_directory(&state)?;
+        // Check the process budget before creating any project state. Existing
+        // stores must pass read-only validation before joining the cache.
+        let reserved = match ownership::require_storage(&state) {
+            Ok(()) => None,
+            Err(RocksError::StorageMissing) if self.creation == StoreCreation::IfMissing => {
+                Some(cache_for(policy)?)
+            }
+            Err(error) => return Err(error),
+        };
+        private_directory(&state)?;
         let primary = ownership::lock_primary(&state)?;
         #[cfg(windows)]
         drop(admission);
@@ -106,11 +118,12 @@ impl ProjectOpening {
         // Refuse foreign storage before RocksDB can recover a WAL, create a
         // column family, or write its options/log files.
         ownership::admit(&directory, &self.identity)?;
-        ownership::validate_native(&directory, &self.identity)?;
+        ownership::validate_native(&directory, &self.identity, policy)?;
         if let Some(control) = &control {
             control.check()?;
         }
-        let (mut options, families) = options_for(policy);
+        let cache = reserved.map_or_else(|| cache_for(policy), Ok)?;
+        let (mut options, families) = options_for(policy, &cache);
         if self.creation == StoreCreation::Never {
             options.create_if_missing(false);
         }
@@ -120,6 +133,7 @@ impl ProjectOpening {
             inner: Arc::new(Inner {
                 database,
                 _primary: primary,
+                _cache: cache,
                 identity: self.identity.clone(),
                 mutation: RwLock::new(()),
                 stripes: std::array::from_fn(|_| Mutex::new(())),

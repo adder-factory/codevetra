@@ -86,6 +86,45 @@ fn a_store_with_a_newer_contract_is_refused_and_left_unchanged() -> TestResult {
 }
 
 #[test]
+fn refused_catalogs_do_not_acquire_the_process_cache() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let requests = std::cell::Cell::new(0);
+    let try_open = |creation| {
+        ProjectOpening::new(
+            root.path().to_owned(),
+            identity(PROJECT),
+            StorePolicy::default(),
+        )
+        .with_creation(creation)
+        .open_with_options(
+            None,
+            |policy| {
+                requests.set(requests.get() + 1);
+                shared_cache(policy)
+            },
+            database_options,
+        )
+        .map(drop)
+    };
+    assert_eq!(
+        try_open(StoreCreation::Never),
+        Err(RocksError::StorageMissing)
+    );
+    let contract = GenerationDigestVersion::CURRENT.database_value() + 1;
+    store_with_contract(root.path(), true, &format!("V{contract}"))?;
+    let before = files(root.path())?;
+    for creation in [StoreCreation::Never, StoreCreation::IfMissing] {
+        assert_eq!(
+            try_open(creation),
+            Err(RocksError::NewerContract { contract })
+        );
+    }
+    assert_eq!(files(root.path())?, before);
+    assert_eq!(requests.get(), 0);
+    Ok(())
+}
+
+#[test]
 fn known_contracts_still_open_and_end_interrupted_work() -> TestResult {
     for contract in [
         "V1".to_owned(),
