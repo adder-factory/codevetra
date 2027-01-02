@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-agent"
-version = "4.0.16"
+version = "4.0.17"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-cli"
-version = "4.0.16"
+version = "4.0.17"
 dependencies = [
  "blake3",
  "clap",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-config"
-version = "4.0.16"
+version = "4.0.17"
 dependencies = [
  "codevetra-domain",
  "libc",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-db"
-version = "4.0.16"
+version = "4.0.17"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-domain"
-version = "4.0.16"
+version = "4.0.17"
 dependencies = [
  "blake3",
  "serde",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-extract"
-version = "4.0.16"
+version = "4.0.17"
 dependencies = [
  "arborium-bash",
  "arborium-c",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-indexer"
-version = "4.0.16"
+version = "4.0.17"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-llm"
-version = "4.0.16"
+version = "4.0.17"
 dependencies = [
  "blake3",
  "codevetra-config",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-mcp"
-version = "4.0.16"
+version = "4.0.17"
 dependencies = [
  "getrandom 0.4.4",
  "jiff",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-scip"
-version = "4.0.16"
+version = "4.0.17"
 dependencies = [
  "blake3",
  "codevetra-db",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "codevetra-search"
-version = "4.0.16"
+version = "4.0.17"
 dependencies = [
  "codevetra-db",
  "codevetra-domain",

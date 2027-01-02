@@ -3,9 +3,9 @@
 [Documentation home](README.md) · [Project overview](../README.md) ·
 [CLI reference](CLI-REFERENCE.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Last release audit: 2026-12-03 (`v4.0.16`).
+Last release audit: 2027-01-02 (`v4.0.17`).
 
-CodeVetra v2 exposes a compact native stdio MCP server. Its core returns
+CodeVetra exposes a compact native stdio MCP server. Its core returns
 bounded, generation-scoped evidence and never makes the database a source of
 truth over the live checkout. The optional `codevetra_ask`, role, summary, and
 dead-code-judge branches, and the optional decision-tier (Jev) calls in
@@ -423,8 +423,9 @@ never creates an index. In a project without one it exits with status 3.
 
 > [!NOTE]
 > Before v4.0.17, `coding`, `review` and `read-only` all advertised the same 35
-> tools. If a workflow needs a tool that its profile no longer lists, use `core`,
-> and add `--no-write-tools` when it must not change anything.
+> tools: all 36 except `codevetra_admin`. If a workflow needs a tool that its
+> profile no longer lists, use `core`, and add `--no-write-tools` when it must
+> not change anything.
 
 Profiles are immutable authorization ceilings for one server process. Tool
 lists are deterministic, and a tool hidden by the selected profile or an exact

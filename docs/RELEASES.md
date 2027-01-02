@@ -24,6 +24,7 @@ provenance live on GitHub Releases.
 
 | Version | Date | Schema · Contract | Headline |
 | --- | --- | --- | --- |
+| [v4.0.17](releases/v4.0.17.md) | 2027-01-02 | Rocks v1 · V40 ↑ | Fuzzy and common-word search at 300,000 documents, Rust local-call and workspace resolution, linked-worktree serving, narrower MCP profiles, auto-sync recovery, and a shared RocksDB block cache |
 | [v4.0.16](releases/v4.0.16.md) | 2026-12-03 | Rocks v1 · V39 | Watchers and MCP servers wait through owner retirement and hand off cleanly, and forwarded tool calls fail exactly like direct ones under owner protocol v5 |
 | [v4.0.15](releases/v4.0.15.md) | 2026-12-02 | Rocks v1 · V39 | Worktree scope on query tools: results from a caller's changed files are marked with their indexed source withheld, and replies summarize what the index cannot prove |
 | [v4.0.14](releases/v4.0.14.md) | 2026-12-02 | Rocks v1 · V39 | Content, environment, SQL and build searches cover every indexed file, with omission warnings and path and language filters on all four axes |

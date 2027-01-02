@@ -557,7 +557,7 @@ and about four characters make one token.
 
 | Profile | Tools | v4.0.16 | v4.0.17 | Change | Limit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `full`, `core` | 36 | 99,561 | 80,785 | -19% | 86,000 |
+| `full`, `core` | 36 | 99,561 | 80,781 | -19% | 86,000 |
 | `read-only` | 29 | 88,871 (35 tools) | 62,478 | -30% | 66,000 |
 | `review` | 18 | 88,871 (35 tools) | 45,222 | -49% | 48,000 |
 | `coding` | 15 | 88,871 (35 tools) | 38,789 | -56% | 41,000 |

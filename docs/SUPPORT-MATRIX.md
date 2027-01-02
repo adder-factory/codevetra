@@ -4,7 +4,7 @@
 [Coverage report](LANGUAGE-COVERAGE-REPORT.md) ·
 [Extend support](EXTENDING-EXTRACTORS-RESOLVERS.md)
 
-Last release audit: 2026-12-03 (`v4.0.16`).
+Last release audit: 2027-01-02 (`v4.0.17`).
 
 Use this page to decide whether CodeVetra can extract useful graph structure
 from a project before you install it. A supported language means files are
@@ -24,7 +24,7 @@ known framework shape.
 | Bounded Rust scanners | 67 | 12 custom v1 modes (Vue and Svelte also parse their script regions with the JavaScript/TypeScript grammar), TOML, Kamailio, rtpengine, and the 52 game-scripting modes |
 | Covered by the v1 parity oracle | 73 | Every v1.1.33 mode has a fixture corpus and the facts the real v1.1.33 binary extracted from it; see the [coverage report](LANGUAGE-COVERAGE-REPORT.md#v1-parity-oracle) |
 
-CodeVetra v2 supports all 73 v1.1.33 language modes, native TOML, 52
+CodeVetra supports all 73 v1.1.33 language modes, native TOML, 52
 dedicated textual game-scripting modes, the WGSL and Metal shader modes added
 in v2.1.12, first-class Slang and WESL added in v2.1.15, and Ada/SPARK and VHDL
 added in v2.1.27, plus Kamailio and rtpengine: 134 modes total. Native extractor
