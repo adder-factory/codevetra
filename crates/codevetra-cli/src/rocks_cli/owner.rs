@@ -12,8 +12,8 @@ use futures_util::FutureExt as _;
 use super::OwnerStartupError;
 use codevetra_db::rocks::StorageRequest;
 use codevetra_mcp::{
-    BoxToolFuture, ProtocolServer, ServerConfig, ToolCall, ToolCallContext, ToolDefinition,
-    ToolError, ToolErrorCode, ToolHandler, ToolResult,
+    BoxToolFuture, ProtocolServer, ToolCall, ToolCallContext, ToolDefinition, ToolError,
+    ToolErrorCode, ToolHandler, ToolResult,
 };
 use std::{
     num::NonZeroU32,
@@ -245,11 +245,9 @@ impl ToolHandler for OwnerProxy {
 
 pub(crate) async fn serve(
     root: &Path,
-    handler: Arc<crate::mcp_handler::RocksHandler>,
-    config: ServerConfig,
+    handler: &Arc<crate::mcp_handler::RocksHandler>,
+    protocol: ProtocolServer,
 ) -> Result<(), String> {
-    let protocol =
-        ProtocolServer::from_shared(config, handler.clone()).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
         let mut listener = unix::OwnerListener::bind(root).await?;
@@ -269,7 +267,7 @@ pub(crate) async fn serve(
     }
     #[cfg(not(unix))]
     {
-        let _ = root;
+        let _ = (root, handler);
         protocol
             .serve_stdio()
             .await

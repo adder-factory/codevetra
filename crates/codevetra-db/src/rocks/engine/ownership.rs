@@ -93,6 +93,22 @@ pub(super) fn lock_primary(state: &Path) -> Result<PrimaryLock> {
     }
 }
 
+/// Native storage exists from its first successful open onwards.
+pub(super) fn require_storage(state: &Path) -> Result<()> {
+    match fs::symlink_metadata(state.join(codevetra_config::STORAGE_MANIFEST)) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Err(RocksError::StorageMissing)
+        }
+        Ok(_) | Err(_) => Err(RocksError::Directory),
+    }
+}
+
 /// A pre-existing nonempty directory is never claimed by opening its database.
 pub(super) fn admit(directory: &Path, identity: &ContentDigest) -> Result<()> {
     match fs::symlink_metadata(directory.join(MARKER)) {

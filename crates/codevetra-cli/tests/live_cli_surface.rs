@@ -118,6 +118,7 @@ fn biomarker_hints_and_admin_format_target_the_selected_project() {
     )
     .unwrap_or_else(|error| panic!("fixture source: {error}"));
     let args = ["biomarkers", "--project-path", project, "--format", "json"];
+    json_success(cwd, &["admin", "init", "--project-path", project]);
     let missing = failure(cwd, &args);
     let error = String::from_utf8_lossy(&missing.stderr);
     assert!(

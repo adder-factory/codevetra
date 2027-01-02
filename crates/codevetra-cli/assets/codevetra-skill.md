@@ -30,6 +30,16 @@ When `.codevetra/` or a project-local CodeVetra MCP registration exists:
 5. Run the repository's real test/quality commands; CodeVetra evidence guides
    verification but does not replace it.
 
+In a linked Git worktree without its own `.codevetra/data`, query as usual and do
+not index it. Replies come from the main checkout's index. Changes in the worktree
+are returned separately in `worktreeOverlay`, and indexed results from changed
+files are marked `changed`. Use `overlayPath` (CLI `--overlay-path`) to ask about
+another worktree. If `worktreeOverlay.state` is `scope_only`, or the server cannot
+read the worktree, read the changed files yourself. If `differencesComplete` is
+false, other files can differ as well; `uncertainty` names the reason. For tests of
+changed files read `worktreeOverlay.affectedTests`. A file listed there under
+`withoutEvidence` has no known direct test, which does not prove it is untested.
+
 Never present stale or unknown-freshness evidence as current. If the index is
 stale, use the explicit `codevetra_admin` index/sync action and poll its job
 status. Do not delete locks or database state while an owner is alive.
@@ -80,7 +90,9 @@ hot-restarted its MCP process.
 
 ## New project
 
-If no CodeVetra setup exists, ask:
+Read-only commands exit with status 3 and create nothing when no project is
+initialized at or above the path; MCP calls return `not_found`. If no CodeVetra
+setup exists, ask:
 
 > I notice this project does not have CodeVetra initialized. Would you like me
 > to run `codevetra admin init -i` to build a code knowledge graph?

@@ -99,7 +99,8 @@ retention, embedding-readiness, SCIP, and agent-workflow operations.
   through `codevetra_graph` and the `codevetra_admin` `scip-export` action.
 - `doctor`, `guide`, `mcp-budget`, `completions`, and `upgrade` are operator
   workflows; MCP uses admin/playbook/status equivalents where appropriate.
-- `sync-if-dirty` is the Git-hook compatibility entry point.
+- `sync-if-dirty` is the Git-hook compatibility entry point. It never indexes a
+  linked Git worktree that has no index of its own.
 - `similar` is an ergonomic shortcut for graph direction `similar`.
 
 These do not hide a coding capability from MCP. Long MCP admin operations use

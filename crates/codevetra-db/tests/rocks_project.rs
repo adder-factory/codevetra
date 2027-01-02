@@ -416,6 +416,55 @@ fn snapshot_pagination_is_binary_safe_and_ignores_other_prefixes() -> TestResult
     Ok(())
 }
 
+#[test]
+fn opening_existing_storage_never_creates_it() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let state = root.path().join(".codevetra");
+    let open = || {
+        codevetra_db::rocks::ProjectOpening::new(
+            root.path().to_path_buf(),
+            identity(7),
+            StorePolicy::default(),
+        )
+        .with_creation(codevetra_db::rocks::StoreCreation::Never)
+    };
+    let runtime =
+        codevetra_db::rocks::StorageRuntime::new(codevetra_db::rocks::WorkerPolicy::default())?;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let missing = || {
+        executor.block_on(async {
+            codevetra_db::rocks::AsyncProjectStore::open(
+                &runtime,
+                open(),
+                &codevetra_db::rocks::StorageRequest::new(Duration::from_secs(30))?,
+            )
+            .await
+            .map(drop)
+        })
+    };
+    assert_eq!(missing(), Err(RocksError::StorageMissing));
+    assert!(!state.exists(), "a refused opening created project state");
+
+    // A configured directory, and storage that another process removed, stay as they are.
+    std::fs::create_dir(&state)?;
+    std::fs::write(state.join("config.json"), "{}")?;
+    assert_eq!(missing(), Err(RocksError::StorageMissing));
+    std::fs::create_dir(state.join("data"))?;
+    assert_eq!(missing(), Err(RocksError::StorageMissing));
+    assert_eq!(std::fs::read_dir(state.join("data"))?.count(), 0);
+    assert_eq!(std::fs::read_dir(&state)?.count(), 2);
+
+    drop(ProjectStore::open(
+        root.path(),
+        &identity(7),
+        StorePolicy::default(),
+    )?);
+    assert_eq!(missing(), Ok(()));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn project_storage_refuses_symlinked_data_directory() -> TestResult {

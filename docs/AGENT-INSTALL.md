@@ -86,9 +86,10 @@ Do not delete lock files or state to bypass ownership.
 ## Keep the graph current
 
 Use the owner's watcher and check status after edits. Explicitly reconcile with
-`codevetra index .` or `codevetra sync-if-dirty --project-path .`. Report stale
-or incomplete evidence plainly. Graph storage uses bounded multithreaded async
-Rust calls; this does not imply RocksDB native AsyncIO.
+`codevetra index .` or `codevetra sync-if-dirty --project-path .`. Do this in the
+main checkout: linked Git worktrees read its index and need none of their own.
+Report stale or incomplete evidence plainly. Graph storage uses bounded
+multithreaded async Rust calls; this does not imply RocksDB native AsyncIO.
 
 `maxGenerationBytes` and independent native admission limits still apply.
 Historical PostgreSQL performance reports, including

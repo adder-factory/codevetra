@@ -893,6 +893,8 @@ async fn secondary_project_ipc_preserves_the_serving_hosts_write_gate() -> Resul
     let b = tempfile::tempdir()?;
     std::fs::write(b.path().join("lib.rs"), "pub fn secondary() {}\n")?;
     cli(b.path(), &["index", "--format", "json"]).await?;
+    // A server that only reads does not create the index it serves.
+    cli(a.path(), &["index", "--format", "json"]).await?;
     let mut host = McpProcess::open(
         a.path(),
         &[

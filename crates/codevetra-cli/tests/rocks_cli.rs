@@ -1,8 +1,12 @@
 //! Black-box native CLI proof. Invalid PostgreSQL/Docker settings catch cross-routing.
 
 mod dependency_ownership;
+#[path = "rocks_cli/linked_worktree.rs"]
+mod linked_worktree;
 #[path = "rocks_cli/newer_state.rs"]
 mod newer_state;
+#[path = "rocks_cli/uninitialized.rs"]
+mod uninitialized;
 
 use serde_json::Value;
 use std::{
@@ -430,6 +434,8 @@ fn static_trace_and_configured_layer_queries_observe_one_namespace() -> TestResu
 #[test]
 fn unindexed_queries_preserve_the_missing_publication_diagnostic() -> TestResult {
     let root = project()?;
+    // An initialized project without a generation; `uninitialized` covers a fresh directory.
+    json(root.path(), &["admin", "init"])?;
     for args in [
         &["find", "target", "--by", "name"][..],
         &["files", "--format", "read", "--file", "src/lib.rs"][..],
@@ -695,6 +701,8 @@ fn a_split_sql_query_publishes_and_an_invalid_reference_keeps_its_location() -> 
 #[test]
 fn embed_requires_a_published_generation_before_model_configuration() -> TestResult {
     let root = tempfile::tempdir()?;
+    // `admin init` without an index leaves storage that holds no generation yet.
+    assert!(cli(root.path(), &["admin", "init"])?.status.success());
     let output = cli(root.path(), &["embed", "--format", "json"])?;
     assert!(!output.status.success());
     let job: Value = serde_json::from_slice(&output.stderr)?;

@@ -75,6 +75,18 @@ find/context evidence after editing; server liveness alone is insufficient.
 Keep benchmark output outside the indexed checkout so evidence files do not
 continuously invalidate the graph being measured.
 
+CodeVetra asks Git for the commit and the uncommitted paths of the indexed checkout
+and stores them with each generation. That is three short Git commands, about 50 ms
+together in a repository with 1,800 files on an Apple silicon Mac. They run while
+the generation is written, so they rarely make an index slower. They are limited to
+five seconds, and the index succeeds without them. An index that finds nothing to do
+asks only if the commit is not recorded yet. Queries about a
+[linked Git worktree](MCP-USAGE.md#querying-a-linked-git-worktree) use the record.
+Such a query runs at most six Git commands and parses up to 200 changed files and
+8 MiB, all within five seconds or half of the caller's remaining time. A worktree
+over those limits is only marked. Give a long-lived worktree with more changes its
+own index.
+
 The existing project writer retains one bounded canonical graph after a complete
 build. For up to 16 changed supported-language files of at most 256 KiB each, it tries a
 conservative local replacement. It re-extracts changed files and compares all

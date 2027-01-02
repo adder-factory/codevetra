@@ -19,6 +19,7 @@ struct IndexCompletion {
     incremental_files: u16,
     cache_contract: ContentDigest,
     publication: codevetra_db::rocks::GraphPublication,
+    checkout: Option<codevetra_db::IndexedCheckout>,
     counts: GraphInfo,
     profile: IndexProfile,
 }
@@ -98,7 +99,13 @@ impl<'a> IndexRun<'a> {
             progress.publishing().await?;
         }
         let publication_store = runtime.store.with_request(request);
-        let publication = publication_store.publish_graph(input).await?;
+        // Every source has been read and is verified again below, so the Git state in
+        // between belongs to this generation. Asking now does not delay verification.
+        let (publication, checkout) = tokio::join!(
+            publication_store.publish_graph(input),
+            Box::pin(runtime.observe_checkout(request)),
+        );
+        let publication = publication?;
         *warm = retained_facts.map(|facts| incremental::WarmGraph {
             generation: publication.revision.generation_id.clone(),
             policy: index_policy,
@@ -107,12 +114,13 @@ impl<'a> IndexRun<'a> {
         });
         progress.finish(true, false).await;
         let pipeline_millis = monotonic_millis(pipeline_started.elapsed());
-        self.complete_index(IndexCompletion {
+        Box::pin(self.complete_index(IndexCompletion {
             native,
             workers,
             incremental_files,
             cache_contract,
             publication,
+            checkout,
             counts,
             profile: IndexProfile {
                 preparation_millis,
@@ -121,7 +129,7 @@ impl<'a> IndexRun<'a> {
                 pipeline_stages: progress.status().await.stage_timings().to_vec(),
                 ..IndexProfile::default()
             },
-        })
+        }))
         .await
     }
 
@@ -137,6 +145,7 @@ impl<'a> IndexRun<'a> {
             incremental_files,
             cache_contract,
             publication,
+            checkout,
             counts,
             mut profile,
         } = completed;
@@ -149,10 +158,14 @@ impl<'a> IndexRun<'a> {
         ) = Maintenance::new(self.runtime, request)
             .auxiliary(&cache_contract)
             .await;
-        let (fresh, source_verification_error) = self
-            .runtime
-            .verify_publication(&publication.revision.generation_id, request)
-            .await;
+        let generation = &publication.revision.generation_id;
+        let (fresh, source_verification_error) =
+            self.runtime.verify_publication(generation, request).await;
+        if fresh {
+            self.runtime
+                .record_checkout(generation, checkout, request)
+                .await;
+        }
         let parse_cache = native.as_ref().map(NativePipelineReport::parse_cache);
         profile.total_millis = monotonic_millis(started.elapsed());
         Ok(RocksIndexReport {
@@ -197,7 +210,17 @@ impl<'a> IndexRun<'a> {
         ) = Maintenance::new(self.runtime, request)
             .auxiliary(&cache_contract)
             .await;
+        let generation = &revision.generation_id;
+        let checkout = self
+            .runtime
+            .observe_missing_checkout(generation, request)
+            .await;
         let fresh = self.runtime.status_inner(request).await?.fresh;
+        if fresh {
+            self.runtime
+                .record_checkout(generation, checkout, request)
+                .await;
+        }
         Ok(RocksIndexReport {
             native: None,
             workers: 0,

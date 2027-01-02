@@ -680,6 +680,7 @@ fn map_git_error(error: ReviewError) -> HistoryIndexError {
         ReviewError::GitOutputLimitExceeded | ReviewError::GitOutputInvalid => {
             HistoryIndexError::GitOutputInvalid
         }
+        ReviewError::Cancelled => HistoryIndexError::Cancelled,
         ReviewError::GitUnavailable
         | ReviewError::Budget(_)
         | ReviewError::GitDeadlineExceeded

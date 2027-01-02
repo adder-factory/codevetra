@@ -175,9 +175,15 @@ fn worktree_scope_pins_optional_mcp_schema_command_listing_and_cli_help() -> Tes
             );
         }
         if name == "find" {
+            // The only addition to the 4.0.15 output is optional.
+            let mut output = contract["output"].clone();
+            output["properties"]["markingIncomplete"] = json!({
+                "type": "boolean",
+                "description": "True when a linked worktree has changed files that are not marked."
+            });
             assert_eq!(
                 serde_json::to_value(def)?["outputSchema"]["properties"]["scope"],
-                contract["output"]
+                output
             );
         }
     }
@@ -216,6 +222,24 @@ fn worktree_scope_pins_optional_mcp_schema_command_listing_and_cli_help() -> Tes
             "{name}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn review_does_not_advertise_head_as_its_fixed_default_base() -> TestResult {
+    let definitions = crate::mcp_handler::tool_definitions()?;
+    let review = definitions
+        .iter()
+        .find(|definition| definition.name() == crate::mcp_handler::REVIEW_TOOL)
+        .ok_or("review is not advertised")?;
+    let base = &review.input_schema()["properties"]["baseRef"];
+    assert_eq!(base.get("default"), None);
+    assert!(
+        base["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("linked worktree")),
+        "{base}"
+    );
     Ok(())
 }
 
@@ -287,5 +311,57 @@ async fn worktree_scope_preserves_the_router_identity_of_a_changed_symbol() -> T
         result["structuredContent"]["result"]["indexedScope"],
         "file"
     );
+    Ok(())
+}
+
+#[test]
+fn a_joined_declaration_keeps_every_entry() {
+    let declared = ["src/codec/", "src/lib.rs", "docs/a/b/", "README.md"];
+    let mut paths = ChangedPaths::default();
+    for path in declared {
+        paths.insert(path.to_owned());
+    }
+    assert_eq!(
+        paths.entries(),
+        declared.into_iter().map(str::to_owned).collect()
+    );
+}
+
+#[test]
+fn entries_over_the_limit_fall_back_to_their_deepest_directories() {
+    let deep = (0..MAX_ENTRIES).map(|index| format!("src/deep/file_{index}.rs"));
+    let shallow = (0..10).map(|index| format!("docs/page_{index}.md"));
+    let entries = deep.chain(shallow).collect::<BTreeSet<_>>();
+    let (limited, fits) = within_entry_limit(entries.clone(), MAX_ENTRIES);
+    assert!(fits);
+    assert_eq!(limited.len(), 11);
+    assert!(limited.contains("src/deep/") && limited.contains("docs/page_0.md"));
+    let mut paths = ChangedPaths::default();
+    for entry in limited {
+        paths.insert(entry);
+    }
+    assert!(entries.iter().all(|path| paths.matches(path)));
+}
+
+#[test]
+fn root_level_entries_over_the_limit_are_reported_as_incomplete() {
+    let entries = (0..=MAX_ENTRIES)
+        .map(|index| format!("file_{index}.rs"))
+        .collect::<BTreeSet<_>>();
+    let (limited, fits) = within_entry_limit(entries, MAX_ENTRIES);
+    assert!(!fits);
+    assert_eq!(limited.len(), MAX_ENTRIES);
+}
+
+#[test]
+fn only_paths_from_the_caller_express_a_preference() -> TestResult {
+    let scope = Scope::parse(json!({"changedPaths":["src/"]}))?;
+    let path = codevetra_domain::NormalizedPath::parse("src/engine.rs")?;
+    assert!(scope.declares(&path));
+    let derived = Scope {
+        declared: Arc::default(),
+        ..scope
+    };
+    assert!(derived.paths.matches(path.as_str()) && !derived.declares(&path));
     Ok(())
 }

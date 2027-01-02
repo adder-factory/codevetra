@@ -17,6 +17,17 @@ Clients never bypass its lock by deleting files. Cross-process owner routing
 is currently Unix-only; on Windows, close the existing primary before opening
 another command for the same project.
 
+Opening a project creates missing storage only for commands that ask for an index:
+`index`, `admin init`, `watch`, `install`, `db migrate`, `serve --mcp` and
+`sync-if-dirty`. Queries and maintenance such as `status`, `embed` and `db prune`
+open existing storage only. If it is missing, or was removed after the command
+started, they report that and do not create it again. The same applies to a server
+that can only read. See
+[exit behavior](CLI-REFERENCE.md#exit-and-error-behavior).
+
+A linked Git worktree uses the storage of its main checkout and gets its own only
+through an explicit `index` or `admin init`.
+
 On Unix, native admission requires state and data directories owned by the
 current effective user. It makes owned directories private (`0700`), including
 existing directories, and refuses foreign ownership and symlinks. Owner routing
@@ -121,8 +132,10 @@ bursts, and retries bounded failures. After one complete build in the same owner
 proven local edits can reuse the validated graph and publish sparse file
 replacements. Declaration, resolution, clone and policy
 changes retain full reconciliation; see [freshness tuning](PERF-TUNING.md#freshness). Status still compares the live supported source with the
-published generation. A running watcher does not prove freshness: require
-`codevetra status .` and a real query to report current evidence. A source edit
+published generation. Each generation also stores the Git commit and uncommitted
+paths its sources came from, as optional metadata outside the generation digest.
+A running watcher does not prove freshness: require `codevetra status .` and a
+real query to report current evidence. A source edit
 during indexing is reported explicitly and schedules another reconciliation.
 Use `--no-auto-sync` on a host only when intentionally keeping it quiescent.
 

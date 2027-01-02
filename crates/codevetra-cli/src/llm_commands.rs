@@ -1512,7 +1512,7 @@ async fn run_install(arguments: InstallArguments) -> Result<ExitCode, String> {
     Ok(if report.doctor.ready {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(2)
+        ExitCode::from(crate::error_codes::EXIT_NOT_READY)
     })
 }
 
@@ -1542,6 +1542,9 @@ fn prepare_install_project(arguments: &InstallArguments) -> Result<PathBuf, Stri
 }
 
 async fn prepare_install_database(project: &Path) -> Result<(), String> {
+    // Installing is the explicit request to set this directory up. The verification
+    // below only reads, so it needs the storage to exist.
+    crate::rocks_cli::ensure_storage(project).await?;
     let result = crate::generated_cli::run_direct_result(
         "codevetra_admin",
         project.to_path_buf(),
