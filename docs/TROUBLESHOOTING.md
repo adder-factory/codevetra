@@ -122,8 +122,10 @@ See [engine updates and rollback](STORAGE-BACKENDS.md#engine-updates-and-rollbac
 
 ## Source scan reports `owner_busy`
 
-The scan waited for its owner's source scan slot until its request budget
-ran out. The MCP error is retryable. Wait one second, then retry the scan.
+The scan ran out of time waiting for its owner's source scan slot.
+For a forwarded call this can happen just before the caller's timeout
+because the owner [reserves up to 25 ms for the reply](PERF-TUNING.md#owner-memory).
+The MCP error is retryable. Wait one second, then retry the scan.
 Use `pathFilter` or `language` to narrow it. Exact and BM25 lookups,
 `node`, `graph`, `files`, `context` and `status` bypass scan admission.
 Check `autoSync.heavyReadLimit` on an active watcher. Index jobs wait
