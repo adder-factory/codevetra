@@ -123,7 +123,10 @@ prefixes when the list would exceed the request bounds. The client is
 responsible for supplying a complete comparison, including any uncommitted
 differences in the indexed checkout if its commit alone is insufficient.
 
-The server answers from its existing index. Read files marked `changed`
+The server answers from its existing index. For single and batch
+`codevetra_node` names, the server filters by kind, prefers exact case,
+then uses changed paths to break ties. A changed file cannot displace a
+unique exact-case match elsewhere. Read files marked `changed`
 directly in the caller's worktree. Other file results keep their usual
 evidence. Caller-only files have no indexed rows, so an empty caller or test
 list cannot establish absence for the declared changes. See the request

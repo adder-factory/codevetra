@@ -67,6 +67,9 @@ pub struct LcovLoadReport {
 /// Safe LCOV ingest failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum CoverageError {
+    /// A native evidence request exceeded a named allowance or deadline.
+    #[error(transparent)]
+    Budget(codevetra_db::NativeBudgetError),
     #[error("coverage options are invalid")]
     /// Supplied options violate a documented bound or invariant.
     InvalidOptions,
@@ -99,6 +102,14 @@ pub enum CoverageError {
     StorageUnavailable,
 }
 
+impl From<codevetra_db::StorageError> for CoverageError {
+    fn from(error: codevetra_db::StorageError) -> Self {
+        error
+            .native_budget()
+            .map_or(Self::StorageUnavailable, Self::Budget)
+    }
+}
+
 impl ProjectRuntime {
     /// Load one or more explicit LCOV reports, joining symbol spans in parallel.
     /// # Errors
@@ -127,8 +138,7 @@ impl ProjectRuntime {
         let targets = self
             .database()
             .current_coverage_targets(&current_project_id(self).await?)
-            .await
-            .map_err(|_| CoverageError::StorageUnavailable)?;
+            .await?;
         let generation_id = targets
             .first()
             .map(CoverageTarget::generation_id)
@@ -168,8 +178,7 @@ impl ProjectRuntime {
         let database = self
             .database()
             .replace_current_symbol_coverage(request)
-            .await
-            .map_err(|_| CoverageError::StorageUnavailable)?;
+            .await?;
         Ok(LcovLoadReport {
             reports: report_count,
             report_files,
@@ -210,8 +219,7 @@ async fn current_project_id(
     runtime
         .database()
         .project_snapshot_by_root(runtime.root_identity())
-        .await
-        .map_err(|_| CoverageError::StorageUnavailable)?
+        .await?
         .filter(|snapshot| snapshot.current.is_some())
         .map(|snapshot| snapshot.project_id)
         .ok_or(CoverageError::CurrentGenerationUnavailable)

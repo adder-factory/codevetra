@@ -1,8 +1,8 @@
 //! Restricted visibility retains local owner and parent-subtree proofs.
 //! Explicit `pub(crate)` additionally requires a shared, proven crate root.
 use super::{
-    ResolutionCandidate, ResolutionIndex, ResolutionRequest, StageItemFailure, Visibility,
-    resolution_candidates_for_file,
+    ResolutionCandidate, ResolutionIndex, ResolutionRequest, StageItemFailure, SymbolKind,
+    Visibility, resolution_candidates_for_file,
     rust_inline_modules::{self, ModuleScope},
     rust_root_ownership,
 };
@@ -21,11 +21,13 @@ where
     Cancel: FnMut() -> bool,
 {
     let (request, scope, name, candidate) = query;
-    if !candidate_visible(index, (request, scope, candidate), cancelled)? {
+    // Variants inherit their enum's visibility. Prove the exact parent below.
+    let variant = candidate.kind == SymbolKind::EnumMember;
+    if !variant && !candidate_visible(index, (request, scope, candidate), cancelled)? {
         return Ok(false);
     }
     if rust_inline_modules::owns(scope, candidate) {
-        return Ok(true);
+        return Ok(!variant);
     }
     let Some((parent_name, _)) = name.rsplit_once("::") else {
         return Ok(false);
@@ -33,33 +35,43 @@ where
     let Some(parent_name) = rust_inline_modules::qualified_name(scope.inline, parent_name)? else {
         return Ok(false);
     };
-    let mut selected = None;
-    for parent in resolution_candidates_for_file(index, &parent_name, scope.file) {
-        if cancelled() {
-            return Err(StageItemFailure);
-        }
-        if parent.qualified_name != parent_name
-            || !(parent.kind == super::SymbolKind::Module
-                || super::qualtype_resolution::nominal_candidate(parent.kind))
-            || !rust_inline_modules::owns(scope, parent)
-        {
-            continue;
-        }
-        if selected.is_some() {
-            return Ok(false);
-        }
-        selected = Some(parent);
-    }
-    let Some(parent) = selected else {
+    let Some(parent) = unique_parent(index, (scope, &parent_name), cancelled)? else {
         return Ok(false);
     };
-    if !super::qualtype_resolution::nominal_candidate(parent.kind) {
+    if !super::qualtype_resolution::nominal_candidate(parent.kind)
+        || variant && parent.kind != SymbolKind::Enum
+    {
         return Ok(false);
     }
     Ok(
         candidate.parent_symbol_id.as_ref() == Some(&parent.symbol_id)
             && candidate_visible(index, (request, scope, parent), cancelled)?,
     )
+}
+
+fn unique_parent<'a>(
+    index: &'a ResolutionIndex,
+    (scope, parent_name): (ModuleScope<'_>, &str),
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<Option<&'a ResolutionCandidate>, StageItemFailure> {
+    let mut selected = None;
+    for parent in resolution_candidates_for_file(index, parent_name, scope.file) {
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
+        if parent.qualified_name != parent_name
+            || !(parent.kind == SymbolKind::Module
+                || super::qualtype_resolution::nominal_candidate(parent.kind))
+            || !rust_inline_modules::owns(scope, parent)
+        {
+            continue;
+        }
+        if selected.is_some() {
+            return Ok(None);
+        }
+        selected = Some(parent);
+    }
+    Ok(selected)
 }
 
 fn candidate_visible<Cancel>(

@@ -208,6 +208,9 @@ impl<'review> DiffReviewInput<'review> {
 /// Credential-safe supplied-diff review failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum DiffReviewError {
+    /// A native evidence request exceeded a named allowance or deadline.
+    #[error(transparent)]
+    Budget(codevetra_db::NativeBudgetError),
     /// One configured bound is outside its documented range.
     #[error("Unified-diff review options are invalid")]
     InvalidOptions,
@@ -226,6 +229,22 @@ pub enum DiffReviewError {
     /// The request was cancelled cooperatively.
     #[error("Unified-diff review was cancelled")]
     Cancelled,
+}
+
+impl From<codevetra_search::RetrievalError> for DiffReviewError {
+    fn from(error: codevetra_search::RetrievalError) -> Self {
+        crate::RetrievalFailureCause::from_retrieval_error(&error)
+            .native_budget()
+            .map_or(Self::RetrievalUnavailable, Self::Budget)
+    }
+}
+
+impl From<codevetra_db::StorageError> for DiffReviewError {
+    fn from(error: codevetra_db::StorageError) -> Self {
+        error
+            .native_budget()
+            .map_or(Self::RetrievalUnavailable, Self::Budget)
+    }
 }
 
 /// Stable file classification parsed from a supplied patch.
@@ -640,10 +659,7 @@ impl crate::ProjectRuntime {
         if let Some(filter) = input.path_filter.as_ref() {
             comparison.retain_path_filter(filter, input.options.max_changed_files);
         }
-        let (snapshot, fresh) = self
-            .query_snapshot(input.cancellation.clone())
-            .await
-            .map_err(|error| map_project_error(&error))?;
+        let (snapshot, fresh) = self.query_snapshot(input.cancellation.clone()).await?;
         let (project_id, freshness) = match snapshot {
             Some(snapshot) if snapshot.current.is_some() => (
                 Some(snapshot.project_id),
@@ -676,10 +692,7 @@ impl crate::ProjectRuntime {
         )
         .map_err(|_| DiffReviewError::RetrievalUnavailable)?;
         let retriever = DeterministicRetriever::new(self.database.clone());
-        let packet = retriever
-            .review_packet(&request)
-            .await
-            .map_err(|_| DiffReviewError::RetrievalUnavailable)?;
+        let packet = retriever.review_packet(&request).await?;
         if packet
             .generation()
             .map(codevetra_search::GenerationEvidence::generation_id)
@@ -900,8 +913,7 @@ async fn collect_hunk_context(
                 request
                     .retriever
                     .symbols_at_range(request.project_id, &query)
-                    .await
-                    .map_err(|_| DiffReviewError::RetrievalUnavailable)?
+                    .await?
             } else {
                 None
             };
@@ -1000,8 +1012,7 @@ async fn traverse_calls(
         input.retriever.callers(&request).await
     } else {
         input.retriever.callees(&request).await
-    }
-    .map_err(|_| DiffReviewError::RetrievalUnavailable)?;
+    }?;
     Ok((result.nodes().to_vec(), result.truncated()))
 }
 
@@ -1021,10 +1032,14 @@ fn require_not_cancelled(cancellation: &ProjectCancellation) -> Result<(), DiffR
     }
 }
 
-const fn map_project_error(error: &ProjectError) -> DiffReviewError {
-    match error {
-        ProjectError::RequestCancelled => DiffReviewError::Cancelled,
-        _ => DiffReviewError::ProjectStateUnavailable,
+impl From<ProjectError> for DiffReviewError {
+    fn from(error: ProjectError) -> Self {
+        match error {
+            ProjectError::RequestCancelled => Self::Cancelled,
+            _ => error
+                .native_budget()
+                .map_or(Self::ProjectStateUnavailable, Self::Budget),
+        }
     }
 }
 

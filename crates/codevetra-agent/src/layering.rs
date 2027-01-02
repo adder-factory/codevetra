@@ -144,6 +144,9 @@ impl LayerAnalysisReport {
 /// Safe architecture-policy analysis failures.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum LayerAnalysisError {
+    /// A native evidence request exceeded a named allowance or deadline.
+    #[error(transparent)]
+    Budget(codevetra_db::NativeBudgetError),
     #[error("the CodeVetra layer configuration is invalid or exceeds its bound")]
     /// Configuration violates a required provider or resource contract.
     InvalidConfiguration,
@@ -159,6 +162,17 @@ pub enum LayerAnalysisError {
     #[error("layer analysis was cancelled")]
     /// The caller requested cancellation before the bounded operation completed.
     Cancelled,
+}
+
+impl From<crate::ImportAuditError> for LayerAnalysisError {
+    fn from(error: crate::ImportAuditError) -> Self {
+        match error {
+            crate::ImportAuditError::Budget(budget) => Self::Budget(budget),
+            crate::ImportAuditError::SourceChanged => Self::SourceChanged,
+            crate::ImportAuditError::Cancelled => Self::Cancelled,
+            _ => Self::StorageUnavailable,
+        }
+    }
 }
 
 impl ProjectRuntime {
@@ -203,12 +217,7 @@ impl ProjectRuntime {
         }
         let imports = self
             .complete_static_import_hits(project_id, cancellation.clone())
-            .await
-            .map_err(|error| match error {
-                crate::ImportAuditError::SourceChanged => LayerAnalysisError::SourceChanged,
-                crate::ImportAuditError::Cancelled => LayerAnalysisError::Cancelled,
-                _ => LayerAnalysisError::StorageUnavailable,
-            })?;
+            .await?;
         tokio::task::spawn_blocking(move || {
             evaluate_imports(LayerEvaluation {
                 layers: &layers,

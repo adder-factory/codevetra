@@ -18,10 +18,17 @@ use super::{
 use codevetra_db::rocks::{RocksError, StorageRequest};
 
 impl ProjectError {
-    /// Retain only the stable storage category at a status boundary.
+    /// Keep named read budgets actionable and other status failures source-free.
     #[must_use]
     pub fn status_read_error(error: &codevetra_db::StorageError) -> Self {
-        Self::StatusReadFailed(crate::retrieval::storage_failure_cause(error))
+        let cause = crate::retrieval::storage_failure_cause(error);
+        if cause.native_budget().is_none() {
+            return Self::StatusReadFailed(cause);
+        }
+        Self::RetrievalFailed {
+            stage: crate::RetrievalFailureStage::Retrieval,
+            cause,
+        }
     }
 }
 
@@ -40,14 +47,15 @@ impl RocksProjectError {
             Self::Storage(RocksError::GenerationChanged) => return query_publication_changed(),
             Self::Storage(RocksError::Cancelled) => return ProjectError::RequestCancelled,
             Self::Storage(
-                RocksError::Limit {
-                    resource: "operation_deadline" | "deadline" | "read_deadline",
-                }
+                RocksError::Limit { resource }
                 | RocksError::Operation {
-                    operation: "operation_deadline",
+                    operation: resource @ "operation_deadline",
                 },
-            ) => Cause::StorageTimeout,
-            Self::Storage(RocksError::Limit { .. }) => Cause::NativeCapacityExceeded,
+            ) => {
+                return ProjectError::status_read_error(
+                    &codevetra_db::StorageError::from_native_limit(resource),
+                );
+            }
             Self::Storage(RocksError::Corrupt { .. } | RocksError::Format) => {
                 Cause::NativeRecordInvalid
             }
@@ -711,6 +719,93 @@ impl ProjectRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_status_preserves_read_limits_without_reclassifying_index_failures() {
+        let resource = "read_bytes";
+        let error = RocksProjectError::Storage(RocksError::Limit { resource });
+        assert_eq!(
+            error.status_error().native_budget(),
+            Some(codevetra_db::NativeBudgetError::Capacity { resource })
+        );
+        assert_eq!(
+            classify_native_error(&error),
+            ProjectError::IndexStageFailedWithReason {
+                stage: PipelineStage::Reduce,
+                reason: PipelineFailureReason::NativeReadCapacityExceeded,
+            }
+        );
+        assert_eq!(
+            RocksProjectError::Storage(RocksError::GenerationChanged).status_error(),
+            query_publication_changed()
+        );
+    }
+
+    #[test]
+    fn status_reads_preserve_named_budgets_and_deadlines_on_both_paths() {
+        use crate::RetrievalFailureCause as Cause;
+        use codevetra_db::StorageError;
+        for (resource, cause) in [
+            (
+                "read_rows",
+                Cause::NativeCapacityExceeded {
+                    resource: "read_rows",
+                },
+            ),
+            ("read_deadline", Cause::StorageTimeout),
+        ] {
+            let expected = ProjectError::RetrievalFailed {
+                stage: crate::RetrievalFailureStage::Retrieval,
+                cause,
+            };
+            assert_eq!(
+                ProjectError::status_read_error(&StorageError::from_native_limit(resource)),
+                expected
+            );
+            assert_eq!(
+                RocksProjectError::Storage(RocksError::Limit { resource }).status_error(),
+                expected
+            );
+        }
+        let deadline = RocksError::Operation {
+            operation: "operation_deadline",
+        };
+        assert_eq!(
+            RocksProjectError::Storage(deadline).status_error(),
+            ProjectError::RetrievalFailed {
+                stage: crate::RetrievalFailureStage::Retrieval,
+                cause: Cause::StorageTimeout,
+            }
+        );
+    }
+
+    #[test]
+    fn status_reads_keep_corruption_unavailability_and_cancellation_distinct() {
+        use crate::RetrievalFailureCause as Cause;
+        use codevetra_db::StorageError;
+        for (snapshot, native, cause) in [
+            (
+                StorageError::NativeRecordInvalid,
+                RocksError::Format,
+                Cause::NativeRecordInvalid,
+            ),
+            (
+                StorageError::DatabaseOperation {
+                    operation: "snapshot",
+                },
+                RocksError::Closed,
+                Cause::StorageUnavailable,
+            ),
+        ] {
+            let expected = ProjectError::StatusReadFailed(cause);
+            assert_eq!(ProjectError::status_read_error(&snapshot), expected);
+            assert_eq!(RocksProjectError::Storage(native).status_error(), expected);
+        }
+        assert_eq!(
+            RocksProjectError::Storage(RocksError::Cancelled).status_error(),
+            ProjectError::RequestCancelled
+        );
+    }
 
     /// Attributing a publication failure to its stage must not hide the
     /// independent cleanup failure that the next attempt has to retry.

@@ -71,6 +71,13 @@ wait for completion and recheck status. Automatic counts are
 On failure check `lastEmbeddingErrorClass` or `lastBiomarkerErrorClass`
 under `autoSync`. A new publication cancels an unfinished detector refresh.
 
+`codevetra_node` filters by `kind` (CLI `node --kind`), prefers exact case,
+then uses `scope.changedPaths` to break ties. Inspect ambiguity candidates
+with a listed `symbolId`. Lexical search accepts 1 to 32 distinct terms
+including identifier parts. Follow named budget guidance. Try fewer or
+rarer terms for search and reduce depth or roots for graph traversals.
+Retry `finding_computation` once the active computation finishes.
+
 If legacy `.cartograph/` state exists, stop its host and run
 `codevetra migrate-name --project-path <project>` before indexing. Preserve the
 original state and permissions, reinstall managed registration, and restart

@@ -496,7 +496,12 @@ mod tests {
     fn detector_capacity_failure_is_independent_of_publication_cancellation() -> TestResult {
         let refreshes = Refreshes::default();
         let event = refreshes
-            .record(&Err(StorageError::NativeCapacityExceeded), false)
+            .record(
+                &Err(StorageError::NativeCapacityExceeded {
+                    resource: "read_rows",
+                }),
+                false,
+            )
             .ok_or("missing capacity warning")?;
         assert_eq!(event.error_class, "native_capacity_exceeded");
         assert!(

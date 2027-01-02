@@ -17,7 +17,9 @@ pub(super) async fn prepare(
         .finding_computation
         .clone()
         .try_lock_owned()
-        .map_err(|_| StorageError::NativeCapacityExceeded)?;
+        .map_err(|_| StorageError::NativeCapacityExceeded {
+            resource: "finding_computation",
+        })?;
     prepare_admitted(database, timeout, None, admission).await
 }
 

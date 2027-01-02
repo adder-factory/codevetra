@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use codevetra_db::{
     EmbeddingModelRegistration, EmbeddingModelRegistrationInput, EmbeddingModelSelector,
-    EmbeddingNormalization, SemanticReadinessReport, SemanticReadinessRequest,
+    EmbeddingNormalization, NativeBudgetError, SemanticReadinessReport, SemanticReadinessRequest,
     SemanticReadinessState, SemanticStorageError, StorageError, VectorSearchHit, VectorSearchInput,
     VectorSearchRequest,
 };
@@ -88,7 +88,10 @@ pub enum RetrievalFailureCause {
     /// Evidence failed its typed assembly contract.
     InvalidEvidence,
     /// A native bounded read exhausted capacity, independently of server availability.
-    NativeCapacityExceeded,
+    NativeCapacityExceeded {
+        /// Static name of the exhausted native budget.
+        resource: &'static str,
+    },
     /// A typed native record or format contract failed.
     NativeRecordInvalid,
     /// Candidate paths, language, names or document kinds were invalid.
@@ -99,7 +102,28 @@ pub enum RetrievalFailureCause {
     ChannelIdentityInvalid,
 }
 
+impl ProjectError {
+    pub(crate) const fn native_budget(&self) -> Option<NativeBudgetError> {
+        match self {
+            Self::RetrievalFailed { cause, .. } => cause.native_budget(),
+            _ => None,
+        }
+    }
+}
+
 impl RetrievalFailureCause {
+    pub(crate) const fn native_budget(self) -> Option<NativeBudgetError> {
+        match self {
+            Self::NativeCapacityExceeded { resource } => {
+                Some(NativeBudgetError::Capacity { resource })
+            }
+            Self::StorageTimeout => Some(NativeBudgetError::Deadline {
+                operation: "deadline",
+            }),
+            _ => None,
+        }
+    }
+
     /// Stable public cause name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -109,7 +133,7 @@ impl RetrievalFailureCause {
             Self::StorageUnavailable => "storage_unavailable",
             Self::InvalidRequest => "invalid_request",
             Self::InvalidEvidence => "invalid_evidence",
-            Self::NativeCapacityExceeded => "native_capacity_exceeded",
+            Self::NativeCapacityExceeded { .. } => "native_capacity_exceeded",
             Self::NativeRecordInvalid => "native_record_invalid",
             Self::CandidateMetadataInvalid => "candidate_metadata_invalid",
             Self::CandidateRankingInvalid => "candidate_ranking_invalid",
@@ -120,10 +144,10 @@ impl RetrievalFailureCause {
     /// Whether retrying the same read can recover without changing its inputs.
     #[must_use]
     pub const fn retryable(self) -> bool {
-        matches!(
-            self,
-            Self::GenerationChanged | Self::StorageTimeout | Self::StorageUnavailable
-        )
+        match self.native_budget() {
+            Some(budget) => budget.retryable(),
+            None => matches!(self, Self::GenerationChanged | Self::StorageUnavailable),
+        }
     }
 
     /// Classify a retrieval contract through an allowlist, never rendering input or driver text.
@@ -131,6 +155,12 @@ impl RetrievalFailureCause {
     pub fn from_retrieval_error(error: &RetrievalError) -> Self {
         match error {
             RetrievalError::Storage(error) => storage_failure_cause(error),
+            RetrievalError::Semantic(SemanticStorageError::NativeCapacityExceeded { resource }) => {
+                Self::NativeCapacityExceeded { resource }
+            }
+            RetrievalError::Semantic(SemanticStorageError::StatementTimeout { .. }) => {
+                Self::StorageTimeout
+            }
             RetrievalError::Semantic(SemanticStorageError::CurrentGenerationChanged) => {
                 Self::GenerationChanged
             }
@@ -1054,7 +1084,9 @@ pub(crate) fn storage_failure_cause(error: &StorageError) -> RetrievalFailureCau
         StorageError::CurrentGenerationChanged => RetrievalFailureCause::GenerationChanged,
         StorageError::StatementTimeout { .. } => RetrievalFailureCause::StorageTimeout,
         StorageError::DatabaseOperation { .. } => RetrievalFailureCause::StorageUnavailable,
-        StorageError::NativeCapacityExceeded => RetrievalFailureCause::NativeCapacityExceeded,
+        StorageError::NativeCapacityExceeded { resource } => {
+            RetrievalFailureCause::NativeCapacityExceeded { resource }
+        }
         StorageError::NativeRecordInvalid | StorageError::CorruptStoredValue { .. } => {
             RetrievalFailureCause::NativeRecordInvalid
         }
@@ -1127,7 +1159,9 @@ mod tests {
         for failure in [
             RetrievalStageError::StorageUnavailable,
             RetrievalStageError::StorageTimeout,
-            RetrievalStageError::Diagnosed(RetrievalFailureCause::NativeCapacityExceeded),
+            RetrievalStageError::Diagnosed(RetrievalFailureCause::NativeCapacityExceeded {
+                resource: "read_bytes",
+            }),
             RetrievalStageError::Diagnosed(RetrievalFailureCause::CandidateMetadataInvalid),
         ] {
             assert_eq!(

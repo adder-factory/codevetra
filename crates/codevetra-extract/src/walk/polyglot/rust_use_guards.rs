@@ -77,8 +77,7 @@ pub(super) fn unrepresented_binding(
         name.clear();
         name.push('*');
     }
-    // The declaration span still fences the original file-scope tiers.
-    // Block imports additionally need the interval in which the local binds.
+    // Keep the declaration span and the separate interval in which it binds.
     let visibility = local_visibility(node)
         .map_or_else(|| "*".to_owned(), |(start, end)| format!("{start}:{end}"));
     builder.emit_import_binding(ExtractedImportBinding {
@@ -96,12 +95,29 @@ fn local_visibility(node: Node<'_>) -> Option<(usize, usize)> {
             let parent = node.parent().filter(|parent| parent.kind() == "block")?;
             return Some((node.end_byte(), parent.end_byte()));
         }
+        "let_condition" => return condition_visibility(node),
         "parameter" => node.parent()?.parent()?.child_by_field_name("body")?,
         "closure_expression" | "for_expression" => node.child_by_field_name("body")?,
         "match_arm" => node,
         _ => return None,
     };
     Some((scope.start_byte(), scope.end_byte()))
+}
+
+/// A successful pattern binds in the rest of a let chain and the consequent,
+/// excluding its own initializer and any alternative branch.
+fn condition_visibility(node: Node<'_>) -> Option<(usize, usize)> {
+    let mut parent = node.parent()?;
+    if parent.kind() == "let_chain" {
+        parent = parent.parent()?;
+    }
+    let body = match parent.kind() {
+        "if_expression" => parent.child_by_field_name("consequence")?,
+        "while_expression" => parent.child_by_field_name("body")?,
+        "match_pattern" => parent.parent()?.child_by_field_name("value")?,
+        _ => return None,
+    };
+    Some((node.end_byte(), body.end_byte()))
 }
 
 fn standard_macro_definition(
@@ -479,6 +495,7 @@ pub(super) fn plain_impl(
     if node.has_error() || !lifetime_parameters_only(builder, node)? {
         return Ok(());
     }
+    retain_impl_type(builder, node)?;
     if node
         .parent()
         .is_none_or(|parent| parent.kind() != "source_file")
@@ -509,6 +526,35 @@ pub(super) fn plain_impl(
         }
     }
     emit_impl_scope(builder, node, "<rust-plain-root-impl>")
+}
+
+/// The implementing type may be declared after the impl or in another file.
+/// Keep its nominal path separate from the trait reference's lexical scope.
+fn retain_impl_type(
+    builder: &mut ExtractionBuilder<'_, '_>,
+    node: Node<'_>,
+) -> Result<(), ExtractError> {
+    let (Some(trait_node), Some(ty)) = (
+        node.child_by_field_name("trait"),
+        node.child_by_field_name("type"),
+    ) else {
+        return Ok(());
+    };
+    let ty = if ty.kind() == "generic_type" {
+        ty.child_by_field_name("type").unwrap_or(ty)
+    } else {
+        ty
+    };
+    let Some(path) = super::qualified_path::lookup_name(builder, ty)? else {
+        return Ok(());
+    };
+    builder.emit_import_binding(ExtractedImportBinding {
+        kind: ImportBindingKind::Namespace,
+        module_specifier: "<rust-impl-type>".to_owned(),
+        imported_name: path,
+        local_name: "*".to_owned(),
+        span: crate::walk::syntax::span_for(trait_node)?,
+    })
 }
 
 pub(super) fn trait_receiver(

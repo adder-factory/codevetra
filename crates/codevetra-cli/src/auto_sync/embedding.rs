@@ -298,14 +298,21 @@ fn classify(result: Result<AutomaticEmbeddingOutcome, ProjectError>) -> Attempt 
 
 /// Stable, credential-safe codes matching the admin job's embedding reasons.
 const fn embedding_error_code(error: &ProjectError) -> &'static str {
+    use codevetra_agent::{RetrievalFailureCause, RetrievalFailureStage};
     match error {
         ProjectError::EmbeddingConfigurationUnavailable => "embedding_configuration_unavailable",
         ProjectError::EmbeddingOperationFailed => "embedding_operation_failed",
         ProjectError::HnswCreateSharedMemoryUnavailable => "hnsw_shared_memory_unavailable",
         ProjectError::NoPublishedGeneration => "no_published_generation",
-        ProjectError::StatusFailed | ProjectError::StatusReadFailed(_) => {
-            super::failure::STATUS_FAILED
-        }
+        // Embedding reads the project status before it starts a sweep.
+        ProjectError::StatusFailed
+        | ProjectError::StatusReadFailed(_)
+        | ProjectError::RetrievalFailed {
+            stage: RetrievalFailureStage::Retrieval,
+            cause:
+                RetrievalFailureCause::NativeCapacityExceeded { .. }
+                | RetrievalFailureCause::StorageTimeout,
+        } => super::failure::STATUS_FAILED,
         ProjectError::RequestCancelled => "request_cancelled",
         ProjectError::InvalidOptions => "invalid_options",
         _ => "embedding_failed",
@@ -322,4 +329,20 @@ async fn stopped(cancellation: &mut watch::Receiver<bool>) {
 
 fn delay_until(deadline: u64) -> Duration {
     Duration::from_millis(deadline.saturating_sub(unix_millis()))
+}
+
+#[test]
+fn embedding_status_read_deadline_keeps_its_code_and_cause() {
+    let error = ProjectError::status_read_error(&codevetra_db::StorageError::StatementTimeout {
+        operation: "read_deadline",
+    });
+    assert!(matches!(
+        classify(Err(error)),
+        Attempt::Failed(super::AutoSyncFailureEvent {
+            code: "status_failed",
+            stage: "embedding",
+            error_class: "storage_timeout",
+            ..
+        })
+    ));
 }

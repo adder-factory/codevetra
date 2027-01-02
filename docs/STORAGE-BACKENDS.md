@@ -201,8 +201,13 @@ postings and corpus statistics with bounded forward records for document
 updates and deletion. Legacy generations or a document exceeding the optional
 vocabulary workspace use complete corpus search. The candidate workspace is
 32 MiB and exhaustion remains explicit. Statistics cover the complete corpus;
-result limits do not change ranking. Dense queries still read all matching
-postings and hydrate only the selected documents from the same snapshot.
+result limits do not change ranking. Fuzzy name lookup seeks past each token's
+document suffix to the next distinct token. It reads the matching posting
+lists using only the name counts. All indexed flavors merge posting lists
+in document order and keep compact candidates for scoring with exact
+document frequencies. Only a candidate overflow requires replaying those
+lists. Replay shares the same snapshot, deadline and remaining read budget.
+Only the best results are hydrated from that snapshot.
 
 Semantic search retains exact cosine scoring. A single optional packed corpus
 of at most 64 MiB and readiness results are fenced by generation, model, vector

@@ -214,6 +214,13 @@ literal-free callable signatures, privacy-safe numerical sites, confidence,
 provenance, diagnostics, and multiplicity. Ambiguous references remain
 unresolved.
 
+V40 resolves Rust calls and trait implementations using lexical bindings,
+the declaring module and the Cargo manifest for the calling target. A local
+callable without a declaration node retains a targetless reference. Findings
+distinguish these calls from possible receiver dispatch. The implementation
+edge can start at a proven type in another file while the reference span stays
+with the impl header.
+
 The numerical MVP is a separate generation-scoped evidence plane. Its
 `rust_ast_v1` analyzer covers parsed or partial Rust files and records exact
 site identity/span plus bounded operation, hazard, precision, expression
@@ -222,7 +229,7 @@ not prove. It never stores the source expression or literal. Static heuristic
 evidence is not relabeled as a runtime observation or formal proof;
 `codevetra_numerical`, status, and numerical review report observation and
 formal adapters as `not_configured`. Generations recorded under an older digest
-contract (anything before the current V39) remain explicitly stale until an
+contract (anything before the current V40) remain explicitly stale until an
 ordinary index republishes them; for generations older than V7, which predate
 numerical sites, that republication is also what publishes numerical evidence.
 
@@ -374,11 +381,22 @@ Sparse replacement updates only affected terms and statistics; deletion removes
 obsolete terms. Bootstrap derives postings from every canonical document. The
 index does not change canonical identities or digests. Older generations and
 vocabularies exceeding the optional per-document workspace use complete bounded
-corpus search. Exact query terms read all matching postings into a 32 MiB
-candidate workspace, then hydrate bounded top-K from the same snapshot. Capacity,
-ID/term allocations, native rows, bytes, cancellation, and deadline remain
-bounded. Common-term work scales with matching postings, and exhaustion is
-explicit.
+corpus search. Fuzzy names seek between distinct posting tokens, apply bounded
+Damerau-Levenshtein distance, and count only declaration-name occurrences.
+The indexed scorer merges selected posting lists by document ID. It counts
+each document once per query term and keeps compact candidates until exact
+document frequencies are known. If candidates outgrow the space left by
+tokens, cursors, pages and ranking in the 32 MiB workspace, it discards
+the buffer and finishes counting. Only then does it replay the merge
+under the original snapshot, row, byte, cancellation and deadline controls.
+A bounded heap retains the best scores with stable document-ID ties.
+Only those rows are hydrated.
+
+Single and batch `node` lookups filter by optional kind, prefer exact case
+and break remaining ties with declared changed paths. Selection precedes
+the display limit. Ambiguity remains explicit with ordered candidate
+identities. CLI and MCP share bounded diagnostics for ambiguity and
+native resource exhaustion.
 
 ## Semantic and hybrid retrieval
 

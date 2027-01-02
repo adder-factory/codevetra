@@ -199,9 +199,12 @@ pub enum SourceSearchError {
     Deadline,
     /// The generation read exhausted its physical read or admission allowance.
     #[error(
-        "source search native read capacity reached; narrow the search with pathFilter (--path-filter)"
+        "source search native read capacity reached ({resource}); narrow the search with pathFilter (--path-filter)"
     )]
-    ReadCapacity,
+    ReadCapacity {
+        /// Static identifier of the exhausted native inventory budget.
+        resource: &'static str,
+    },
     /// A different generation was published while reading inventory or attributions.
     #[error("source search generation changed; retry against the current generation")]
     GenerationChanged,
@@ -454,6 +457,7 @@ fn scan_stop(error: RocksError) -> SourceSearchError {
         RocksError::Limit {
             resource: "operation_deadline" | "read_deadline" | "deadline",
         } => SourceSearchError::Deadline,
+        RocksError::Limit { resource } => SourceSearchError::ReadCapacity { resource },
         _ => SourceSearchError::StorageUnavailable,
     }
 }
@@ -475,7 +479,7 @@ impl From<StorageError> for SourceSearchError {
     fn from(error: StorageError) -> Self {
         match error {
             StorageError::StatementTimeout { .. } => Self::Deadline,
-            StorageError::NativeCapacityExceeded => Self::ReadCapacity,
+            StorageError::NativeCapacityExceeded { resource } => Self::ReadCapacity { resource },
             StorageError::CurrentGenerationChanged => Self::GenerationChanged,
             _ => Self::StorageUnavailable,
         }

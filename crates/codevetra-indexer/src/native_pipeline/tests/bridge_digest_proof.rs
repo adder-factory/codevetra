@@ -1,11 +1,11 @@
 //! Remove six physical `ObjC` alias links after restoring the receiver delta
-//! to recover the exact wave-2 facts, with V39 hash domain and unchanged V27 health metadata.
+//! to recover the exact wave-2 facts, with V40 hash domain and unchanged V27 health metadata.
 
 use super::*;
 
-// The same independently encoded rows reproduce both the V38 and V39 pins.
+// The same independently encoded rows reproduce both the V39 and V40 pins.
 pub(super) const PREVIOUS_GENERIC_DIGEST: &str =
-    "dba2c3cea00e6c8a391705c6d7a365728f697ea8d3e4a780bf19592db1478675";
+    "510a6928b17db168eb716aa39b3fc04995cd1adf912346e91f77362d3ab7d456";
 const PHYSICAL_ALIAS_EDGES: usize = 6;
 
 pub(super) fn restore(facts: &CanonicalGenerationFacts) -> CanonicalGenerationFacts {

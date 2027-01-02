@@ -113,6 +113,17 @@ const ITEM_BOUNDARIES: [&str; 12] = [
 /// Items whose generics an associated item in their `declaration_list` sees.
 const ASSOCIATED_ITEM_OWNERS: [&str; 2] = ["impl_item", "trait_item"];
 
+/// Constructor names and the components of paths refer to existing items.
+/// Only the patterns in the payload can introduce new local values.
+pub(super) fn pattern_binding(node: Node<'_>) -> bool {
+    PATTERN_BINDING_KINDS.contains(&node.kind())
+        && !node.parent().is_some_and(|parent| match parent.kind() {
+            "tuple_struct_pattern" | "struct_pattern" => is_field_child(parent, "type", node),
+            "scoped_identifier" | "scoped_type_identifier" | "range_pattern" => true,
+            _ => false,
+        })
+}
+
 /// Record a constant-shaped identifier read as a reference to the constant.
 pub(super) fn capture_constant_read(
     builder: &mut ExtractionBuilder<'_, '_>,
@@ -302,7 +313,7 @@ fn collect_parameter_pattern_names(
         if !names.scan() {
             return Ok(false);
         }
-        if PATTERN_BINDING_KINDS.contains(&candidate.kind()) {
+        if pattern_binding(candidate) {
             bind_constant_shaped(source, candidate, names)?;
         }
     }
