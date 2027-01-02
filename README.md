@@ -35,11 +35,11 @@ abstention instead of presenting stale or incomplete data as certainty.
 > before indexing or reconnecting hosts. Existing RocksDB state is preserved;
 > PostgreSQL-era v2 projects also need a source rebuild. See [Upgrade](#upgrade).
 
-Version [4.0.16](docs/releases/v4.0.16.md) lets `watch` and `serve --mcp` wait while a project owner retires,
-then hand off to the new owner or open the released store, instead of exiting on the still-held storage lease. A
-tool call forwarded to the project owner now fails exactly like a direct call, diagnostic included. The private
-owner protocol moves to v5, so restart MCP hosts and watchers together on the new binary. No re-index is needed:
-generation contract V39 is unchanged. The storage engine remains RocksDB 11.12.0.
+Version [4.0.17](docs/releases/v4.0.17.md) scales fuzzy and common-word search to 300,000-document projects,
+resolves Rust local calls and Cargo workspace paths, serves linked Git worktrees from the main checkout's index,
+and lets auto-sync recover from capacity failures. The `read-only`, `review` and `coding` MCP profiles now list
+only their own tools. Generation contract V40 replaces V39, so every project reindexes once; restart MCP hosts,
+watchers and project owners together on the new binary. The storage engine is RocksDB 11.14.0.
 
 ## Start here
 
