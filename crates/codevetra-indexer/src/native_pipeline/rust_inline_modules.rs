@@ -29,6 +29,9 @@ where
         inline: "",
         module: None,
     };
+    if request.kind == super::ReferenceKind::Implements {
+        return Ok(impl_scope(index, request, root));
+    }
     if root_import(index, request) {
         return Ok(Some(root));
     }

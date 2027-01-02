@@ -17,6 +17,26 @@ Include common-term BM25 and semantic queries at real document/vector counts.
 A failed or stale sample stays a failure; do not time only successful requests.
 Use the same corpus and operations for PostgreSQL/RocksDB comparisons.
 
+### Comparing Rust resolver revisions
+
+For a paired measurement, copy the root `Cargo.toml`, crate manifests and
+Rust files under `crates/` from one commit into an empty
+`.codevetra/resolution-proof/source/`, preserving paths and omitting
+`fixtures/` directories. Use the same snapshot and host for each revision.
+
+```sh
+python3 scripts/rust-dev.py test --locked --release -p codevetra-indexer --lib workspace_inventory -- --ignored --nocapture --test-threads=1
+```
+
+Run three times per revision. The test uses four workers for extraction and
+times the resolve stage between the `resolve start` and `resolve end` markers.
+Sample the printed process ID's resident memory during that interval. Report
+median elapsed time and peak RSS separately from the modeled byte count and
+the build runner's peak, which includes compilation. Each run writes
+`.codevetra/resolution-proof/edges.tsv` with caller, target, site count and
+provenance for `calls` and `implements`. Keep a copy per revision to compare
+distinct pairs independently of provenance.
+
 ## Workers and storage admission
 
 `codevetra index . --workers 4` selects extraction parallelism (1..16).

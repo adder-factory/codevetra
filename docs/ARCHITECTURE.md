@@ -24,6 +24,10 @@ repository rules for contributors.
   cancellation, subprocess output, and serialized responses.
 - Parallel work must reduce deterministically. Supported worker counts must
   produce identical logical facts, digests, and ordered retrieval evidence.
+- Keep declaration ownership, reference location and resolution provenance
+  distinct. A Rust impl can name a type in another file, and a local callable
+  can shadow a project symbol without introducing a graph target. See the
+  [resolution contract](v2/EXTRACTION.md#resolution).
 - A visible generation is immutable and atomic. Derived BM25/vector state is
   validated before publication and never substitutes for canonical rows.
 - Indexed lexical scoring retains compact candidates within its workspace.

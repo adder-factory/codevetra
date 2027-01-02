@@ -214,6 +214,13 @@ literal-free callable signatures, privacy-safe numerical sites, confidence,
 provenance, diagnostics, and multiplicity. Ambiguous references remain
 unresolved.
 
+V40 resolves Rust calls and trait implementations using lexical bindings,
+the declaring module and the Cargo manifest for the calling target. A local
+callable without a declaration node retains a targetless reference. Findings
+distinguish these calls from possible receiver dispatch. The implementation
+edge can start at a proven type in another file while the reference span stays
+with the impl header.
+
 The numerical MVP is a separate generation-scoped evidence plane. Its
 `rust_ast_v1` analyzer covers parsed or partial Rust files and records exact
 site identity/span plus bounded operation, hazard, precision, expression
@@ -222,7 +229,7 @@ not prove. It never stores the source expression or literal. Static heuristic
 evidence is not relabeled as a runtime observation or formal proof;
 `codevetra_numerical`, status, and numerical review report observation and
 formal adapters as `not_configured`. Generations recorded under an older digest
-contract (anything before the current V39) remain explicitly stale until an
+contract (anything before the current V40) remain explicitly stale until an
 ordinary index republishes them; for generations older than V7, which predate
 numerical sites, that republication is also what publishes numerical evidence.
 
