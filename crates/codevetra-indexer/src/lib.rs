@@ -26,8 +26,9 @@ pub use native_pipeline::{
     try_native_local_edit,
 };
 pub use progress::{
-    CancellationReason, CancellationSignal, PipelineStage, PipelineStageTiming, ProgressError,
-    ProgressReporter, SupervisorState, SupervisorStatus, WorkProgress,
+    CancellationReason, CancellationSignal, NativeIndexObserver, NativeIndexPhase, PipelineStage,
+    PipelineStageTiming, ProgressError, ProgressReporter, SupervisorState, SupervisorStatus,
+    WorkProgress,
 };
 pub use rocks_graph::{
     NATIVE_PROGRESS_TIMEOUT, NativeBuildProgress, NativeRocksGraphError, build_native_rocks_graph,
