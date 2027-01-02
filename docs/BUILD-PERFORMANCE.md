@@ -131,6 +131,23 @@ cannot accidentally discover the parent repository. Tool and workflow contract t
 protect the unfiltered nextest suite, separate doctests, resource settings,
 asset integrity and external-volume admission.
 
+CI job time limits are 1.5 times the longest measured run with a cold
+dependency cache, rounded up to five minutes. A dependency update changes
+`Cargo.lock`, so the next run rebuilds most of the workspace from the fallback
+cache. On `main`, the shared Ubuntu cache is saved only after the ordinary
+tests pass. A limit below the cold run would therefore keep the cache cold.
+
+| Job | Longest cold run | Limit |
+|---|---:|---:|
+| All-feature workspace unit tests | 26.3 min (about 16 min compiling, 8.5 min for 3,285 tests) | 40 min |
+| RocksDB native shards (operations is the longest) | 58.5 min (including the 32-minute serial owner soak) | 90 min |
+| Linux x64 Debian 13 release build | 31.1 min | 50 min |
+
+The quality job takes about 9 minutes and keeps its 25-minute limit. A warm
+ordinary test run takes about 20 minutes. Nextest's per-test deadlines still
+stop a hung test long before a job limit. A workflow contract test pins the
+unit and quality limits.
+
 ## Linux linking
 
 The reviewed Rust compiler already uses LLD by default on x86_64 Linux.
