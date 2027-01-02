@@ -64,22 +64,31 @@ pub(crate) struct ProjectAutoSync {
 }
 
 impl ProjectAutoSync {
+    #[cfg(test)]
     pub(crate) fn start<Project: SyncProject + 'static>(
         runtime: Arc<Project>,
         startup_reconciliation_enabled: bool,
     ) -> Result<Self, AutoSyncError> {
-        Self::start_with_policy(runtime, startup_reconciliation_enabled, None)
+        Self::start_with_policy(
+            runtime,
+            startup_reconciliation_enabled,
+            crate::owner_memory::Budget::default(),
+            None,
+        )
     }
 
     pub(crate) fn start_with_policy<Project: SyncProject + 'static>(
         runtime: Arc<Project>,
         startup_reconciliation_enabled: bool,
+        memory: crate::owner_memory::Budget,
         watch_policy: Option<crate::watch_policy::WatchPolicy>,
     ) -> Result<Self, AutoSyncError> {
         let root = runtime.sync_root().to_path_buf();
         let (events, receiver) = mpsc::channel(WATCH_CHANNEL_CAPACITY);
         let (cancellation, cancellation_receiver) = watch::channel(false);
         let state = Arc::new(AutoSyncState {
+            shutdown: Some(cancellation_receiver.clone()),
+            memory,
             watch_policy,
             ..AutoSyncState::default()
         });
@@ -141,6 +150,8 @@ impl ProjectAutoSync {
             events: self.state.events.load(Ordering::Acquire),
             reconciliations: self.state.reconciliations.load(Ordering::Acquire),
             sync_attempts: self.state.sync_attempts.load(Ordering::Acquire),
+            heavy_read_limit: Some(self.state.memory.limit()),
+            host_index_slots: Some(codevetra_agent::host_index_slots()),
             publications: self.state.publications.load(Ordering::Acquire),
             noops: self.state.noops.load(Ordering::Acquire),
             errors: self.state.errors.load(Ordering::Acquire),
@@ -211,6 +222,8 @@ impl Drop for ProjectAutoSync {
 
 #[derive(Default)]
 struct AutoSyncState {
+    shutdown: Option<watch::Receiver<bool>>,
+    memory: crate::owner_memory::Budget,
     watch_policy: Option<crate::watch_policy::WatchPolicy>,
     active: AtomicBool,
     events: AtomicU64,
@@ -510,6 +523,12 @@ pub(crate) struct AutoSyncStatus {
     pub events: u64,
     pub reconciliations: u64,
     pub sync_attempts: u64,
+    /// Shared owner admission while this watcher is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heavy_read_limit: Option<u8>,
+    /// Index slots shared by processes using the same host state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_index_slots: Option<u8>,
     pub publications: u64,
     pub noops: u64,
     pub errors: u64,
@@ -905,8 +924,17 @@ async fn synchronize<Project: SyncProject + ?Sized>(
 ) {
     state.sync_attempts.fetch_add(1, Ordering::AcqRel);
     let started = Instant::now();
-    match runtime.clone().sync_index().await {
+    let result = crate::watch_policy::measure_index(
+        state.watch_policy.as_ref(),
+        crate::watch_policy::IndexJob::Automatic(state.shutdown.clone()),
+        runtime.clone().sync_index(),
+    )
+    .await;
+    match result {
         Ok(report) => record_sync_success(state, report, started),
+        Err(failure)
+            if matches!(failure.error(), ProjectError::RequestCancelled)
+                && state.shutdown.as_ref().is_some_and(|stop| *stop.borrow()) => {}
         Err(failure) => record_sync_failure(runtime, state, revision, &failure).await,
     }
 }

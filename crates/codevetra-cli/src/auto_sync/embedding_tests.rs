@@ -586,3 +586,15 @@ fn consecutive_failures_back_off_then_wait_for_the_next_sync() {
     assert_eq!(cleared.next_embedding_at, None);
     assert_eq!(cleared.embedding_attempts, 5);
 }
+
+#[tokio::test(start_paused = true)]
+async fn automatic_index_starts_even_while_a_scan_holds_admission()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = ScriptedEmbeddings::new(false, Vec::new());
+    let state = AutoSyncState::default();
+    let context = codevetra_mcp::ToolCallContext::local(Duration::from_secs(10));
+    let _read = state.memory.read(&context).await?;
+    synchronize(&project, &state, None).await;
+    assert_eq!(state.sync_attempts.load(Ordering::Acquire), 1);
+    Ok(())
+}

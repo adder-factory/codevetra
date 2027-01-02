@@ -32,8 +32,8 @@ use codevetra_extract::{
 };
 pub use codevetra_extract::{ExtractedReference, ExtractedSymbol, IgnoreMarkerLimit};
 pub use codevetra_indexer::{
-    NATIVE_PROGRESS_TIMEOUT, PipelineFailureReason, PipelineFileFailure, PipelineStage,
-    SupervisorState, SupervisorStatus,
+    NATIVE_PROGRESS_TIMEOUT, NativeIndexObserver, NativeIndexPhase, PipelineFailureReason,
+    PipelineFileFailure, PipelineStage, SupervisorState, SupervisorStatus,
 };
 use codevetra_indexer::{
     NativeBuildProgress, NativeGenerationStorage, NativePipelineConfig, NativePipelineDeadlines,
@@ -72,7 +72,8 @@ mod review;
 mod rocks;
 pub use rocks::{
     IndexStopBound, RocksIndexOptions, RocksIndexReport, RocksMaintenanceReport, RocksProjectError,
-    RocksProjectRuntime, RocksQuery, RocksQueryResult, RocksStatus,
+    RocksProjectRuntime, RocksQuery, RocksQueryResult, RocksStatus, host_index_slots,
+    with_index_host,
 };
 mod scip_interchange;
 mod source_context;

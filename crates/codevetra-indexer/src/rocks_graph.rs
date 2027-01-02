@@ -44,6 +44,18 @@ impl std::fmt::Debug for NativeBuildProgress {
 }
 
 impl NativeBuildProgress {
+    /// Attach diagnostics before handing this attempt to the native workers.
+    pub fn set_observer(&mut self, observer: std::sync::Arc<dyn crate::NativeIndexObserver>) {
+        self.shared.observer = Some(observer);
+    }
+
+    /// Report a transition outside the ordered pipeline stages.
+    pub async fn observe(&self, phase: crate::NativeIndexPhase) {
+        if let Some(observer) = &self.shared.observer {
+            observer.observe(phase).await;
+        }
+    }
+
     /// Start an owner-validated sparse publication without reserving full stages.
     /// # Errors
     /// Rejects observer reuse, including an already completed full build.

@@ -44,6 +44,9 @@ pub use failure_stage::IndexStopBound;
 pub(crate) use failure_stage::classify as classify_attributed_failure;
 mod incremental;
 mod index;
+mod index_slots;
+pub use index_slots::host_index_slots;
+pub use operations::with_index_host;
 mod maintenance;
 use maintenance::Maintenance;
 mod operations;
@@ -622,6 +625,7 @@ impl RocksProjectRuntime {
         &self,
         mut options: RocksIndexOptions,
         request: &StorageRequest,
+        shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<RocksIndexReport, RocksProjectError> {
         let mut warm = self
             .indexing
@@ -633,8 +637,18 @@ impl RocksProjectRuntime {
             .progress
             .get_or_insert_with(NativeBuildProgress::default)
             .clone();
+        let slot = index_slots::acquire(request, &progress, shutdown)
+            .await
+            .map_err(|error| failure_stage::attribute(error.into(), None, request))?;
+        progress
+            .observe(codevetra_indexer::NativeIndexPhase::Preparation)
+            .await;
         let result =
             Box::pin(index::IndexRun::new(self, request).execute(options, &mut warm)).await;
+        drop(slot);
+        progress
+            .observe(codevetra_indexer::NativeIndexPhase::Finished)
+            .await;
         if let Err(primary) = result {
             let primary =
                 failure_stage::attribute(primary, progress.status().await.stage(), request);
