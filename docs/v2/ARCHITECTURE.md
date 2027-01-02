@@ -195,8 +195,8 @@ every per-file fact v1.1.33 extracted from each v1 mode's fixture corpus to
 have a unique exact identity, committed exact alignment pins, or a
 pending/intentional ledger entry. Ambiguous identities never match and stale
 rows fail; the linked report owns current counts and the update procedure.
-The V26 generation-digest contract additionally fences callable initializer
-reference ownership and the updated Ada grammar. It retains the V25 families,
+The V26 generation-digest contract added callable initializer
+reference ownership and the updated Ada grammar. It retained the V25 families,
 FreeSWITCH XML and
 telephony configuration facts, v1 framework/bridge detail, deferred resolution
 parity, and shared test-path classification, so

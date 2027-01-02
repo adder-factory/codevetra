@@ -79,7 +79,7 @@ grammar-backed family lives in `crates/codevetra-extract/src/walk.rs` and
 | `TagsQuery` | Elixir, Haskell, Julia, OCaml, OCaml Interface, Verilog |
 | `GenericStructural` | ABAP, GraphQL, HTML, Prisma, SQL, YAML (GraphQL, Prisma, and SQL have schema-aware slices) |
 | `ParserOnly` | CSS, ERB/EJS, JSDoc, JSON, Jupyter, Regex |
-| `CustomStructural` | Aura, BG3 Anubis/Resource/Stats, Liquid, Osiris, Java Properties, Svelte, TOML, VB6, Visualforce, Vue, MyBatis XML, and the 52 game-scripting modes |
+| `CustomStructural` | Aura, BG3 Anubis/Resource/Stats, Kamailio, Liquid, Osiris, Java Properties, rtpengine, Svelte, TOML, VB6, Visualforce, Vue, MyBatis XML, and the 52 game-scripting modes |
 
 Before the v1 parity port, 28 v1 modes ran on `GenericStructural`, which kept
 far fewer facts than v1 for most of them. 22 of those modes now have dedicated
@@ -102,8 +102,8 @@ must prove:
 - extension discovery and explicit rejection of unsupported source;
 - module/resolver behavior relevant to the language and framework bridges;
 - identical logical output under 1/2/4/8/16 workers;
-- live PostgreSQL COPY/publication and expected ParadeDB BM25 retrieval;
-- v1 PostgreSQL import/freshness admission;
+- RocksDB publication and expected BM25 retrieval;
+- freshness: editing an admitted file makes the published generation stale;
 - for the 73 v1 modes, every per-file fact v1.1.33 extracted from the mode's
   [parity corpus](#v1-parity-oracle), or a ledgered divergence.
 
@@ -251,8 +251,8 @@ Rust test surfaces include the focused extractor family suites under
 `crates/codevetra-extract/tests/`, the frozen v1.1.33 oracle for TypeScript,
 JavaScript, TSX, JSX, C, C++, Java, and C# (`tests/v1_oracle.rs`), the
 per-language [v1 parity oracle](#v1-parity-oracle), the native corpus
-supervisor under `crates/codevetra-indexer/tests/`, and live PostgreSQL/
-ParadeDB language publication tests. These live suites run in
-`.github/workflows/v2-rust.yml` against the pinned database image rather than
-trusting a generated count alone, and `release.yml` refuses to publish a tag
-without a green `v2-rust.yml` run for that exact commit SHA.
+supervisor under `crates/codevetra-indexer/tests/`, which publishes to RocksDB
+and checks BM25 results. The live suites run in
+`.github/workflows/v2-rust.yml` rather than trusting a generated count alone, and
+`release.yml` refuses to publish a tag without a green `v2-rust.yml` run for that
+exact commit SHA.

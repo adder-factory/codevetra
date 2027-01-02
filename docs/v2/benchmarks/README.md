@@ -14,7 +14,7 @@ tasks.
 | --- | --- | --- |
 | [Bounded-index scaling](INDEX-SCALING.md) | How worker count affects deterministic synthetic indexing | Historical benchmark with committed machine-readable reports |
 | [Native real-corpus scaling](NATIVE-CORPUS-SCALING.md) | Whether 1/2/4/8/16 workers preserve one logical result on a real corpus | Historical benchmark with committed digest and resolver records |
-| [Large public corpus streaming](LARGE-PUBLIC-CORPUS-STREAMING.md) | How PostgreSQL spill bounds a large checkout and separates parse from publication time | Published v2.1.11 benchmark record; not an exact current-tag rerun |
+| [Large public corpus streaming](LARGE-PUBLIC-CORPUS-STREAMING.md) | How the former v2 PostgreSQL spill bounded a large checkout, with parse and publication time kept separate | Published v2.1.11 benchmark record; not an exact current-tag rerun |
 | [Native patch-task evaluation](PATCH-TASK-EVALUATION.md) | Whether bounded retrieval identifies edits and tests for locked repair tasks | Historical task-quality benchmark with explicit payload accounting |
 
 ## How to use these records
@@ -29,8 +29,8 @@ tasks.
   from a result table.
 
 > [!NOTE]
-> Current release qualification also includes strict Rust gates, PostgreSQL live
-> fault suites, platform archive smokes, Sonar, independent review, checksums,
+> Current release qualification also includes strict Rust gates, native RocksDB
+> live and fault suites, platform archive smokes, Sonar, independent review, checksums,
 > signed tags, and GitHub provenance. Those release gates complement these
 > benchmarks; they do not make a historical measurement current. See
 > [release evidence](../ARCHITECTURE.md#release-evidence).

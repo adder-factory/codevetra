@@ -1,7 +1,7 @@
 # Performance and freshness tuning
 
-This guide covers CodeVetra v4 and its native RocksDB backend.
-Published PostgreSQL benchmarks remain historical; they do not prove native
+This guide applies to CodeVetra's native RocksDB storage. The published v2
+benchmarks used PostgreSQL. They are historical and do not prove native
 performance. See [storage](STORAGE-BACKENDS.md) for exact limits and commands.
 
 ## Measure the user-visible result

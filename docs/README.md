@@ -10,9 +10,10 @@ guides below own the detailed operational and implementation contracts.
 
 > [!TIP]
 > Installed command help is authoritative for exact flags, defaults, and
-> bounds: `codevetra <command> --help`. Confirmation phrases for destructive
-> operations are listed in
-> [Storage and operations](STORAGE-BACKENDS.md#destructive-operations-and-confirmation-phrases).
+> bounds: `codevetra <command> --help`. The confirmation phrase for pruning is in
+> [Storage and operations](STORAGE-BACKENDS.md#usage-and-bounded-maintenance). The
+> phrases for credential migration and local-backend cleanup are in the
+> [CLI reference](CLI-REFERENCE.md#llm-credentials-and-local-backend-state).
 
 ## Find the right guide
 

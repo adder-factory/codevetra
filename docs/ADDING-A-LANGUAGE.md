@@ -4,7 +4,7 @@
 [Coverage report](LANGUAGE-COVERAGE-REPORT.md) ·
 [Full extension guide](EXTENDING-EXTRACTORS-RESOLVERS.md)
 
-CodeVetra v2 language support is native Rust. Do not add a TypeScript
+CodeVetra language support is native Rust. Do not add a TypeScript
 extractor, WebAssembly grammar asset, external parser process, or parser-only
 placeholder and call the language complete.
 
@@ -20,8 +20,8 @@ all of the following:
 | 4 | deterministic module/name resolution with explicit ambiguity | `crates/codevetra-indexer/src/native_pipeline.rs` |
 | 5 | safe search documents and framework/cross-language edges where applicable | canonical generation building; `crates/codevetra-extract/src/framework*.rs` |
 | 6 | cancellation and input/output/nesting limits | every extraction path |
-| 7 | v1-import and freshness admission updates | `crates/codevetra-db/src/v1_import.rs` |
-| 8 | deterministic 1/2/4/8/16-worker publication and live ParadeDB BM25 proof | `.github/workflows/v2-rust.yml` live suites |
+| 7 | freshness proof: an edit to a new-language file makes the generation stale, and reindexing publishes the new source revision | [freshness boundary](EXTENDING-EXTRACTORS-RESOLVERS.md#7-import-and-freshness-boundary) |
+| 8 | deterministic 1/2/4/8/16-worker RocksDB publication and BM25 proof | `.github/workflows/v2-rust.yml` live suites |
 | 9 | support-matrix and acknowledgement updates | [`SUPPORT-MATRIX.md`](SUPPORT-MATRIX.md), `ACKNOWLEDGEMENTS.md` |
 | 10 | a green v1 parity oracle when the change touches a v1.1.33 mode | `crates/codevetra-extract/tests/v1_parity_oracle.rs` |
 

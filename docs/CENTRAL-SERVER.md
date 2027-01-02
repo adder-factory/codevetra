@@ -238,4 +238,5 @@ project's normal tier selection. Unknown names, empty list items and settings ov
 128 bytes are configuration errors. A disabled tier takes precedence over endpoint/model
 environment settings. A disabled summarize tier cannot supply a fallback.
 
-The optional Ettin 68M reranker has a [Linux image recipe](../sidecars/ettin-rerank/README.md).
+CodeVetra does not ship a reranker image. Connect your own endpoint as described in
+[Embedding, reranker and chat tiers](CONFIGURATION.md#embedding-reranker-and-chat-tiers).
