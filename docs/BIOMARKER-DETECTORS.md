@@ -283,6 +283,9 @@ such a cue abstain.
   incoming use for any same-named non-private exported method; static member
   calls and literal static subscript keys retain that evidence while computed
   dynamic keys abstain.
+- A Rust call through a local closure or function pointer carries
+  `native-rust-local-call`. A local `read()` therefore leaves an unused
+  `pub(crate)` method named `read` eligible for a finding in another file.
 - Framework-owned exports retain their convention-specific entry-point rules,
   including methods in `*.config.*` objects and default-export platform
   handlers such as `fetch`, `scheduled`, `queue`, `email`, `alarm`, and
@@ -366,7 +369,7 @@ the caller to confirm source correctness with the language toolchain before an
 edit. It counts unresolved references that could still denote project
 declarations.
 
-- Expected macro-expansion, dynamic receiver, member-access,
+- Expected macro-expansion, dynamic receiver, Rust local-call, member-access,
   language-intrinsic (including Python built-ins), explicit non-local import,
   shell-command, and manifest-dependency boundaries retain distinct unresolved
   provenance but do not inflate that project-actionable metric.

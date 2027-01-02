@@ -242,6 +242,9 @@ impl GitComparison {
 /// Credential-, path-, and revision-safe review failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum ReviewError {
+    /// A native evidence request exceeded a named allowance or deadline.
+    #[error(transparent)]
+    Budget(codevetra_db::NativeBudgetError),
     /// The revision is empty, option-shaped, contains whitespace/control bytes, or is too long.
     #[error("Git comparison ref is invalid")]
     InvalidRef,
@@ -280,6 +283,22 @@ pub enum ReviewError {
     RetrievalUnavailable,
 }
 
+impl From<codevetra_search::RetrievalError> for ReviewError {
+    fn from(error: codevetra_search::RetrievalError) -> Self {
+        crate::RetrievalFailureCause::from_retrieval_error(&error)
+            .native_budget()
+            .map_or(Self::RetrievalUnavailable, Self::Budget)
+    }
+}
+
+impl From<crate::ProjectError> for ReviewError {
+    fn from(error: crate::ProjectError) -> Self {
+        error
+            .native_budget()
+            .map_or(Self::ProjectStateUnavailable, Self::Budget)
+    }
+}
+
 impl super::ProjectRuntime {
     /// Inspect Git dirtiness through the existing bounded asynchronous Git owner.
     /// An unavailable or oversized observation conservatively requests sync;
@@ -312,10 +331,7 @@ impl super::ProjectRuntime {
         cancellation: super::ProjectCancellation,
     ) -> Result<ReviewReport, ReviewError> {
         let comparison = discover_git_comparison(&self.root, options).await?;
-        let (snapshot, fresh) = self
-            .query_snapshot(cancellation)
-            .await
-            .map_err(|_| ReviewError::ProjectStateUnavailable)?;
+        let (snapshot, fresh) = self.query_snapshot(cancellation).await?;
         let (project_id, freshness) = match snapshot {
             Some(snapshot) if snapshot.current.is_some() => (
                 Some(snapshot.project_id),
@@ -336,8 +352,7 @@ impl super::ProjectRuntime {
         .map_err(|_| ReviewError::RetrievalUnavailable)?;
         let packet = DeterministicRetriever::new(self.database.clone())
             .review_packet(&request)
-            .await
-            .map_err(|_| ReviewError::RetrievalUnavailable)?;
+            .await?;
         Ok(ReviewReport { comparison, packet })
     }
 }

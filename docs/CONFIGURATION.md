@@ -275,6 +275,13 @@ currently requires one process at a time for a given project.
 Native I/O uses bounded dedicated workers with finite deadlines/cancellation.
 See [storage operations](STORAGE-BACKENDS.md) for policy values and limits.
 
+The interactive lexical search limits are fixed. Each request admits 1 to 32
+distinct query tokens, a 32 MiB candidate workspace, 2,000,000 native rows
+and 192 MiB of reads. A shorter result list reduces final document reads,
+but scoring still needs every matching posting. Use fewer or rarer terms
+when a query reaches a limit. An exact name lookup avoids a fuzzy vocabulary
+walk. These limits are independent of `maxFileSize` and `maxGenerationBytes`.
+
 ## Auto-sync and MCP routing
 
 When the filesystem watcher reports missed events, the owner reloads the

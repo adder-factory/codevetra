@@ -138,6 +138,36 @@ policy or a bounded run-scoped exclusion. Native graph publication also has
 finite byte, row, and per-operation budgets. Increasing a configuration field
 does not override a lower native publication bound.
 
+## A query reports a native limit
+
+In CodeVetra v4, read the named resource in CLI or MCP error text. The shared MCP
+`native_limit_exceeded` diagnostic also supplies `cause`, `retryable` and
+`nextAction`. A context request can instead report `context_retrieval_failed`
+with the resource in the message.
+
+- For `lexical_query_terms`, use 1 to 32 distinct terms. Whole identifiers
+  and their split parts count, so `user_id` contributes three terms.
+- For `read_bytes`, `read_rows` or `lexical_workspace_bytes` during search,
+  use fewer or rarer terms or try exact name lookup. Lowering the result
+  count alone cannot avoid reading matching postings. See
+  [retrieval limits](PERF-TUNING.md#current-retrieval-limits).
+- For a graph read, reduce the number of roots or traversal depth.
+  A required whole-project inventory still reads the entire inventory
+  when you filter the displayed rows.
+- For `finding_computation`, wait for the active computation to finish
+  and retry. Changing query terms has no effect on that lock.
+
+## A single symbol is missing or ambiguous
+
+In CodeVetra v4, use exact case and the intended declaration kind, for example
+`codevetra node gate --kind function`. Changed paths only break ties after
+kind and case. If ambiguity remains, inspect a listed candidate with
+`codevetra node --symbol-id <ID>` or `codevetra_node` with `symbolId`.
+`truncated` means that labels were shortened or candidates omitted.
+For a missing name verify the generation and spelling. A single missing
+name exits with status 1 on the CLI. A batch lists missing names under
+`unresolved`.
+
 ## Semantic search is skipped
 
 Read the model-scoped readiness and reason. Exact model identity, dimensions,

@@ -25,6 +25,27 @@ fn query_publication_changed() -> ProjectError {
     }
 }
 
+fn snapshot_read_error(error: &codevetra_db::StorageError) -> ProjectError {
+    let cause = crate::retrieval::storage_failure_cause(error);
+    if cause.native_budget().is_none() {
+        return ProjectError::StatusFailed;
+    }
+    ProjectError::RetrievalFailed {
+        stage: crate::RetrievalFailureStage::Retrieval,
+        cause,
+    }
+}
+
+fn query_status_error(error: &RocksProjectError) -> ProjectError {
+    match error {
+        RocksProjectError::Storage(RocksError::GenerationChanged) => query_publication_changed(),
+        RocksProjectError::Storage(RocksError::Limit { resource }) => {
+            snapshot_read_error(&codevetra_db::StorageError::from_native_limit(resource))
+        }
+        other => classify_native_error(other),
+    }
+}
+
 fn snapshot_freshness(
     current: Option<&codevetra_db::ProjectCurrentGeneration>,
     source: &crate::RocksStatus,
@@ -198,7 +219,7 @@ impl ProjectRuntime {
             self.database
                 .project_snapshot_by_root(&self.root_identity)
                 .await
-                .map_err(|_| ProjectError::StatusFailed)
+                .map_err(|error| snapshot_read_error(&error))
         })
         .await?;
         if snapshot
@@ -222,7 +243,7 @@ impl ProjectRuntime {
         reuse: bool,
     ) -> Result<ProjectStatus, ProjectError> {
         let request = CodeVetraDatabase::request_control(Duration::from_secs(30))
-            .map_err(|_| ProjectError::StatusFailed)?;
+            .map_err(|error| snapshot_read_error(&error))?;
         let operation =
             self.native
                 .status_in_scope(&request, reuse, cancellation.query_scope.clone());
@@ -235,17 +256,12 @@ impl ProjectRuntime {
             },
             result = &mut operation => result,
         }
-        .map_err(|error| match error {
-            RocksProjectError::Storage(RocksError::GenerationChanged) => {
-                query_publication_changed()
-            }
-            other => classify_native_error(&other),
-        })?;
+        .map_err(|error| query_status_error(&error))?;
         let snapshot = self
             .database
             .project_snapshot_by_root(&self.root_identity)
             .await
-            .map_err(|_| ProjectError::StatusFailed)?;
+            .map_err(|error| snapshot_read_error(&error))?;
         if cancellation.is_cancelled() {
             return Err(ProjectError::RequestCancelled);
         }
@@ -673,6 +689,27 @@ impl ProjectRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_status_preserves_read_limits_without_reclassifying_index_failures() {
+        let resource = "read_bytes";
+        let error = RocksProjectError::Storage(RocksError::Limit { resource });
+        assert_eq!(
+            query_status_error(&error).native_budget(),
+            Some(codevetra_db::NativeBudgetError::Capacity { resource })
+        );
+        assert_eq!(
+            classify_native_error(&error),
+            ProjectError::IndexStageFailedWithReason {
+                stage: PipelineStage::Reduce,
+                reason: PipelineFailureReason::NativeReadCapacityExceeded,
+            }
+        );
+        assert_eq!(
+            query_status_error(&RocksProjectError::Storage(RocksError::GenerationChanged)),
+            query_publication_changed()
+        );
+    }
 
     /// Attributing a publication failure to its stage must not hide the
     /// independent cleanup failure that the next attempt has to retry.

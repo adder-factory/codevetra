@@ -82,16 +82,20 @@ fn package_library_binding(
         builder.snapshot.source().len(),
     ))?;
     let (specifier, local_name) = if conventional_library(document) {
-        ("<cargo-conventional-library>", "<cargo-library>")
+        ("<cargo-conventional-library>", "<cargo-library>".to_owned())
     } else if let Some(library) = document.get("lib")
         && let Some(path) = library
             .get("path")
             .map_or(Some("src/lib.rs"), Item::as_str)
             .filter(|path| safe_binding_path(path))
     {
-        (path, "<cargo-explicit-library>")
+        let library_name = library.get("name").map_or(Some(name), Item::as_str);
+        let Some(library_name) = library_name.filter(|value| crate_name(value)) else {
+            return Ok(());
+        };
+        (path, format!("<cargo-explicit-library>::{library_name}"))
     } else {
-        ("<cargo-package-only>", "<cargo-package>")
+        ("<cargo-package-only>", "<cargo-package>".to_owned())
     };
     append_binding(
         builder,
@@ -99,7 +103,7 @@ fn package_library_binding(
             kind: ImportBindingKind::Namespace,
             module_specifier: specifier.to_owned(),
             imported_name: name.to_owned(),
-            local_name: local_name.to_owned(),
+            local_name,
             span,
         },
     )
@@ -575,7 +579,8 @@ fn safe_binding_path(path: &str) -> bool {
 
 fn path_binding(dependency: (&str, &Item), span: SourceSpan) -> Option<ExtractedImportBinding> {
     let (alias, item) = dependency;
-    let package = string_field(item, "package").unwrap_or(alias);
+    let explicit = item.get("package");
+    let package = explicit.map_or(Some(alias), Item::as_str)?;
     if !crate_name(alias) || !crate_name(package) {
         return None;
     }
@@ -594,8 +599,14 @@ fn path_binding(dependency: (&str, &Item), span: SourceSpan) -> Option<Extracted
     Some(ExtractedImportBinding {
         kind: ImportBindingKind::Namespace,
         module_specifier: specifier,
-        imported_name: package.to_owned(),
-        local_name: alias.replace('-', "_"),
+        // Cargo uses the dependency key whenever `package` was written,
+        // even if the two strings are equal and the library name differs.
+        imported_name: if explicit.is_some() {
+            format!("<cargo-explicit-package>::{package}")
+        } else {
+            package.to_owned()
+        },
+        local_name: alias.to_owned(),
         span,
     })
 }

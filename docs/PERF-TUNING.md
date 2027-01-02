@@ -17,6 +17,26 @@ Include common-term BM25 and semantic queries at real document/vector counts.
 A failed or stale sample stays a failure; do not time only successful requests.
 Use the same corpus and operations for PostgreSQL/RocksDB comparisons.
 
+### Comparing Rust resolver revisions
+
+For a paired measurement, copy the root `Cargo.toml`, crate manifests and
+Rust files under `crates/` from one commit into an empty
+`.codevetra/resolution-proof/source/`, preserving paths and omitting
+`fixtures/` directories. Use the same snapshot and host for each revision.
+
+```sh
+python3 scripts/rust-dev.py test --locked --release -p codevetra-indexer --lib workspace_inventory -- --ignored --nocapture --test-threads=1
+```
+
+Run three times per revision. The test uses four workers for extraction and
+times the resolve stage between the `resolve start` and `resolve end` markers.
+Sample the printed process ID's resident memory during that interval. Report
+median elapsed time and peak RSS separately from the modeled byte count and
+the build runner's peak, which includes compilation. Each run writes
+`.codevetra/resolution-proof/edges.tsv` with caller, target, site count and
+provenance for `calls` and `implements`. Keep a copy per revision to compare
+distinct pairs independently of provenance.
+
 ## Workers and storage admission
 
 `codevetra index . --workers 4` selects extraction parallelism (1..16).
@@ -202,9 +222,54 @@ native records. BM25 persists field-aware term postings and exact corpus
 statistics in the same publication as its documents. Forward records remove
 obsolete terms on replacement or deletion. Legacy generations and documents
 whose vocabulary exceeds the optional workspace select complete bounded corpus
-search. Common terms still require reading all matching postings; the candidate
-workspace remains 32 MiB. The canonical graph digest is unchanged by this
-optional index.
+search. The canonical graph digest is unchanged by this optional index.
+
+In CodeVetra v4, interactive BM25, fuzzy name and intent queries have fixed
+bounds. The lexical channel of hybrid and context requests also uses the
+term bound.
+
+| Resource | Bound | What to do |
+| --- | --- | --- |
+| `lexical_query_terms` | 1 to 32 distinct lowercased terms including split identifier parts | Remove words or split a large task into focused queries. No terms are silently dropped to fit the cap. |
+| `read_bytes`, `read_rows` | 192 MiB and 2,000,000 native rows per interactive lexical search | Use fewer or rarer terms. Try exact name lookup to avoid the vocabulary walk or a full corpus scan. |
+| `lexical_workspace_bytes` | 32 MiB for candidate data, tokens, posting cursors, pages and ranking | Reduce the number of fuzzy expansions with a more specific name. |
+| Native deadline | 30 seconds by default for interactive search, subject to earlier caller deadlines | Narrow the request before retrying. |
+
+Fuzzy search seeks between distinct tokens across all indexed fields.
+It reads postings of matching tokens, including body-only matches, but
+scores only declaration names. Short parts such as `id` and `is` can match
+many tokens within two edits. The read limit measures cumulative key and
+value bytes, including vocabulary probes, posting pages, any replay and
+the final document and symbol reads. Reducing the result count saves
+hydration work but does not reduce the postings needed to rank correctly.
+
+The scorer merges matching postings in document order and retains compact
+counts while they fit. If they overflow the workspace, it completes the
+frequency count and replays the merge on the same snapshot with the
+remaining read allowance. The best scores stay in a bounded heap.
+Very broad queries can still exhaust a read or workspace bound. The error
+names the resource and suggests a next step. Full inventories cannot be
+reduced by output filters. For `finding_computation`, another computation
+is active and the request can be retried when it finishes.
+
+The ignored database test
+`fuzzy_and_common_word_search_over_three_hundred_thousand_documents`
+publishes 300,000 documents with varied body identifiers and more than
+192 MiB of metadata. With two edits for fuzzy search and a 100-result
+limit, it measured the following cumulative reads. The largest query
+used 62.2% of its byte allowance. Vocabulary size and posting density
+vary by project, so document count alone cannot predict this cost.
+
+| Query | Read bytes | Hits |
+| --- | ---: | ---: |
+| Fuzzy `zzqqxx` | 34,511,724 | 0 |
+| Fuzzy `handler_1_1` | 125,245,636 | 100 |
+| Fuzzy `get_user_id` | 106,710,841 | 100 |
+| BM25 `handler` | 31,788,781 | 100 |
+
+For declaration lookup, `codevetra node gate --kind function` filters by
+kind before preferring exact case and then changed paths. Use a candidate
+ID to avoid repeating an ambiguous lookup.
 
 Vocabulary maps share the configured workspace with live table sort entries or
 sparse replacement data. Old vocabulary keys stream from the bounded encoded

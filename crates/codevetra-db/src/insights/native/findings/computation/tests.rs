@@ -218,7 +218,9 @@ async fn prepared_inventory_holds_one_admission_until_consumed() -> TestResult {
         .ok_or("missing inventory")?;
     assert!(matches!(
         prepare(&fixture.database.clone(), Duration::from_secs(30)).await,
-        Err(StorageError::NativeCapacityExceeded)
+        Err(StorageError::NativeCapacityExceeded {
+            resource: "finding_computation"
+        })
     ));
     drop(prepared);
     assert!(

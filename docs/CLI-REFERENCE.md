@@ -107,6 +107,45 @@ performs its own source check. For fuzzy, intent and semantic find, `freshness`
 describes the observation taken before retrieval. Edits or publications during
 retrieval can supersede that observation before the response arrives.
 
+### Search and native limits
+
+`find --by name --mode fuzzy` compares declaration-name tokens.
+`find --by bm25` ranks matches across names, code and documentation.
+Lexical search, including the lexical channel of `context` and hybrid
+queries, requires 1 to 32 distinct lowercased terms. A compound identifier
+such as `get_user_id` contributes four terms including the whole identifier.
+An out-of-range query fails with `lexical_query_terms`.
+
+Native budget errors name the resource and give a next step without
+echoing the query or checkout path. For `read_bytes`, `read_rows` or
+`lexical_workspace_bytes` in search, try fewer or rarer terms or an exact
+name lookup. For a graph traversal reduce the depth or number of roots.
+Filtering output cannot reduce a required full inventory. If
+`finding_computation` is busy, retry after the active computation finishes.
+See [retrieval limits](PERF-TUNING.md#current-retrieval-limits).
+
+### Selecting a declaration
+
+`codevetra node gate` and `codevetra node --symbol gate` resolve one simple
+or qualified name. `codevetra node gate --kind function` filters by kind
+first. Among the remaining declarations, exact case takes precedence.
+Matching paths in `--scope-changed-paths-file` only break ties among
+equally exact matches. An unrelated path list leaves those matches
+unchanged. The same rules apply to each name in a batch.
+
+**Exit status change.** `codevetra node missing` now exits with status 1.
+Previously a single positional name could succeed with an `unresolved`
+entry. A single ambiguous name also exits with status 1. Multiple
+positional names retain partial results and report missing and ambiguous
+names separately.
+
+Single-name ambiguity errors from `node`, `graph`, `blame`, `tests-for` and
+other exact-symbol commands list candidate IDs, kinds, qualified names,
+relative paths and lines in path, start line and ID order. The 1,024-byte
+message flags shortened labels or omitted candidates with `truncated`.
+Inspect a candidate with `codevetra node --symbol-id <ID>`. Commands
+requiring a name accept a unique qualified name.
+
 ### Worktree scope
 
 On query commands, pass `--scope-changed-paths-file <PATH>` for an LF- or
@@ -125,7 +164,8 @@ Use a named scope file when the query itself consumes stdin, including
 with an implicit stack trace. The CLI rejects competing stdin consumers
 before reading either input. Scoped query output marks returned changed
 files, withholds their source and describes the limits of the indexed
-answer. The request limits, tool coverage and JSON summary are documented
+answer. For `node`, changed paths also break name ties after kind and
+exact case. The request limits, tool coverage and JSON summary are documented
 in [MCP usage](MCP-USAGE.md#querying-an-indexed-checkout-from-a-different-worktree).
 
 ### Index failure reporting
@@ -792,6 +832,12 @@ one-based, columns are zero-based UTF-8 byte offsets, and ranges are half-open.
 Use `--limit` (1–100) and the returned `--after` continuation for references.
 See [the navigation evidence contract](MCP-USAGE.md#cursor-navigation-and-symbol-references)
 for ambiguity, unsupported/coarse evidence, stale-source and continuation rules.
+
+Rust calls through local values can carry `native-rust-local-call` with no
+target. A namesake in another crate receives no caller from that site.
+For a qualified tuple-variant constructor, look up the variant's callers.
+The [Rust resolution rules](v2/EXTRACTION.md#resolution) explain Cargo names
+and how to interpret `implements` edges from inline modules.
 
 Source-bearing `context`, `explore`, `review`, `node`, and `files` commands support
 `--source-reuse offer|reuse|full|reset` with explicit `--known-sources` handles.

@@ -262,9 +262,11 @@ fn endpoint_read_error(error: &codevetra_db::StorageError) -> ToolError {
             ToolErrorCode::Timeout,
             "Worktree scope endpoint lookup reached its native deadline.",
         ),
-        StorageError::NativeCapacityExceeded => safe_error(
+        StorageError::NativeCapacityExceeded { resource } => safe_error(
             ToolErrorCode::Unavailable,
-            "Worktree scope endpoints exceed the native read limit. Request fewer items.",
+            format!(
+                "Worktree scope endpoints exceed the native {resource} limit. Request fewer items."
+            ),
         ),
         _ => ToolError::internal(),
     }

@@ -402,6 +402,14 @@ forward slashes, with no drive prefix, control characters, empty components,
 escapes and duplicates, must fit in 32,768 bytes. A proxied request including
 its other arguments and owner envelope must fit in 65,536 bytes.
 
+For `codevetra_node`, `scope` also affects which declaration a name selects.
+For each name, the tool filters by `kind` if supplied, prefers exact case,
+then prefers matches in `scope.changedPaths` among equally exact candidates.
+For example, asking for `Config` still selects the only `Config` when a
+changed file contains `config`. If two files declare `Config` and only one
+is marked changed, that declaration wins. An empty or unrelated path list
+leaves the candidates unchanged. A symbol ID selects its own declaration.
+
 A matching item carries `"scope":"changed"` and retains its identity and
 location. For a marked record, projection keeps structural metadata and withholds unrecognized text, including nested descriptions, code, commit subjects and generated explanations. Read that path in your worktree for the current source. A withheld
 source window keeps its excerpt coordinates in `sourceRange`. A symbol window
@@ -421,8 +429,9 @@ IDs from its opening generation. Further IDs set `scope.edgeMarkingIncomplete`
 to true and add a notice to the note. A non-symbol or live-overlay ID has no
 indexed endpoint to mark. A concurrent generation change during lookup returns
 `conflict` and asks the caller to repeat the query. A marked item in a list of plain paths becomes
-`{"path":"src/framing.rs","scope":"changed"}`. Ordering and ordinary index
-counts retain their existing meanings. A successful structured response includes a top-level
+`{"path":"src/framing.rs","scope":"changed"}`. Marking results preserves
+their order and index counts. The `node` preference applies before marking.
+A successful structured response includes a top-level
 `scope` summary alongside the evidence, including on an empty result.
 
 ```json
@@ -432,7 +441,9 @@ counts retain their existing meanings. A successful structured response includes
 `changedPathCount` counts distinct declarations. `markedItemCount` counts
 marked records in this response, including nested records and marked edges.
 Only declared paths represented in the results can be identified for local
-reading. Tool errors, cancellations, deadlines and text-only results keep their original response. Omitting `scope` selects the ordinary presentation.
+reading. The marking step leaves errors, cancellations, deadlines and
+text-only results unchanged. Omitting `scope` disables both marking and the
+`node` path preference.
 
 The query tools accept scope, including the read branches of `coverage`,
 `history` and `summaries`. The server rejects it on `status`, `host`,
@@ -607,13 +618,50 @@ from extraction. The warning identifies a project-relative path and line to insp
 A deadline or native read-capacity error includes guidance to retry with a
 narrower scope.
 
+### Search and native limits
+
+In CodeVetra v4, fuzzy `codevetra_find` compares declaration-name tokens.
+BM25 scores all matching documents before returning the requested prefix.
+Lexical queries
+require 1 to 32 distinct lowercased terms, including whole identifiers and
+their split parts. This also applies to the lexical channel in hybrid
+search and `codevetra_context`. Shorten the query on `lexical_query_terms`.
+
+The shared native limit diagnostic uses `structuredContent.error` with
+`code: native_limit_exceeded`, `stage: storage`, the resource in `cause`,
+`retryable` and `nextAction`. Text also names the limit. Query text and
+paths are omitted. Review, diff review, rename, coverage, import and
+dependency audits, layer analysis, drift, symbol issue history and test
+evidence preserve named read limits.
+Partial sections can include `resource` and `retryGuidance`. Context keeps
+its `context_retrieval_failed` diagnostic and names the resource in text.
+
+For `read_bytes`, `read_rows` or `lexical_workspace_bytes` in search, use
+fewer or rarer terms or an exact name. Reduce graph depth or roots for
+traversal limits. Output filters cannot shrink a required inventory.
+`finding_computation` is retryable once the active computation finishes.
+
 ### Node and graph batches
 
-`codevetra_node` accepts either one `symbol` or a batch of up to 20 exact
-`symbols`. A batch preserves every resolvable result, lists missing inputs in
+`codevetra_node` accepts one `symbolId`, one `symbol` or a batch of up to 20
+`symbols`. For example, `{"symbol":"gate","kind":"function"}` (CLI
+`codevetra node gate --kind function`) selects a function even if a type
+alias has the same name. Name resolution checks
+simple and qualified names, applies the optional `kind` filter, prefers
+exact case, then uses `scope.changedPaths` to break ties. These choices
+precede the result limit. A single missing name fails with `not_found`.
+A single ambiguous name returns an `invalid_arguments`
+error with candidate IDs, kinds, qualified names, project-relative paths
+and lines ordered by path, start line and ID. The 1,024-byte message marks
+omitted rows or shortened labels with `truncated`. Inspect a returned
+`symbolId` with `codevetra_node`. Other single-name lookups, including
+`codevetra_graph`, `codevetra_blame` and `codevetra_tests_for`, return
+the same candidate fields on ambiguity. Use a unique qualified name for
+name-only inputs. Graph endpoints also accept IDs.
+
+A batch preserves every resolvable result, lists missing inputs in
 `unresolved`, and lists each ambiguous input in `ambiguous` with up to ten
-candidate identities and an explicit `truncated` flag. A single-symbol request
-continues to fail closed when its name is ambiguous.
+candidate identities and an explicit `truncated` flag.
 
 Traversal `codevetra_graph` batches use the same bounded candidate diagnostics
 and retain every uniquely resolved root. `resolutionState` is `complete` or
@@ -804,6 +852,13 @@ legacy/SCIP anchors retain their precision and represented site count and never
 identify a cursor token by containment alone. Ambiguous resolution returns its
 candidate definitions without starting a reference query. Whitespace/comments
 have no exact occurrence; an enclosing function is never a replacement target.
+
+For Rust, `native-rust-local-call` in an occurrence's `resolution_provenance`
+means a local value such as a closure shadows an item with the same name.
+The occurrence has no declaration target, so a callers query on that item
+omits the local call. For a resolved `Anchor::Symbol(id)` constructor, query
+the `Symbol` variant for callers. See [Rust resolution](v2/EXTRACTION.md#resolution)
+for Cargo names and trait implementation ownership.
 
 `navigate implementation` follows indexed `implements` and `overrides`
 relationships, preserving confidence and provenance. Without those relationships

@@ -100,10 +100,14 @@ mod admin_arguments;
 mod argument_guidance;
 #[cfg(test)]
 mod argument_guidance_tests;
+mod budget_error;
+use budget_error::internal_error;
 mod decision_accounting;
 mod mapped_paths;
 mod native_maintenance;
 mod native_reads;
+mod node_resolution;
+use node_resolution::resolve_node_records;
 mod position_tools;
 mod rocks;
 mod source_reuse;
@@ -477,11 +481,11 @@ CodeVetra is generation-scoped evidence over per-project RocksDB, code-aware BM2
 
 - Project generation, counts, freshness, or job readiness: `codevetra_status`.
 - Route an unfamiliar bug, feature, refactor, architecture, docs, or test task: `codevetra_context`.
-- Find an exact qualified name, path, reference, BM25 result, or hybrid result: `codevetra_find`.
+- Find an exact qualified name, path, reference, fuzzy name, BM25 result or hybrid result with `codevetra_find`. Lexical search accepts 1 to 32 distinct terms including identifier parts. For a named read limit try fewer or rarer terms, or exact name lookup.
 - Discover typed routes, commands, MCP tools, CLI declarations, and public API boundaries: `codevetra_entry_points`.
 - List files by directory/language: `codevetra_files`.
 - Resolve symbols overlapping a diff hunk or source range: `codevetra_at_range`.
-- Inspect one exact symbol and a bounded live-source excerpt: `codevetra_node`.
+- Use `codevetra_node` to inspect a symbol with bounded live source. It filters by `kind`, prefers exact case, then breaks ties with `scope.changedPaths`. Inspect any ambiguous symbol with a listed `symbolId`.
 - Callers, callees, symmetric/reverse blast radius, exact edge filtering, shortest dependency paths, and stored-vector peers: `codevetra_graph` (`direction: path` plus `toSymbolId`, or `direction: similar` with model/score provenance).
 - Select tests through reverse structural impact: `codevetra_affected`.
 - Review committed, staged, unstaged, and untracked changes against a ref: `codevetra_review`.
@@ -1690,6 +1694,7 @@ struct ContextHandoffEvidence<'context, 'input> {
 }
 
 struct ParsedNode {
+    kind: Option<codevetra_domain::SymbolKind>,
     requested: Vec<String>,
     batch: bool,
     omitted_by_low_tokens: usize,
@@ -1727,7 +1732,7 @@ struct NodeResolution {
     deduplicated: usize,
 }
 
-enum NodeBatchNameResolution {
+enum NodeNameResolution {
     Resolved(Box<CurrentSymbolRecord>),
     Unresolved,
     Ambiguous {
@@ -6440,13 +6445,16 @@ fn digest_storage_section<T: Serialize>(
                 }
             }),
         )),
-        Err(_) => Ok(DigestSection::failed(
+        Err(error) => Ok(DigestSection::failed(
             fallback,
-            json!({
-                "state": "unavailable",
-                "stage": stage,
-                "errorCode": "digest_section_unavailable"
-            }),
+            budget_error::section(
+                &error,
+                json!({
+                    "state": "unavailable",
+                    "stage": stage,
+                    "errorCode": "digest_section_unavailable"
+                }),
+            ),
         )),
     }
 }
@@ -6458,6 +6466,9 @@ fn digest_retrieval_section<T: Serialize>(
 ) -> Result<DigestSection, ToolError> {
     match result {
         Ok(value) => DigestSection::ready(value),
+        Err(RetrievalError::Storage(error)) => {
+            digest_storage_section::<T>(stage, Err(error), fallback)
+        }
         Err(_) => Ok(DigestSection::failed(
             fallback,
             json!({
@@ -7132,7 +7143,7 @@ impl FindPrimitiveTools<'_> {
                     .map_err(|_| invalid_arguments())?,
             )
             .await
-            .map_err(internal_error)?;
+            .map_err(budget_error::lexical_error)?;
         if low_tokens {
             return fresh_json_result_with_compaction(
                 request.freshness,
@@ -7302,7 +7313,7 @@ impl FindNameTools<'_> {
                 edit_distance,
             ))
             .await
-            .map_err(internal_error)?;
+            .map_err(budget_error::lexical_error)?;
         let rows = hydrate_find_name_rows(FindNameHydration {
             handler: self,
             project_id: branch.project_id,
@@ -7414,7 +7425,7 @@ impl FindNameTools<'_> {
                     .map_err(|_| invalid_arguments())?,
             )
             .await
-            .map_err(internal_error)?;
+            .map_err(budget_error::lexical_error)?;
         let rows = hydrate_find_name_rows(FindNameHydration {
             handler: self,
             project_id: branch.project_id,
@@ -8595,10 +8606,10 @@ impl GraphTools<'_> {
                 ));
             }
             if batch && SymbolId::parse(requested).is_err() {
-                match resolve_node_batch_name(self, project_id, requested).await? {
-                    NodeBatchNameResolution::Resolved(symbol) => roots.push(symbol.symbol_id().clone()),
-                    NodeBatchNameResolution::Unresolved => diagnostics.unresolved.push(json!({"requested": requested, "reason": "symbol_not_found"})),
-                    NodeBatchNameResolution::Ambiguous { candidates, truncated } => diagnostics.ambiguous.push(json!({
+                match resolve_exact_name(self, project_id, requested).await? {
+                    NodeNameResolution::Resolved(symbol) => roots.push(symbol.symbol_id().clone()),
+                    NodeNameResolution::Unresolved => diagnostics.unresolved.push(json!({"requested": requested, "reason": "symbol_not_found"})),
+                    NodeNameResolution::Ambiguous { candidates, truncated } => diagnostics.ambiguous.push(json!({
                         "requested": requested,
                         "candidates": candidates.iter().map(node_ambiguous_candidate).collect::<Vec<_>>(),
                         "truncated": truncated,
@@ -9335,9 +9346,11 @@ fn hotspot_storage_error(error: &StorageError) -> ToolError {
             ToolErrorCode::Timeout,
             "CodeVetra hotspot inventory did not finish before its native deadline; retry the read",
         ),
-        StorageError::NativeCapacityExceeded => safe_error(
+        StorageError::NativeCapacityExceeded { resource } => safe_error(
             ToolErrorCode::Unavailable,
-            "CodeVetra hotspot inventory exceeded its bounded native read or workspace allowance for this graph",
+            format!(
+                "CodeVetra hotspot inventory exceeded its native {resource} limit. Narrowing the query cannot reduce the required inventory."
+            ),
         ),
         StorageError::CurrentGenerationChanged => safe_error(
             ToolErrorCode::Conflict,
@@ -11131,7 +11144,7 @@ fn risk_storage_lens_failure(stage: &'static str, limit: u16, error: &StorageErr
             "limit": limit,
             "retryGuidance": "retry with a narrower pathFilter or smaller topN",
         }),
-        _ => risk_lens_unavailable(stage, limit),
+        _ => budget_error::section(error, risk_lens_unavailable(stage, limit)),
     }
 }
 
@@ -11159,19 +11172,24 @@ fn risk_storage_lens_value<T: Serialize>(
 fn risk_layer_findings(
     input: RiskLayerFindingsInput<'_>,
 ) -> Result<RiskLayerFindingsOutput, ToolError> {
-    let (findings, status) = if let Ok(layers) = input.layers {
-        let violations = layers
-            .into_violations()
-            .into_iter()
-            .map(layer_finding_value)
-            .collect::<Result<Vec<_>, _>>()?;
-        let status = risk_lens_ready(input.top_n, violations.len());
-        (violations, status)
-    } else {
-        (
-            Vec::new(),
-            risk_lens_unavailable("layer_analysis", input.top_n),
-        )
+    let (findings, status) = match input.layers {
+        Ok(layers) => {
+            let violations = layers
+                .into_violations()
+                .into_iter()
+                .map(layer_finding_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            let status = risk_lens_ready(input.top_n, violations.len());
+            (violations, status)
+        }
+        Err(error) => {
+            let budget = match error {
+                LayerAnalysisError::Budget(budget) => Some(budget),
+                _ => None,
+            };
+            let status = risk_lens_unavailable("layer_analysis", input.top_n);
+            (Vec::new(), budget_error::budget_section(budget, status))
+        }
     };
     let mut findings = filter_layer_findings(
         findings,
@@ -12313,27 +12331,14 @@ async fn resolve_unique_symbol(
     project_id: &ProjectId,
     requested_name: &str,
 ) -> Result<CurrentSymbolRecord, ToolError> {
-    let mut matches = handler
-        .retrieval
-        .exact_name(
-            project_id,
-            ExactTextQuery::new(requested_name, 2).map_err(|_| invalid_arguments())?,
-        )
-        .await
-        .map_err(internal_error)?;
-    if matches.is_empty() {
-        return Err(safe_error(
-            ToolErrorCode::NotFound,
-            "Symbol was not found in the current generation",
-        ));
+    match resolve_exact_name(handler, project_id, requested_name).await? {
+        NodeNameResolution::Resolved(symbol) => Ok(*symbol),
+        NodeNameResolution::Unresolved => Err(node_symbol_not_found_error()),
+        NodeNameResolution::Ambiguous {
+            candidates,
+            truncated,
+        } => Err(node_resolution::ambiguity_error(&candidates, truncated)),
     }
-    if matches.len() > 1 {
-        return Err(safe_error(
-            ToolErrorCode::InvalidArguments,
-            "Symbol name is ambiguous; use its exact qualified name",
-        ));
-    }
-    matches.pop().ok_or_else(ToolError::internal)
 }
 
 impl SummaryReviewTools<'_> {
@@ -16797,9 +16802,10 @@ async fn status_database_storage(handler: &CodeVetraMcpHandler) -> Value {
         Ok(report) => {
             json!({"state":"ready","storage":"rocksdb","native":report,"humanReadable":{"files":format_binary_bytes(report.file_bytes)},"detailCommand":"codevetra db usage --project-path <path>"})
         }
-        Err(error) => {
-            json!({"state":"unavailable","reason":if matches!(error,StorageError::StatementTimeout {..}) {"timeout"} else {"storage_error"}})
-        }
+        Err(error) => budget_error::section(
+            &error,
+            json!({"state":"unavailable","reason":if matches!(error,StorageError::StatementTimeout {..}) {"timeout"} else {"storage_error"}}),
+        ),
     }
 }
 
@@ -16817,16 +16823,19 @@ fn status_biomarker_stats_pending() -> Value {
 }
 
 fn status_biomarker_stats_unavailable(error: &StorageError) -> Value {
-    json!({
-        "state": "unavailable",
-        "reason": if matches!(error, StorageError::StatementTimeout { .. }) {
-            "timeout"
-        } else {
-            "database_error"
-        },
-        "detailTool": BIOMARKERS_TOOL,
-        "currentGenerationFenced": true
-    })
+    budget_error::section(
+        error,
+        json!({
+            "state": "unavailable",
+            "reason": if matches!(error, StorageError::StatementTimeout { .. }) {
+                "timeout"
+            } else {
+                "database_error"
+            },
+            "detailTool": BIOMARKERS_TOOL,
+            "currentGenerationFenced": true
+        }),
+    )
 }
 
 async fn load_status_rollups(request: StatusRollupRequest<'_>) -> Result<Value, ToolError> {
@@ -17142,7 +17151,13 @@ fn parse_node_arguments(arguments: &Map<String, Value>) -> Result<ParsedNode, To
     if !include_code && (arguments.contains_key("lineOffset") || line_limit.is_some()) {
         return Err(invalid_arguments());
     }
+    let kind = optional_bounded_text(arguments, "kind", FIND_FILTER_MAXIMUM_BYTES)?
+        .map(|name| {
+            codevetra_domain::SymbolKind::from_stable_str(name).ok_or_else(invalid_arguments)
+        })
+        .transpose()?;
     Ok(ParsedNode {
+        kind,
         requested,
         batch,
         omitted_by_low_tokens,
@@ -17168,86 +17183,13 @@ fn parse_node_arguments(arguments: &Map<String, Value>) -> Result<ParsedNode, To
     })
 }
 
-async fn resolve_node_records(
-    request: NodeResolutionRequest<'_>,
-) -> Result<NodeResolution, ToolError> {
-    let mut records = Vec::new();
-    let mut unresolved = Vec::new();
-    let mut ambiguous = Vec::new();
-    let mut seen = BTreeSet::new();
-    for requested in &request.parsed.requested {
-        if request.cancellation.is_cancelled() {
-            return Err(safe_error(
-                ToolErrorCode::Unavailable,
-                "CodeVetra request was cancelled",
-            ));
-        }
-        let resolved = if let Ok(symbol_id) = SymbolId::parse(requested) {
-            request
-                .handler
-                .runtime
-                .database()
-                .current_symbols_by_ids(CurrentSymbolSetLookup::new(
-                    request.project_id,
-                    request.generation.generation_id(),
-                    std::slice::from_ref(&symbol_id),
-                ))
-                .await
-                .map_err(internal_error)?
-                .into_iter()
-                .next()
-                .ok_or_else(node_symbol_not_found_error)
-        } else if request.parsed.batch {
-            match resolve_node_batch_name(request.handler, request.project_id, requested).await? {
-                NodeBatchNameResolution::Resolved(symbol) => Ok(*symbol),
-                NodeBatchNameResolution::Unresolved => Err(node_symbol_not_found_error()),
-                NodeBatchNameResolution::Ambiguous {
-                    candidates,
-                    truncated,
-                } => {
-                    ambiguous.push(json!({
-                        "requested": requested,
-                        "candidates": candidates
-                            .iter()
-                            .map(node_ambiguous_candidate)
-                            .collect::<Vec<_>>(),
-                        "truncated": truncated,
-                    }));
-                    continue;
-                }
-            }
-        } else {
-            resolve_unique_symbol(request.handler, request.project_id, requested).await
-        };
-        match resolved {
-            Ok(symbol) if seen.insert(symbol.symbol_id().clone()) => {
-                records.push((requested.clone(), symbol));
-            }
-            Ok(_) => {}
-            Err(error) if request.parsed.batch && error.code() == ToolErrorCode::NotFound => {
-                unresolved.push(json!({
-                    "requested": requested,
-                    "error": error.wire_message(),
-                }));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(NodeResolution {
-        records,
-        unresolved,
-        ambiguous,
-        deduplicated: seen.len(),
-    })
-}
-
-async fn resolve_node_batch_name(
+async fn resolve_exact_name(
     handler: &CodeVetraMcpHandler,
     project_id: &ProjectId,
     requested: &str,
-) -> Result<NodeBatchNameResolution, ToolError> {
+) -> Result<NodeNameResolution, ToolError> {
     let query_limit = NODE_AMBIGUOUS_CANDIDATE_LIMIT.saturating_add(1);
-    let mut matches = handler
+    let matches = handler
         .retrieval
         .exact_name(
             project_id,
@@ -17255,20 +17197,26 @@ async fn resolve_node_batch_name(
         )
         .await
         .map_err(internal_error)?;
-    match matches.len() {
-        0 => Ok(NodeBatchNameResolution::Unresolved),
-        1 => matches
-            .pop()
-            .map(Box::new)
-            .map(NodeBatchNameResolution::Resolved)
-            .ok_or_else(ToolError::internal),
-        _ => {
-            let truncated = matches.len() > usize::from(NODE_AMBIGUOUS_CANDIDATE_LIMIT);
-            matches.truncate(usize::from(NODE_AMBIGUOUS_CANDIDATE_LIMIT));
-            Ok(NodeBatchNameResolution::Ambiguous {
-                candidates: matches,
-                truncated,
-            })
+    NodeNameResolution::from_matches(matches)
+}
+
+impl NodeNameResolution {
+    fn from_matches(mut matches: Vec<CurrentSymbolRecord>) -> Result<Self, ToolError> {
+        match matches.len() {
+            0 => Ok(Self::Unresolved),
+            1 => matches
+                .pop()
+                .map(Box::new)
+                .map(Self::Resolved)
+                .ok_or_else(ToolError::internal),
+            _ => {
+                let truncated = matches.len() > usize::from(NODE_AMBIGUOUS_CANDIDATE_LIMIT);
+                matches.truncate(usize::from(NODE_AMBIGUOUS_CANDIDATE_LIMIT));
+                Ok(Self::Ambiguous {
+                    candidates: matches,
+                    truncated,
+                })
+            }
         }
     }
 }
@@ -17607,6 +17555,7 @@ async fn node_tool(
         &[
             "symbolId",
             "symbol",
+            "kind",
             "symbols",
             "code",
             "detail",
@@ -19732,7 +19681,7 @@ fn blame_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Tool
             "type": "string",
             "minLength": 1,
             "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES,
-            "description": "Exact symbol name for a bounded git log -L timeline. Mutually exclusive with file/startLine."
+            "description": "Exact symbol name for a bounded git log -L timeline. Ambiguity lists candidate IDs and locations. Mutually exclusive with file/startLine."
         },
         "limit": {
             "type": "integer",
@@ -19791,7 +19740,7 @@ fn changed_since_definition(
 fn context_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
         "sourceDetail": {"type":"string","enum":["adaptive","full","focused","outline"],"description":"Body allocation by resolved task identities, with explicit omitted ranges and JSON-byte accounting. Existing code/summary/lowTokens suppression still applies."},
-        "task": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES},
+        "task": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "Lexical retrieval accepts 1 to 32 distinct terms including identifier parts. Shorten the task on lexical_query_terms."},
         "query": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "Compatibility alias for task."},
         "maxNodes": {"type": "integer", "minimum": 1, "maximum": GRAPH_MAXIMUM_NODES, "default": 20, "description": "Bound returned evidence, affected tests, source windows, and graph traversal without shrinking the intent-specific lexical/semantic candidate window."},
         "code": {"type": "boolean", "description": "Include bounded fresh source windows for the strongest evidence (default true outside low-token, plan, and handoff modes)."},
@@ -19875,8 +19824,8 @@ fn explore_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, To
 fn find_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolContractError> {
     let schema = json!({
         "by": {"type": "string", "enum": ["name", "content", "env", "sql", "build", "path", "reference", "bm25", "hybrid", "auto"], "description": "v1 axes name/content/env/sql plus additive build-context reads and explicit v2 exact-path/reference/BM25/hybrid routes."},
-        "query": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "Exact-name mode also accepts quote-aware kind:/lang:/language:/path:/name:/sig:/signature:/callers-of:/callees-of:/depends-on:/centrality:/sort: qualifiers. Unknown or invalid qualifiers remain free text."},
-        "mode": {"type": "string", "enum": ["exact", "fuzzy", "semantic", "intent"], "description": "Name axis only. Exact checks freshness after reading the returned page on each attempt. Fuzzy, semantic and intent report the source check taken before retrieval."},
+        "query": {"type": "string", "minLength": 1, "maxLength": CONTEXT_QUERY_MAXIMUM_BYTES, "description": "Exact-name mode also accepts quote-aware kind:/lang:/language:/path:/name:/sig:/signature:/callers-of:/callees-of:/depends-on:/centrality:/sort: qualifiers. Unknown or invalid qualifiers remain free text. BM25, fuzzy and intent search accept 1 to 32 distinct tokens, including identifier parts. For read or workspace limits try fewer or rarer terms."},
+        "mode": {"type": "string", "enum": ["exact", "fuzzy", "semantic", "intent"], "description": "Name axis only. Exact checks freshness after reading the returned page on each attempt. Fuzzy compares declaration-name tokens within one or two edits. Fuzzy, semantic and intent report the source check taken before retrieval."},
         "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES, "description": "Semantic name mode only: find stored-vector peers of one exact symbol."},
         "kind": {"type": "string", "enum": [
             "file", "module", "class", "struct", "union", "interface", "trait", "protocol",
@@ -20261,6 +20210,11 @@ fn node_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
     let schema = json!({
         "symbolId": {"type": "string", "minLength": 1, "maxLength": 64},
         "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
+        "kind": {
+            "type": "string",
+            "enum": codevetra_domain::SymbolKind::ALL.map(codevetra_domain::SymbolKind::as_str),
+            "description": "Restrict declarations to one symbol kind, such as function or type_alias, before resolving names."
+        },
         "symbols": {
             "type": "array",
             "minItems": 1,
@@ -20293,7 +20247,7 @@ fn node_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, ToolC
     });
     read_definition(ReadDefinition {
         name: NODE_TOOL,
-        description: "Resolve one symbol ID/name or up to 20 exact names, deduplicate matches, and return PageRank plus generation-fenced issue history and optional sampled betweenness, freshness-gated preview/full source, callers, callees, code-health findings, and affected tests. Batch requests preserve resolvable results and report bounded per-input unresolved and ambiguous candidate entries. Low-token batches cap at eight with explicit omission; stale live-source requests are never confused with indexed source.",
+        description: "Resolve one symbol ID/name or up to 20 names. Filter by kind, then prefer exact case before breaking ties with scope.changedPaths. A single missing or ambiguous name fails (CLI exit 1). Ambiguity lists candidate IDs and locations. Deduplicate matches and return PageRank plus generation-fenced issue history and optional sampled betweenness, freshness-gated preview/full source, callers, callees, code-health findings, and affected tests. Batches keep partial results and report missing and ambiguous names. Low-token batches cap at eight with explicit omission.",
         schema,
         required: &[],
         annotations,
@@ -20424,7 +20378,7 @@ fn graph_definition(annotations: ToolAnnotations) -> Result<ToolDefinition, Tool
     });
     read_definition(ReadDefinition {
         name: GRAPH_TOOL,
-        description: "Resolve names or UUIDs (including bounded batches), then traverse callers, callees, both directions, reverse impact, shortest paths, or model-scoped semantic neighbors. via.from/to are traversal order; via.edge_source_symbol_id/edge_target_symbol_id retain stored edge direction. Exact edge/site/confidence provenance, PageRank ordering, optional sampled betweenness on node inspection, roles, tests, compact projection, and every truncation bound remain explicit.",
+        description: "Resolve names or UUIDs (including bounded batches), then traverse callers, callees, both directions, reverse impact, shortest paths, or model-scoped semantic neighbors. Ambiguity lists candidate IDs and locations. Reduce depth or roots for traversal read limits. via.from/to are traversal order; via.edge_source_symbol_id/edge_target_symbol_id retain stored edge direction. Exact edge/site/confidence provenance, PageRank ordering, optional sampled betweenness on node inspection, roles, tests, compact projection, and every truncation bound remain explicit.",
         schema,
         required: &[],
         annotations,
@@ -20464,7 +20418,7 @@ fn test_tool_definition(
         ),
         TestToolDefinitionKind::TestsFor => (
             TESTS_FOR_TOOL,
-            "Find tests for exactly one symbol or a non-empty changed-file set. Symbol mode resolves an unambiguous exact name and walks reverse structural impact. Files mode uses a bounded native graph traversal rooted at every symbol in every matched file, returns complete dependent/test counts, language-aware test classification or a safe glob override, and explicit unmatched-path, barrel-fanout, and truncation evidence.",
+            "Find tests for exactly one symbol or a non-empty changed-file set. Symbol mode resolves an unambiguous exact name and walks reverse structural impact. Ambiguity lists candidate IDs and locations. Files mode uses a bounded native graph traversal rooted at every symbol in every matched file, returns complete dependent/test counts, language-aware test classification or a safe glob override, and explicit unmatched-path, barrel-fanout, and truncation evidence.",
             json!({
                 "symbol": {"type": "string", "minLength": 1, "maxLength": CONTEXT_ANCHOR_MAXIMUM_BYTES},
                 "files": {
@@ -26039,10 +25993,6 @@ fn stale_index_error() -> ToolError {
     )
 }
 
-fn internal_error<T>(_error: T) -> ToolError {
-    ToolError::internal()
-}
-
 fn status_phase_error(
     phase: &'static str,
     started: std::time::Instant,
@@ -26050,6 +26000,14 @@ fn status_phase_error(
 ) -> ToolError {
     let (code, reason) = match error {
         StorageError::StatementTimeout { .. } => (ToolErrorCode::Timeout, "deadline"),
+        StorageError::NativeCapacityExceeded { resource } => {
+            return safe_error(
+                ToolErrorCode::Unavailable,
+                format!(
+                    "CodeVetra status phase {phase} exceeded {resource}. Narrowing the query cannot reduce this status read."
+                ),
+            );
+        }
         StorageError::CurrentGenerationChanged => (ToolErrorCode::Conflict, "generation_changed"),
         StorageError::CorruptStoredValue { .. } => {
             (ToolErrorCode::Unavailable, "invalid_stored_value")
@@ -26092,6 +26050,7 @@ fn chat_error(error: ChatError) -> ToolError {
 
 fn coverage_error(error: CoverageError) -> ToolError {
     match error {
+        CoverageError::Budget(budget) => internal_error(budget),
         CoverageError::InvalidOptions
         | CoverageError::ReportTooLarge
         | CoverageError::InvalidReport => invalid_arguments(),
@@ -26119,6 +26078,7 @@ fn coverage_error(error: CoverageError) -> ToolError {
 
 fn dependency_audit_error(error: DependencyAuditError) -> ToolError {
     match error {
+        DependencyAuditError::Budget(budget) => internal_error(budget),
         DependencyAuditError::InvalidManifest
         | DependencyAuditError::WorkspaceLimit
         | DependencyAuditError::InvalidWorkspacePattern => safe_error(
@@ -26138,6 +26098,7 @@ fn dependency_audit_error(error: DependencyAuditError) -> ToolError {
 }
 
 enum EvidenceFailure {
+    Budget(codevetra_db::NativeBudgetError),
     IgnoreMarkerTooLarge(codevetra_agent::IgnoreMarkerLimit),
     InvalidArguments,
     NotReady(&'static str),
@@ -26148,6 +26109,7 @@ enum EvidenceFailure {
 impl From<FileDriftError> for EvidenceFailure {
     fn from(error: FileDriftError) -> Self {
         match error {
+            FileDriftError::Budget(budget) => Self::Budget(budget),
             FileDriftError::IgnoreMarkerTooLarge(marker) => Self::IgnoreMarkerTooLarge(marker),
             FileDriftError::InvalidOptions => Self::InvalidArguments,
             FileDriftError::NotIndexed => {
@@ -26166,6 +26128,7 @@ impl From<FileDriftError> for EvidenceFailure {
 
 fn evidence_operation_error(error: impl Into<EvidenceFailure>) -> ToolError {
     match error.into() {
+        EvidenceFailure::Budget(budget) => internal_error(budget),
         EvidenceFailure::IgnoreMarkerTooLarge(marker) => ignore_marker_limit_error(&marker),
         EvidenceFailure::InvalidArguments => invalid_arguments(),
         EvidenceFailure::NotReady(message) => safe_error(ToolErrorCode::NotReady, message),
@@ -26233,6 +26196,7 @@ fn issue_history_index_error(error: IssueHistoryIndexError) -> ToolError {
 impl From<ImportAuditError> for EvidenceFailure {
     fn from(error: ImportAuditError) -> Self {
         match error {
+            ImportAuditError::Budget(budget) => Self::Budget(budget),
             ImportAuditError::NotIndexed => Self::NotReady(NO_PUBLISHED_INDEX),
             ImportAuditError::InvalidOptions => Self::InvalidArguments,
             ImportAuditError::SourceChanged
@@ -26267,6 +26231,7 @@ fn import_audit_error(error: ImportAuditError, allow_stale: bool) -> ToolError {
 
 fn rename_plan_error(error: RenamePlanError, allow_stale: bool) -> ToolError {
     match error {
+        RenamePlanError::Budget(budget) => internal_error(budget),
         RenamePlanError::InvalidOptions => invalid_arguments(),
         RenamePlanError::SourceChanged | RenamePlanError::GenerationChanged if !allow_stale => {
             stale_index_error()
@@ -26312,6 +26277,14 @@ fn similar_error(error: &RetrievalError) -> ToolError {
             ToolErrorCode::NotReady,
             "Semantic symbol neighbors are not ready for this generation and model",
         ),
+        RetrievalError::Storage(StorageError::NativeCapacityExceeded { resource })
+        | RetrievalError::Semantic(SemanticStorageError::NativeCapacityExceeded { resource }) => {
+            internal_error(budget_error::Failure::Limit(resource))
+        }
+        RetrievalError::Storage(StorageError::StatementTimeout { operation })
+        | RetrievalError::Semantic(SemanticStorageError::StatementTimeout { operation }) => {
+            internal_error(budget_error::Failure::Deadline(operation))
+        }
         RetrievalError::Storage(_) | RetrievalError::Semantic(_) => ToolError::internal(),
     }
 }
@@ -26338,9 +26311,11 @@ fn source_search_error(error: SourceSearchError) -> ToolError {
             ToolErrorCode::Timeout,
             "Source search deadline reached. Narrow the search with pathFilter (--path-filter).",
         ),
-        SourceSearchError::ReadCapacity => safe_error(
+        SourceSearchError::ReadCapacity { resource } => safe_error(
             ToolErrorCode::NotReady,
-            "Native source search read capacity reached. Narrow the search with pathFilter (--path-filter).",
+            format!(
+                "Native source search {resource} limit reached. Narrow the search with pathFilter (--path-filter)."
+            ),
         ),
         SourceSearchError::GenerationChanged => safe_error(
             ToolErrorCode::Conflict,
@@ -26382,6 +26357,7 @@ fn source_compare_error(error: SourceCompareError) -> ToolError {
 impl From<TestEvidenceError> for EvidenceFailure {
     fn from(error: TestEvidenceError) -> Self {
         match error {
+            TestEvidenceError::Budget(budget) => Self::Budget(budget),
             TestEvidenceError::InvalidOptions => Self::InvalidArguments,
             TestEvidenceError::NotIndexed => {
                 Self::NotReady("Test-name evidence requires a published project generation")
@@ -26405,6 +26381,7 @@ fn test_evidence_error(error: TestEvidenceError) -> ToolError {
 
 fn review_error(error: ReviewError) -> ToolError {
     match error {
+        ReviewError::Budget(budget) => internal_error(budget),
         ReviewError::InvalidRef | ReviewError::InvalidOptions => invalid_arguments(),
         ReviewError::GitRefNotFound => {
             safe_error(ToolErrorCode::NotFound, "Git comparison ref was not found")
@@ -26428,6 +26405,7 @@ fn review_error(error: ReviewError) -> ToolError {
 
 fn diff_review_error(error: DiffReviewError) -> ToolError {
     match error {
+        DiffReviewError::Budget(budget) => internal_error(budget),
         DiffReviewError::InvalidOptions | DiffReviewError::InvalidDiff => invalid_arguments(),
         DiffReviewError::DiffTooLarge => safe_error(
             ToolErrorCode::InvalidArguments,
@@ -26553,8 +26531,8 @@ fn context_failure_error(stage: RetrievalFailureStage, cause: RetrievalFailureCa
         RetrievalFailureCause::InvalidRequest => {
             "Check the request bounds and supported argument combinations"
         }
-        RetrievalFailureCause::NativeCapacityExceeded => {
-            "Narrow the query or reduce its scope; this bounded-capacity result does not imply the store is unavailable"
+        RetrievalFailureCause::NativeCapacityExceeded { resource } => {
+            budget_error::advice(resource)
         }
         RetrievalFailureCause::NativeRecordInvalid
         | RetrievalFailureCause::CandidateMetadataInvalid
@@ -26563,6 +26541,12 @@ fn context_failure_error(stage: RetrievalFailureStage, cause: RetrievalFailureCa
         | RetrievalFailureCause::InvalidEvidence => {
             "Check status and read-only doctor; report this code, stage and cause with the generation identity; reindex only after diagnosis"
         }
+    };
+    let resource = match cause {
+        RetrievalFailureCause::NativeCapacityExceeded { resource } => {
+            format!(", resource={resource}")
+        }
+        _ => String::new(),
     };
     let diagnostic = ToolErrorDiagnostic {
         code: "context_retrieval_failed",
@@ -26578,7 +26562,7 @@ fn context_failure_error(stage: RetrievalFailureStage, cause: RetrievalFailureCa
             ToolErrorCode::Unavailable
         },
         format!(
-            "context_retrieval_failed: stage={}, cause={}, retryable={}; {next_action}",
+            "context_retrieval_failed: stage={}, cause={}{resource}, retryable={}; {next_action}",
             stage.as_str(),
             cause.as_str(),
             cause.retryable()
@@ -26697,9 +26681,14 @@ fn biomarker_refresh_storage_error(error: StorageError) -> ToolError {
             ToolErrorCode::Timeout,
             "biomarker_refresh_timeout: retry biomarkers-refresh with a larger bounded databaseQueryTimeoutMs value (legacy timeoutMs is also accepted)",
         ),
-        StorageError::NativeCapacityExceeded => safe_error(
+        error @ StorageError::NativeCapacityExceeded {
+            resource: "finding_computation",
+        } => internal_error(error),
+        StorageError::NativeCapacityExceeded { resource } => safe_error(
             ToolErrorCode::Unavailable,
-            "biomarker_refresh_capacity_exceeded: native read or workspace capacity was exhausted; a complete biomarker result was not published",
+            format!(
+                "biomarker_refresh_capacity_exceeded: native {resource} limit reached. Narrowing the query cannot reduce the complete refresh. No result was published."
+            ),
         ),
         StorageError::CurrentGenerationChanged => safe_error(
             ToolErrorCode::Conflict,
@@ -26752,6 +26741,8 @@ impl CodeVetraMcpHandler {
 
 #[cfg(test)]
 mod tests {
+    mod search;
+
     #[test]
     fn hotspots_name_missing_churn_and_typed_inventory_failures() {
         let empty = serde_json::Map::new();
@@ -26775,7 +26766,9 @@ mod tests {
         assert_eq!(super::hotspot_history(true, &query).state, "ready");
         for (error, code) in [
             (
-                codevetra_db::StorageError::NativeCapacityExceeded,
+                codevetra_db::StorageError::NativeCapacityExceeded {
+                    resource: "read_bytes",
+                },
                 super::ToolErrorCode::Unavailable,
             ),
             (
@@ -26872,7 +26865,9 @@ mod tests {
                 RetrievalFailureCause::StorageUnavailable,
                 RetrievalFailureCause::InvalidRequest,
                 RetrievalFailureCause::InvalidEvidence,
-                RetrievalFailureCause::NativeCapacityExceeded,
+                RetrievalFailureCause::NativeCapacityExceeded {
+                    resource: "read_bytes",
+                },
                 RetrievalFailureCause::NativeRecordInvalid,
                 RetrievalFailureCause::CandidateMetadataInvalid,
                 RetrievalFailureCause::CandidateRankingInvalid,
@@ -27278,7 +27273,9 @@ mod tests {
     fn biomarker_refresh_failures_preserve_safe_categories_without_storage_details() {
         for (error, code, prefix) in [
             (
-                StorageError::NativeCapacityExceeded,
+                StorageError::NativeCapacityExceeded {
+                    resource: "read_bytes",
+                },
                 ToolErrorCode::Unavailable,
                 "biomarker_refresh_capacity_exceeded:",
             ),

@@ -39,12 +39,7 @@ impl crate::ProjectRuntime {
         let Some(project) = project else {
             return Ok(verified);
         };
-        let Some(generation) = self
-            .database
-            .current_generation_record(project)
-            .await
-            .map_err(|_| DiffReviewError::RetrievalUnavailable)?
-        else {
+        let Some(generation) = self.database.current_generation_record(project).await? else {
             return Ok(verified);
         };
         verified.generation = Some(generation.generation_id().clone());
@@ -64,8 +59,7 @@ impl crate::ProjectRuntime {
                     generation.generation_id(),
                     path,
                 ))
-                .await
-                .map_err(|_| DiffReviewError::RetrievalUnavailable)?;
+                .await?;
             let Some(indexed) = indexed else {
                 continue;
             };
@@ -181,11 +175,7 @@ pub(super) async fn require_current(
     project: &ProjectId,
     coordinates: &VerifiedCoordinates,
 ) -> Result<(), DiffReviewError> {
-    let current = runtime
-        .database
-        .current_generation_record(project)
-        .await
-        .map_err(|_| DiffReviewError::RetrievalUnavailable)?;
+    let current = runtime.database.current_generation_record(project).await?;
     if current
         .as_ref()
         .map(codevetra_db::CurrentGenerationRecord::generation_id)

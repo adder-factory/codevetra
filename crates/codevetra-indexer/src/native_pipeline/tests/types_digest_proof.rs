@@ -10,8 +10,8 @@ use super::{
     generation_validation_limits, validate_generation_facts,
 };
 
-// The same independently encoded rows reproduce both the V38 and V39 pins. V40 changes only
-// the domain: the V39 pin still held with Tree-sitter 0.27.3 before the V40 pin was derived.
+// The same independently encoded rows reproduce both the V39 and V40 pins. V40 changes only the
+// domain here: neither its Rust resolution changes nor Tree-sitter 0.27.3 moves a row.
 const PREVIOUS_RECEIVER_DIGEST: &str =
     "510a6928b17db168eb716aa39b3fc04995cd1adf912346e91f77362d3ab7d456";
 const BRIDGE_ONLY_DIGEST: &str = "bc68c85f779f8ca56e508af1744dc68607a4581d7d36923b9530f5c8d65824ad";
