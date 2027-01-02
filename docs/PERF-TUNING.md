@@ -314,10 +314,31 @@ and any local model services.
 | `CODEVETRA_OWNER_HEAVY_READS` | 1, valid 1–4 | Concurrent `find` scans by `content`, `env`, `sql` and `build` in one owner, including cached projects |
 | `CODEVETRA_HOST_INDEX_SLOTS` | 1, valid 1–4 | Concurrent automatic and explicit native index jobs across processes sharing one user's host state |
 
-The scan queue honors the caller's cancellation and deadline. If the
-deadline expires in the queue, wait one second after `owner_busy` and retry
-the scan. An individual project still admits one scan at a time, with up
-to eight workers, 1,000,000 bytes per file and 256 MiB of source in total.
+For tool calls forwarded over a Unix socket, the client sends its remaining
+time in whole milliseconds, capped at 300,000 ms. Primary and cached project
+listeners reserve up to 25 ms for socket transit, scheduling and the terminal
+reply. The reserve is at most half the budget, rounded down. A 500 ms wire
+budget allows 475 ms of work and a 1 ms budget keeps its full millisecond.
+
+On one development Mac with two tests running at once (a queued scan and
+native indexing), replies without the reserve arrived up to 4.741 ms after
+the 500 ms client deadline in 200 runs. With the reserve, all 200 replies
+arrived within the deadline, taking at most 487.277 ms. In separate
+oversubscribed macOS runs, the scan passed 60/60 times at 42 test threads
+and 60/60 at 28 test threads. The longest round trip in those runs exceeded
+the 475 ms work budget by 5.2 ms. Linux and CI runners were not measured.
+
+The 25 ms reserve costs less than 0.05% of the default 60-second MCP
+budget. If transit takes longer than the reserve, the client's stop signal
+can still arrive first. Explicit cancellation signals the owner immediately.
+The client waits for the actual outcome of admitted work, including cleanup.
+
+Time waiting for a scan slot counts against the owner's work deadline.
+If it expires in the queue, the owner returns `owner_busy` even when it
+observes cancellation at the same time. Earlier cancellation stops the
+wait without a retry hint. On `owner_busy`, wait one second and retry the
+scan. An individual project still admits one scan at a time, with up to
+eight workers, 1,000,000 bytes per file and 256 MiB of source in total.
 Lookups and model calls bypass scan admission. Indexing does not reserve
 read slots. Readers can use the last complete snapshot during a build.
 
@@ -430,8 +451,10 @@ source-rich candidate API.
 
 `codevetra admin status` returns one observation of a running or terminal job.
 It does not wait for completion or cancel the observed job when the observer
-exits. Commands that start jobs keep their polling and cancellation ownership;
-`admin cancel` waits for the requested cancellation to drain.
+exits. When a CLI command starts a job through a Unix owner and a status
+poll fails, the CLI checks the time left in whole milliseconds, as on the
+wire. With 25 ms or less remaining, it requests cancellation of that job
+on the same owner. `admin cancel` waits for the requested cancellation to drain.
 
 Project status reads inventory and language totals together, and summary and role
 counts together, each pinned to the observed generation. Artifact scope and value
