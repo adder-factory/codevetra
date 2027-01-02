@@ -156,16 +156,20 @@ dependency cache, rounded up to five minutes. A dependency update changes
 cache. On `main`, the shared Ubuntu cache is saved only after the ordinary
 tests pass. A limit below the cold run would therefore keep the cache cold.
 
-| Job | Longest cold run | Limit |
+| Job | Longest measured run | Limit |
 |---|---:|---:|
-| All-feature workspace unit tests | 26.3 min (about 16 min compiling, 8.5 min for 3,285 tests) | 40 min |
-| RocksDB native shards (operations is the longest) | 58.5 min (including the 32-minute serial owner soak) | 90 min |
-| Linux x64 Debian 13 release build | 31.1 min | 50 min |
+| All-feature workspace unit tests | 29.5 min (about 16 min compiling; the rest runs about 3,500 tests) | 45 min |
+| format + clippy + rustdoc + unit + RocksDB-only | 21.6 min | 35 min |
+| Windows checks (clippy is the longer one) | 24.1 min, and one cold clippy run passed 25 min before it was cancelled | 40 min |
+| RocksDB native shards (operations is the longest) | 61.6 min (including the 32-minute serial owner soak) | 95 min |
+| Linux x64 Debian 13 release build | 33.9 min | 55 min |
 
-The quality job takes about 9 minutes and keeps its 25-minute limit. A warm
-ordinary test run takes about 20 minutes. Nextest's per-test deadlines still
-stop a hung test long before a job limit. A workflow contract test pins the
-unit and quality limits.
+The macOS compile check's longest run is 15.2 minutes, within its 25-minute
+limit. The longest runs were measured across the pull requests and `main`
+pushes that followed a `Cargo.lock` update. Warm runs of the Windows checks
+take about 3 minutes. Nextest's per-test deadlines still stop a hung test long
+before a job limit. A workflow contract test pins the unit, quality and Windows
+limits.
 
 ## Linux linking
 
