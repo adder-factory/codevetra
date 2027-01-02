@@ -2,7 +2,7 @@
 use super::{Scope, ToolError, ToolResult};
 use crate::mcp_handler::{
     CodeVetraMcpHandler, CurrentSymbolSetLookup, GenerationId, SymbolId, ToolCallContext,
-    ensure_request_active, internal_error, mapped_paths,
+    ensure_request_active, internal_error, mapped_paths, worktree_overlay,
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -262,9 +262,11 @@ fn endpoint_read_error(error: &codevetra_db::StorageError) -> ToolError {
             ToolErrorCode::Timeout,
             "Worktree scope endpoint lookup reached its native deadline.",
         ),
-        StorageError::NativeCapacityExceeded => safe_error(
+        StorageError::NativeCapacityExceeded { resource } => safe_error(
             ToolErrorCode::Unavailable,
-            "Worktree scope endpoints exceed the native read limit. Request fewer items.",
+            format!(
+                "Worktree scope endpoints exceed the native {resource} limit. Request fewer items."
+            ),
         ),
         _ => ToolError::internal(),
     }
@@ -366,6 +368,10 @@ struct Projection<'a> {
     local_files: BTreeSet<String>,
     context: &'a ToolCallContext,
 }
+
+/// Live excerpts. With an overlay the handler read them from the linked worktree
+/// itself, so they hold no stale text to withhold.
+const LIVE_EXCERPTS: &str = "workingTree";
 
 impl Projection<'_> {
     fn relative_path<'a>(&self, path: &'a str) -> &'a str {
@@ -542,7 +548,9 @@ impl Projection<'_> {
         for (key, child) in fields.iter_mut() {
             if key == "fileSummaries" {
                 self.file_summaries(child);
-            } else if key != "changedEndpointPaths" {
+            } else if (key != LIVE_EXCERPTS || self.scope.overlay.is_none())
+                && key != "changedEndpointPaths"
+            {
                 let key = if drift && matches!(key.as_str(), "added" | "modified" | "deleted") {
                     "paths"
                 } else {
@@ -813,13 +821,21 @@ impl Scope {
         let Value::Object(mut fields) = fields else {
             return Err(ToolError::internal());
         };
-        if fields.contains_key("scope") {
-            fields = Map::from_iter([("result".into(), Value::Object(fields))]);
+        if self.summarized {
+            if fields.contains_key("scope") {
+                fields = Map::from_iter([("result".into(), Value::Object(fields))]);
+            }
+            fields.insert(
+                "scope".into(),
+                self.summary(projection.marked, incomplete_edges),
+            );
         }
-        fields.insert(
-            "scope".into(),
-            self.summary(projection.marked, incomplete_edges),
-        );
+        if let Some(overlay) = &self.overlay {
+            fields.insert(
+                worktree_overlay::FIELD.into(),
+                overlay.reply(handler).await?,
+            );
+        }
         check_explore_budget(&fields)?;
         if let Some(limit) = self.trace_byte_limit {
             account_report(&mut fields, limit)?;
@@ -873,7 +889,7 @@ fn scoped_reply_text(
             let _ = write!(text, "\n[changed] {}", super::display_path(path));
         }
         text.push('\n');
-        text.push_str(&super::summary_text(&fields["scope"]).ok_or_else(ToolError::internal)?);
+        text.push_str(&super::reply_summary(fields).ok_or_else(ToolError::internal)?);
     }
     Ok(text)
 }

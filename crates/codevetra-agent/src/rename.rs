@@ -125,6 +125,9 @@ pub struct RenamePlan {
 /// Credential-safe rename planning failures.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum RenamePlanError {
+    /// A native evidence request exceeded a named allowance or deadline.
+    #[error(transparent)]
+    Budget(codevetra_db::NativeBudgetError),
     #[error("rename plan options are invalid")]
     /// Supplied options violate a documented bound or invariant.
     InvalidOptions,
@@ -148,12 +151,25 @@ pub enum RenamePlanError {
     Cancelled,
 }
 
+impl From<StorageError> for RenamePlanError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::CurrentGenerationChanged => Self::GenerationChanged,
+            _ => error
+                .native_budget()
+                .map_or(Self::StorageUnavailable, Self::Budget),
+        }
+    }
+}
+
 impl From<crate::ProjectError> for RenamePlanError {
     fn from(error: crate::ProjectError) -> Self {
         match error {
             crate::ProjectError::QuerySourceChanged => Self::SourceChanged,
             crate::ProjectError::RequestCancelled => Self::Cancelled,
-            _ => Self::SourceUnavailable,
+            _ => error
+                .native_budget()
+                .map_or(Self::SourceUnavailable, Self::Budget),
         }
     }
 }
@@ -179,15 +195,13 @@ impl ProjectRuntime {
         let before = self
             .database()
             .project_snapshot_by_root(self.root_identity())
-            .await
-            .map_err(|_| RenamePlanError::StorageUnavailable)?
+            .await?
             .ok_or(RenamePlanError::GenerationChanged)?;
         let generation_fence = rename_generation(&before, &project_id, &definition)?;
         let references = self
             .database()
             .current_rename_reference_evidence(&project_id, definition.symbol_id())
-            .await
-            .map_err(|error| map_storage_error(&error))?;
+            .await?;
         let exact_reference_count = u64::try_from(references.len()).unwrap_or(u64::MAX);
         let permit = tokio::select! {
             biased;
@@ -243,8 +257,7 @@ impl ProjectRuntime {
         let after = self
             .database()
             .project_snapshot_by_root(self.root_identity())
-            .await
-            .map_err(|_| RenamePlanError::StorageUnavailable)?;
+            .await?;
         if !rename_snapshot_matches(after.as_ref(), &generation_fence) {
             return Err(RenamePlanError::GenerationChanged);
         }
@@ -544,8 +557,7 @@ async fn attach_enclosing_symbols(
                         SourceLineRange::new(&path, mention.line, mention.line),
                         ENCLOSING_LOOKUP_LIMIT,
                     ))
-                    .await
-                    .map_err(|error| map_storage_error(&error))?;
+                    .await?;
                 let enclosing = symbols
                     .iter()
                     .filter(|symbol| {
@@ -624,13 +636,6 @@ fn bounded_text(value: &str, maximum: usize) -> String {
         format!("{} …", &value[..boundary])
     } else {
         value.to_owned()
-    }
-}
-
-fn map_storage_error(error: &StorageError) -> RenamePlanError {
-    match error {
-        StorageError::CurrentGenerationChanged => RenamePlanError::GenerationChanged,
-        _ => RenamePlanError::StorageUnavailable,
     }
 }
 

@@ -214,6 +214,13 @@ literal-free callable signatures, privacy-safe numerical sites, confidence,
 provenance, diagnostics, and multiplicity. Ambiguous references remain
 unresolved.
 
+V40 resolves Rust calls and trait implementations using lexical bindings,
+the declaring module and the Cargo manifest for the calling target. A local
+callable without a declaration node retains a targetless reference. Findings
+distinguish these calls from possible receiver dispatch. The implementation
+edge can start at a proven type in another file while the reference span stays
+with the impl header.
+
 The numerical MVP is a separate generation-scoped evidence plane. Its
 `rust_ast_v1` analyzer covers parsed or partial Rust files and records exact
 site identity/span plus bounded operation, hazard, precision, expression
@@ -297,8 +304,9 @@ released. Packed replay destroys completed tables and returns only their freed
 allocation capacities through the original permit. Source manifests, working
 buffers, pending batches and the remaining completion reservation stay charged.
 CLI pending reservations are 512 MiB; this is not a process RSS limit.
-All project primaries and read-only catalog checks in one process share
-one four-shard LRU cache for data, index and filter blocks. Each database
+All project primaries in one process share one four-shard LRU cache for
+data, index and filter blocks. Existing stores pass a read-only catalog
+check with block caching disabled before joining that cache. Each database
 has a separate stalling write-buffer manager for all its column families.
 Memtables consume no block-cache capacity, and an idle project never has
 to flush for a peer.
@@ -374,11 +382,22 @@ Sparse replacement updates only affected terms and statistics; deletion removes
 obsolete terms. Bootstrap derives postings from every canonical document. The
 index does not change canonical identities or digests. Older generations and
 vocabularies exceeding the optional per-document workspace use complete bounded
-corpus search. Exact query terms read all matching postings into a 32 MiB
-candidate workspace, then hydrate bounded top-K from the same snapshot. Capacity,
-ID/term allocations, native rows, bytes, cancellation, and deadline remain
-bounded. Common-term work scales with matching postings, and exhaustion is
-explicit.
+corpus search. Fuzzy names seek between distinct posting tokens, apply bounded
+Damerau-Levenshtein distance, and count only declaration-name occurrences.
+The indexed scorer merges selected posting lists by document ID. It counts
+each document once per query term and keeps compact candidates until exact
+document frequencies are known. If candidates outgrow the space left by
+tokens, cursors, pages and ranking in the 32 MiB workspace, it discards
+the buffer and finishes counting. Only then does it replay the merge
+under the original snapshot, row, byte, cancellation and deadline controls.
+A bounded heap retains the best scores with stable document-ID ties.
+Only those rows are hydrated.
+
+Single and batch `node` lookups filter by optional kind, prefer exact case
+and break remaining ties with declared changed paths. Selection precedes
+the display limit. Ambiguity remains explicit with ordered candidate
+identities. CLI and MCP share bounded diagnostics for ambiguity and
+native resource exhaustion.
 
 ## Semantic and hybrid retrieval
 
@@ -520,6 +539,31 @@ line-bounded UTF-8 excerpt, matched terms, and truncation. Overlay states are
 remain separate from immutable graph evidence and do not upgrade stale
 confidence.
 
+A linked Git worktree without its own index uses the generation of its main
+checkout. `codevetra_config::locate_project` finds that checkout by reading Git's
+worktree registration files and requires both directions to agree: the worktree's
+`.git` file and the `gitdir` file below the repository's `worktrees/` directory.
+Pointer files are small regular files that are read on blocking workers. A worktree
+is recognised even when its main checkout has no index, so no host starts there
+implicitly.
+
+After a publication the indexer records the commit and uncommitted paths of the
+indexed checkout under the generation (`NativeDatabase::record_indexed_checkout`).
+`ProjectRuntime::linked_worktree_overlay` takes that commit as its baseline, lists
+the files changed since the merge base and parses them for one request with the
+normal extractors. Hashes, names and rows are read from that one generation, and a
+newer publication ends the request with a retryable conflict. One deadline and one
+cancellation cover the Git commands, which are killed and reaped, and the reads and
+parses. File count and sizes are checked first. The MCP layer marks indexed rows of
+those files through the worktree scope and returns the parsed evidence separately.
+Marking states when it cannot name every changed file. Derived paths never
+influence name resolution. No worktree state, generation or watcher is created.
+
+`StoreCreation` decides what opening a project does when its storage is missing.
+Only explicit initialization, indexing and hosts that keep an index current pass
+`IfMissing`. Every reader and every maintenance command passes `Never`, which is
+checked again under the primary lock.
+
 `review --ref` separately resolves an immutable base commit and combines
 committed/staged/unstaged/untracked paths with current-generation exact file,
 reverse-impact, and affected-test evidence. It reports dirty state, freshness,
@@ -537,18 +581,31 @@ workspaces, and native per-request read limits remain bounded independently.
 
 ## MCP and CLI boundary
 
-The MCP crate serves newline-delimited JSON-RPC over stdio as a dual-era server.
-Modern MCP `2026-07-28` uses stateless `server/discover`, required per-request
-version/capability metadata, explicit result discriminators/server identity,
-and private TTL-cached stable tool lists. Legacy clients retain the exact
-`2024-11-05` initialize path. Deterministic profiles are immutable
+The MCP crate serves newline-delimited JSON-RPC over stdio. `ProtocolRevision` in
+`codevetra-mcp` is the only list of supported revisions, newest first: stateless
+`2026-07-28`, then the `initialize`-based `2025-11-25`, `2025-06-18`, `2025-03-26`
+and `2024-11-05`. Each revision says which fields and behavior it has, and every
+response is reduced to the revision of its request. Revisions without structured
+results get its short facts as a second, bounded text block. The `2024-11-05` wire
+format is frozen by golden fixtures. Admin jobs are also offered through the MCP tasks
+extension: the owner's job table reserves a place for each report a task promises,
+so `ttlMs` is never longer than the report lives. The `guidance` module of the CLI
+crate writes the server instructions and the playbook for the tools a client has.
+The `tool_catalog` module of the CLI crate holds each tool's title,
+profiles, startup hint and result fields; the definitions keep descriptions,
+arguments and behavior hints. Deterministic profiles are immutable
 process-lifetime authorization ceilings; task-local schema selection belongs in
-the host because modern MCP forbids connection-dependent tool-list mutation.
-Both eras retain bounded input/output/concurrency, hard request deadlines,
+the host because MCP forbids connection-dependent tool-list mutation.
+An open batch holds a slot of its connection until the writer has written its answers,
+so a client that stops reading stops new batches from running.
+All revisions retain bounded input/output/concurrency, hard request deadlines,
 cancellation and worker reaping, redacted internal failures, and stable errors.
 The same-user owner transport preserves a bounded, validated request tool
 ceiling. Nested macros and project-scoped handlers intersect it with their own
 immutable definitions without replacing the original deadline or cancellation.
+A read-only client marks each request it forwards. The owner then answers it with
+read-only defaults, which record no session and queue no work; an owner too old to
+know the mark refuses the request.
 Product handlers call the agent/search services; transport never reaches
 through to SQL or filesystem internals.
 
@@ -590,6 +647,8 @@ and delta tokens. Separate numeric ranges protect job IDs in the surviving
 session. A macro passes its expected owner and job range to each concrete
 step after argument substitution and maps job results back before rendering
 step output. After a handoff a cancellation must identify its job.
+An MCP task reads and cancels through the same job ID, so the same ranges end
+the tasks of a replaced owner.
 Completed admin job reports are retained in a
 bounded history, even while a later job runs. Cancellation/shutdown preserves
 active ownership until work actually completes.

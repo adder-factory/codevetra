@@ -32,6 +32,7 @@ pub(super) struct ImplScopes {
 
 #[derive(Default)]
 struct FileScopes {
+    impl_types: HashMap<u64, String>,
     item_blocks: HashMap<u64, (u64, u64)>,
     impls: Vec<(u64, u64)>,
     inline_impls: Vec<(u64, u64, super::SymbolId)>,
@@ -77,6 +78,7 @@ pub(super) fn metadata_binding(language: &str, binding: &ExtractedImportBinding)
         && matches!(
             binding.module_specifier.as_str(),
             "<rust-plain-root-impl>"
+                | "<rust-impl-type>"
                 | "<rust-test-compilation>"
                 | "<rust-plain-inline-impl>"
                 | "<rust-inherent-receiver-method>"
@@ -285,6 +287,7 @@ fn local_item_extent(
 fn scopes_empty(scopes: &FileScopes) -> bool {
     [
         scopes.impls.is_empty(),
+        scopes.impl_types.is_empty(),
         scopes.trait_receivers.is_empty(),
         scopes.inline_impls.is_empty(),
         scopes.item_blocks.is_empty(),
@@ -454,6 +457,21 @@ fn retain_binding(
 ) -> Result<(), StageItemFailure> {
     let (scopes, binding) = entry;
     match binding.module_specifier.as_str() {
+        "<rust-impl-type>" => {
+            budget.charge(
+                RESOLUTION_MAP_NODE_ALLOWANCE
+                    + usize_to_u64(size_of::<(u64, String)>() + binding.imported_name.len()),
+            )?;
+            scopes
+                .impl_types
+                .try_reserve(1)
+                .map_err(|_| StageItemFailure)?;
+            scopes.impl_types.insert(
+                binding.span.start_byte(),
+                super::try_clone_text(&binding.imported_name)?,
+            );
+            Ok(())
+        }
         "<rust-plain-inline-impl>" => {
             let spans = &mut scopes.inline_impls;
             let capacity = spans.capacity();
@@ -683,6 +701,67 @@ pub(super) fn plain_impl(index: &ResolutionIndex, request: &ResolutionRequest<'_
         &file.impls,
         (request.span.start_byte(), request.span.end_byte()),
     )
+}
+
+/// Resolve a local nominal type in the module of its impl. The reference
+/// stays in the declaring file even when the graph edge starts in another.
+pub(super) fn bind_impl_source<Cancel>(
+    index: &ResolutionIndex,
+    (file, reference): (&super::FileDocumentIdentity, &mut super::ExtractedReference),
+    cancelled: &mut Cancel,
+) -> Result<Option<super::SymbolId>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if file.language != "rust" || reference.kind != super::ReferenceKind::Implements {
+        return Ok(None);
+    }
+    let Some(name) = file_scopes(index, &file.file_id)
+        .and_then(|scopes| scopes.impl_types.get(&reference.span.start_byte()))
+    else {
+        return Ok(None);
+    };
+    let request = ResolutionRequest {
+        file_id: &file.file_id,
+        file_path: &file.path,
+        language: &file.language,
+        import_bindings: super::ImportBindingSelection::empty(),
+        owner: reference.owner.as_ref(),
+        name,
+        dispatch: super::ReferenceDispatch::Static,
+        kind: reference.kind,
+        span: reference.span,
+    };
+    let Some(scope) = super::rust_inline_modules::enclosing(index, &request, cancelled)? else {
+        return Ok(None);
+    };
+    let target = if super::rust_path_resolution::local_path(name) {
+        super::rust_path_resolution::resolve_path(index, (&request, name), cancelled)?
+    } else {
+        super::rust_path_resolution::resolve_in_scope(index, (&request, scope, name), cancelled)?
+    };
+    let source = target
+        .filter(|target| {
+            matches!(
+                target.kind,
+                SymbolKind::Enum | SymbolKind::Struct | SymbolKind::Union | SymbolKind::TypeAlias
+            )
+        })
+        .map(|target| target.symbol_id);
+    // Cross-file references must retain a local owner. In particular, never
+    // keep a same-spelled file-root type in place of a type from another scope.
+    reference.owner = source
+        .as_ref()
+        .filter(|id| {
+            index
+                .qualtype
+                .owners
+                .get(*id)
+                .and_then(|owner| owner.source_scope.as_ref())
+                .is_some_and(|(source_file, _, _)| source_file == &file.file_id)
+        })
+        .cloned();
+    Ok(source)
 }
 
 /// An impl's lexical owner comes from its AST position, including when the
@@ -1043,6 +1122,73 @@ where
     local_value_uncertain(file, (request, scope, block), cancelled)
 }
 
+/// The walker keeps pattern bindings without synthesizing callable symbols.
+/// Consult their visibility before a same-file, import, or project name wins.
+pub(super) fn local_call<Cancel>(
+    index: &ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    cancelled: &mut Cancel,
+) -> Result<Option<super::ReferenceResolution>, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    if request.language != "rust"
+        || request.kind != super::ReferenceKind::Calls
+        || request.dispatch != super::ReferenceDispatch::Static
+        || request.name.contains("::")
+    {
+        return Ok(None);
+    }
+    if pattern_binds_call(index, request, cancelled)? {
+        return Ok(Some(super::ReferenceResolution::unresolved(
+            super::RUST_LOCAL_CALL_PROVENANCE,
+        )));
+    }
+    let Some(owner) = request.owner else {
+        return Ok(None);
+    };
+    // A parameter has its own symbol and takes precedence over file items.
+    let candidates = resolution_candidates_for_file(index, request.name, request.file_id);
+    let raw =
+        super::rust_path_guards::raw_candidates_for_file(index, (request.name, request.file_id));
+    let parameter = super::select_candidate(
+        candidates.iter().chain(raw),
+        |candidate| {
+            candidate.kind == SymbolKind::Parameter
+                && candidate.parent_symbol_id.as_ref() == Some(owner)
+        },
+        cancelled,
+    )?;
+    Ok(parameter
+        .map(super::lexical_scope_target)
+        .map(super::ReferenceResolution::resolved))
+}
+
+fn pattern_binds_call<Cancel>(
+    index: &ResolutionIndex,
+    request: &ResolutionRequest<'_>,
+    cancelled: &mut Cancel,
+) -> Result<bool, StageItemFailure>
+where
+    Cancel: FnMut() -> bool,
+{
+    let Some(file) = file_scopes(index, request.file_id) else {
+        return Ok(false);
+    };
+    let name = super::rust_path_guards::raw_name(request.name);
+    let Some(spans) = file.locals.get(if name.is_ascii() { name } else { "*" }) else {
+        return Ok(false);
+    };
+    let scope = request
+        .owner
+        .and_then(|id| index.qualtype.owners.get(id))
+        .and_then(|owner| owner.source_scope.as_ref())
+        .map_or((0, request.span.end_byte()), |(_, start, end)| {
+            (*start, *end)
+        });
+    local_in_scope(file, (spans, scope, request.span), cancelled)
+}
+
 fn local_value_uncertain<Cancel>(
     file: &FileScopes,
     (request, scope, block): (&ResolutionRequest<'_>, (u64, u64), Option<ImportBlock>),
@@ -1062,34 +1208,46 @@ where
         // shadow a differently spelled Unicode reference (Kelvin sign).
         return Ok(true);
     }
+    // Only a bare call can gain a value import outside a local's lifetime.
+    // Receiver guesses keep the existing whole-scope uncertainty check.
+    let range = match block {
+        Some(block) => Some(block.range),
+        None if request.dispatch == super::ReferenceDispatch::Static
+            && request.kind == super::ReferenceKind::Calls =>
+        {
+            Some(scope)
+        }
+        None => None,
+    };
     for key in [name, "*"] {
-        if let Some(spans) = file.locals.get(key) {
-            if let Some(block) = block {
-                if local_in_block(file, (spans, block, request.span), cancelled)? {
-                    return Ok(true);
-                }
-            } else if starts_in_scope(spans, scope) {
-                return Ok(true);
-            }
+        let Some(spans) = file.locals.get(key) else {
+            continue;
+        };
+        let shadowed = match range {
+            Some(range) => local_in_scope(file, (spans, range, request.span), cancelled)?,
+            None => starts_in_scope(spans, scope),
+        };
+        if shadowed {
+            return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn local_in_block<Cancel>(
+fn local_in_scope<Cancel>(
     file: &FileScopes,
-    (spans, block, site): (&[(u64, u64)], ImportBlock, super::SourceSpan),
+    (spans, range, site): (&[(u64, u64)], (u64, u64), super::SourceSpan),
     cancelled: &mut Cancel,
 ) -> Result<bool, StageItemFailure>
 where
     Cancel: FnMut() -> bool,
 {
-    let first = spans.partition_point(|span| span.0 < block.range.0);
+    let first = spans.partition_point(|span| span.0 < range.0);
     for &(start, _) in &spans[first..] {
         if cancelled() {
             return Err(StageItemFailure);
         }
-        if start >= block.range.1 {
+        if start >= range.1 {
             break;
         }
         if file

@@ -18,6 +18,7 @@ use crate::{
 pub(super) const STATS: &[u8] = b"cg1/xl/m";
 pub(super) const FORWARD: &[u8] = b"cg1/xl/d/";
 const POSTING: &[u8] = b"cg1/xl/p/";
+const MAXIMUM_TOKEN_BYTES: usize = 1024;
 
 /// Corpus statistics from the exact immutable graph publication.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -130,7 +131,7 @@ impl<'de, F: FnMut(&str) -> std::result::Result<(), ()>> Visitor<'de> for TermEn
         let mut previous = None;
         while let Some((term, _frequencies)) = map.next_entry::<&str, [u32; 3]>()? {
             if term.is_empty()
-                || term.len() > 1024
+                || term.len() > MAXIMUM_TOKEN_BYTES
                 || term.contains('\0')
                 || previous.is_some_and(|old| old >= term)
             {
@@ -280,6 +281,48 @@ impl<'view, 'store> GraphSnapshot<'view, 'store> {
     ) -> TokenPostings<'query, 'view, 'store> {
         TokenPostings { graph: self, token }
     }
+
+    /// Inspect one visible key per token. Resume past the greatest possible
+    /// binary document suffix, leaving longer tokens with this prefix intact.
+    pub(crate) fn visit_lexical_tokens(
+        &self,
+        budget: &mut ReadBudget,
+        mut visit: impl FnMut(&str, &ReadBudget) -> Result<()>,
+    ) -> Result<()> {
+        let mut after = None;
+        loop {
+            let page =
+                self.scan_reader
+                    .page(Collection::Search, POSTING, after.as_ref(), 1, budget)?;
+            if let Some((key, _)) = page.rows.first() {
+                let token = posting_token(key)?;
+                visit(token, budget)?;
+                after = Some(posting_key(token, &[u8::MAX; codec::ID_BYTES])?);
+            } else if page.next_after.is_some() {
+                // A page of tombstones can precede another live posting of
+                // the same token. Do not skip it or revisit this version.
+                after = page.next_after;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn posting_token(key: &RecordKey) -> Result<&str> {
+    let suffix = key
+        .as_bytes()
+        .strip_prefix(POSTING)
+        .ok_or_else(codec::corrupt)?;
+    let separator = suffix
+        .iter()
+        .position(|&byte| byte == 0)
+        .ok_or_else(codec::corrupt)?;
+    let (token, id) = suffix.split_at(separator);
+    if token.is_empty() || token.len() > MAXIMUM_TOKEN_BYTES || id.len() != codec::ID_BYTES + 1 {
+        return Err(codec::corrupt());
+    }
+    std::str::from_utf8(token).map_err(|_| codec::corrupt())
 }
 
 fn indexed_by_default() -> bool {
@@ -299,7 +342,7 @@ pub(super) fn posting_key(token: &str, document: &[u8]) -> Result<RecordKey> {
 }
 
 fn posting_prefix(token: &str) -> Result<Vec<u8>> {
-    if token.is_empty() || token.len() > 1024 || token.contains('\0') {
+    if token.is_empty() || token.len() > MAXIMUM_TOKEN_BYTES || token.contains('\0') {
         return Err(RocksError::InvalidInput {
             field: "lexical_token",
         });

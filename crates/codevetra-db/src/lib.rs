@@ -103,7 +103,8 @@ pub use parse_cache::{
 };
 pub use project::{
     FailedGeneration, FileParseCounts, GenerationCounts, GenerationSourceAdmission,
-    GenerationStorageSummary, IndexFailureLocation, ProjectCurrentGeneration, ProjectSnapshot,
+    GenerationStorageSummary, IndexFailureLocation, IndexedCheckout, ProjectCurrentGeneration,
+    ProjectSnapshot,
 };
 pub use qualified::{
     QualifiedCentralityComparator, QualifiedSymbolHit, QualifiedSymbolPage, QualifiedSymbolQuery,
@@ -140,5 +141,5 @@ pub use summary_priority::{
     SummaryPriorityEnqueueReport, SummaryPriorityFailure, SummaryPriorityQueueStats,
 };
 
-pub use database::StorageError;
+pub use database::{NativeBudgetError, StorageError};
 pub use native_database::NativeDatabase as CodeVetraDatabase;

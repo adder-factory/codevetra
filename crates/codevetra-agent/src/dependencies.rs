@@ -80,6 +80,9 @@ pub struct DependencyAuditReport {
 /// Safe package-audit failures.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum DependencyAuditError {
+    /// A native evidence request exceeded a named allowance or deadline.
+    #[error(transparent)]
+    Budget(codevetra_db::NativeBudgetError),
     #[error("the project root is unavailable")]
     /// The project root could not be resolved or read safely.
     ProjectRootUnavailable,
@@ -98,6 +101,14 @@ pub enum DependencyAuditError {
     #[error("indexed import evidence is unavailable")]
     /// The required durable storage operation could not complete.
     StorageUnavailable,
+}
+
+impl From<codevetra_db::StorageError> for DependencyAuditError {
+    fn from(error: codevetra_db::StorageError) -> Self {
+        error
+            .native_budget()
+            .map_or(Self::StorageUnavailable, Self::Budget)
+    }
 }
 
 impl ProjectRuntime {
@@ -122,7 +133,7 @@ impl ProjectRuntime {
         let imports = self.database().current_external_imports(project_id);
         let (disk, imports) = tokio::join!(disk, imports);
         let disk = disk.map_err(|_| DependencyAuditError::InvalidManifest)??;
-        let imports = imports.map_err(|_| DependencyAuditError::StorageUnavailable)?;
+        let imports = imports?;
         if cancellation.is_cancelled() {
             return Err(DependencyAuditError::Cancelled);
         }

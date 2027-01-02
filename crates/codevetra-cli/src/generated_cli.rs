@@ -1,5 +1,5 @@
 mod worktree_scope;
-use crate::mcp_handler::worktree_scope::summary_text as scope_text;
+use crate::mcp_handler::worktree_scope::reply_summary;
 use worktree_scope::StdinOwner;
 
 use std::{
@@ -98,6 +98,24 @@ pub(super) struct GeneratedToolInvocation {
     project_path: PathBuf,
     arguments: Map<String, Value>,
     render_mode: CliRenderMode,
+}
+
+impl GeneratedToolInvocation {
+    /// Resolve the project this tool uses before it can open or create storage.
+    pub(super) fn admit(&mut self) -> Result<(), crate::project_admission::Refusal> {
+        let definitions = mcp_handler::tool_definitions().map_err(|_| {
+            crate::project_admission::Refusal::failure("generated CLI tool contracts are invalid")
+        })?;
+        let mut call = ToolCall {
+            name: std::mem::take(&mut self.tool_name),
+            arguments: std::mem::take(&mut self.arguments),
+        };
+        let admitted =
+            crate::project_admission::admit_tool(&definitions, &mut call, &mut self.project_path);
+        self.tool_name = call.name;
+        self.arguments = call.arguments;
+        admitted
+    }
 }
 
 /// Counts the arguments instead of printing them: they are operator-supplied
@@ -270,8 +288,20 @@ fn command_for_tool(
     add_compatibility_arguments(command, spec, properties)
 }
 
+/// Help that only the command line shows. The tool's description leaves it out,
+/// because MCP clients would carry it in every session.
+const COMMAND_LINE_NOTES: [(&str, &str); 1] = [(
+    "node",
+    "A name matches by exact case before changed paths break a tie. A single missing or ambiguous name exits with status 1.",
+)];
+
 fn base_tool_command(definition: &ToolDefinition, spec: &GeneratedSpec) -> clap::Command {
+    let note = COMMAND_LINE_NOTES
+        .iter()
+        .find(|(command, _)| *command == spec.command_name)
+        .map(|(_, note)| *note);
     clap::Command::new(spec.command_name.clone())
+        .after_help(note)
         .about(
             definition
                 .description()
@@ -950,6 +980,18 @@ fn invocation_from_matches(
             },
         )?;
     }
+    // A single positional node name has the same failure semantics as
+    // --symbol. Keep the explicit MCP symbols array a partial-result batch.
+    if spec.command_name == "node"
+        && !arguments.contains_key("symbol")
+        && let Some([name]) = arguments
+            .get("symbols")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+    {
+        arguments.insert("symbol".to_owned(), name.clone());
+        arguments.remove("symbols");
+    }
     let render_mode = apply_compatibility_matches(CompatibilityContext {
         stdin: StdinOwner::from_matches(matches),
         spec,
@@ -1609,7 +1651,7 @@ impl BiomarkerCliHints {
         }
         let mut text = text;
         if !matches!(self.presentation, BiomarkerCliPresentation::Json)
-            && let Some(summary) = report.get("scope").and_then(scope_text)
+            && let Some(summary) = reply_summary(&report)
         {
             let _ = write!(text, "\n{summary}");
         }
@@ -1661,10 +1703,17 @@ async fn execute_tool(
 }
 
 async fn execute_local_tool(invocation: GeneratedToolInvocation) -> Result<ToolResult, String> {
-    let runtime = std::sync::Arc::new(crate::open_runtime(&invocation.project_path).await?);
-    let handler = mcp_handler::CodeVetraMcpHandler::new(runtime)
+    let definitions = mcp_handler::tool_definitions()
+        .map_err(|_| "generated CLI tool contracts are invalid".to_owned())?;
+    let call = ToolCall {
+        name: invocation.tool_name,
+        arguments: invocation.arguments,
+    };
+    let creation = mcp_handler::ProjectNeed::of(&definitions, &call).creation();
+    let runtime = crate::open_runtime_with(&invocation.project_path, creation).await?;
+    let handler = mcp_handler::CodeVetraMcpHandler::new(std::sync::Arc::new(runtime))
         .map_err(|_| "generated CLI handler contract is invalid".to_owned())?;
-    let result = call_until_terminal(&handler, invocation).await;
+    let result = call_until_terminal(&handler, call).await;
     handler.shutdown().await;
     let shutdown = handler
         .close_native()
@@ -1677,14 +1726,9 @@ async fn execute_local_tool(invocation: GeneratedToolInvocation) -> Result<ToolR
 
 async fn call_until_terminal(
     handler: &mcp_handler::CodeVetraMcpHandler,
-    invocation: GeneratedToolInvocation,
+    call: ToolCall,
 ) -> Result<ToolResult, String> {
-    let tool_name = invocation.tool_name;
-    let local_timeout = generated_tool_timeout(&tool_name, &invocation.arguments);
-    let call = ToolCall {
-        name: tool_name,
-        arguments: invocation.arguments,
-    };
+    let local_timeout = generated_tool_timeout(&call.name, &call.arguments);
     let wait_for_job =
         call.name == "codevetra_admin" && !crate::rocks_cli::remote_job::is_status_request(&call);
     let result = handler
@@ -1919,7 +1963,7 @@ fn render_find_text_content(structured: &Map<String, Value>) -> Option<String> {
         output.push_str(&find_text_row(&row));
         output.push('\n');
     }
-    if let Some(scope) = structured.get("scope").and_then(scope_text) {
+    if let Some(scope) = reply_summary(structured) {
         let _ = writeln!(output, "{scope}");
     }
     while output.ends_with('\n') {
@@ -2099,7 +2143,7 @@ fn render_quiet_ask(result: &ToolResult) -> bool {
         return false;
     };
     println!("{answer}");
-    if let Some(summary) = structured.get("scope").and_then(scope_text) {
+    if let Some(summary) = reply_summary(structured) {
         println!("{summary}");
     }
     true
@@ -2130,7 +2174,7 @@ fn render_quiet_affected(result: &ToolResult) -> bool {
             }
         }
     }
-    if let Some(summary) = structured.get("scope").and_then(scope_text) {
+    if let Some(summary) = reply_summary(structured) {
         println!("{summary}");
     }
     true

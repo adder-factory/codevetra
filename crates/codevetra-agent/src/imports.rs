@@ -296,6 +296,9 @@ impl ImportAuditRequest {
 /// Credential-safe import audit failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum ImportAuditError {
+    /// A native evidence request exceeded a named allowance or deadline.
+    #[error(transparent)]
+    Budget(codevetra_db::NativeBudgetError),
     /// The project has no publication to audit.
     #[error("import evidence requires a published project index")]
     NotIndexed,
@@ -325,12 +328,25 @@ pub enum ImportAuditError {
     Cancelled,
 }
 
+impl From<codevetra_db::StorageError> for ImportAuditError {
+    fn from(error: codevetra_db::StorageError) -> Self {
+        match error {
+            codevetra_db::StorageError::CurrentGenerationChanged => Self::GenerationChanged,
+            _ => error
+                .native_budget()
+                .map_or(Self::StorageUnavailable, Self::Budget),
+        }
+    }
+}
+
 impl From<crate::ProjectError> for ImportAuditError {
     fn from(error: crate::ProjectError) -> Self {
         match error {
             crate::ProjectError::QuerySourceChanged => Self::SourceChanged,
             crate::ProjectError::RequestCancelled => Self::Cancelled,
-            _ => Self::SourceUnavailable,
+            _ => error
+                .native_budget()
+                .map_or(Self::SourceUnavailable, Self::Budget),
         }
     }
 }
@@ -378,8 +394,7 @@ impl ProjectRuntime {
         let before = self
             .database()
             .project_snapshot_by_root(self.root_identity())
-            .await
-            .map_err(|_| ImportAuditError::StorageUnavailable)?;
+            .await?;
         let before = before.ok_or(ImportAuditError::NotIndexed)?;
         let current = before
             .current
@@ -391,13 +406,7 @@ impl ProjectRuntime {
         let imports = if input.source.includes_static() {
             self.database()
                 .current_import_evidence(input.project_id)
-                .await
-                .map_err(|error| match error {
-                    codevetra_db::StorageError::CurrentGenerationChanged => {
-                        ImportAuditError::GenerationChanged
-                    }
-                    _ => ImportAuditError::StorageUnavailable,
-                })?
+                .await?
         } else {
             Vec::new()
         };
@@ -445,8 +454,7 @@ impl ProjectRuntime {
         let after = self
             .database()
             .project_snapshot_by_root(self.root_identity())
-            .await
-            .map_err(|_| ImportAuditError::StorageUnavailable)?;
+            .await?;
         let unchanged = after.as_ref().is_some_and(|snapshot| {
             snapshot.project_id == before.project_id
                 && snapshot.current.as_ref().is_some_and(|after_current| {

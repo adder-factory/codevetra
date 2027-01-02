@@ -762,6 +762,7 @@ fn excluded_unresolved(provenance: &str) -> bool {
             | "native-member-unresolved"
             | "native-rust-external"
             | "native-rust-intrinsic"
+            | "native-rust-local-call"
             | "native-rust-macro-unexpanded"
             | "native-external-reference"
             | "native-javascript-intrinsic"

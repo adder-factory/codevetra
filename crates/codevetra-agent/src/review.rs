@@ -13,6 +13,8 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+use crate::ProjectCancellation;
+
 const DEFAULT_MAX_CHANGED_FILES: u16 = 200;
 const MAX_CHANGED_FILES: u16 = 512;
 const MAX_REF_BYTES: usize = 256;
@@ -242,6 +244,9 @@ impl GitComparison {
 /// Credential-, path-, and revision-safe review failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum ReviewError {
+    /// A native evidence request exceeded a named allowance or deadline.
+    #[error(transparent)]
+    Budget(codevetra_db::NativeBudgetError),
     /// The revision is empty, option-shaped, contains whitespace/control bytes, or is too long.
     #[error("Git comparison ref is invalid")]
     InvalidRef,
@@ -266,6 +271,9 @@ pub enum ReviewError {
     /// Git returned malformed, non-UTF-8, or unsafe project paths.
     #[error("Git comparison output is invalid")]
     GitOutputInvalid,
+    /// The caller cancelled the request.
+    #[error("Git comparison was cancelled")]
+    Cancelled,
     /// A bounded Git operation failed without exposing command output or paths.
     #[error("Git comparison failed")]
     GitCommandFailed,
@@ -278,6 +286,22 @@ pub enum ReviewError {
     /// Deterministic index or graph retrieval failed.
     #[error("CodeVetra review evidence is unavailable")]
     RetrievalUnavailable,
+}
+
+impl From<codevetra_search::RetrievalError> for ReviewError {
+    fn from(error: codevetra_search::RetrievalError) -> Self {
+        crate::RetrievalFailureCause::from_retrieval_error(&error)
+            .native_budget()
+            .map_or(Self::RetrievalUnavailable, Self::Budget)
+    }
+}
+
+impl From<crate::ProjectError> for ReviewError {
+    fn from(error: crate::ProjectError) -> Self {
+        error
+            .native_budget()
+            .map_or(Self::ProjectStateUnavailable, Self::Budget)
+    }
 }
 
 impl super::ProjectRuntime {
@@ -296,7 +320,7 @@ impl super::ProjectRuntime {
     /// or unavailable, project freshness cannot be established, or deterministic
     /// review evidence cannot be retrieved.
     pub async fn review(&self, options: &ReviewOptions) -> Result<ReviewReport, ReviewError> {
-        self.review_with_cancellation(options, super::ProjectCancellation::new())
+        self.review_with_cancellation(options, ProjectCancellation::new())
             .await
     }
 
@@ -309,13 +333,11 @@ impl super::ProjectRuntime {
     pub async fn review_with_cancellation(
         &self,
         options: &ReviewOptions,
-        cancellation: super::ProjectCancellation,
+        cancellation: ProjectCancellation,
     ) -> Result<ReviewReport, ReviewError> {
-        let comparison = discover_git_comparison(&self.root, options).await?;
-        let (snapshot, fresh) = self
-            .query_snapshot(cancellation)
-            .await
-            .map_err(|_| ReviewError::ProjectStateUnavailable)?;
+        let git = GitReader::cancellable(self.change_root(), &cancellation);
+        let comparison = compare_with_ref(git, options).await?;
+        let (snapshot, fresh) = self.query_snapshot(cancellation).await?;
         let (project_id, freshness) = match snapshot {
             Some(snapshot) if snapshot.current.is_some() => (
                 Some(snapshot.project_id),
@@ -336,8 +358,7 @@ impl super::ProjectRuntime {
         .map_err(|_| ReviewError::RetrievalUnavailable)?;
         let packet = DeterministicRetriever::new(self.database.clone())
             .review_packet(&request)
-            .await
-            .map_err(|_| ReviewError::RetrievalUnavailable)?;
+            .await?;
         Ok(ReviewReport { comparison, packet })
     }
 }
@@ -352,65 +373,19 @@ pub async fn discover_git_comparison(
     project_root: impl AsRef<Path>,
     options: &ReviewOptions,
 ) -> Result<GitComparison, ReviewError> {
-    let root = validated_repository_root(project_root.as_ref()).await?;
+    compare_with_ref(GitReader::new(project_root.as_ref()), options).await
+}
 
-    let commit_expression = format!("{}^{{commit}}", options.base_ref);
-    let resolved = run_git(
-        &root,
-        &[
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &commit_expression,
-        ],
-    )
-    .await?;
-    if !resolved.success {
-        return Err(ReviewError::GitRefNotFound);
-    }
-    let base_commit = parse_commit(&resolved.stdout)?;
-
-    let tracked = run_git(
-        &root,
-        &[
-            "diff",
-            "--name-status",
-            "-z",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--relative",
-            &base_commit,
-            "--",
-            ".",
-            ":(exclude).codevetra",
-            ":(exclude).cartograph",
-        ],
-    )
-    .await?;
-    if !tracked.success {
-        return Err(ReviewError::GitCommandFailed);
-    }
-    let untracked = run_git(
-        &root,
-        &[
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-            ".",
-            ":(exclude).codevetra",
-            ":(exclude).cartograph",
-        ],
-    )
-    .await?;
-    if !untracked.success {
-        return Err(ReviewError::GitCommandFailed);
-    }
-    let status = run_git(
-        &root,
-        &[
+async fn compare_with_ref(
+    git: GitReader<'_>,
+    options: &ReviewOptions,
+) -> Result<GitComparison, ReviewError> {
+    let root = validated_repository_root(git).await?;
+    let git = GitReader { root: &root, ..git };
+    let base_commit = git.commit_of(&options.base_ref).await?;
+    let mut changed = git.changes_since(&base_commit).await?;
+    let status = git
+        .run(&[
             "status",
             "--porcelain=v1",
             "-z",
@@ -419,17 +394,12 @@ pub async fn discover_git_comparison(
             ".",
             ":(exclude).codevetra",
             ":(exclude).cartograph",
-        ],
-    )
-    .await?;
+        ])
+        .await?;
     if !status.success {
         return Err(ReviewError::GitCommandFailed);
     }
 
-    let mut changed = parse_name_status(&tracked.stdout)?;
-    for path in parse_paths(&untracked.stdout)? {
-        changed.entry(path).or_insert(GitChangeKind::Untracked);
-    }
     if let Some(filter) = options.path_filter.as_ref() {
         changed.retain(|path, _| path_matches_filter(path, filter));
     }
@@ -448,13 +418,165 @@ pub async fn discover_git_comparison(
     })
 }
 
-async fn validated_repository_root(project_root: &Path) -> Result<std::path::PathBuf, ReviewError> {
-    let root =
-        std::fs::canonicalize(project_root).map_err(|_| ReviewError::ProjectRootUnavailable)?;
+/// One checkout together with the limits of the request that asks Git about it.
+#[derive(Clone, Copy)]
+pub(super) struct GitReader<'request> {
+    root: &'request Path,
+    deadline: Option<Instant>,
+    cancellation: Option<&'request ProjectCancellation>,
+}
+
+impl<'request> GitReader<'request> {
+    /// Bound each command on its own, for callers without a request deadline.
+    pub(super) const fn new(root: &'request Path) -> Self {
+        Self {
+            root,
+            deadline: None,
+            cancellation: None,
+        }
+    }
+
+    /// Bound each command on its own and stop when the request is cancelled.
+    const fn cancellable(
+        root: &'request Path,
+        cancellation: &'request ProjectCancellation,
+    ) -> Self {
+        Self {
+            root,
+            deadline: None,
+            cancellation: Some(cancellation),
+        }
+    }
+
+    /// Share one deadline and cancellation between every command of a request.
+    pub(super) const fn within(
+        root: &'request Path,
+        deadline: Instant,
+        cancellation: &'request ProjectCancellation,
+    ) -> Self {
+        Self {
+            root,
+            deadline: Some(deadline),
+            cancellation: Some(cancellation),
+        }
+    }
+
+    async fn run(&self, arguments: &[&str]) -> Result<GitOutput, ReviewError> {
+        let timeout = self.deadline.map_or(GIT_COMMAND_TIMEOUT, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(GIT_COMMAND_TIMEOUT)
+        });
+        if timeout.is_zero() {
+            return Err(ReviewError::GitDeadlineExceeded);
+        }
+        let bounds = GitCommandBounds::new(MAX_GIT_OUTPUT_BYTES, timeout);
+        let cancelled = async {
+            match self.cancellation {
+                Some(cancellation) => cancellation.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        run_git_until(self.root, arguments, bounds, cancelled).await
+    }
+
+    /// Resolve a validated revision expression to its commit.
+    pub(super) async fn commit_of(&self, reference: &str) -> Result<String, ReviewError> {
+        let expression = format!("{reference}^{{commit}}");
+        let resolved = self
+            .run(&["rev-parse", "--verify", "--end-of-options", &expression])
+            .await?;
+        if !resolved.success {
+            return Err(ReviewError::GitRefNotFound);
+        }
+        parse_commit(&resolved.stdout)
+    }
+
+    /// Best common ancestor of two commits, or `None` for unrelated histories.
+    pub(super) async fn merge_base(
+        &self,
+        left: &str,
+        right: &str,
+    ) -> Result<Option<String>, ReviewError> {
+        let output = self
+            .run(&["merge-base", "--end-of-options", left, right])
+            .await?;
+        output
+            .success
+            .then(|| parse_commit(&output.stdout))
+            .transpose()
+    }
+
+    /// Tracked changes since `commit` plus untracked files that Git does not ignore.
+    /// Rename detection is off, so a rename lists both of its paths.
+    pub(super) async fn changes_since(
+        &self,
+        commit: &str,
+    ) -> Result<BTreeMap<NormalizedPath, GitChangeKind>, ReviewError> {
+        let mut changed = self.tracked_changes(&[commit]).await?;
+        let untracked = self
+            .run(&[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+                ":(exclude).codevetra",
+                ":(exclude).cartograph",
+            ])
+            .await?;
+        if !untracked.success {
+            return Err(ReviewError::GitCommandFailed);
+        }
+        for path in parse_paths(&untracked.stdout)? {
+            changed.entry(path).or_insert(GitChangeKind::Untracked);
+        }
+        Ok(changed)
+    }
+
+    /// Changes between two commits, without the working tree.
+    pub(super) async fn changes_between(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<BTreeMap<NormalizedPath, GitChangeKind>, ReviewError> {
+        if from == to {
+            return Ok(BTreeMap::new());
+        }
+        self.tracked_changes(&[from, to]).await
+    }
+
+    async fn tracked_changes(
+        &self,
+        commits: &[&str],
+    ) -> Result<BTreeMap<NormalizedPath, GitChangeKind>, ReviewError> {
+        let mut arguments = vec![
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--relative",
+        ];
+        arguments.extend(commits);
+        arguments.extend(["--", ".", ":(exclude).codevetra", ":(exclude).cartograph"]);
+        let tracked = self.run(&arguments).await?;
+        if !tracked.success {
+            return Err(ReviewError::GitCommandFailed);
+        }
+        parse_name_status(&tracked.stdout)
+    }
+}
+
+async fn validated_repository_root(git: GitReader<'_>) -> Result<std::path::PathBuf, ReviewError> {
+    let root = std::fs::canonicalize(git.root).map_err(|_| ReviewError::ProjectRootUnavailable)?;
     if !root.is_dir() {
         return Err(ReviewError::ProjectRootUnavailable);
     }
-    let repository = run_git(&root, &["rev-parse", "--is-inside-work-tree"]).await?;
+    let git = GitReader { root: &root, ..git };
+    let repository = git.run(&["rev-parse", "--is-inside-work-tree"]).await?;
     if !repository.success || crate::trim_ascii_bytes(&repository.stdout) != b"true" {
         return Err(ReviewError::NotGitRepository);
     }
@@ -503,6 +625,17 @@ pub(super) async fn run_git_bounded(
     arguments: &[&str],
     bounds: GitCommandBounds,
 ) -> Result<GitOutput, ReviewError> {
+    run_git_until(root, arguments, bounds, std::future::pending()).await
+}
+
+/// Run one command until it completes, exceeds its bounds or `cancelled` resolves.
+/// A command that does not complete is killed and reaped before this returns.
+async fn run_git_until(
+    root: &Path,
+    arguments: &[&str],
+    bounds: GitCommandBounds,
+    cancelled: impl Future<Output = ()>,
+) -> Result<GitOutput, ReviewError> {
     let GitCommandBounds {
         maximum_output_bytes,
         command_timeout,
@@ -532,27 +665,30 @@ pub(super) async fn run_git_bounded(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| ReviewError::GitUnavailable)?;
-    let stdout = child.stdout.take().ok_or(ReviewError::GitUnavailable)?;
     let deadline = Instant::now() + command_timeout;
-    let stdout = match timeout_at(deadline, read_bounded(stdout, maximum_output_bytes)).await {
-        Ok(Ok(stdout)) => stdout,
-        Ok(Err(error)) => {
-            terminate(&mut child).await;
-            return Err(error);
-        }
-        Err(_) => {
-            terminate(&mut child).await;
-            return Err(ReviewError::GitDeadlineExceeded);
+    let completed = tokio::select! {
+        biased;
+        () = cancelled => Err(ReviewError::Cancelled),
+        completed = timeout_at(deadline, git_output(&mut child, maximum_output_bytes)) => {
+            completed.unwrap_or(Err(ReviewError::GitDeadlineExceeded))
         }
     };
-    let status = match timeout_at(deadline, child.wait()).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(_)) => return Err(ReviewError::GitCommandFailed),
-        Err(_) => {
-            terminate(&mut child).await;
-            return Err(ReviewError::GitDeadlineExceeded);
-        }
-    };
+    if completed.is_err() {
+        terminate(&mut child).await;
+    }
+    completed
+}
+
+async fn git_output(
+    child: &mut Child,
+    maximum_output_bytes: usize,
+) -> Result<GitOutput, ReviewError> {
+    let stdout = child.stdout.take().ok_or(ReviewError::GitUnavailable)?;
+    let stdout = read_bounded(stdout, maximum_output_bytes).await?;
+    let status = child
+        .wait()
+        .await
+        .map_err(|_| ReviewError::GitCommandFailed)?;
     Ok(GitOutput {
         success: status.success(),
         stdout,

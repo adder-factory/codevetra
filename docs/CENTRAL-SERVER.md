@@ -55,9 +55,10 @@ an existing owner's cache.
 
 In the [lookup comparison](PERF-TUNING.md#lookups-after-publication),
 12 projects retained 120.19 MiB of memtables after publishing. Separate
-accounting avoided repeated index misses. Peak RSS was 1,776 KiB (0.62%)
-above the per-database cache control. Use RSS and per-project `db usage`
-together when sizing the owner.
+accounting avoided repeated index misses. The highest sampled RSS was
+6,272 KiB (2.13%) below the per-database cache control, within the range
+of that control's three runs. Use RSS and per-project `db usage` together
+when sizing the owner.
 
 The concurrency settings limit overlap. A single large publication can still exhaust
 memory. The multi-gigabyte peak on a large repository has not been reproduced
@@ -71,7 +72,7 @@ work, so an interrupted index leaves evidence of its last stage.
 See [troubleshooting](TROUBLESHOOTING.md#memory-peak-or-oom-kill).
 
 After a compatible watcher restarts, keep the MCP session open. On
-`_meta.ownerChanged`, discard prior job IDs, delta cursors and source
+`_meta.ownerChanged`, discard prior job and task IDs, delta cursors and source
 handles. Check `codevetra_status` before starting work again. For
 `owner_busy`, wait one second and retry only the source scan.
 
@@ -124,6 +125,17 @@ with the affected step, including when the step's output preview is truncated.
 
 ## Querying from another worktree
 
+A server that can read the worktree's files answers for a linked Git worktree
+directly, see
+[linked Git worktrees](MCP-USAGE.md#querying-a-linked-git-worktree). This
+requires that the worktree exists on the server as a linked worktree of the
+indexed repository. A central server cannot read a worktree that exists only on
+the client's machine. Mirroring only the worktree's files is not enough either,
+because Git registers a worktree by its absolute path in both directions: the
+worktree names its directory below `worktrees/` in the repository, and that
+directory names the worktree. Remote clients declare
+their changes with `scope.changedPaths` instead, as follows.
+
 Use the commit represented by the indexed checkout as the comparison base.
 In the caller's worktree, a thin client can collect tracked differences and
 untracked, nonignored files. Disabling rename detection includes both the old
@@ -141,7 +153,10 @@ prefixes when the list would exceed the request bounds. The client is
 responsible for supplying a complete comparison, including any uncommitted
 differences in the indexed checkout if its commit alone is insufficient.
 
-The server answers from its existing index. Read files marked `changed`
+The server answers from its existing index. For single and batch
+`codevetra_node` names, the server filters by kind, prefers exact case,
+then uses changed paths to break ties. A changed file cannot displace a
+unique exact-case match elsewhere. Read files marked `changed`
 directly in the caller's worktree. Other file results keep their usual
 evidence. Caller-only files have no indexed rows, so an empty caller or test
 list cannot establish absence for the declared changes. See the request

@@ -158,11 +158,18 @@ impl SourceRoot {
         Ok(Some(snapshot))
     }
 
-    fn open_source(
+    /// Size of an enumerated file that this root admits, without reading its content.
+    /// An absent path returns `None`.
+    /// # Errors
+    /// Propagates unsupported files, root escapes and I/O failures.
+    pub fn listed_size(&self, path: &NormalizedPath) -> Result<Option<u64>, SourceReadError> {
+        Ok(self.admitted_target(path)?.map(|(_, size)| size))
+    }
+
+    fn admitted_target(
         &self,
         path: &NormalizedPath,
-        limits: SourceLimits,
-    ) -> Result<Option<(File, usize)>, SourceReadError> {
+    ) -> Result<Option<(PathBuf, u64)>, SourceReadError> {
         if !self.discovery_policy.supports_path(path.as_str()) {
             return Err(SourceReadError::UnsupportedLanguage);
         }
@@ -172,12 +179,23 @@ impl SourceRoot {
         let Some(target) = self.resolve_target(path)? else {
             return Ok(None);
         };
-        let Some(target_metadata) = existing_source(fs::metadata(&target))? else {
+        let Some(metadata) = existing_source(fs::metadata(&target))? else {
             return Ok(None);
         };
-        if !target_metadata.is_file() {
+        if !metadata.is_file() {
             return Err(SourceReadError::NotRegularFile);
         }
+        Ok(Some((target, metadata.len())))
+    }
+
+    fn open_source(
+        &self,
+        path: &NormalizedPath,
+        limits: SourceLimits,
+    ) -> Result<Option<(File, usize)>, SourceReadError> {
+        let Some((target, _)) = self.admitted_target(path)? else {
+            return Ok(None);
+        };
         let Some(file) = existing_source(File::open(&target))? else {
             return Ok(None);
         };
@@ -477,8 +495,38 @@ impl Utf8Accumulator {
 
 #[cfg(test)]
 mod tests {
-    use super::{SourceReadError, existing_source};
+    use super::{SourceReadError, SourceRoot, existing_source};
+    use codevetra_domain::NormalizedPath;
     use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn the_size_of_a_listed_file_obeys_the_same_admission_as_its_content()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let project = directory.path().join("project");
+        std::fs::create_dir_all(project.join("folder.rs"))?;
+        std::fs::write(project.join("lib.rs"), "fn main() {}\n")?;
+        std::fs::write(project.join("image.bin"), "binary")?;
+        std::fs::write(directory.path().join("outside.rs"), "fn outside() {}\n")?;
+        let root = SourceRoot::open(&project)?;
+        let size = |path| {
+            Ok::<_, Box<dyn std::error::Error>>(NormalizedPath::parse(path)?)
+                .map(|path| root.listed_size(&path))
+        };
+        assert_eq!(size("lib.rs")?, Ok(Some(13)));
+        assert_eq!(size("removed.rs")?, Ok(None));
+        assert_eq!(size("folder.rs")?, Err(SourceReadError::NotRegularFile));
+        assert_eq!(
+            size("image.bin")?,
+            Err(SourceReadError::UnsupportedLanguage)
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../outside.rs", project.join("link.rs"))?;
+            assert_eq!(size("link.rs")?, Err(SourceReadError::OutsideRoot));
+        }
+        Ok(())
+    }
 
     #[test]
     fn missing_components_and_permission_failures_stay_distinct_for_listed_files() {

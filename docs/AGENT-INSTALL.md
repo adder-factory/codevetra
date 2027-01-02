@@ -78,7 +78,11 @@ The stdio server command is:
 codevetra serve --mcp --project-path /absolute/path/to/project
 ```
 
-Profiles are `coding`, `core`, `full`, `read-only`, and `review`. One native
+Profiles are `coding`, `core`, `full`, `read-only`, and `review`; each has its own
+[tool list](MCP-USAGE.md#profiles). The managed instruction block and the skill
+tell the agent to query CodeVetra before a text search when it looks for symbols,
+callers, impact or tests, and to use text search for exact text, for files that are
+not code, and when CodeVetra is stale or unavailable. One native
 primary owns each project. Unix clients reuse it through private same-user IPC;
 Windows currently requires closing another primary process for that project.
 Do not delete lock files or state to bypass ownership.
@@ -86,9 +90,10 @@ Do not delete lock files or state to bypass ownership.
 ## Keep the graph current
 
 Use the owner's watcher and check status after edits. Explicitly reconcile with
-`codevetra index .` or `codevetra sync-if-dirty --project-path .`. Report stale
-or incomplete evidence plainly. Graph storage uses bounded multithreaded async
-Rust calls; this does not imply RocksDB native AsyncIO.
+`codevetra index .` or `codevetra sync-if-dirty --project-path .`. Do this in the
+main checkout: linked Git worktrees read its index and need none of their own.
+Report stale or incomplete evidence plainly. Graph storage uses bounded
+multithreaded async Rust calls; this does not imply RocksDB native AsyncIO.
 
 `maxGenerationBytes` and independent native admission limits still apply.
 Historical PostgreSQL performance reports, including

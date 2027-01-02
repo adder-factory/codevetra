@@ -53,7 +53,7 @@ mod opening;
 mod ownership;
 pub(in crate::rocks) use lookup::PointReaders;
 use lookup::PublishedRead;
-pub use opening::ProjectOpening;
+pub use opening::{ProjectOpening, StoreCreation};
 mod usage;
 pub use usage::NativeStorageUsage;
 mod retention;

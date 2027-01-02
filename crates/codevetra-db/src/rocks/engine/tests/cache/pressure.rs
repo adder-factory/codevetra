@@ -194,7 +194,11 @@ fn minimum_budget_publishes_and_reads_a_multi_mib_sst_index() -> TestResult {
     options.enable_statistics();
     let stats = options.clone();
     let store = ProjectOpening::new(root.path().to_owned(), identity(7), policy)
-        .open_with_options(None, |_| Ok(Arc::new(cache)), |_, _| (options, families))?;
+        .open_with_options(
+            None,
+            |_| Ok(Arc::new(cache.clone())),
+            |_, _| (options, families),
+        )?;
     let writer = store.begin_revision(
         GenerationId::from_uuid_v8([1; 16]),
         identity(1),

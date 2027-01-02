@@ -233,8 +233,8 @@ contract_failure("ordinary tests must have a separate required job") unless unit
 contract_failure("unit tests must depend only on classification") unless unit["needs"] == "classify"
 contract_failure("unit tests must run for every full gate") unless \
   unit["if"] == "needs.classify.outputs.full == 'true'"
-contract_failure("ordinary test and quality time limits must stay at 25 minutes") unless \
-  unit["timeout-minutes"] == 25 && quality["timeout-minutes"] == 25
+contract_failure("ordinary tests must keep a 40-minute and quality a 25-minute time limit") unless \
+  unit["timeout-minutes"] == 40 && quality["timeout-minutes"] == 25
 contract_failure("quality must require the ordinary test result") unless \
   quality["needs"] == ["classify", "unit-tests"] && quality["if"] == "always()"
 unit_steps = unit.fetch("steps")

@@ -145,15 +145,18 @@ path/content-digest pairs in deterministic order. The encoding lives in
 source context, indexing, and v1 import. An exact set mismatch fails closed.
 
 Generation freshness additionally requires the current native generation-digest
-contract. V40 publishes the facts that Tree-sitter 0.27.3 recovers from files with
-syntax errors. In a comparison of 7,251 files, each complete and in three damaged
+contract. V40 has two causes. It accounts for Rust local call targets, Cargo library
+names and dependency aliases, and the module declaring a trait implementation. It
+also publishes the facts that Tree-sitter 0.27.3 recovers from files with syntax
+errors. In a comparison of 7,251 files, each complete and in three damaged
 forms, none of the 13,006 inputs that parsed without errors changed. Of the inputs
 with syntax errors, 1 of 641 complete files and 394 of 15,357 damaged forms did.
 Three files that changed between the two runs were left out. The comparison does
-not cover every possible source file.
+not cover every possible source file. An ordinary index republishes older
+generations once for both causes, even when the source bytes are unchanged.
 V39 scopes Rust imports to their declaring module, follows restricted
 re-exports from their permitted ancestor subtree, and limits name-only receiver
-calls to reachable crates. An ordinary index republishes older generations.
+calls to reachable crates.
 V38 resolves Rust paths through a facade module's file-level named
 and glob `use` re-exports, in the root package and member crates. V37 refines
 JavaScript-family health findings, scopes TypeScript type
@@ -201,7 +204,7 @@ checkout bytes rather than a binary-specific identity.
 
 | Contract | What it fences |
 | --- | --- |
-| V40 | Tree-sitter 0.27.3 error recovery: symbols, references, containment and diagnostics in files with syntax errors |
+| V40 | Rust local-call provenance, constructor and variant targets, Cargo library and dependency names, and trait implementation scope and ownership; Tree-sitter 0.27.3 error recovery: symbols, references, containment and diagnostics in files with syntax errors |
 | V39 | Rust inline-module imports, ancestor visibility for re-exports, and crate-scoped dynamic-dispatch fallback |
 | V38 | Rust paths through facade modules' named and glob `use` re-exports, bounded and abstaining on ambiguity |
 | V37 | Constant SQL fragments, documented catches, structured logging adapters, contextual HTTP statuses, scoped TypeScript type parameters, script-relative shell libraries, SQL relation names across adjacent static literals, and quarantine of invalid source items |
@@ -457,11 +460,40 @@ Implemented language-level behavior includes:
   such as `pub(in outer)` or `pub(in ::outer)` starts at the crate root. The
   path must resolve to a declared ancestor.
   [Rust Reference on edition-specific visibility](https://doc.rust-lang.org/reference/visibility-and-privacy.html#pubin-path-pubcrate-pubsuper-and-pubself)
+- A Rust call through a local closure or function pointer keeps a targetless
+  call reference with `native-rust-local-call` provenance. It contributes
+  neither an external method use for `unused_export` nor unresolved reference
+  pressure. A declared parameter can be the lexical target. A `let` binding
+  starts after its initializer and ends with its block. Pattern bindings stay within the
+  corresponding closure, arm, loop or successful conditional branch. A value
+  binding does not hide a method on a receiver or a qualified module path.
+  In `Meters(x)`, only `x` is bound. Rebuilding `Meters(x)` can therefore
+  reach the constructor, and prelude constructors such as `Ok`, `Err` and
+  `Some` retain `native-rust-intrinsic` provenance. A qualified tuple-variant
+  construction such as `Anchor::Symbol(id)` targets the `Symbol` enum member
+  when its parent enum is uniquely identified and visible.
+- Rust trait names in plain impl headers resolve from the module containing
+  the impl, including named imports inside nested groups and test modules.
+  The incoming `implements` edge identifies the implementing type when its
+  declaration is proven, including a type named by a `crate::` path in
+  another file. The reference site stays in the file containing the impl.
+  If the implementing type itself is known only through a `use` import,
+  the edge can still originate at the file symbol.
 - Static Cargo imports use the package's physical manifest directory, including
   at the repository root. A relocated target and files loaded through its
   module tree use the declaring package's dependency map, including macro
   namespace overrides and the package library exposed to sibling targets.
-  Conflicting owners withhold package-based proof.
+  Conflicting owners withhold package-based proof. For a local path in the
+  unconditional `[dependencies]` table, the resolver checks the package name
+  at that exact path and follows the library target. Static lookup excludes
+  development, build and target-specific tables. An explicit `[lib] name`
+  supplies the crate name unless the dependency specifies `package`. A package
+  `core` in `crates/foundation` with library `core_crate` is reached as
+  `core_crate::` through `core = { path = "crates/foundation" }` and as
+  `clock::` through `clock = { package = "core", path = "crates/foundation" }`.
+  Even `core = { package = "core", path = "crates/foundation" }` uses the
+  key `core`. A proven workspace member can inherit the path and naming rule
+  from `[workspace.dependencies]`. Competing names and missing libraries abstain.
 - An unknown Rust receiver can acquire a `native-dynamic-dispatch` call at
   confidence 0.65 when one eligible instance method remains. A cross-crate
   target must be public and take a Rust receiver. A trait receiver with

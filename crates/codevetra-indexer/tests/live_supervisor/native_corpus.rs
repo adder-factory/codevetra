@@ -219,10 +219,9 @@ const CORPUS_FINGERPRINT_DOMAIN: &[u8] = b"cartograph-v2-native-real-corpus-v1";
 const EXPECTED_CORPUS_FINGERPRINT: &str =
     "ab91088c482ed36d31759382283342654ce6958be4e601429b8181da531c5fc1";
 
-// V40 changes only the domain for this corpus: every source parses as before, and
-// the V39 pin still held with Tree-sitter 0.27.3 before the V40 pin was derived.
-// V38 and V39 change only the domain for this non-Rust corpus. Independent
-// encoding of all six tables reproduces the V38 and V39 identities.
+// V39 and V40 change only the domain for this non-Rust corpus. Independent
+// encoding of all six tables reproduces the V39 and V40 identities, and every
+// source parses with Tree-sitter 0.27.3 as before.
 // V37 removes references to scoped TypeScript type parameters (twelve rows: nine
 // type_of references and three returns references to a function's own generic
 // parameter, at candidate-search.ts:273, subgraph.ts:174 and name-matcher.ts:952)

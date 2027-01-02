@@ -1,10 +1,10 @@
-# Troubleshooting CodeVetra v3
+# Troubleshooting CodeVetra v4
 
 [Documentation home](README.md) · [CLI reference](CLI-REFERENCE.md) ·
 [Native storage](STORAGE-BACKENDS.md)
 
-These commands describe the RocksDB backend in `v3.0.3`. Earlier v2 binaries
-use PostgreSQL. Install v3 and rebuild the graph from source before using
+These commands describe the RocksDB backend of v4. Earlier v2 binaries
+use PostgreSQL. Install v4 and rebuild the graph from source before using
 the native commands below.
 
 ## Fast diagnosis
@@ -26,6 +26,11 @@ failure, generation, freshness, truncation, and cleanup fields.
 | --- | --- |
 | `db start`, SQL, or managed-port options are unknown | Use the native CLI built from this checkout; server/container/SQL commands are retired |
 | Native primary is occupied | On Unix CLI routes to the same-user project owner; otherwise wait for that process to close. Windows currently supports one process per project |
+| A command exits with status 3 and says the project is not initialized | Run it in an indexed project, or ask the owner of the checkout and run `codevetra admin init -i` in its root. In a linked Git worktree, index the main checkout. Queries and maintenance commands such as `embed` and `db prune` create nothing. See [exit statuses](CLI-REFERENCE.md#exit-and-error-behavior) for scripts |
+| A linked worktree refuses a command | It uses the main checkout's index read-only. Run `index`, `embed`, `watch` and other changes in the main checkout |
+| `worktreeOverlay.state` is `scope_only` | The worktree changes more than one request reads, or Git was too slow. Read files marked `changed` in the worktree, or give a long-lived worktree its own index with `codevetra index` |
+| `worktreeOverlay.differencesComplete` is `false` | Other files can differ from the index too. For `indexed_commit_unknown`, run `codevetra index` in the main checkout once. For `changes_not_listed`, repeat the query or read the worktree |
+| `Index generation changed` in a worktree query | A new index was published during the call. Repeat it |
 | Status is stale | Run a bounded index or inspect the owning MCP server's `autoSync` failure and retry counters |
 | `lease_busy` | Another native writer is admitted; wait or cancel that exact job |
 | Cancelled job remains `cancelling` | Actual native/source work is still draining; the owner retains admission |
@@ -34,6 +39,11 @@ failure, generation, freshness, truncation, and cleanup fields.
 | `operation_deadline` or byte/row budget reached | Inspect the specific bound and reduce the requested work; never remove all bounds |
 | `written by a newer CodeVetra` or `violates its revision contract` | See [rollback](#an-older-executable-cannot-open-a-project-after-a-rollback). Do not delete the store |
 | Native ownership or format check fails | Preserve `.codevetra`; use the matching binary and inspect the safe error. Do not remove locks or edit RocksDB files |
+| A tool call returns `unknown_tool` | The message says whether the server's `--profile` or its options leave that tool out, and which profiles have it. Since v4.0.17 `coding`, `review` and `read-only` list fewer tools; choose a [profile](MCP-USAGE.md#profiles) that has it, such as `core`, and add `--no-write-tools` if it must not change anything |
+| A read-only server says the owner closed without a frame | The project's owner runs an older version that cannot promise to store nothing, so the call is refused. Update CodeVetra and restart the process that owns the project |
+| A batch gets `server_busy` | The client has 32 batches whose answers it has not read; read them first. See [JSON-RPC batches](MCP-USAGE.md#json-rpc-batches) |
+| A strict MCP client reports an unsupported protocol version | Error `-32022` lists the supported revisions, newest first; see [protocol revisions](MCP-USAGE.md#protocol-revisions) |
+| `mcp-budget --check` exits with status 1 | The `OVER LIMIT` line names each value and its limit. Shorten descriptions or move detail to the docs; see [startup payload limits](PERF-TUNING.md#mcp-startup-payload-limits) |
 | Vectors are unavailable | Configure the intended model and run an explicit embedding sweep; structural retrieval remains useful |
 
 ## Doctor works in a shell but MCP cannot connect
@@ -51,7 +61,7 @@ this source cutover.
 
 Native projects do not use database URLs or managed ports. Old environment
 variables cannot select the PostgreSQL backend because that runtime is removed.
-Install v3 with the release installer before migrating a v2 project. The
+Install v4 with the release installer before migrating a v2 project. The
 `upgrade --apply` command then reconciles native state and recognized host pins.
 
 ## Index is stale
@@ -131,13 +141,13 @@ A missing final sample does not rule out an OOM. Check
 `watcherService.logUnavailableReason` if logs are missing.
 
 On an 8 GB host start with [both concurrency settings](PERF-TUNING.md#owner-memory)
-at 1 and `CODEVETRA_ROCKSDB_MEMORY_MIB=64`. Park idle watchers and check model memory.
-For host admission errors
-verify that each process can create and lock private files under
+at 1 and `CODEVETRA_ROCKSDB_MEMORY_MIB=64`. Park idle watchers and check model
+memory. For host admission errors, verify that each process can create and
+lock private files under
 `~/.codevetra/index-slots`. Never delete live lock files. If one publication
 alone exhausts memory, review the admitted sources and generation budget.
 After restart, check `codevetra_status`. A surviving session can make fresh
-calls. Discard old job IDs, cursor and source tokens on `ownerChanged`.
+calls. Discard old job and task IDs, cursor and source tokens on `ownerChanged`.
 A previous job's outcome is unverified. Check [rollback guidance](MCP-USAGE.md)
 if the replacement owner is 4.0.16.
 
@@ -147,8 +157,7 @@ Check `autoSync.rocksdbMemoryMiB` in `codevetra status --format json`
 or `codevetra_status`. It reports only the serving process's soft block-cache
 target. A warning about `CODEVETRA_ROCKSDB_MEMORY_MIB` means the owner used
 64 MiB. Set a whole number from 8 through 4096 without a unit suffix, or
-remove the override.
-Restart that owner and check status again.
+remove the override. Restart that owner and check status again.
 
 A full cache evicts blocks. Pinned blocks can take the cache above its target.
 Memtables consume additional RAM outside the cache. Each database's
@@ -193,6 +202,36 @@ worker counts. Exclude generated/vendor/build output through project source
 policy or a bounded run-scoped exclusion. Native graph publication also has
 finite byte, row, and per-operation budgets. Increasing a configuration field
 does not override a lower native publication bound.
+
+## A query reports a native limit
+
+In CodeVetra v4, read the named resource in CLI or MCP error text. The shared MCP
+`native_limit_exceeded` diagnostic also supplies `cause`, `retryable` and
+`nextAction`. A context request can instead report `context_retrieval_failed`
+with the resource in the message.
+
+- For `lexical_query_terms`, use 1 to 32 distinct terms. Whole identifiers
+  and their split parts count, so `user_id` contributes three terms.
+- For `read_bytes`, `read_rows` or `lexical_workspace_bytes` during search,
+  use fewer or rarer terms or try exact name lookup. Lowering the result
+  count alone cannot avoid reading matching postings. See
+  [retrieval limits](PERF-TUNING.md#current-retrieval-limits).
+- For a graph read, reduce the number of roots or traversal depth.
+  A required whole-project inventory still reads the entire inventory
+  when you filter the displayed rows.
+- For `finding_computation`, wait for the active computation to finish
+  and retry. Changing query terms has no effect on that lock.
+
+## A single symbol is missing or ambiguous
+
+In CodeVetra v4, use exact case and the intended declaration kind, for example
+`codevetra node gate --kind function`. Changed paths only break ties after
+kind and case. If ambiguity remains, inspect a listed candidate with
+`codevetra node --symbol-id <ID>` or `codevetra_node` with `symbolId`.
+`truncated` means that labels were shortened or candidates omitted.
+For a missing name verify the generation and spelling. A single missing
+name exits with status 1 on the CLI. A batch lists missing names under
+`unresolved`.
 
 ## Semantic search is skipped
 
@@ -360,7 +399,7 @@ environment. A variable that is unset in doctor's shell is reported as
 | --- | --- |
 | `llm-<tier>-credential` for an optional tier (decision/Jev, summarize, local, ask, classify, reranker) | Warning; never makes doctor or onboarding unready. The message names the configured variable. |
 | `llm-<tier>-credential` for the required embedding tier | Failure. |
-| Invalid tier, for example `llm-decision-config` for an unexpected Jev model, endpoint or timeout | Failure. |
+| Invalid tier, for example `llm-decision-config` for an unversioned Jev model (such as `jev-latest`), another endpoint or an excessive timeout | Failure. Any exact release `jev-X.Y.Z` is valid; the message says why another name is not. |
 
 <details>
 <summary>Details: how the credential command runs</summary>
@@ -371,6 +410,10 @@ status on failure. The server runs the same command on the tier's first use. If
 it fails there, Jev reports `providerError: "credential_unavailable"` and
 explore keeps native retrieval. The server tries the command again 30 seconds
 later, without a host restart.
+
+`providerError: "model_mismatch"` means the endpoint answered with another Jev
+release than the configured one. `codevetra llm smoke` names both. Configure the
+release you want with `codevetra llm setup . --preset jev --model jev-X.Y.Z`.
 
 </details>
 

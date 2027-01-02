@@ -303,8 +303,10 @@ The key contract, correction policy and current disposition counts are in the
 Generation freshness includes the native generation-digest contract, so a
 change to the facts an existing language publishes needs a new contract;
 otherwise an unchanged checkout keeps reporting fresh with the old facts. That
-includes a grammar or parser-runtime update that changes facts: V40 covers the
-error recovery of Tree-sitter 0.27.3. V39
+includes a grammar or parser-runtime update that changes facts. V40
+tracks Rust local value scopes, library names and aliases of Cargo path
+dependencies, and the declaring module and implementing type of Rust impls. It
+also covers the error recovery of Tree-sitter 0.27.3. V39
 scopes Rust inline imports, restricted re-exports and name-only method calls.
 V38 follows named and glob re-exports through Rust facades. V37
 refines source-health evidence, lexical type variables and shell library

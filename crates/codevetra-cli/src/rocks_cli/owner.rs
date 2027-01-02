@@ -12,7 +12,7 @@ use futures_util::FutureExt as _;
 use super::OwnerStartupError;
 use codevetra_db::rocks::StorageRequest;
 use codevetra_mcp::{
-    BoxToolFuture, ProtocolServer, ServerConfig, ToolCall, ToolCallContext, ToolDefinition,
+    BackgroundJobs, BoxToolFuture, ProtocolServer, ToolCall, ToolCallContext, ToolDefinition,
     ToolError, ToolErrorCode, ToolHandler, ToolResult,
 };
 use std::{
@@ -195,6 +195,10 @@ impl ToolHandler for OwnerProxy {
         self.definitions.clone()
     }
 
+    fn background_jobs(&self) -> Option<&dyn BackgroundJobs> {
+        Some(&crate::mcp_handler::ADMIN_JOB_TASKS)
+    }
+
     fn call(&self, mut call: ToolCall, context: ToolCallContext) -> BoxToolFuture<'_> {
         Box::pin(async move {
             if !self.definitions.iter().any(|tool| tool.name() == call.name) {
@@ -212,6 +216,13 @@ impl ToolHandler for OwnerProxy {
             let context = context
                 .with_tool_ceiling(self.definitions.iter().map(ToolDefinition::name))
                 .map_err(|_| ToolError::internal())?;
+            // The owner records its clients' calls, so it has to know that this
+            // one may store nothing.
+            let context = if self.read_only {
+                context.with_read_only()
+            } else {
+                context
+            };
             // Serialize only the first reply. Once pinned, independent calls
             // remain concurrent and cannot address a replacement owner's jobs.
             let session = || self.session.lock().map_err(|_| ToolError::internal());
@@ -245,11 +256,9 @@ impl ToolHandler for OwnerProxy {
 
 pub(crate) async fn serve(
     root: &Path,
-    handler: Arc<crate::mcp_handler::RocksHandler>,
-    config: ServerConfig,
+    handler: &Arc<crate::mcp_handler::RocksHandler>,
+    protocol: ProtocolServer,
 ) -> Result<(), String> {
-    let protocol =
-        ProtocolServer::from_shared(config, handler.clone()).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
         let mut listener = unix::OwnerListener::bind(root).await?;
@@ -269,7 +278,7 @@ pub(crate) async fn serve(
     }
     #[cfg(not(unix))]
     {
-        let _ = root;
+        let _ = (root, handler);
         protocol
             .serve_stdio()
             .await

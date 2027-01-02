@@ -254,12 +254,7 @@ pub(crate) fn storage_error(error: RocksError) -> StorageError {
         RocksError::GenerationChanged => StorageError::CurrentGenerationChanged,
         RocksError::GenerationUnavailable => StorageError::GenerationNotFound,
         RocksError::Corrupt { field } => StorageError::CorruptStoredValue { field },
-        RocksError::Limit {
-            resource: "deadline" | "read_deadline" | "operation_deadline",
-        } => StorageError::StatementTimeout {
-            operation: "native-request",
-        },
-        RocksError::Limit { .. } => StorageError::NativeCapacityExceeded,
+        RocksError::Limit { resource } => StorageError::from_native_limit(resource),
         RocksError::Format => StorageError::NativeRecordInvalid,
         _ => StorageError::DatabaseOperation {
             operation: "native-storage",

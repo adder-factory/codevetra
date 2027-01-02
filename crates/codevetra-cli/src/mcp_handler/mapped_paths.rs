@@ -286,7 +286,9 @@ fn visit_arguments(
         );
     for (key, value) in &mut call.arguments {
         match key.as_str() {
-            "projectPath" => visit(PathArgument::AtConsumer, value)?,
+            "projectPath" | super::worktree_overlay::ARGUMENT => {
+                visit(PathArgument::AtConsumer, value)?;
+            }
             "dir" | "dirPath" if call.name == FILES_TOOL => visit(PathArgument::AtConsumer, value)?,
             "reportPath" => visit(PathArgument::Server, value)?,
             "dir" if call.name == ADMIN_TOOL => visit(PathArgument::Server, value)?,
@@ -649,8 +651,12 @@ mod tests {
         Ok(call)
     }
 
-    /// The two deferred consumers have separate routed-root and directory-root tests.
+    /// The deferred consumers have separate routed-root, worktree and directory-root tests.
     fn translated_at_admission(tool: &str, key: &str) -> bool {
-        key != "projectPath" && !(tool == FILES_TOOL && matches!(key, "dir" | "dirPath"))
+        match key {
+            "projectPath" | super::super::worktree_overlay::ARGUMENT => false,
+            "dir" | "dirPath" => tool != FILES_TOOL,
+            _ => true,
+        }
     }
 }

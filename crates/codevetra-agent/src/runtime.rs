@@ -15,13 +15,34 @@ use super::{
     history_unavailable_reason, issue_history_unavailable_reason, load_project_source_settings,
     monotonic_millis, project_root_identity, source_revision,
 };
-use codevetra_db::rocks::{RocksError, StorageRequest};
+use codevetra_db::rocks::{RocksError, StorageRequest, StoreCreation};
 use codevetra_domain::GenerationDigestVersion;
 
 fn query_publication_changed() -> ProjectError {
     ProjectError::RetrievalFailed {
         stage: crate::RetrievalFailureStage::Retrieval,
         cause: crate::RetrievalFailureCause::GenerationChanged,
+    }
+}
+
+fn snapshot_read_error(error: &codevetra_db::StorageError) -> ProjectError {
+    let cause = crate::retrieval::storage_failure_cause(error);
+    if cause.native_budget().is_none() {
+        return ProjectError::StatusFailed;
+    }
+    ProjectError::RetrievalFailed {
+        stage: crate::RetrievalFailureStage::Retrieval,
+        cause,
+    }
+}
+
+fn query_status_error(error: &RocksProjectError) -> ProjectError {
+    match error {
+        RocksProjectError::Storage(RocksError::GenerationChanged) => query_publication_changed(),
+        RocksProjectError::Storage(RocksError::Limit { resource }) => {
+            snapshot_read_error(&codevetra_db::StorageError::from_native_limit(resource))
+        }
+        other => classify_native_error(other),
     }
 }
 
@@ -57,6 +78,7 @@ const SOURCE_REBUILD_ATTEMPTS: usize = 3;
 const INDEX_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Project-scoped graph, source and auxiliary services sharing one `RocksDB` owner.
+#[derive(Clone)]
 pub struct ProjectRuntime {
     pub(super) root: PathBuf,
     pub(super) root_identity: String,
@@ -65,6 +87,8 @@ pub struct ProjectRuntime {
     pub(super) native: Arc<RocksProjectRuntime>,
     pub(super) source_scan_permits: Arc<Semaphore>,
     pub(super) source_scans: Arc<SourceScanCounters>,
+    /// Linked worktree that Git comparisons describe instead of `root`.
+    pub(super) changes: Option<crate::linked_worktree::ChangeCheckout>,
 }
 
 impl ProjectRuntime {
@@ -83,7 +107,19 @@ impl ProjectRuntime {
         root: impl AsRef<Path>,
         request: &StorageRequest,
     ) -> Result<Self, ProjectError> {
-        RocksProjectRuntime::open(root, request)
+        Self::open_with_creation(root, StoreCreation::IfMissing, request).await
+    }
+
+    /// Open while deciding whether missing storage may be created.
+    /// # Errors
+    /// Reports missing storage that must not be created, stopped requests, unsafe
+    /// ownership or bounded native startup failure.
+    pub async fn open_with_creation(
+        root: impl AsRef<Path>,
+        creation: StoreCreation,
+        request: &StorageRequest,
+    ) -> Result<Self, ProjectError> {
+        RocksProjectRuntime::open_with_creation(root, creation, request)
             .await
             .map(Self::from_native)
             .map_err(|error| classify_native_error(&error))
@@ -103,6 +139,7 @@ impl ProjectRuntime {
             native,
             source_scan_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SOURCE_SCANS)),
             source_scans: Arc::default(),
+            changes: None,
         }
     }
 
@@ -198,7 +235,7 @@ impl ProjectRuntime {
             self.database
                 .project_snapshot_by_root(&self.root_identity)
                 .await
-                .map_err(|_| ProjectError::StatusFailed)
+                .map_err(|error| snapshot_read_error(&error))
         })
         .await?;
         if snapshot
@@ -222,7 +259,7 @@ impl ProjectRuntime {
         reuse: bool,
     ) -> Result<ProjectStatus, ProjectError> {
         let request = CodeVetraDatabase::request_control(Duration::from_secs(30))
-            .map_err(|_| ProjectError::StatusFailed)?;
+            .map_err(|error| snapshot_read_error(&error))?;
         let operation =
             self.native
                 .status_in_scope(&request, reuse, cancellation.query_scope.clone());
@@ -235,17 +272,12 @@ impl ProjectRuntime {
             },
             result = &mut operation => result,
         }
-        .map_err(|error| match error {
-            RocksProjectError::Storage(RocksError::GenerationChanged) => {
-                query_publication_changed()
-            }
-            other => classify_native_error(&other),
-        })?;
+        .map_err(|error| query_status_error(&error))?;
         let snapshot = self
             .database
             .project_snapshot_by_root(&self.root_identity)
             .await
-            .map_err(|_| ProjectError::StatusFailed)?;
+            .map_err(|error| snapshot_read_error(&error))?;
         if cancellation.is_cancelled() {
             return Err(ProjectError::RequestCancelled);
         }
@@ -618,6 +650,7 @@ fn native_storage_error(error: RocksError) -> ProjectError {
     match error {
         RocksError::Cancelled | RocksError::Closed => ProjectError::RequestCancelled,
         RocksError::WriterBusy => ProjectError::IndexLeaseBusy,
+        RocksError::StorageMissing => ProjectError::ProjectNotInitialized,
         RocksError::GenerationChanged => ProjectError::SourceChangedDuringIndex,
         RocksError::NewerContract { contract } => ProjectError::SchemaVersionAhead {
             binary_version: env!("CARGO_PKG_VERSION"),
@@ -673,6 +706,27 @@ impl ProjectRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_status_preserves_read_limits_without_reclassifying_index_failures() {
+        let resource = "read_bytes";
+        let error = RocksProjectError::Storage(RocksError::Limit { resource });
+        assert_eq!(
+            query_status_error(&error).native_budget(),
+            Some(codevetra_db::NativeBudgetError::Capacity { resource })
+        );
+        assert_eq!(
+            classify_native_error(&error),
+            ProjectError::IndexStageFailedWithReason {
+                stage: PipelineStage::Reduce,
+                reason: PipelineFailureReason::NativeReadCapacityExceeded,
+            }
+        );
+        assert_eq!(
+            query_status_error(&RocksProjectError::Storage(RocksError::GenerationChanged)),
+            query_publication_changed()
+        );
+    }
 
     /// Attributing a publication failure to its stage must not hide the
     /// independent cleanup failure that the next attempt has to retry.

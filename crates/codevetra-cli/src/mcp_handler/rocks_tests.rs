@@ -1,12 +1,14 @@
 use super::*;
 use codevetra_db::rocks::StorageRequest;
 use codevetra_mcp::{
-    MODERN_PROTOCOL_VERSION, ProtocolServer, ServerConfig, ServerLimits, ServerMetadata,
-    ToolProfile,
+    ProtocolRevision, ProtocolServer, ServerConfig, ServerLimits, ServerMetadata, ToolProfile,
 };
 use serde_json::{Map, Value, json};
 use std::{error::Error, fmt::Write as _, time::Duration};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+#[path = "worktree_overlay/tests.rs"]
+mod linked_worktree;
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -99,7 +101,7 @@ async fn codevetra_name_migration_reopens_the_original_database_and_preserves_po
     let migration_root = root.path().to_path_buf();
     tokio::task::spawn_blocking(move || codevetra_config::migrate_project_name(&migration_root))
         .await??;
-    assert!(super::super::has_project_marker(root.path()).is_ok_and(|present| present));
+    assert!(codevetra_config::has_project_storage(root.path()).is_ok_and(|present| present));
     assert_eq!(
         std::fs::read(root.path().join(".codevetra/config.json"))?,
         config
@@ -1095,6 +1097,66 @@ async fn structural_role_sweep_reports_truncation_and_completes_across_cached_pa
     Ok(())
 }
 
+/// Decision-tier settings whose credential helper always fails, so no request
+/// can leave the machine.
+#[cfg(unix)]
+fn write_role_settings(root: &std::path::Path, features: &[&str]) -> TestResult {
+    let settings = json!({"llm": {"enabled": true, "decisionLlm": {
+        "provider": "typesafe",
+        "model": "jev-1.16.0",
+        "features": features,
+        "apiKeyCommand": ["/bin/sh", "-c", "exit 1", "mid-sweep"],
+    }}});
+    std::fs::write(root.join(".codevetra/config.json"), settings.to_string())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_change_during_a_sweep_does_not_store_roles_nobody_judged() -> TestResult {
+    use super::super::{
+        ProjectCancellation, ProjectRuntime, RoleClassificationSweepRequest, role_classifier,
+        run_role_classification_sweep,
+    };
+    let root = tempfile::tempdir()?;
+    let request = StorageRequest::new(Duration::from_secs(30))?;
+    std::fs::write(
+        root.path().join("lib.rs"),
+        "pub fn settle_invoice(total: u32) -> u32 { total }\n",
+    )?;
+    let native = RocksProjectRuntime::open(root.path(), &request).await?;
+    native
+        .index(codevetra_agent::RocksIndexOptions::default(), &request)
+        .await?;
+    write_role_settings(root.path(), &["roles"])?;
+    let (classifier, model) = role_classifier(root.path())?;
+    assert_eq!(
+        (classifier.label(), model.as_str()),
+        ("jev", "jev-1.16.0+roles-v1")
+    );
+    write_role_settings(root.path(), &["explore"])?;
+    let report = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_role_classification_sweep(RoleClassificationSweepRequest {
+            runtime: Arc::new(ProjectRuntime::from_native(native.clone())),
+            classifier,
+            model,
+            cancellation: ProjectCancellation::new(),
+            limit: 10,
+            concurrency: 1,
+        }),
+    )
+    .await??;
+    assert_eq!(report["jevAbstained"], 0, "{report}");
+    assert!(report["jevError"].is_string(), "{report}");
+    assert_eq!(
+        report["truncated"], true,
+        "the symbol stays pending: {report}"
+    );
+    native.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publication_after_name_page_read_retries_the_whole_evidence_read() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -1548,15 +1610,15 @@ async fn cancel_trace_stage(stage: &'static str) -> TestResult {
     let server_task = tokio::spawn(async move { protocol.serve(server_read, server_write).await });
     let (client_read, mut writer) = tokio::io::split(client);
     let mut reader = BufReader::new(client_read);
-    let meta = json!({"io.modelcontextprotocol/protocolVersion":MODERN_PROTOCOL_VERSION,"io.modelcontextprotocol/clientInfo":{"name":"native-lifecycle","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}});
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":ProtocolRevision::NEWEST,"io.modelcontextprotocol/clientInfo":{"name":"native-lifecycle","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}});
     writer.write_all(format!("{}\n", json!({"jsonrpc":"2.0","id":"traced","method":"tools/call","params":{"_meta":meta,"name":"codevetra_playbook","arguments":{}}})).as_bytes()).await?;
     tokio::time::timeout(Duration::from_secs(5), pause.entered.notified()).await?;
-    writer.write_all(format!("{}\n{}\n",json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"traced","reason":"test cancellation"}}),json!({"jsonrpc":"2.0","id":"ping","method":"ping","params":{"_meta":meta}})).as_bytes()).await?;
+    writer.write_all(format!("{}\n{}\n",json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"traced","reason":"test cancellation"}}),json!({"jsonrpc":"2.0","id":"barrier","method":"server/discover","params":{"_meta":meta}})).as_bytes()).await?;
     let mut line = String::new();
     tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line)).await??;
-    let ping: Value = serde_json::from_str(&line)?;
+    let barrier: Value = serde_json::from_str(&line)?;
     assert_eq!(
-        ping["id"], "ping",
+        barrier["id"], "barrier",
         "native call completed before its admitted work was released"
     );
     assert!(
@@ -1568,19 +1630,14 @@ async fn cancel_trace_stage(stage: &'static str) -> TestResult {
         .is_err()
     );
     pause.release.notify_one();
-    line.clear();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await??;
-    let actual: Value = serde_json::from_str(&line)?;
-    assert_eq!(actual["id"], "traced");
     if stage == "record" {
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await??;
+        let actual: Value = serde_json::from_str(&line)?;
+        assert_eq!(actual["id"], "traced");
         assert_ne!(
             actual["result"]["isError"], true,
             "a completed business result was lost: {actual}"
-        );
-    } else {
-        assert!(
-            actual["error"].is_object() || actual["result"]["isError"] == true,
-            "cancelled trace initialization started new business work: {actual}"
         );
     }
     let sessions = native
@@ -1593,6 +1650,12 @@ async fn cancel_trace_stage(stage: &'static str) -> TestResult {
     }
     writer.shutdown().await?;
     tokio::time::timeout(Duration::from_secs(5), server_task).await???;
+    line.clear();
+    reader.read_to_string(&mut line).await?;
+    assert_eq!(
+        line, "",
+        "cancelled trace initialization started new business work"
+    );
     handler.close().await?;
     Ok(())
 }
@@ -1602,11 +1665,19 @@ async fn production_wrapper_cancelled_cold_admission_keeps_cached_project_respon
 {
     let root = tempfile::tempdir()?;
     let other = tempfile::tempdir()?;
-    std::fs::create_dir(other.path().join(".codevetra"))?;
-    let native =
-        RocksProjectRuntime::open(root.path(), &StorageRequest::new(Duration::from_secs(30))?)
-            .await?;
+    let request = StorageRequest::new(Duration::from_secs(30))?;
+    // A read-only call is only routed to a project that already has storage.
+    RocksProjectRuntime::open(other.path(), &request)
+        .await?
+        .shutdown()
+        .await?;
+    let other_root = other.path().canonicalize()?;
+    let native = RocksProjectRuntime::open(root.path(), &request).await?;
     let handler = Arc::new(RocksHandler::new(native, false)?);
+    let admitted = async || {
+        let state = handler.handler.project_cache.state.lock().await;
+        state.runtimes.contains_key(&other_root)
+    };
     let opening = handler.handler.project_cache.opening.lock().await;
     let context = ToolCallContext::local(Duration::from_secs(5));
     let cancelled = context.clone();
@@ -1646,7 +1717,7 @@ async fn production_wrapper_cancelled_cold_admission_keeps_cached_project_respon
             .await??
             .is_err()
     );
-    assert!(!other.path().join(".codevetra/data/CURRENT").exists());
+    assert!(!admitted().await);
     drop(opening);
     let expired = ToolCallContext::local(Duration::from_nanos(1));
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1663,7 +1734,46 @@ async fn production_wrapper_cancelled_cold_admission_keeps_cached_project_respon
         )
         .await;
     assert!(rejected.is_err());
-    assert!(!other.path().join(".codevetra/data/CURRENT").exists());
+    assert!(!admitted().await);
+    handler.close().await?;
+    Ok(())
+}
+
+/// Admission and opening are two steps, and another process can remove storage in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_removed_after_admission_is_not_created_again_by_a_reader() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let request = StorageRequest::new(Duration::from_secs(30))?;
+    RocksProjectRuntime::open(other.path(), &request)
+        .await?
+        .shutdown()
+        .await?;
+    let other_root = other.path().canonicalize()?;
+    let native = RocksProjectRuntime::open(root.path(), &request).await?;
+    let handler = RocksHandler::new(native, false)?;
+    let context = ToolCallContext::local(Duration::from_secs(30));
+    let route = handler
+        .handler
+        .project_cache
+        .resolve_route(
+            other_root.to_str().ok_or("other path")?,
+            crate::mcp_handler::ProjectNeed::Read,
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let storage = other_root.join(".codevetra/data");
+    std::fs::remove_dir_all(&storage)?;
+    let opened = handler
+        .handler
+        .project_cache
+        .runtime_at(&route.root, route.creation, &context)
+        .await;
+    assert_eq!(
+        opened.err(),
+        Some(crate::mcp_handler::ProjectRouteError::NotInitialized)
+    );
+    assert!(!storage.exists(), "a read created storage again");
     handler.close().await?;
     Ok(())
 }
@@ -2144,6 +2254,64 @@ async fn mapped_checkout_routes_clients_and_projects_every_discovery_path() -> T
         read.primary_text()
             .is_some_and(|text| text.contains(server.to_string_lossy().as_ref()))
     );
+    handler.close().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mapped_clients_name_a_linked_worktree_in_their_own_paths() -> TestResult {
+    let (mirror, handler) = mapped_checkout().await?;
+    let server = mirror.path().canonicalize()?;
+    let project = server.join("app");
+    // The worktree checks out the project configuration but has no index of its own.
+    for arguments in [
+        &["init", "--quiet"][..],
+        &["add", "src", ".codevetra/config.json"],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ],
+        &["worktree", "add", "--quiet", "-b", "topic", "../topic"],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(&project)
+            .args(arguments)
+            .status()?;
+        assert!(status.success(), "git {arguments:?}");
+    }
+    std::fs::write(server.join("topic/src/added.rs"), "pub fn added() {}\n")?;
+    for argument in ["overlayPath", "projectPath"] {
+        let mut arguments = json!({"by":"name","query":"added"});
+        arguments[argument] = json!("/workspace/example/topic");
+        let found = mapped_tool(&handler, "codevetra_find", arguments).await?;
+        let reply = found.structured_content().ok_or("missing find result")?;
+        let overlay = &reply["worktreeOverlay"];
+        assert_eq!(
+            overlay["relation"]["worktree"], "/workspace/example/topic",
+            "{argument}"
+        );
+        assert_eq!(
+            overlay["relation"]["indexedCheckout"],
+            "/workspace/example/app"
+        );
+        assert_eq!(overlay["evidence"]["symbols"][0]["path"], "src/added.rs");
+        assert!(
+            !serde_json::to_string(&found)?.contains(server.to_str().ok_or("fixture path")?),
+            "{argument}"
+        );
+    }
+    assert!(!server.join("topic/.codevetra/data").exists());
     handler.close().await?;
     Ok(())
 }

@@ -5,9 +5,9 @@ use std::{
 };
 
 use super::{
-    ACTIVE_KEY, CURRENT_KEY, Cache, ContentDigest, DB, FORMAT_KEY, FORMAT_VERSION, IteratorMode,
-    Options, PROJECT_KEY, Result, RocksError, StorePolicy, decode_sequence, family_names,
-    merge_counter, newer_contract, operation, revision_key,
+    ACTIVE_KEY, BlockBasedOptions, CURRENT_KEY, ContentDigest, DB, FORMAT_KEY, FORMAT_VERSION,
+    IteratorMode, Options, PROJECT_KEY, Result, RocksError, StorePolicy, decode_sequence,
+    family_names, merge_counter, newer_contract, operation, revision_key,
 };
 
 #[cfg(unix)]
@@ -93,6 +93,22 @@ pub(super) fn lock_primary(state: &Path) -> Result<PrimaryLock> {
     }
 }
 
+/// Native storage exists from its first successful open onwards.
+pub(super) fn require_storage(state: &Path) -> Result<()> {
+    match fs::symlink_metadata(state.join(codevetra_config::STORAGE_MANIFEST)) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Err(RocksError::StorageMissing)
+        }
+        Ok(_) | Err(_) => Err(RocksError::Directory),
+    }
+}
+
 /// A pre-existing nonempty directory is never claimed by opening its database.
 pub(super) fn admit(directory: &Path, identity: &ContentDigest) -> Result<()> {
     match fs::symlink_metadata(directory.join(MARKER)) {
@@ -117,7 +133,6 @@ pub(super) fn validate_native(
     directory: &Path,
     identity: &ContentDigest,
     policy: StorePolicy,
-    cache: &Cache,
 ) -> Result<()> {
     #[cfg(windows)]
     let directory = dunce::simplified(directory);
@@ -128,10 +143,14 @@ pub(super) fn validate_native(
     {
         return Ok(());
     }
+    // A catalog probe must leave no blocks behind, even if it refuses the
+    // store. Disable the implicit cache as well as omitting the primary's.
+    let mut table = BlockBasedOptions::default();
+    table.disable_cache();
     let mut options = Options::default();
     options.set_max_open_files(super::OPEN_FILE_LIMIT);
     options.set_write_buffer_manager(&super::write_buffers(policy));
-    options.set_block_based_table_factory(&super::block_table(cache));
+    options.set_block_based_table_factory(&table);
     options.set_merge_operator_associative("cartograph_u64_add_v1", merge_counter);
     let mut names = DB::list_cf(&options, directory).map_err(|_| operation("read_format"))?;
     names.sort();
@@ -283,9 +302,7 @@ mod primary_tests {
         let native_identity = fs::read(state.join("data/IDENTITY"))?;
         let checkpoint = canonical.join("checkpoint");
         store.checkpoint(&checkpoint)?;
-        let policy = store.batch_policy();
-        let cache = super::super::shared_cache(policy)?;
-        validate_native(&checkpoint, &identity, policy, &cache)?;
+        validate_native(&checkpoint, &identity, store.batch_policy())?;
         drop(store);
         fs::rename(&state, canonical.join(".cartograph"))?;
         let migrated = codevetra_config::migrate_project_name(&canonical)?;

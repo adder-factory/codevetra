@@ -279,6 +279,9 @@ pub struct IssueCommitSymbolPeerQuery<'query> {
 /// Safe issue-history persistence/query failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum IssueHistoryError {
+    /// A named native storage allowance was exhausted.
+    #[error(transparent)]
+    Budget(crate::NativeBudgetError),
     #[error("issue-history input is invalid or exceeds its bound")]
     /// Supplied input violates a documented bound or invariant.
     InvalidInput,

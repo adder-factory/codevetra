@@ -90,7 +90,9 @@ syntax errors keeps its facts.
 
 Extracted facts therefore change for some files with syntax errors, so the
 generation contract moves from V39 to V40. An existing project reports stale
-once, and its next index publishes current facts. The frozen native corpus and
+once, and its next index publishes current facts. V40 also covers the
+[Rust resolution changes](EXTRACTION.md#complete-source-revision) of the same
+release, so one index serves both. The frozen native corpus and
 the v1 parity oracle have no changed rows. A damaged Prisma schema whose type
 only 0.27.3 recovers is now a fixed test input.
 

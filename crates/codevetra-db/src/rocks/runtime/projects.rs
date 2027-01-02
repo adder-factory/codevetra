@@ -62,6 +62,7 @@ impl Projects {
             root,
             identity,
             policy,
+            ..
         } = &opening;
         control.check()?;
         if !self.already_open(root, identity, *policy)? {

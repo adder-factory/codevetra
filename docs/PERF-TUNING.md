@@ -17,6 +17,26 @@ Include common-term BM25 and semantic queries at real document/vector counts.
 A failed or stale sample stays a failure; do not time only successful requests.
 Use the same corpus and operations for PostgreSQL/RocksDB comparisons.
 
+### Comparing Rust resolver revisions
+
+For a paired measurement, copy the root `Cargo.toml`, crate manifests and
+Rust files under `crates/` from one commit into an empty
+`.codevetra/resolution-proof/source/`, preserving paths and omitting
+`fixtures/` directories. Use the same snapshot and host for each revision.
+
+```sh
+python3 scripts/rust-dev.py test --locked --release -p codevetra-indexer --lib workspace_inventory -- --ignored --nocapture --test-threads=1
+```
+
+Run three times per revision. The test uses four workers for extraction and
+times the resolve stage between the `resolve start` and `resolve end` markers.
+Sample the printed process ID's resident memory during that interval. Report
+median elapsed time and peak RSS separately from the modeled byte count and
+the build runner's peak, which includes compilation. Each run writes
+`.codevetra/resolution-proof/edges.tsv` with caller, target, site count and
+provenance for `calls` and `implements`. Keep a copy per revision to compare
+distinct pairs independently of provenance.
+
 ## Workers and storage admission
 
 `codevetra index . --workers 4` selects extraction parallelism (1..16).
@@ -55,6 +75,18 @@ provides an explicit hook/CLI reconciliation. Require fresh status and real
 find/context evidence after editing; server liveness alone is insufficient.
 Keep benchmark output outside the indexed checkout so evidence files do not
 continuously invalidate the graph being measured.
+
+CodeVetra asks Git for the commit and the uncommitted paths of the indexed checkout
+and stores them with each generation. That is three short Git commands, about 50 ms
+together in a repository with 1,800 files on an Apple silicon Mac. They run while
+the generation is written, so they rarely make an index slower. They are limited to
+five seconds, and the index succeeds without them. An index that finds nothing to do
+asks only if the commit is not recorded yet. Queries about a
+[linked Git worktree](MCP-USAGE.md#querying-a-linked-git-worktree) use the record.
+Such a query runs at most six Git commands and parses up to 200 changed files and
+8 MiB, all within five seconds or half of the caller's remaining time. A worktree
+over those limits is only marked. Give a long-lived worktree with more changes its
+own index.
 
 The existing project writer retains one bounded canonical graph after a complete
 build. For up to 16 changed supported-language files of at most 256 KiB each, it tries a
@@ -203,9 +235,54 @@ native records. BM25 persists field-aware term postings and exact corpus
 statistics in the same publication as its documents. Forward records remove
 obsolete terms on replacement or deletion. Legacy generations and documents
 whose vocabulary exceeds the optional workspace select complete bounded corpus
-search. Common terms still require reading all matching postings; the candidate
-workspace remains 32 MiB. The canonical graph digest is unchanged by this
-optional index.
+search. The canonical graph digest is unchanged by this optional index.
+
+In CodeVetra v4, interactive BM25, fuzzy name and intent queries have fixed
+bounds. The lexical channel of hybrid and context requests also uses the
+term bound.
+
+| Resource | Bound | What to do |
+| --- | --- | --- |
+| `lexical_query_terms` | 1 to 32 distinct lowercased terms including split identifier parts | Remove words or split a large task into focused queries. No terms are silently dropped to fit the cap. |
+| `read_bytes`, `read_rows` | 192 MiB and 2,000,000 native rows per interactive lexical search | Use fewer or rarer terms. Try exact name lookup to avoid the vocabulary walk or a full corpus scan. |
+| `lexical_workspace_bytes` | 32 MiB for candidate data, tokens, posting cursors, pages and ranking | Reduce the number of fuzzy expansions with a more specific name. |
+| Native deadline | 30 seconds by default for interactive search, subject to earlier caller deadlines | Narrow the request before retrying. |
+
+Fuzzy search seeks between distinct tokens across all indexed fields.
+It reads postings of matching tokens, including body-only matches, but
+scores only declaration names. Short parts such as `id` and `is` can match
+many tokens within two edits. The read limit measures cumulative key and
+value bytes, including vocabulary probes, posting pages, any replay and
+the final document and symbol reads. Reducing the result count saves
+hydration work but does not reduce the postings needed to rank correctly.
+
+The scorer merges matching postings in document order and retains compact
+counts while they fit. If they overflow the workspace, it completes the
+frequency count and replays the merge on the same snapshot with the
+remaining read allowance. The best scores stay in a bounded heap.
+Very broad queries can still exhaust a read or workspace bound. The error
+names the resource and suggests a next step. Full inventories cannot be
+reduced by output filters. For `finding_computation`, another computation
+is active and the request can be retried when it finishes.
+
+The ignored database test
+`fuzzy_and_common_word_search_over_three_hundred_thousand_documents`
+publishes 300,000 documents with varied body identifiers and more than
+192 MiB of metadata. With two edits for fuzzy search and a 100-result
+limit, it measured the following cumulative reads. The largest query
+used 62.2% of its byte allowance. Vocabulary size and posting density
+vary by project, so document count alone cannot predict this cost.
+
+| Query | Read bytes | Hits |
+| --- | ---: | ---: |
+| Fuzzy `zzqqxx` | 34,511,724 | 0 |
+| Fuzzy `handler_1_1` | 125,245,636 | 100 |
+| Fuzzy `get_user_id` | 106,710,841 | 100 |
+| BM25 `handler` | 31,788,781 | 100 |
+
+For declaration lookup, `codevetra node gate --kind function` filters by
+kind before preferring exact case and then changed paths. Use a candidate
+ID to avoid repeating an ambiguous lookup.
 
 Vocabulary maps share the configured workspace with live table sort entries or
 sparse replacement data. Old vocabulary keys stream from the bounded encoded
@@ -328,26 +405,30 @@ library test `measure_cache_under_project_pressure` alone with
 across twelve open projects, flushes them and checks all 144 MiB on readback.
 On the same macOS host, the per-project caches retained 154,175,892 bytes
 in total. The shared block cache with separate memtable accounting retained
-**56,645,749 bytes** (54.02 MiB), a 63.3% reduction in cache charges.
+**56,645,631 bytes** (54.02 MiB), a 63.3% reduction in cache charges.
 The exact charge varies with how the blocks fall across shards.
 
-The CLI `rocks_owner` tests sample the owner PID. The original per-project
-cache and the shared control (A) were measured one test at a time. The
+The CLI `rocks_owner` tests sample the owner PID. The earlier per-project
+cache and shared control (A) runs measured one test at a time. The
 production design (B) ran with the other ignored owner tests at default
-thread counts. These single runs show the scale of owner RSS. The
+thread counts, with one host index slot and one heavy-read permit.
+These single runs show the scale of owner RSS. The
 [three-run comparison](#lookups-after-publication) isolates the accounting
 choice on a common read path.
 
 | Test | Workload | Original peak RSS (KiB) | Shared A (KiB) | Shared B (KiB) |
 | --- | --- | ---: | ---: | ---: |
-| `concurrent_content_scans_and_auto_sync_peak_rss` | One project, one 64 MiB scan | 87,088 | 87,808 | 97,856 |
-| Same test | Five concurrent requests for 64 MiB scans | 92,240 | 92,048 | 104,976 |
-| Same test | Automatic publication after one edit | 230,832 | 236,496 | 240,496 |
-| `concurrent_project_lookups_peak_rss` | One owner, 12 projects of 128 files and 4,096 declarations each, 48 name and BM25 lookups, four at once | 169,968 | 164,288 | 167,856 |
+| `concurrent_content_scans_and_auto_sync_peak_rss` | One project, one 64 MiB scan | 87,088 | 87,808 | 96,448 |
+| Same test | Five concurrent requests for 64 MiB scans | 92,240 | 92,048 | 103,904 |
+| Same test | Automatic publication after one edit | 230,832 | 236,496 | 241,056 |
+| `concurrent_project_lookups_peak_rss` | One owner, 12 projects of 128 files and 4,096 declarations each, 48 name and BM25 lookups, four at once | 169,968 | 164,288 | 162,864 |
 
 The owner tests show no consistent reduction in total RSS. The managed
 watcher's stage records put publication highest in all three runs, at
-230,672, 236,448 and 240,496 KiB respectively.
+230,672, 236,448 and 240,240 KiB respectively. The watcher and the external
+sampler measure at different intervals. In B, all five requests scanned
+64 MiB each. The separate twelve-project owner completed its 48 lookups
+in 1,586 ms including IPC and sampling.
 
 To isolate cache sharing, a separate control ran the same 48 concurrent
 lookups with the new read path and a fresh four-shard cache per project.
@@ -363,15 +444,16 @@ once per project. Each generated graph has 4,096 files, symbols and search
 documents, with 4,095 edges. Run each test alone in a fresh process with
 `--ignored --nocapture`. The tests sum the same `memtableBytes` estimate as
 `db usage` and sample process RSS after all projects are idle. These
-measurements used the shared cache with memtable reservations (A).
+measurements use the production shared cache with separate memtables (B).
+For each run, add `publicationMs` and `flushMs` before taking the median.
 
 | Median of three unoptimized macOS runs | Idle memtables | Idle process RSS | Total validation and publication time including any flush |
 | --- | ---: | ---: | ---: |
-| Normal engine flushing | 201,523,200 bytes (192.19 MiB) | 256,256 KiB | 14.224 s |
-| Synchronous flush after each publish | 196,608 bytes (0.19 MiB) | 113,072 KiB | 15.164 s |
+| Normal engine flushing | 201,523,200 bytes (192.19 MiB) | 254,576 KiB | 14.882 s |
+| Synchronous flush after each publish | 196,608 bytes (0.19 MiB) | 117,360 KiB | 15.159 s |
 
-A forced flush reduced idle RSS but slowed the twelve publications by
-6.6%. The flush calls alone took a median 542 ms in total. CodeVetra
+A forced flush reduced idle RSS and added 1.86% to the median total time.
+The flush calls alone took a median 536 ms in total. CodeVetra
 leaves flushing to RocksDB. The 64 MiB cache target cannot bound idle
 memtables across many projects. Check each project's usage before adding
 more projects to the same host.
@@ -388,7 +470,9 @@ remaining memtables totaled 126,025,728 bytes (120.19 MiB) in every run.
 Four readers at a time run one exact name lookup per project, then one
 BM25 search per project, and repeat the pair for 48 lookups. Both use
 `module_0::inspect` and check the result. Times cover native reads only,
-excluding publication and client IPC. Counters are the sums of per-database
+excluding publication and client IPC. This test calls the database directly.
+The [owner tests](#measuring-the-shared-cache) exercise the host index slots
+and source scan queue separately. Counters are the sums of per-database
 RocksDB ticker deltas across those 48 lookups. Scans that bypass cache
 insertion can still count data misses. Zero filter misses alone cannot
 establish that a lookup used a Bloom filter.
@@ -404,20 +488,20 @@ cannot switch between designs.
 
 | Cache and memtable accounting | Median lookup time (ms) | Peak RSS (KiB) | Cache bytes | Pinned bytes | Index misses | Filter misses | Data misses |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| A · Shared cache, charged memtables | 960.463 | 285,120 | 129,017,739 | 129,017,739 | 384 | 0 | 6,864 |
-| **B · Shared cache, separate memtables** | 925.191 | 286,368 | 7,642,935 | 87 | 0 | 0 | 6,096 |
-| C · Per-database cache, charged memtables | 911.258 | 284,592 | 136,661,540 | 129,018,696 | 0 | 0 | 6,096 |
+| A · Shared cache, charged memtables | 1,236.730 | 290,064 | 129,017,739 | 129,017,739 | 6,504 | 0 | 12,984 |
+| **B · Shared cache, separate memtables** | 899.145 | 288,672 | 7,642,931 | 87 | 0 | 0 | 11,160 |
+| C · Per-database cache, charged memtables | 893.142 | 294,944 | 136,661,542 | 129,018,696 | 0 | 0 | 11,160 |
 
 In A, memtable reservations pinned all 129,017,739 cache bytes before
-and after the lookups, exceeding the 64 MiB target. A recorded 384 index
-misses in every run and took 5.40% longer than C. B recorded zero index
-misses and took 1.53% longer than C.
+and after the lookups, exceeding the 64 MiB target. A recorded 6,504 index
+misses in every run and took 38.47% longer than C. B and C both recorded
+zero index misses. B took 0.67% longer than C.
 
-B's highest sampled RSS exceeded C's by 1,776 KiB (0.62%). This difference
-was smaller than the spread of C's three peaks, 276,672 to 284,592 KiB
-(2.9%). Median peaks for A, B and C were 265,328, 286,272 and 281,648 KiB.
-Separate accounting preserves room for blocks while the memtables remain
-resident. The cache savings do not imply the same reduction in RSS.
+B's highest sampled RSS was 6,272 KiB (2.13%) below C's, within the
+285,440–294,944 KiB range of C's three peaks. Median peaks for A, B and C
+were 282,032, 288,192 and 292,368 KiB. Separate accounting preserves room
+for blocks while the memtables remain resident. The peak samples alone
+do not establish a reduction in total RSS.
 
 To reproduce, leave `CODEVETRA_ROCKSDB_MEMORY_MIB` unset. Run each
 ignored database library test alone in a fresh process three times,
@@ -432,12 +516,62 @@ with each of the following names.
 ### Snapshot reads
 
 The database library test `measure_snapshot_point_and_batch_reads` checks
-all returned values. In five unoptimized samples, median time for 4,096
+all returned values. In the original comparison of five unoptimized
+samples per implementation, median time for 4,096
 file lookups fell from 43.24 to 38.96 ms as native publication checks
 fell from 4,096 to one. For 256 batches of 128 ordered state keys, the
 median fell from 27.67 to 21.11 ms with batch-owned pinned results and
-memtable lookup reuse. Measure your own workload before setting latency
-targets.
+memtable lookup reuse. A repeat with the production cache measured
+40.26 ms and 21.37 ms respectively, with one publication check and 256
+MultiGet calls in each sample. Measure your own workload before setting
+latency targets.
+
+## MCP startup payload limits
+
+A host puts the `tools/list` result into the model's context, or keeps it for its
+tool search. Its size therefore costs context in the client in every session, not
+memory in the server. Measure it with
+`codevetra mcp-budget --profile <PROFILE>`; sizes are in characters of compact JSON,
+and about four characters make one token.
+
+| Profile | Tools | v4.0.16 | v4.0.17 | Change | Limit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `full`, `core` | 36 | 99,561 | 78,793 | -21% | 86,000 |
+| `read-only` | 29 | 88,871 (35 tools) | 60,822 | -32% | 66,000 |
+| `review` | 18 | 88,871 (35 tools) | 44,094 | -50% | 48,000 |
+| `coding` | 15 | 88,871 (35 tools) | 37,883 | -57% | 41,000 |
+
+On a host that defers tools, only the six tools marked for startup are loaded:
+19,341 characters in every profile, with a limit of 20,000. The server instructions
+take at most 921 characters, with a limit of 3,000 that is added to each profile's
+limit for the combined size. Every limit allows one more tool than the profile has.
+
+The profile limits are the measured sizes plus about a tenth. They live in
+`profile_limits` in `crates/codevetra-cli/src/mcp_budget.rs`, and both a unit test and
+the `mcp-budget --check` step in continuous integration enforce them.
+
+Before v4.0.17 the report printed a limit of 65,000 characters for every profile but
+never compared the size with it, and the real list was half as large again. The list
+of 36 tools cannot reach that value without losing arguments or validation:
+
+| Part of the `full` list | v4.0.16 | v4.0.17 | Can it shrink? |
+| --- | ---: | ---: | --- |
+| Argument names, types, bounds and accepted values | 38,562 | 39,787 | No: this is the contract that validates every call, now for 494 arguments instead of 463 |
+| Result schemas | 1,244 | 6,689 | No: every tool with a structured result now declares it, and clients check results against it |
+| Names, titles, behavior hints and loading hints | 5,936 | 7,620 | No: hosts choose and approve tools by them |
+| Tool and argument descriptions | 53,819 | 24,697 | Partly |
+
+The first three rows take 54,096 characters. That leaves 10,904 below 65,000, so
+fitting would mean deleting more than half of the remaining descriptions. They average
+47 characters for each tool and argument, and about 3,000 of them repeat numeric
+bounds for [hosts that show simplified signatures](MCP-USAGE.md#argument-limits-and-recovery).
+Three arguments that nearly every tool accepts (`projectPath`, `overlayPath` and
+`scope`) take 6,600.
+
+To stay within a limit, shorten a description and move the detail to
+[tool and argument details](MCP-USAGE.md#tool-and-argument-details). Do not remove an
+argument or a bound. Raise a limit only for a part that cannot be shortened, and
+record the new measurement here.
 
 ## Persistent autosync and longer workloads
 

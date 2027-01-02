@@ -88,7 +88,7 @@ struct DecisionRequest<'a> {
 
 impl DecisionRequest<'_> {
     async fn decide_timed(&self, state: &Value) -> Result<JevDecision, JevError> {
-        let body = encode_request(state, self.questions)?;
+        let body = encode_request(self.client.model(), state, self.questions)?;
         let current = self
             .client
             .settings
@@ -115,7 +115,8 @@ impl DecisionRequest<'_> {
         };
         let response = self.request(body, current).await;
         let result = response.and_then(|response| {
-            decode_response(&response, self.questions).map(|decision| (response, decision))
+            decode_response(self.client.model(), &response, self.questions)
+                .map(|decision| (response, decision))
         });
         let attempts = self.attempts.load(Ordering::Relaxed);
         if let Some(owner) = owner {
@@ -139,7 +140,7 @@ impl DecisionRequest<'_> {
         response: &[u8],
         outcome: DecisionCacheOutcome,
     ) -> Result<JevDecision, JevError> {
-        let mut decision = decode_response(response, self.questions)?;
+        let mut decision = decode_response(self.client.model(), response, self.questions)?;
         decision.usage = None;
         self.account(&mut decision, outcome, 0);
         Ok(decision)

@@ -17,6 +17,17 @@ Clients never bypass its lock by deleting files. Cross-process owner routing
 is currently Unix-only; on Windows, close the existing primary before opening
 another command for the same project.
 
+Opening a project creates missing storage only for commands that ask for an index:
+`index`, `admin init`, `watch`, `install`, `db migrate`, `serve --mcp` and
+`sync-if-dirty`. Queries and maintenance such as `status`, `embed` and `db prune`
+open existing storage only. If it is missing, or was removed after the command
+started, they report that and do not create it again. The same applies to a server
+that can only read. See
+[exit behavior](CLI-REFERENCE.md#exit-and-error-behavior).
+
+A linked Git worktree uses the storage of its main checkout and gets its own only
+through an explicit `index` or `admin init`.
+
 On Unix, native admission requires state and data directories owned by the
 current effective user. It makes owned directories private (`0700`), including
 existing directories, and refuses foreign ownership and symlinks. Owner routing
@@ -34,9 +45,11 @@ Tokio. Admission bounds jobs and bytes, and reserves capacity for reads during
 writes. The CLI reserves 512 MiB of pending request buffers; the lower-level
 worker default is 256 MiB. These are admission limits, not total RSS ceilings.
 
-One process shares a four-shard LRU block cache across all its project
-databases, including read-only catalog validation. The last close releases
-the cache. Overlapping library opens must agree on cache capacity. The
+One process shares a four-shard LRU block cache across its project primaries.
+Read-only catalog validation runs without a block cache. Refusing a newer
+generation contract leaves the store unchanged and adds no blocks to the
+process cache. The last primary close releases the cache.
+Overlapping library opens must agree on cache capacity. The
 default soft target is 64 MiB. `CODEVETRA_ROCKSDB_MEMORY_MIB` sets the
 target for the block cache only. It holds data blocks, SST indexes and
 Bloom filters. Level-zero metadata has no special pin. Large blocks and pinned
@@ -60,7 +73,7 @@ for measurements and tuning.
 
 In the [twelve-project comparison](PERF-TUNING.md#lookups-after-publication),
 the databases held 120.19 MiB of memtables after publication. Charging
-them to the shared cache pinned all available space and caused 384 index
+them to the shared cache pinned all available space and caused 6,504 index
 misses over 48 lookups. With separate accounting the same lookups recorded
 zero index misses.
 
@@ -156,8 +169,10 @@ bursts, and retries bounded failures. After one complete build in the same owner
 proven local edits can reuse the validated graph and publish sparse file
 replacements. Declaration, resolution, clone and policy
 changes retain full reconciliation; see [freshness tuning](PERF-TUNING.md#freshness). Status still compares the live supported source with the
-published generation. A running watcher does not prove freshness: require
-`codevetra status .` and a real query to report current evidence. A source edit
+published generation. Each generation also stores the Git commit and uncommitted
+paths its sources came from, as optional metadata outside the generation digest.
+A running watcher does not prove freshness: require `codevetra status .` and a
+real query to report current evidence. A source edit
 during indexing is reported explicitly and schedules another reconciliation.
 Use `--no-auto-sync` on a host only when intentionally keeping it quiescent.
 
@@ -248,8 +263,13 @@ postings and corpus statistics with bounded forward records for document
 updates and deletion. Legacy generations or a document exceeding the optional
 vocabulary workspace use complete corpus search. The candidate workspace is
 32 MiB and exhaustion remains explicit. Statistics cover the complete corpus;
-result limits do not change ranking. Dense queries still read all matching
-postings and hydrate only the selected documents from the same snapshot.
+result limits do not change ranking. Fuzzy name lookup seeks past each token's
+document suffix to the next distinct token. It reads the matching posting
+lists using only the name counts. All indexed flavors merge posting lists
+in document order and keep compact candidates for scoring with exact
+document frequencies. Only a candidate overflow requires replaying those
+lists. Replay shares the same snapshot, deadline and remaining read budget.
+Only the best results are hydrated from that snapshot.
 
 Semantic search retains exact cosine scoring. A single optional packed corpus
 of at most 64 MiB and readiness results are fenced by generation, model, vector

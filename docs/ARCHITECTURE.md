@@ -29,8 +29,16 @@ repository rules for contributors.
 - Share native index slots across processes using the same home. Keep
   source scan admission independent so readers retain the last complete
   snapshot. Check owner-scoped continuations at every concrete macro step.
+- Keep declaration ownership, reference location and resolution provenance
+  distinct. A Rust impl can name a type in another file, and a local callable
+  can shadow a project symbol without introducing a graph target. See the
+  [resolution contract](v2/EXTRACTION.md#resolution).
 - A visible generation is immutable and atomic. Derived BM25/vector state is
   validated before publication and never substitutes for canonical rows.
+- Indexed lexical scoring retains compact candidates within its workspace.
+  Any replay for exact scoring shares the snapshot and remaining read
+  budget. The `node` lookup applies kind and case before worktree preferences.
+  See [BM25 and exact retrieval](v2/ARCHITECTURE.md#bm25-and-exact-retrieval).
 - Credentials, source literals, query text, and absolute project paths do not
   enter public errors, debug output, archives, or persisted telemetry.
 - Add focused regression tests for every corrected failure mode, then run the

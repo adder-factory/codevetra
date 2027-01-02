@@ -12,8 +12,8 @@ const INFERRED_RESOURCE_CONFIDENCE: f32 = 0.70;
 const DIRECTORY_ROUTE_CONFIDENCE: f32 = 0.80;
 const UNSUPPORTED_NAMESPACE_BYTES: usize = 1_025;
 const RESOURCE_LIMIT: usize = 256;
-// The same independently encoded rows reproduce both the V38 and V39 pins. V40 changes only
-// the domain: the V39 pin still held with Tree-sitter 0.27.3 before the V40 pin was derived.
+// The same independently encoded rows reproduce both the V39 and V40 pins. V40 changes only the
+// domain here: neither its Rust resolution changes nor Tree-sitter 0.27.3 moves a row.
 const PREVIOUS_CUSTOM_FAMILY_DIGEST: &str =
     "7b29ebd486c5505026cdfbbaf74ae183be5dd1330cc59893507ccc00517c8f25";
 

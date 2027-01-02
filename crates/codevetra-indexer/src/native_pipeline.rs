@@ -156,6 +156,7 @@ const DYNAMIC_DISPATCH_UNRESOLVED_PROVENANCE: &str = "native-dynamic-unresolved"
 const MEMBER_ACCESS_UNRESOLVED_PROVENANCE: &str = "native-member-unresolved";
 const RUST_EXTERNAL_UNRESOLVED_PROVENANCE: &str = "native-rust-external";
 const RUST_INTRINSIC_UNRESOLVED_PROVENANCE: &str = "native-rust-intrinsic";
+const RUST_LOCAL_CALL_PROVENANCE: &str = "native-rust-local-call";
 const RUST_MACRO_UNRESOLVED_PROVENANCE: &str = "native-rust-macro-unexpanded";
 const EXTERNAL_REFERENCE_UNRESOLVED_PROVENANCE: &str = "native-external-reference";
 const JAVASCRIPT_INTRINSIC_UNRESOLVED_PROVENANCE: &str = "native-javascript-intrinsic";
@@ -6941,7 +6942,6 @@ struct ManifestWorkspaceTag<'name> {
 struct ManifestPackageTag<'name> {
     manifest: &'name str,
     ecosystem: &'static str,
-    name: &'name str,
     directory: &'name str,
 }
 
@@ -6978,7 +6978,6 @@ fn manifest_package_tag(qualified_name: &str) -> Option<ManifestPackageTag<'_>> 
             return Some(ManifestPackageTag {
                 manifest,
                 ecosystem,
-                name,
                 directory: if ecosystem == "cargo" {
                     rust_dependency_paths::cargo_manifest_directory(manifest)?
                 } else {
@@ -8016,11 +8015,9 @@ where
         cancelled,
     } = input;
     for file in &extracted.files {
-        index_rust_workspace_package_file(
-            &mut ResolutionIndexTarget { index, budget },
-            file,
-            cancelled,
-        )?;
+        if cancelled() {
+            return Err(StageItemFailure);
+        }
         rust_dependency_paths::index_file(
             &mut ResolutionIndexTarget { index, budget },
             file,
@@ -8032,66 +8029,6 @@ where
         &extracted.files,
         cancelled,
     )
-}
-
-fn index_rust_workspace_package_file<Cancel>(
-    target: &mut ResolutionIndexTarget<'_>,
-    file: &NativeFileFacts,
-    cancelled: &mut Cancel,
-) -> Result<(), StageItemFailure>
-where
-    Cancel: FnMut() -> bool,
-{
-    let Some(directory) = rust_dependency_paths::manifest_directory(file) else {
-        return Ok(());
-    };
-    let ResolutionIndexTarget { index, budget } = target;
-    for symbol in &file.symbols {
-        if cancelled() {
-            return Err(StageItemFailure);
-        }
-        let Some((crate_name, root)) =
-            rust_workspace_package_root(&index.modules, (directory, &symbol.input.qualified_name))?
-        else {
-            continue;
-        };
-        insert_rust_workspace_package(RustWorkspacePackageInsertInput {
-            packages: &mut index.modules.rust_packages,
-            crate_name,
-            root,
-            budget,
-        })?;
-    }
-    Ok(())
-}
-
-fn rust_workspace_package_root(
-    modules: &ModulePathIndex,
-    (directory, qualified_name): (&str, &str),
-) -> Result<Option<(String, RustPackageRoot)>, StageItemFailure> {
-    let Some(package) =
-        manifest_package_tag(qualified_name).filter(|package| package.ecosystem == "cargo")
-    else {
-        return Ok(None);
-    };
-    let Some(crate_name) = rust_crate_identifier(package.name) else {
-        return Ok(None);
-    };
-    let entry_path = joined_path(directory, "src/lib.rs")?;
-    let ModuleFileMatch::Unique(entry_file_id) = module_file_match(
-        modules.exact.get(&entry_path),
-        &modules.files,
-        SourceLanguage::Rust.as_str(),
-    ) else {
-        return Ok(None);
-    };
-    Ok(Some((
-        crate_name,
-        RustPackageRoot {
-            directory: try_clone_text(directory)?,
-            entry_file_id: entry_file_id.clone(),
-        },
-    )))
 }
 
 fn insert_rust_workspace_package(
@@ -9363,7 +9300,7 @@ impl ResolutionOutput<'_> {
     {
         let ReferenceAppendRequest {
             context,
-            reference,
+            mut reference,
             shadowed_assertion,
         } = request;
         let resolution = if shadowed_assertion {
@@ -9387,10 +9324,13 @@ impl ResolutionOutput<'_> {
                 budget: self.budget,
             })?;
         self.count_resolution(resolution.target.is_some())?;
-        let source_symbol_id = reference
-            .owner
-            .clone()
-            .unwrap_or_else(|| context.file_symbol_id.clone());
+        let source_symbol_id = rust_use_bindings::bind_impl_source(
+            self.index,
+            (context.identity, &mut reference),
+            cancelled,
+        )?
+        .or_else(|| reference.owner.clone())
+        .unwrap_or_else(|| context.file_symbol_id.clone());
         if let Some(target) = resolution.target.as_ref()
             && (source_symbol_id != target.symbol_id
                 || recursive_call_target(&reference, target)
@@ -10589,6 +10529,21 @@ where
         request,
         source_name,
     } = query;
+    // A Rust trait header is written in the module containing the impl.
+    // Its nominal owner need not contain the reference or even share its file.
+    if request.language == "rust"
+        && request.kind == ReferenceKind::Implements
+        && let Some(scope) = rust_inline_modules::enclosing(index, request, cancelled)?
+    {
+        return resolve_reference(
+            index,
+            &ResolutionRequest {
+                owner: scope.module,
+                ..*request
+            },
+            cancelled,
+        );
+    }
     let resolution = resolve_reference(index, request, cancelled)?;
     if resolution.target.is_some() {
         return Ok(resolution);
@@ -12261,7 +12216,11 @@ where
     {
         return Ok(None);
     }
-    if let Some(target) = resolve_rust_workspace_symbol_import(query, cancelled)? {
+    // This compatibility lookup proves the imported item alone. An enum is
+    // never its variant's constructor, even when a member lookup failed.
+    if let Some(target) = resolve_rust_workspace_symbol_import(query, cancelled)?
+        && (query.reference.kind != ReferenceKind::Calls || target.kind != SymbolKind::Enum)
+    {
         return Ok(Some(target));
     }
     let RustNamespaceImportQuery {
@@ -15191,6 +15150,7 @@ mod tests {
     mod rust_review_regressions;
     mod rust_use_bindings;
     mod rust_use_regressions;
+    mod rust_workspace;
     mod script_modules;
     mod telephony;
     mod types_digest_proof;
@@ -15202,6 +15162,7 @@ mod tests {
     mod unqual_repair;
     mod unqual_resolution;
     mod v1_resolution_oracle;
+    mod workspace_inventory;
 
     use std::assert_matches;
     use std::{cell::Cell, collections::BTreeSet, fmt::Write as _, fs, time::Duration};
@@ -15274,8 +15235,9 @@ mod tests {
 
     const FULL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::FULL;
     const STRUCTURAL_TEST_EVIDENCE: NativeEvidencePolicy = NativeEvidencePolicy::STRUCTURAL;
-    // Independently encoded frozen rows reproduce the V38 and V39 pins. V40 changes only the
-    // domain: the V39 pins still held with Tree-sitter 0.27.3 before these were derived.
+    // Independently encoded frozen rows reproduce the V39 pins and yield these V40 pins under
+    // the new domain: neither the Rust resolution changes nor Tree-sitter 0.27.3 in V40 moves
+    // a row.
     const PARSER_ONLY_FILE_COUNT: usize = 6;
     const EXPECTED_PARSER_ONLY_DIGEST: &str =
         "2dc415503636480d0846061c7fe83b04cc06477860c90a49a52969527e365d7a";

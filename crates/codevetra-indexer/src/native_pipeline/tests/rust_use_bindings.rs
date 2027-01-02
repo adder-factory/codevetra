@@ -415,20 +415,10 @@ fn rust_root_macro_expansions_withdraw_import_proof() {
 }
 
 #[test]
-fn rust_local_uncertainty_keeps_unshadowed_names_and_base_fallback() {
-    for (body, decoy, provenance, confidence) in [
-        (
-            "let ignored = (); helper();",
-            true,
-            "native-import-binding",
-            1.0,
-        ),
-        (
-            "let helper = || {}; helper();",
-            false,
-            "native-exact-project",
-            0.95,
-        ),
+fn rust_local_calls_shadow_even_a_unique_import_or_project_function() {
+    for (body, decoy) in [
+        ("let ignored = (); helper();", true),
+        ("let helper = || {}; helper();", false),
     ] {
         let source = format!("use crate::helpers::helper; pub fn use_it() {{ {body} }}");
         let mut fixture = vec![
@@ -444,10 +434,14 @@ fn rust_local_uncertainty_keeps_unshadowed_names_and_base_fallback() {
         let target = capability_symbol(&facts, "src/helpers.rs", "helper");
         let call =
             CapabilityReferenceQuery::new(&facts, owner).named("helper", ReferenceKind::Calls);
-        assert_eq!(call.target_symbol_id.as_ref(), Some(&target.symbol_id));
-        assert_eq!(call.resolution_provenance, provenance);
-        assert_eq!(call.confidence, confidence);
-        if !decoy {
+        if decoy {
+            assert_eq!(call.target_symbol_id.as_ref(), Some(&target.symbol_id));
+            assert_eq!(call.resolution_provenance, "native-import-binding");
+            assert_eq!(call.confidence, 1.0);
+        } else {
+            assert!(call.target_symbol_id.is_none(), "{call:?}");
+            assert_eq!(call.resolution_provenance, "native-rust-local-call");
+            assert_eq!(call.confidence, 0.0);
             let base = super::generic_repair::build_generation(
                 super::generic_repair::CapabilityGenerationRequest {
                     fixtures: &fixture,

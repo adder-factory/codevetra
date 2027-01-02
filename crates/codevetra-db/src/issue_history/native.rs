@@ -405,6 +405,9 @@ fn limit() -> RocksError {
 }
 impl From<StorageError> for Error {
     fn from(error: StorageError) -> Self {
+        if let Some(budget) = error.native_budget() {
+            return Self::Budget(budget);
+        }
         match error {
             StorageError::CurrentGenerationChanged => Self::CurrentGenerationChanged,
             StorageError::InvalidInput { .. } => Self::InvalidInput,

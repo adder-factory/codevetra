@@ -5,7 +5,9 @@ pub(crate) const LEXICAL_CODE_WEIGHT: u32 = 1;
 pub(crate) const LEXICAL_NATURAL_WEIGHT: u32 = 2;
 
 use num_traits::ToPrimitive as _;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+
+mod postings;
 
 use super::{
     DEFAULT_INTERACTIVE_SEARCH_TIMEOUT, DocumentId, Duration, SearchComponent, SearchFlavor,
@@ -30,12 +32,8 @@ struct CorpusStatistics {
     documents: u32,
 }
 
-struct IndexedCorpus {
-    statistics: CorpusStatistics,
-    candidates: CandidateWorkspace,
-    positions: BTreeMap<DocumentId, usize>,
-}
-
+const MAX_QUERY_TERMS: usize = 32;
+const SEARCH_READ_BYTES: usize = 192 * 1_048_576;
 const MAXIMUM_CANDIDATE_BYTES: usize = 32 * 1_048_576;
 const CANDIDATE_ALLOCATION_OVERHEAD: usize = 64;
 
@@ -100,62 +98,15 @@ impl CorpusStatistics {
             .total_length
             .checked_add(u64::from(length))
             .ok_or(RocksError::Format)?;
+        self.record_frequencies(frequencies)
+    }
+
+    fn record_frequencies(&mut self, frequencies: &[u32]) -> Result<(), RocksError> {
         for (df, count) in self.frequencies.iter_mut().zip(frequencies) {
             if *count != 0 {
                 *df = df.checked_add(1).ok_or(RocksError::Format)?;
             }
         }
-        Ok(())
-    }
-}
-
-impl IndexedCorpus {
-    fn record(
-        &mut self,
-        posting: LexicalPosting,
-        flavor: SearchFlavor,
-        term_index: usize,
-    ) -> Result<(), RocksError> {
-        let Some((length, frequency, components)) = posting_fields(&posting, flavor) else {
-            return Ok(());
-        };
-        if frequency == 0 {
-            return Ok(());
-        }
-        self.statistics.frequencies[term_index] = self.statistics.frequencies[term_index]
-            .checked_add(1)
-            .ok_or(RocksError::Format)?;
-        let index = if let Some(index) = self.positions.get(&posting.document) {
-            *index
-        } else {
-            // Account for the B-tree's keys/nodes before insertion, in
-            // addition to the vector and candidate-owned allocations.
-            self.candidates.heap_bytes = self
-                .candidates
-                .heap_bytes
-                .checked_add(128 + posting.document.as_str().len())
-                .ok_or_else(workspace_limit)?;
-            let index = self.candidates.candidates.len();
-            let document = posting.document.clone();
-            self.candidates.push(Candidate {
-                document: posting.document,
-                length,
-                frequencies: vec![0; self.statistics.frequencies.len()],
-                components: 0,
-            })?;
-            self.positions.insert(document, index);
-            index
-        };
-        let candidate = self
-            .candidates
-            .candidates
-            .get_mut(index)
-            .ok_or(RocksError::Format)?;
-        if candidate.length != length || candidate.frequencies[term_index] != 0 {
-            return Err(RocksError::Format);
-        }
-        candidate.frequencies[term_index] = frequency;
-        candidate.components |= components;
         Ok(())
     }
 }
@@ -176,7 +127,7 @@ fn posting_fields(posting: &LexicalPosting, flavor: SearchFlavor) -> Option<(u32
                     bits | if *frequency == 0 { 0 } else { 1 << field }
                 }),
         )),
-        SearchFlavor::Name if posting.symbol => {
+        SearchFlavor::Name | SearchFlavor::FuzzyName(_) if posting.symbol => {
             Some((posting.lengths[0], posting.frequencies[0], 1))
         }
         SearchFlavor::Intent => Some((posting.lengths[2], posting.frequencies[2], 4)),
@@ -294,7 +245,7 @@ impl NativeDatabase {
     ) -> Result<Vec<SearchHit>, StorageError> {
         self.require_project(&input.project_id)?;
         validate_query(&input)?;
-        self.graph_request(&input.expected_generation_id, timeout, 192 * 1_048_576)?
+        self.graph_request(&input.expected_generation_id, timeout, SEARCH_READ_BYTES)?
             .read(move |graph, budget| {
                 LexicalQuery::new(&input.query, flavor, budget)?.search(graph, budget, input.limit)
             })
@@ -314,7 +265,7 @@ impl LexicalQuery {
             terms.insert(token);
             Ok(())
         })?;
-        if terms.is_empty() || terms.len() > 32 {
+        if terms.is_empty() || terms.len() > MAX_QUERY_TERMS {
             return Err(RocksError::Limit {
                 resource: "lexical_query_terms",
             });
@@ -331,18 +282,14 @@ impl LexicalQuery {
         budget: &mut ReadBudget,
         limit: u16,
     ) -> Result<Vec<SearchHit>, RocksError> {
-        let (statistics, candidates) = if let Some(statistics) = graph.lexical_statistics(budget)?
+        let ranked = if let Some(statistics) = graph.lexical_statistics(budget)?
             && statistics.scan_documents == 0
-            && !matches!(self.flavor, SearchFlavor::FuzzyName(_))
         {
-            self.indexed_corpus(graph, budget, &statistics)?
+            self.indexed_ranking(graph, budget, &statistics, usize::from(limit))?
         } else {
-            self.scan_corpus(graph, budget)?
+            let (statistics, candidates) = self.scan_corpus(graph, budget)?;
+            statistics.rank_candidates(candidates, usize::from(limit), budget)?
         };
-        // Scan metadata once, retaining only explicitly bounded term counts and
-        // identities. Drop that workspace before hydrating the final top-K from
-        // the same immutable snapshot. Statistics do not depend on the limit.
-        let ranked = statistics.rank_candidates(candidates, usize::from(limit), budget)?;
 
         ranked
             .into_iter()
@@ -385,47 +332,6 @@ impl LexicalQuery {
             .collect()
     }
 
-    fn indexed_corpus(
-        &self,
-        graph: &GraphSnapshot<'_, '_>,
-        budget: &mut ReadBudget,
-        corpus: &crate::rocks::LexicalStatistics,
-    ) -> Result<(CorpusStatistics, CandidateWorkspace), RocksError> {
-        let flavor_index = match self.flavor {
-            SearchFlavor::All => 0,
-            SearchFlavor::Name => 1,
-            SearchFlavor::Intent => 2,
-            SearchFlavor::FuzzyName(_) => return Err(RocksError::Format),
-        };
-        let mut indexed = IndexedCorpus {
-            statistics: CorpusStatistics {
-                frequencies: vec![0; self.terms.len()],
-                total_length: corpus.total_lengths[flavor_index],
-                documents: corpus.documents,
-            },
-            candidates: CandidateWorkspace::default(),
-            positions: BTreeMap::new(),
-        };
-        for (term_index, term) in self.terms.iter().enumerate() {
-            let mut cursor = None;
-            loop {
-                let (postings, next) =
-                    graph
-                        .lexical_postings(term)
-                        .page(cursor.as_ref(), 64, budget)?;
-                for posting in postings {
-                    budget.checkpoint()?;
-                    indexed.record(posting, self.flavor, term_index)?;
-                }
-                cursor = next;
-                if cursor.is_none() {
-                    break;
-                }
-            }
-        }
-        Ok((indexed.statistics, indexed.candidates))
-    }
-
     fn scan_corpus(
         &self,
         graph: &GraphSnapshot<'_, '_>,
@@ -461,6 +367,15 @@ impl LexicalQuery {
 }
 
 impl CorpusStatistics {
+    fn scorer(&self) -> Result<Bm25Scorer<'_>, RocksError> {
+        let average = self.total_length.to_f64().ok_or(RocksError::Format)?
+            / f64::from(self.documents.max(1));
+        Ok(Bm25Scorer {
+            statistics: self,
+            average,
+        })
+    }
+
     fn rank_candidates(
         &self,
         workspace: CandidateWorkspace,
@@ -468,12 +383,7 @@ impl CorpusStatistics {
         budget: &ReadBudget,
     ) -> Result<Vec<(f64, Candidate)>, RocksError> {
         budget.checkpoint()?;
-        let average = self.total_length.to_f64().ok_or(RocksError::Format)?
-            / f64::from(self.documents.max(1));
-        let scorer = Bm25Scorer {
-            statistics: self,
-            average,
-        };
+        let scorer = self.scorer()?;
         let mut ranked = RankedRows::preallocated(limit, candidate_order);
         for candidate in workspace.candidates {
             budget.checkpoint()?;
@@ -491,8 +401,11 @@ struct Bm25Scorer<'a> {
 
 impl Bm25Scorer<'_> {
     fn score(&self, candidate: &Candidate) -> f64 {
-        candidate
-            .frequencies
+        self.score_counts(candidate.length, &candidate.frequencies)
+    }
+
+    fn score_counts(&self, length: u32, counts: &[u32]) -> f64 {
+        counts
             .iter()
             .zip(&self.statistics.frequencies)
             .map(|(frequency, df)| {
@@ -502,8 +415,7 @@ impl Bm25Scorer<'_> {
                         / (f64::from(*df) + 0.5))
                     .ln();
                 idf * frequency * 2.2
-                    / (frequency
-                        + 1.2 * (0.25 + 0.75 * f64::from(candidate.length) / self.average.max(1.0)))
+                    / (frequency + 1.2 * (0.25 + 0.75 * f64::from(length) / self.average.max(1.0)))
             })
             .sum()
     }
@@ -633,14 +545,14 @@ struct FuzzyDistance<'a> {
 impl FuzzyDistance<'_> {
     fn within(&self, left: &str, right: &str) -> Result<bool, RocksError> {
         self.budget.checkpoint()?;
+        if left.chars().count().abs_diff(right.chars().count()) > usize::from(self.maximum) {
+            return Ok(false);
+        }
         let (left, right) = (
             left.chars().collect::<Vec<_>>(),
             right.chars().collect::<Vec<_>>(),
         );
         let maximum = usize::from(self.maximum);
-        if left.len().abs_diff(right.len()) > maximum {
-            return Ok(false);
-        }
         let infinity = maximum + 1;
         let mut previous_previous = vec![infinity; right.len() + 1];
         let mut previous = (0..=right.len())
@@ -677,6 +589,9 @@ impl FuzzyDistance<'_> {
         Ok(previous[right.len()] <= maximum)
     }
 }
+
+#[cfg(test)]
+mod fixtures;
 
 #[cfg(test)]
 mod tests {

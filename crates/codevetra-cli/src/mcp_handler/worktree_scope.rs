@@ -1,8 +1,12 @@
 //! Client declarations affect presentation of one query, across local and routed owners.
-use super::{ToolCall, ToolDefinition, ToolError, ToolErrorCode, ToolResult, safe_error};
-use serde_json::{Value, json};
+use super::{
+    CodeVetraMcpHandler, ToolCall, ToolDefinition, ToolError, ToolErrorCode, ToolResult,
+    safe_error,
+    worktree_overlay::{self, Overlay},
+};
+use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     io,
     sync::Arc,
 };
@@ -14,9 +18,13 @@ pub(crate) const MAX_ENTRIES: usize = 2000;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_LABEL_BYTES: usize = 200;
 const NOTE: &str = "Results marked changed come from the indexed checkout and may differ in your worktree. Read those files locally. Files added only in your worktree are absent from the index. Counts, rankings and absence claims may be incomplete for changed files.";
+/// Marking note when the worktree itself is readable and its content is in the same reply.
+const OVERLAY_NOTE: &str = "Results marked changed come from the indexed checkout and differ in the linked worktree. worktreeOverlay states which changed files were read live and holds their evidence. Counts, rankings and absence claims may be incomplete for changed files.";
 const ABSENCE: &str = " Absence is not proven for changed files.";
+const MARKING_INCOMPLETE: &str =
+    " Other results can come from changed files too, because not every changed path is marked.";
 
-fn supported(name: &str) -> bool {
+pub(super) fn supported(name: &str) -> bool {
     matches!(
         name,
         super::ASK_TOOL
@@ -59,7 +67,7 @@ pub(super) fn schema(name: &str, properties: &mut Value) {
                 "changedPaths":{"type":"array","maxItems":MAX_ENTRIES,"items":{"type":"string","minLength":1,"maxLength":MAX_PATH_BYTES}},
                 "label":{"type":"string","maxLength":MAX_LABEL_BYTES}
             },
-            "description":"Paths relative to the indexed project root, with Git's case and Unicode spelling. A trailing / covers descendants. 32 KiB compact JSON. Path and label limits use UTF-8 bytes. Read marked files locally."
+            "description":"Locally changed project-relative paths; end a directory with /. Their evidence comes back marked."
         });
     }
 }
@@ -68,7 +76,8 @@ pub(super) fn summary_schema() -> Value {
     json!({"type":"object","properties":{"label":{"type":"string","maxLength":MAX_LABEL_BYTES},
         "changedPathCount":{"type":"integer","minimum":0,"maximum":MAX_ENTRIES},
         "markedItemCount":{"type":"integer","minimum":0},
-        "edgeMarkingIncomplete":{"type":"boolean","description":"True when the bounded endpoint lookup left relationships unchecked."},"note":{"type":"string"}},
+        "edgeMarkingIncomplete":{"type":"boolean","description":"True when the bounded endpoint lookup left relationships unchecked."},
+        "markingIncomplete":{"type":"boolean","description":"True when a linked worktree has changed files that are not marked."},"note":{"type":"string"}},
         "required":["changedPathCount","markedItemCount","note"]})
 }
 
@@ -194,12 +203,41 @@ impl ChangedPaths {
     fn len(&self) -> usize {
         self.exact.len() + self.prefix_count
     }
+
+    /// The declared entries, with a trailing slash for a directory.
+    fn entries(&self) -> BTreeSet<String> {
+        let mut entries = self.exact.iter().cloned().collect::<BTreeSet<_>>();
+        let mut pending = vec![(0, String::new())];
+        while let Some((index, prefix)) = pending.pop() {
+            let Some(node) = self.prefixes.get(index) else {
+                continue;
+            };
+            if node.descendants {
+                entries.insert(prefix.clone());
+            }
+            pending.extend(
+                node.children
+                    .iter()
+                    .map(|(name, child)| (*child, format!("{prefix}{name}/"))),
+            );
+        }
+        entries
+    }
 }
 
 pub(super) struct Scope {
     label: Option<String>,
-    paths: ChangedPaths,
+    /// Paths whose results are marked as changed.
+    paths: Arc<ChangedPaths>,
+    /// The part of `paths` that the caller sent. Only these say which files it means.
+    declared: Arc<ChangedPaths>,
+    /// Whether a linked worktree has changed files that `paths` does not hold.
+    marking_incomplete: bool,
     trace_byte_limit: Option<u64>,
+    /// Report the declaration's own summary next to the marked rows.
+    summarized: bool,
+    /// Live content of the linked worktree this request is about.
+    overlay: Option<Arc<Overlay>>,
 }
 
 // Compact field masks can discard the sole file identity before the shared output
@@ -232,6 +270,14 @@ pub(super) fn active() -> Option<Arc<Scope>> {
     ACTIVE.try_with(Arc::clone).ok()
 }
 
+/// Whether this exact call returns indexed evidence that can differ in a worktree.
+pub(super) fn accepts(definitions: &[ToolDefinition], call: &ToolCall) -> bool {
+    supported(&call.name)
+        && super::read_only_call_allowed(definitions, call)
+        && !(call.name == super::ASK_TOOL
+            && call.arguments.get("mode").and_then(Value::as_str) == Some("local_chat"))
+}
+
 pub(super) fn take(
     call: &mut ToolCall,
     definitions: &[ToolDefinition],
@@ -239,26 +285,36 @@ pub(super) fn take(
     let Some(value) = call.arguments.remove("scope") else {
         return Ok(None);
     };
-    if !supported(&call.name)
-        || !super::read_only_call_allowed(definitions, call)
-        || (call.name == super::ASK_TOOL
-            && call.arguments.get("mode").and_then(Value::as_str) == Some("local_chat"))
-    {
+    if !accepts(definitions, call) {
         return Err(invalid("this operation does not accept a worktree scope"));
     }
     let mut scope = Scope::parse(value)?;
-    if call.name == super::NAVIGATE_TOOL
-        && call.arguments.get("operation").and_then(Value::as_str) == Some("trace")
-    {
-        // The trace handler owns argument validation. Only a successful report reaches accounting.
-        scope.trace_byte_limit = Some(
-            call.arguments
-                .get("maxBytes")
-                .and_then(Value::as_u64)
-                .unwrap_or(u64::from(super::position_tools::DEFAULT_TRACE_BYTES)),
-        );
-    }
+    scope.trace_byte_limit = trace_byte_limit(call);
     Ok(Some(scope))
+}
+
+fn trace_byte_limit(call: &ToolCall) -> Option<u64> {
+    // The trace handler owns argument validation. Only a successful report reaches accounting.
+    (call.name == super::NAVIGATE_TOOL
+        && call.arguments.get("operation").and_then(Value::as_str) == Some("trace"))
+    .then(|| {
+        call.arguments
+            .get("maxBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(super::position_tools::DEFAULT_TRACE_BYTES))
+    })
+}
+
+/// Whether the handler reads the linked worktree itself instead of indexed rows.
+fn reads_the_worktree(name: &str) -> bool {
+    matches!(name, super::STATUS_TOOL | super::COMPARE_TO_REF_TOOL)
+}
+
+/// Whether this request answers for a linked worktree whose changes are live evidence.
+pub(super) fn overlay_active() -> bool {
+    ACTIVE
+        .try_with(|scope| scope.overlay.is_some())
+        .unwrap_or(false)
 }
 
 fn valid_path(path: &str) -> bool {
@@ -317,6 +373,12 @@ struct Declaration {
 }
 
 impl Scope {
+    /// Whether the caller named this path. Paths derived from a worktree never count,
+    /// because they include files that the worktree deleted.
+    pub(super) fn declares(&self, path: &codevetra_domain::NormalizedPath) -> bool {
+        self.declared.matches(path.as_str())
+    }
+
     fn parse(value: Value) -> Result<Self, ToolError> {
         validate(&value)?;
         let input: Declaration =
@@ -325,11 +387,46 @@ impl Scope {
         for path in input.changed_paths {
             paths.insert(path);
         }
+        let paths = Arc::new(paths);
         Ok(Self {
             label: input.label,
+            declared: Arc::clone(&paths),
             paths,
+            marking_incomplete: false,
             trace_byte_limit: None,
+            summarized: true,
+            overlay: None,
         })
+    }
+
+    /// Scope of a linked worktree, joined with the client's own declaration if it sent one.
+    pub(super) fn for_overlay(
+        call: &ToolCall,
+        overlay: Arc<Overlay>,
+        declared: Option<&Self>,
+    ) -> Self {
+        let derived = !reads_the_worktree(&call.name);
+        let mut entries = declared.map_or_else(BTreeSet::new, |scope| scope.declared.entries());
+        let mut marking_incomplete = false;
+        if derived {
+            let differing = overlay.differing_paths().map(str::to_owned).collect();
+            let (differing, fits) = within_entry_limit(differing, MAX_ENTRIES - entries.len());
+            marking_incomplete = !(fits && overlay.names_every_difference());
+            entries.extend(differing);
+        }
+        let mut paths = ChangedPaths::default();
+        for entry in entries {
+            paths.insert(entry);
+        }
+        Self {
+            label: declared.and_then(|scope| scope.label.clone()),
+            paths: Arc::new(paths),
+            declared: declared.map_or_else(Arc::default, |scope| Arc::clone(&scope.declared)),
+            marking_incomplete,
+            trace_byte_limit: trace_byte_limit(call),
+            summarized: derived || declared.is_some(),
+            overlay: Some(overlay),
+        }
     }
 
     pub(super) async fn run(
@@ -337,6 +434,18 @@ impl Scope {
         operation: impl Future<Output = Result<ToolResult, ToolError>>,
     ) -> Result<ToolResult, ToolError> {
         ACTIVE.scope(Arc::new(self), operation).await
+    }
+
+    /// Let the worktree answer a lookup whose subject the index does not hold.
+    pub(super) async fn recover(
+        &self,
+        handler: &CodeVetraMcpHandler,
+        error: ToolError,
+    ) -> Result<ToolResult, ToolError> {
+        match &self.overlay {
+            Some(overlay) => overlay.recover(handler, error).await,
+            None => Err(error),
+        }
     }
 
     fn summary(&self, marked: usize, incomplete_edges: bool) -> Value {
@@ -348,6 +457,10 @@ impl Scope {
                 " Edge marking is incomplete because the endpoint lookup limit was reached.",
             );
         }
+        if self.marking_incomplete {
+            summary["markingIncomplete"] = json!(true);
+            note.push_str(MARKING_INCOMPLETE);
+        }
         summary["note"] = Value::String(note);
         if let Some(label) = &self.label {
             summary["label"] = json!(label);
@@ -356,12 +469,45 @@ impl Scope {
     }
 
     fn note(&self) -> String {
-        if self.paths.len() == 0 {
-            NOTE.into()
+        let note = if self.overlay.is_some() {
+            OVERLAY_NOTE
         } else {
-            format!("{NOTE}{ABSENCE}")
+            NOTE
+        };
+        if self.paths.len() == 0 {
+            note.into()
+        } else {
+            format!("{note}{ABSENCE}")
         }
     }
+}
+
+/// Replace the deepest entries by their parent directory until `limit` holds. Marking
+/// then covers more files than changed, but never fewer. Entries at the project root
+/// have no parent, so the surplus is dropped and the second value is false.
+fn within_entry_limit(mut entries: BTreeSet<String>, limit: usize) -> (BTreeSet<String>, bool) {
+    while entries.len() > limit {
+        let depth = |entry: &str| entry.trim_end_matches('/').matches('/').count();
+        let Some(deepest) = entries
+            .iter()
+            .map(|entry| depth(entry))
+            .max()
+            .filter(|deepest| *deepest > 0)
+        else {
+            return (entries.into_iter().take(limit).collect(), false);
+        };
+        entries = entries
+            .into_iter()
+            .map(|entry| {
+                let path = entry.trim_end_matches('/');
+                match path.rsplit_once('/') {
+                    Some((parent, _)) if depth(&entry) == deepest => format!("{parent}/"),
+                    _ => entry,
+                }
+            })
+            .collect();
+    }
+    (entries, true)
 }
 
 pub(crate) fn display_path(path: &str) -> std::borrow::Cow<'_, str> {
@@ -380,7 +526,17 @@ pub(crate) fn text_mark(row: &Value) -> &'static str {
     }
 }
 
-pub(crate) fn summary_text(summary: &Value) -> Option<String> {
+/// Scope and worktree summaries for a reply that is not rendered as JSON.
+pub(crate) fn reply_summary(fields: &Map<String, Value>) -> Option<String> {
+    let summaries = [
+        fields.get("scope").and_then(summary_text),
+        worktree_overlay::reply_text(fields),
+    ];
+    let text = summaries.into_iter().flatten().collect::<Vec<_>>();
+    (!text.is_empty()).then(|| text.join("\n"))
+}
+
+fn summary_text(summary: &Value) -> Option<String> {
     let label = summary
         .get("label")
         .and_then(Value::as_str)

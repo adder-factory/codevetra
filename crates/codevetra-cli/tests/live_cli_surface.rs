@@ -118,6 +118,7 @@ fn biomarker_hints_and_admin_format_target_the_selected_project() {
     )
     .unwrap_or_else(|error| panic!("fixture source: {error}"));
     let args = ["biomarkers", "--project-path", project, "--format", "json"];
+    json_success(cwd, &["admin", "init", "--project-path", project]);
     let missing = failure(cwd, &args);
     let error = String::from_utf8_lossy(&missing.stderr);
     assert!(
@@ -188,6 +189,23 @@ fn mcp_budget_reports_effective_read_only_profile_and_write_gate() {
             report["writeTools"], false,
             "explicit write gate for {profile}"
         );
+    }
+}
+
+#[test]
+fn every_profile_passes_the_startup_budget_check() {
+    let project = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir failed: {error}"));
+    for profile in ["full", "core", "coding", "read-only", "review"] {
+        let report = json_success(
+            project.path(),
+            &["mcp-budget", "--profile", profile, "--check", "--json"],
+        );
+        assert_eq!(
+            report["overLimit"],
+            serde_json::json!([]),
+            "profile {profile}"
+        );
+        assert_eq!(report["upFrontTools"]["toolCount"], 6, "profile {profile}");
     }
 }
 

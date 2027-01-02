@@ -11,10 +11,11 @@ use clap::{Args, Subcommand, ValueEnum};
 use codevetra_llm::{
     ChatMessageRequest, ChatSettings, CliBridgeConfig, CliBridgeConfigInput, CliBridgeInputMode,
     CliBridgeResponseFormat, CredentialCommand, EmbeddingSettings, InstallModelsOptions,
+    JEV_ENDPOINT, JevAnswer, JevClient, JevDecision, JevError, JevModel, JevQuestion, JevSettings,
     OpenAiChatClient, OpenAiEmbeddingClient, OpenAiRerankClient, ProjectCredentialMigrationReport,
     ProjectCredentialMigrationStatus, ProjectLlmCredentialWriteEntry, ProjectLlmTier,
     ProjectLlmTierInput, RerankSettings, install_recommended_models, load_exact_project_llm_tier,
-    migrate_project_inline_credentials, probe_openai_compatible_endpoint,
+    migrate_project_inline_credentials, probe_openai_compatible_endpoint, recognized_jev_model,
     write_project_llm_configuration, write_project_llm_configuration_with_report,
 };
 use serde::Serialize;
@@ -34,6 +35,10 @@ const UNREACHABLE_LOOPBACK_ENDPOINT: &str = "http://127.0.0.1:1";
 const OPENAI_ENDPOINT: &str = "https://api.openai.com";
 const OPENAI_DEFAULT_API_KEY_ENV: &str = "OPENAI_API_KEY";
 const JEV_DEFAULT_API_KEY_ENV: &str = "TYPESAFE_API_KEY";
+/// Question key of the smoke probe's one known-answer decision.
+const JEV_PROBE_QUESTION: &str = "ready";
+/// Why setup refuses an unversioned model name.
+const JEV_PIN_REASON: &str = "cached decisions and stored roles must come from one release, so name one exactly, for example jev-1.16.0";
 const CREDENTIAL_MIGRATION_CONFIRMATION: &str = "migrate-inline-credentials";
 #[cfg(test)]
 const OPENAI_V1_ENDPOINT: &str = "https://api.openai.com/v1";
@@ -64,7 +69,7 @@ pub(super) struct SetupArguments {
     /// Custom OpenAI-compatible base or complete API endpoint.
     #[arg(long)]
     endpoint: Option<String>,
-    /// Custom provider model identifier.
+    /// Custom provider model identifier, or an exact Jev release such as jev-1.16.0.
     #[arg(long)]
     model: Option<String>,
     /// Generic CLI bridge executable passed directly without a shell.
@@ -390,6 +395,9 @@ struct SmokeRow {
     tier: &'static str,
     status: SmokeStatus,
     model: Option<String>,
+    /// Release the decision endpoint answered with; other tiers omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answered_model: Option<String>,
     endpoint: Option<String>,
     duration_ms: u64,
     detail: String,
@@ -398,6 +406,7 @@ struct SmokeRow {
 struct SmokeRowInput {
     tier: &'static str,
     model: Option<String>,
+    answered_model: Option<String>,
     endpoint: Option<String>,
     started: Instant,
     detail: String,
@@ -408,6 +417,7 @@ impl SmokeRowInput {
         Self {
             tier,
             model: None,
+            answered_model: None,
             endpoint: None,
             started,
             detail: detail.into(),
@@ -425,6 +435,7 @@ impl SmokeRowInput {
             tier: self.tier,
             status,
             model: self.model,
+            answered_model: self.answered_model,
             endpoint: self.endpoint,
             duration_ms: elapsed_ms(self.started),
             detail: self.detail,
@@ -809,17 +820,16 @@ fn jev_inputs(
     arguments: &SetupArguments,
 ) -> Result<(Vec<ProjectLlmTierInput>, Vec<ProjectLlmTier>), String> {
     reject_cli_bridge_fields(arguments)?;
-    if arguments.tier.is_some()
-        || arguments.endpoint.is_some()
-        || arguments.model.is_some()
-        || arguments.minimal
-    {
-        return Err("Jev uses the decision tier and its pinned model/endpoint; configure only --api-key-env, --api-key-command or --clear-credentials".to_owned());
+    if arguments.tier.is_some() || arguments.endpoint.is_some() || arguments.minimal {
+        return Err("Jev uses the decision tier and its fixed endpoint; configure only --model jev-X.Y.Z, --jev-features, --api-key-env, --api-key-command or --clear-credentials".to_owned());
     }
     arguments.credentials.validate()?;
     if arguments.credentials.clear_credentials {
         if arguments.jev_features.is_some() {
             return Err("--clear-credentials conflicts with --jev-features".to_owned());
+        }
+        if arguments.model.is_some() {
+            return Err("--clear-credentials conflicts with --model".to_owned());
         }
         return Ok((Vec::new(), vec![ProjectLlmTier::Decision]));
     }
@@ -827,6 +837,13 @@ fn jev_inputs(
         ProjectLlmTierInput::jev(JEV_DEFAULT_API_KEY_ENV).map_err(|error| error.to_string())?,
         Some(JEV_DEFAULT_API_KEY_ENV),
     )?;
+    if let Some(name) = &arguments.model {
+        let model =
+            JevModel::parse(name).map_err(|error| format!("--model: {error}; {JEV_PIN_REASON}"))?;
+        input = input
+            .with_decision_model(&model)
+            .map_err(|error| error.to_string())?;
+    }
     if let Some(features) = &arguments.jev_features {
         let mut names = features
             .iter()
@@ -1232,7 +1249,6 @@ async fn run_smoke(arguments: SmokeArguments) -> Result<ExitCode, String> {
 }
 
 async fn smoke_jev(project: &Path, timeout: Duration) -> SmokeRow {
-    use codevetra_llm::{JevAnswer, JevClient, JevQuestion, JevSettings};
     let started = Instant::now();
     let config = match load_exact_project_llm_tier(project, ProjectLlmTier::Decision) {
         Ok(Some(config)) => config,
@@ -1241,40 +1257,66 @@ async fn smoke_jev(project: &Path, timeout: Duration) -> SmokeRow {
             return failed_row(SmokeRowInput::new("decision", started, error.to_string()));
         }
     };
-    let model = Some(config.model().to_owned());
-    let endpoint = Some(config.endpoint().to_owned());
-    let result = async {
-        let settings = JevSettings::from_config(&config).map_err(|error| error.to_string())?;
-        let client = JevClient::new(settings).map_err(|error| error.to_string())?;
+    let row = SmokeRowInput::new("decision", started, "request timed out").with_configuration(
+        Some(recognized_jev_model(config.model()).to_owned()),
+        Some(displayed_jev_endpoint(config.endpoint()).to_owned()),
+    );
+    let probe = async {
+        let client = JevClient::new(JevSettings::from_config(&config)?)?;
         let questions = BTreeMap::from([(
-            "ready".to_owned(),
+            JEV_PROBE_QUESTION.to_owned(),
             JevQuestion::Noul {
                 instructions: "Is the supplied probe status ready?".to_owned(),
                 criteria: None,
             },
         )]);
-        let decision = client
+        client
             .decide(&serde_json::json!({"status":"ready"}), &questions)
             .await
-            .map_err(|error| error.to_string())?;
-        if !matches!(decision.answers.get("ready"), Some(JevAnswer::Noul { noul }) if *noul >= 0.5)
-        {
-            return Err("Jev did not validate the known probe state".to_owned());
-        }
-        Ok::<_, String>(())
     };
-    match tokio::time::timeout(timeout, result).await {
-        Ok(Ok(())) => ok_row(
-            SmokeRowInput::new("decision", started, "typed decision returned")
-                .with_configuration(model, endpoint),
-        ),
-        Ok(Err(error)) => failed_row(
-            SmokeRowInput::new("decision", started, error).with_configuration(model, endpoint),
-        ),
-        Err(_) => failed_row(
-            SmokeRowInput::new("decision", started, "request timed out")
-                .with_configuration(model, endpoint),
-        ),
+    match tokio::time::timeout(timeout, probe).await {
+        Ok(probed) => jev_probe_row(row, probed),
+        Err(_) => failed_row(row),
+    }
+}
+
+/// The decision endpoint as a report shows it. Only one is valid, and another
+/// value may hold anything, so that value is not repeated.
+pub(crate) fn displayed_jev_endpoint(endpoint: &str) -> &str {
+    if endpoint == JEV_ENDPOINT {
+        endpoint
+    } else {
+        "an unrecognized endpoint"
+    }
+}
+
+/// Report which release answered the probe, and fail when it is not the
+/// configured one or misjudged the known state.
+fn jev_probe_row(mut row: SmokeRowInput, probed: Result<JevDecision, JevError>) -> SmokeRow {
+    match probed {
+        Ok(decision) => {
+            let ready = matches!(
+                decision.answers.get(JEV_PROBE_QUESTION),
+                Some(JevAnswer::Noul { noul }) if *noul >= 0.5
+            );
+            if ready {
+                row.detail = format!(
+                    "typed decision returned by {}",
+                    recognized_jev_model(&decision.model)
+                );
+            } else {
+                "Jev did not validate the known probe state".clone_into(&mut row.detail);
+            }
+            row.answered_model = Some(recognized_jev_model(&decision.model).to_owned());
+            if ready { ok_row(row) } else { failed_row(row) }
+        }
+        Err(error) => {
+            row.detail = error.to_string();
+            if let JevError::ModelMismatch { answered, .. } = error {
+                row.answered_model = Some(answered);
+            }
+            failed_row(row)
+        }
     }
 }
 
@@ -1445,6 +1487,7 @@ fn missing_row(tier: &'static str, required: bool, started: Instant) -> SmokeRow
             SmokeStatus::Skip
         },
         model: None,
+        answered_model: None,
         endpoint: None,
         duration_ms: elapsed_ms(started),
         detail: missing_tier_detail(tier, required),
@@ -1512,7 +1555,7 @@ async fn run_install(arguments: InstallArguments) -> Result<ExitCode, String> {
     Ok(if report.doctor.ready {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(2)
+        ExitCode::from(crate::error_codes::EXIT_NOT_READY)
     })
 }
 
@@ -1542,6 +1585,9 @@ fn prepare_install_project(arguments: &InstallArguments) -> Result<PathBuf, Stri
 }
 
 async fn prepare_install_database(project: &Path) -> Result<(), String> {
+    // Installing is the explicit request to set this directory up. The verification
+    // below only reads, so it needs the storage to exist.
+    crate::rocks_cli::ensure_storage(project).await?;
     let result = crate::generated_cli::run_direct_result(
         "codevetra_admin",
         project.to_path_buf(),
@@ -1774,6 +1820,37 @@ mod tests {
         assert!(setup_inputs(&arguments, SetupPreset::Jev).is_err());
         arguments.credentials.clear_credentials = false;
         arguments.endpoint = Some("https://untrusted.example".to_owned());
+        assert!(setup_inputs(&arguments, SetupPreset::Jev).is_err());
+    }
+
+    #[test]
+    fn jev_setup_records_a_requested_release_and_refuses_moving_aliases_with_the_reason() {
+        let root = tempfile::tempdir().unwrap_or_else(|e| panic!("fixture: {e}"));
+        let mut arguments = setup_arguments(root.path());
+        arguments.model = Some("jev-1.17.2".to_owned());
+        let (inputs, _) = setup_inputs(&arguments, SetupPreset::Jev)
+            .unwrap_or_else(|e| panic!("versioned release: {e}"));
+        codevetra_llm::write_project_llm_tiers(root.path(), &inputs)
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        let written = load_exact_project_llm_tier(root.path(), ProjectLlmTier::Decision)
+            .unwrap_or_else(|e| panic!("load: {e}"))
+            .unwrap_or_else(|| panic!("decision tier is missing"));
+        assert_eq!(written.model(), "jev-1.17.2");
+
+        for alias in ["jev-latest", "jev-preview"] {
+            arguments.model = Some(alias.to_owned());
+            let Err(error) = setup_inputs(&arguments, SetupPreset::Jev) else {
+                panic!("{alias} was accepted");
+            };
+            assert!(error.contains(alias), "{error}");
+            assert!(error.contains("moving alias"), "{error}");
+            assert!(error.contains("answers can change"), "{error}");
+            assert!(error.contains("jev-1.16.0"), "{error}");
+        }
+        arguments.model = Some("gpt-4".to_owned());
+        assert!(setup_inputs(&arguments, SetupPreset::Jev).is_err());
+        arguments.model = Some("jev-1.17.2".to_owned());
+        arguments.credentials.clear_credentials = true;
         assert!(setup_inputs(&arguments, SetupPreset::Jev).is_err());
     }
 
@@ -2062,6 +2139,48 @@ mod tests {
         assert_eq!(overall_smoke_status(&rows), OverallSmokeStatus::Ok);
     }
 
+    #[test]
+    fn smoke_reports_the_release_that_answered_and_fails_on_another_one() {
+        let row = || {
+            SmokeRowInput::new("decision", Instant::now(), "request timed out").with_configuration(
+                Some("jev-1.16.0".to_owned()),
+                Some(codevetra_llm::JEV_ENDPOINT.to_owned()),
+            )
+        };
+        let decision = |noul: f64| JevDecision {
+            model: "jev-1.16.0".to_owned(),
+            answers: BTreeMap::from([(JEV_PROBE_QUESTION.to_owned(), JevAnswer::Noul { noul })]),
+            usage: None,
+            metrics: None,
+        };
+        let json = |row: &SmokeRow| {
+            serde_json::to_value(row).unwrap_or_else(|error| panic!("smoke row: {error}"))
+        };
+        let answered = jev_probe_row(row(), Ok(decision(0.9)));
+        assert_eq!(answered.status, SmokeStatus::Ok);
+        assert_eq!(json(&answered)["answeredModel"], "jev-1.16.0");
+        assert!(answered.detail.contains("jev-1.16.0"));
+        let unready = jev_probe_row(row(), Ok(decision(0.1)));
+        assert_eq!(unready.status, SmokeStatus::Fail);
+
+        let configured = JevModel::parse("jev-1.16.0").unwrap_or_else(|e| panic!("release: {e}"));
+        let mismatched = jev_probe_row(
+            row(),
+            Err(JevError::ModelMismatch {
+                configured,
+                answered: "jev-1.17.0".to_owned(),
+            }),
+        );
+        assert_eq!(mismatched.status, SmokeStatus::Fail);
+        assert_eq!(json(&mismatched)["model"], "jev-1.16.0");
+        assert_eq!(json(&mismatched)["answeredModel"], "jev-1.17.0");
+        assert!(mismatched.detail.contains("jev-1.17.0"));
+        assert!(mismatched.detail.contains("jev-1.16.0"));
+
+        let unreachable = jev_probe_row(row(), Err(JevError::EndpointUnavailable));
+        assert!(json(&unreachable).get("answeredModel").is_none());
+    }
+
     #[tokio::test]
     async fn missing_jev_key_preserves_configuration_in_smoke_diagnostics() {
         let root = tempfile::tempdir().unwrap_or_else(|error| panic!("fixture: {error}"));
@@ -2078,6 +2197,39 @@ mod tests {
         assert_eq!(row.endpoint.as_deref(), Some(codevetra_llm::JEV_ENDPOINT));
         assert!(row.detail.contains(&variable));
         assert!(row.detail.contains("not set in this process"));
+    }
+
+    #[tokio::test]
+    async fn a_key_in_the_wrong_decision_field_never_reaches_setup_or_smoke_output() {
+        const MISPLACED: &str = "sk-private-fixture-token";
+        let root = tempfile::tempdir().unwrap_or_else(|error| panic!("fixture: {error}"));
+        let mut arguments = setup_arguments(root.path());
+        arguments.model = Some(MISPLACED.to_owned());
+        let Err(refused) = setup_inputs(&arguments, SetupPreset::Jev) else {
+            panic!("a key was accepted as a release");
+        };
+        assert!(!refused.contains(MISPLACED), "{refused}");
+        assert!(refused.contains("jev-X.Y.Z"), "{refused}");
+
+        std::fs::create_dir_all(root.path().join(".codevetra"))
+            .and_then(|()| {
+                std::fs::write(
+                    root.path().join(".codevetra/config.json"),
+                    serde_json::json!({"llm": {"enabled": true, "decisionLlm": {
+                        "provider": "typesafe",
+                        "model": MISPLACED,
+                        "endpoint": format!("https://{MISPLACED}.example/v1"),
+                        "apiKeyEnv": "CODEVETRA_SMOKE_UNUSED_KEY",
+                    }}})
+                    .to_string(),
+                )
+            })
+            .unwrap_or_else(|error| panic!("settings: {error}"));
+        let smoke = smoke_jev(root.path(), Duration::from_secs(1)).await;
+        let output = serde_json::to_string(&smoke).unwrap_or_else(|error| panic!("row: {error}"));
+        assert_eq!(smoke.status, SmokeStatus::Fail);
+        assert!(!output.contains(MISPLACED), "{output}");
+        assert_eq!(smoke.model.as_deref(), Some("an unrecognized model name"));
     }
 
     #[tokio::test]
