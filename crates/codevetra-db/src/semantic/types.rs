@@ -997,6 +997,18 @@ impl RetireEmbeddingModelRequest {
 /// Secret-, source-, and deployment-safe semantic storage failure.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum SemanticStorageError {
+    /// A native vector read or workspace reached a finite limit.
+    #[error("CodeVetra semantic request exceeded its {resource} limit")]
+    NativeCapacityExceeded {
+        /// Stable native resource label.
+        resource: &'static str,
+    },
+    /// A native semantic operation reached its deadline.
+    #[error("CodeVetra semantic request reached its deadline")]
+    StatementTimeout {
+        /// Stable native operation label.
+        operation: &'static str,
+    },
     /// One caller-controlled field violated its fixed bound/domain.
     #[error("invalid {field} in CodeVetra semantic storage request")]
     InvalidInput {

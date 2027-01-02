@@ -317,6 +317,10 @@ struct Declaration {
 }
 
 impl Scope {
+    pub(super) fn matches_path(&self, path: &codevetra_domain::NormalizedPath) -> bool {
+        self.paths.matches(path.as_str())
+    }
+
     fn parse(value: Value) -> Result<Self, ToolError> {
         validate(&value)?;
         let input: Declaration =
