@@ -408,7 +408,12 @@ minutes after they end, however many jobs follow. `embedding-status` is not a jo
 answers within its own request.
 
 Unix CLI polling and cancellation bind to the owner instance that started the
-job. Owner replacement is a conflict with an unverified prior result. It cannot
+job. If a status poll fails with only the [reply reserve](PERF-TUNING.md#owner-memory)
+left before the CLI deadline, the CLI requests cancellation and waits for
+the job's terminal report under a 30-second cleanup budget. A standalone
+`codevetra admin status` only observes the job.
+
+Owner replacement is a conflict with an unverified prior result. It cannot
 redirect an old cancellation to a new job with the same numeric ID.
 
 ### Embedding sweeps
@@ -1076,7 +1081,12 @@ records written by `watch --managed-log`.
 
 During an upgrade, plain `codevetra status --format json` can read a protocol
 v4 owner's status and identify the responding process. This compatibility read
-accepts the unfiltered status request only.
+accepts the unfiltered status request only. For this read the CLI
+[reserves up to 25 ms for the reply](PERF-TUNING.md#owner-memory) before
+sending the request. With protocol 5, owners from this release on reserve
+the time when admitting a forwarded tool call. A running v4.0.16 owner
+already speaks protocol 5 and uses the full wire timeout. Restart it with
+the updated binary to get the reserve.
 
 | Service command | Effect on this user's project watcher |
 | --- | --- |
