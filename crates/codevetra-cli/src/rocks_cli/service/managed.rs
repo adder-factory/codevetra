@@ -279,7 +279,8 @@ async fn observe_identity(
     ),
     String,
 > {
-    let client = crate::rocks_cli::owner::OwnerClient::connect(&registration.root).await?;
+    let client =
+        crate::rocks_cli::owner::OwnerClient::connect_for_watcher(&registration.root).await?;
     let identity = WatcherIdentity {
         manager_pid: state.pid.filter(|_| state.running),
         socket_pid: client.as_ref().and_then(|client| client.peer().pid()),
@@ -484,6 +485,42 @@ pub(super) mod tests {
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn retiring_listener_leaves_the_watcher_identity_unverified() -> TestResult {
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let root = directory.path().canonicalize()?;
+        fs::create_dir(root.join(".codevetra"))?;
+        let path = root.join(".codevetra/owner.sock");
+        let retiring = tokio::net::UnixListener::bind(&path)?;
+        let watcher = FixtureWatcher::running(&root, &root, std::process::id())?;
+        let state = watcher.manager.inspect(&watcher.registration).await?;
+        let deadline = tokio::time::Instant::now() + REPLACEMENT_STARTUP_TIMEOUT;
+        let probe = observe_identity_until(&watcher.registration, state, deadline);
+        let request = crate::rocks_cli::owner::OwnerClient::connect(&root);
+        tokio::pin!(probe, request);
+        // Queue both connections, then retire the listener before Tokio checks
+        // the socket error and peer credentials on this single-thread runtime.
+        assert!(futures_util::poll!(probe.as_mut()).is_pending());
+        assert!(futures_util::poll!(request.as_mut()).is_pending());
+        drop(retiring);
+        fs::remove_file(&path)?;
+        let (identity, client) = probe.await?;
+        assert_eq!(identity.manager_pid, state.pid);
+        assert_eq!(identity.socket_pid, None);
+        assert!(client.is_none());
+        assert_eq!(
+            request.await.err().as_deref(),
+            Some("native project owner transport is unavailable")
+        );
+
+        let _replacement = tokio::net::UnixListener::bind(path)?;
+        let (identity, client) =
+            observe_identity_until(&watcher.registration, state, deadline).await?;
+        assert_eq!(identity.socket_pid, state.pid);
+        assert!(client.is_some());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn watcher_registration_preserves_parked_launchd_and_systemd_units() -> TestResult {

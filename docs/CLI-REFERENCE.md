@@ -822,12 +822,16 @@ and status. A project with no watcher registration proceeds directly to
 reconciliation. If the unit directory cannot be inspected and no registration
 was found, the upgrade includes a warning in `nextSteps` and continues. An existing
 registration must pass the unit directory and file ownership checks.
-If a running watcher's socket, PID, or build identity cannot be verified,
+
+If the old watcher closes its socket while upgrade connects to verify the
+replacement, upgrade rechecks the manager and socket within the same five-second
+startup deadline. Unsafe endpoints and user ID mismatches still block reconciliation.
+If a running watcher's socket, PID, or build identity remains unverified,
 reconciliation reports `state: watcher_pending` and `retryable: true`.
-The database and index steps
-report why they were deferred. Rerun the same command when the watcher begins
-serving or finishes its idle exit. A replacement that is ready on retry keeps
-its PID. An idle or disabled watcher keeps its registration and stays parked.
+The database and index steps report why they were deferred. Rerun the same
+command when the watcher begins serving or finishes its idle exit. A replacement
+that is ready on retry keeps its PID. An idle or disabled watcher keeps its
+registration and stays parked.
 If an external owner passes graph verification while watcher repair is pending,
 the report retains the verified index step, generation ID, and verification
 message. Overall freshness is `false` until reconciliation finishes.

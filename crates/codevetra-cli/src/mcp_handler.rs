@@ -32632,11 +32632,21 @@ pub fn target(value: u32) -> u32 {
             })
             .await
             .unwrap_or_else(|error| panic!("start B: {error}"));
-        assert_eq!(
-            jobs.status(Some(a.job_id)).await.ok(),
-            Some(completed.clone())
-        );
-        assert_eq!(jobs.cancel(Some(a.job_id)).await.ok(), Some(completed));
+        // `retainedForMs` counts down from the clock on every read, so compare the
+        // rest of each view exactly and require the retention to stay live and not grow.
+        let unchanged = |view: Option<AdminJobView>| {
+            let view = view.unwrap_or_else(|| panic!("completed job A disappeared"));
+            let left = view
+                .retained_for_ms
+                .unwrap_or_else(|| panic!("completed job A lost its retention"));
+            assert!(left <= completed.retained_for_ms.unwrap_or_default());
+            AdminJobView {
+                retained_for_ms: completed.retained_for_ms,
+                ..view
+            }
+        };
+        assert_eq!(unchanged(jobs.status(Some(a.job_id)).await.ok()), completed);
+        assert_eq!(unchanged(jobs.cancel(Some(a.job_id)).await.ok()), completed);
         assert_eq!(
             jobs.status(Some(b.job_id))
                 .await
