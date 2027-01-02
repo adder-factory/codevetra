@@ -13,6 +13,9 @@ async fn cli_status_observes_running_job_once_without_waiting_or_cancelling()
     let state = root.join(".codevetra");
     std::fs::create_dir(&state)?;
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+    // An owner opens its storage before it listens, so its project is initialized.
+    std::fs::create_dir(state.join("data"))?;
+    std::fs::write(state.join("data/CURRENT"), "")?;
     let socket = state.join("owner.sock");
     assert!(socket.as_os_str().len() < 100);
     let listener = UnixListener::bind(socket)?;

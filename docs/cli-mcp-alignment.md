@@ -52,16 +52,19 @@ Each appears on the wire with the `codevetra_` prefix.
 
 ### Profile membership
 
-Profiles deliberately bound the surface; a hidden tool cannot be called by name.
-Only `codevetra_admin` is profile-restricted:
+Profiles deliberately bound the surface; a hidden tool cannot be called by name, and
+the `unknown_tool` error names the profiles that have it.
+`full` and `core` (the default) advertise all 36 tools. The other profiles:
 
-| Profile | Advertised tools |
+<!-- CODEVETRA_MCP_PROFILES_START -->
+
+| Profile | Tools |
 | --- | --- |
-| `full` | All 36 |
-| `core` (default) | All 36 |
-| `coding` | The 35 tools other than `codevetra_admin` |
-| `review` | The 35 tools other than `codevetra_admin` |
-| `read-only` | The 35 tools other than `codevetra_admin`; `serve` also refuses mutating call branches |
+| `coding` | `status`, `playbook`, `context`, `explore`, `find`, `entry_points`, `files`, `node`, `at_range`, `navigate`, `graph`, `affected`, `tests_for`, `verify`, `review` |
+| `review` | `status`, `playbook`, `context`, `find`, `files`, `node`, `at_range`, `navigate`, `graph`, `review`, `compare_to_ref`, `changed_since`, `affected`, `tests_for`, `verify`, `biomarkers`, `numerical`, `blame` |
+| `read-only` | All except `admin`, `coverage`, `history`, `note`, `role`, `session`, `summaries` |
+
+<!-- CODEVETRA_MCP_PROFILES_END -->
 
 See [MCP profiles](MCP-USAGE.md#profiles) for the intended use of each.
 
@@ -99,7 +102,8 @@ retention, embedding-readiness, SCIP, and agent-workflow operations.
   through `codevetra_graph` and the `codevetra_admin` `scip-export` action.
 - `doctor`, `guide`, `mcp-budget`, `completions`, and `upgrade` are operator
   workflows; MCP uses admin/playbook/status equivalents where appropriate.
-- `sync-if-dirty` is the Git-hook compatibility entry point.
+- `sync-if-dirty` is the Git-hook compatibility entry point. It never indexes a
+  linked Git worktree that has no index of its own.
 - `similar` is an ergonomic shortcut for graph direction `similar`.
 
 These do not hide a coding capability from MCP. Long MCP admin operations use

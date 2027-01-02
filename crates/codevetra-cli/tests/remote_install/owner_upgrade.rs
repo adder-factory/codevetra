@@ -165,7 +165,9 @@ async fn older_owner_that_denies_indexing_still_reports_its_version() -> TestRes
 async fn plain_cli_status_preserves_v4_owner_and_new_client_evidence() -> TestResult {
     let project = tempfile::tempdir_in("/tmp")?;
     let root = project.path().canonicalize()?;
-    fs::create_dir(root.join(".codevetra"))?;
+    // An owner opens its storage before it listens, so its project is initialized.
+    fs::create_dir_all(root.join(".codevetra/data"))?;
+    fs::write(root.join(".codevetra/data/CURRENT"), "")?;
     let listener = UnixListener::bind(root.join(".codevetra/owner.sock"))?;
     let expected = format!(
         r#"{{

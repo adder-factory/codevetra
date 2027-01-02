@@ -281,13 +281,13 @@ generation atomically.
 | `codevetra_review` | Git-ref plus staged, unstaged, and untracked evidence |
 | `codevetra_admin` | Explicit index, sync, embedding, and maintenance jobs |
 
-MCP profiles are `coding`, `core`, `full`, `read-only`, and `review`. Profiles
-are immutable authorization ceilings with deterministic tool lists; a narrower
-profile cannot call hidden tools. CodeVetra supports modern stateless MCP
-`2026-07-28` plus the legacy `2024-11-05` initialize path. Modern hosts should
-cache the stable complete catalog and dynamically place only task-relevant
-schemas in the model context; the server does not mutate tools per connection.
-See [MCP usage](docs/MCP-USAGE.md#modern-protocol-and-dynamic-tool-selection).
+MCP profiles are `coding`, `core`, `full`, `read-only`, and `review`. Each is an
+immutable authorization ceiling with its own deterministic tool list; a narrower
+profile cannot call hidden tools. CodeVetra speaks stateless MCP `2026-07-28` and
+every `initialize`-based revision from `2025-11-25` back to `2024-11-05`. Hosts
+that defer tools are asked to load the six navigation tools at startup, so an
+agent can query the graph as readily as it can search text.
+See [MCP usage](docs/MCP-USAGE.md#profiles).
 
 <details>
 <summary>CLI surface — selected high-use forms</summary>

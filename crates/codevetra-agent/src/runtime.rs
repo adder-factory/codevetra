@@ -15,7 +15,7 @@ use super::{
     history_unavailable_reason, issue_history_unavailable_reason, load_project_source_settings,
     monotonic_millis, project_root_identity, source_revision,
 };
-use codevetra_db::rocks::{RocksError, StorageRequest};
+use codevetra_db::rocks::{RocksError, StorageRequest, StoreCreation};
 
 impl ProjectError {
     /// Keep named read budgets actionable and other status failures source-free.
@@ -105,6 +105,7 @@ const SOURCE_REBUILD_ATTEMPTS: usize = 3;
 const INDEX_ADMISSION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Project-scoped graph, source and auxiliary services sharing one `RocksDB` owner.
+#[derive(Clone)]
 pub struct ProjectRuntime {
     pub(super) root: PathBuf,
     pub(super) root_identity: String,
@@ -113,6 +114,8 @@ pub struct ProjectRuntime {
     pub(super) native: Arc<RocksProjectRuntime>,
     pub(super) source_scan_permits: Arc<Semaphore>,
     pub(super) source_scans: Arc<SourceScanCounters>,
+    /// Linked worktree that Git comparisons describe instead of `root`.
+    pub(super) changes: Option<crate::linked_worktree::ChangeCheckout>,
 }
 
 impl ProjectRuntime {
@@ -131,7 +134,19 @@ impl ProjectRuntime {
         root: impl AsRef<Path>,
         request: &StorageRequest,
     ) -> Result<Self, ProjectError> {
-        RocksProjectRuntime::open(root, request)
+        Self::open_with_creation(root, StoreCreation::IfMissing, request).await
+    }
+
+    /// Open while deciding whether missing storage may be created.
+    /// # Errors
+    /// Reports missing storage that must not be created, stopped requests, unsafe
+    /// ownership or bounded native startup failure.
+    pub async fn open_with_creation(
+        root: impl AsRef<Path>,
+        creation: StoreCreation,
+        request: &StorageRequest,
+    ) -> Result<Self, ProjectError> {
+        RocksProjectRuntime::open_with_creation(root, creation, request)
             .await
             .map(Self::from_native)
             .map_err(|error| classify_native_error(&error))
@@ -151,6 +166,7 @@ impl ProjectRuntime {
             native,
             source_scan_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SOURCE_SCANS)),
             source_scans: Arc::default(),
+            changes: None,
         }
     }
 
@@ -669,6 +685,7 @@ fn native_storage_error(error: RocksError) -> ProjectError {
     match error {
         RocksError::Cancelled | RocksError::Closed => ProjectError::RequestCancelled,
         RocksError::WriterBusy => ProjectError::IndexLeaseBusy,
+        RocksError::StorageMissing => ProjectError::ProjectNotInitialized,
         RocksError::GenerationChanged => ProjectError::SourceChangedDuringIndex,
         RocksError::Limit {
             resource: "operation_deadline" | "read_deadline" | "deadline",

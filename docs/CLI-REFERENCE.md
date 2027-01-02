@@ -168,6 +168,51 @@ answer. For `node`, changed paths also break name ties after kind and
 exact case. The request limits, tool coverage and JSON summary are documented
 in [MCP usage](MCP-USAGE.md#querying-an-indexed-checkout-from-a-different-worktree).
 
+### Linked Git worktrees
+
+Inside a linked Git worktree without its own index, the query commands and
+`status` read the index of the main checkout and never change it. Files the
+worktree changed since it diverged from the indexed commit, plus its untracked
+files that Git does not ignore, are parsed for that one command. Their evidence
+appears in
+`worktreeOverlay`, separate from the indexed results, and indexed results from
+changed files are marked `changed`. Nothing is written in the worktree.
+
+`status --json` reports the main checkout's watcher, including
+`autoSync.recentFailures`. The paths in those failures are relative to the
+main checkout. For [stale biomarkers](#biomarker-statistics), `changedFiles`
+tracks indexed changes since the last computation. Read `worktreeOverlay`
+for the worktree's changes. Run `admin biomarkers-refresh` in the main checkout.
+
+```sh
+cd /srv/projects/app-topic
+codevetra node new_function
+codevetra find new_function --by name --overlay-path /srv/projects/app-topic --project-path /srv/projects/app
+```
+
+The second form names the worktree explicitly while you work in the indexed
+project. `--overlay-path` accepts only a linked worktree of the same repository.
+It can be spelled through a symbolic link, because the path is resolved before the
+worktree's registration is checked. `affected` without files and `review` without
+`--ref` start from the worktree's changes. `affected` also lists direct tests of
+changed files in `worktreeOverlay.affectedTests`, or says that it found none.
+
+Commands that change project state, such as `embed`, `db prune` and
+`admin sync`, and the watcher are refused there with status 1; run them in the
+main checkout. `sync-if-dirty` skips such a worktree, because Git runs shared
+hooks in every worktree. `doctor` and `db usage` describe the main checkout.
+`index` and `admin init` still give the named directory its own index.
+
+If the main checkout has no index either, query commands, `serve --mcp`, `watch`
+and `sync-if-dirty` exit with status 3 in the worktree and create nothing. Index
+the main checkout, which then answers for all of its worktrees, or run
+`codevetra index` in the worktree to give it its own index. A worktree is
+recognised by its Git registration, so a committed `.codevetra/config.json` does
+not count as an index.
+
+Limits and the reply format are in
+[MCP usage](MCP-USAGE.md#querying-a-linked-git-worktree).
+
 ### Index failure reporting
 
 `index` shares `CODEVETRA_HOST_INDEX_SLOTS` with automatic indexing,
@@ -319,7 +364,7 @@ CLI jobs routed to a Unix owner cancel and poll the same job on the same owner
 instance. If that owner restarts, the old job outcome is unverified; a reused
 numeric job ID cannot authorize cancellation on the replacement process.
 MCP cancellation retains admission and drains actual native completion while
-unrelated ping requests remain available. Background jobs have their own finite
+unrelated requests remain available. Background jobs have their own finite
 controls, and cancelling the request that started a job does not replace the
 explicit job cancellation action.
 
@@ -333,7 +378,10 @@ operation budget; each storage call inside a job keeps its own five-minute
 bound, and shorter request and stage budgets still apply. Cancellation changes a running job to `cancelling`
 until its actual work drains. A bounded shutdown wait that expires reports
 unverified cleanup and retains the admitted operation instead of marking it
-finished. Completed reports are retained in a bounded eight-job history.
+finished. Completed reports are retained in a bounded eight-job history. Up to four
+jobs at a time also carry `retainedForMs`: their reports stay readable for ten
+minutes after they end, however many jobs follow. `embedding-status` is not a job; it
+answers within its own request.
 
 Unix CLI polling and cancellation bind to the owner instance that started the
 job. Owner replacement is a conflict with an unverified prior result. It cannot
@@ -366,6 +414,10 @@ exists; otherwise it opens the native project itself. A competing writer is
 never stolen. After contention, it checks whether the other writer already
 published the exact current source before retrying its own index. SIGINT and
 SIGTERM cancel an owner-routed job and wait for its actual terminal report.
+
+In a [linked Git worktree](#linked-git-worktrees) without its own index it never
+creates one: it succeeds without work when the main checkout is indexed, and exits
+with status 3 otherwise.
 
 Like `index`, a failure preserves the primary category and independent cleanup
 diagnostics. `--quiet` suppresses successful hook output, not failures.
@@ -513,13 +565,29 @@ registration, uninstall first.
 
 ### Stdio protocol and profiles
 
-The stdio server is dual-era: MCP `2026-07-28` clients use stateless
-`server/discover` and per-request metadata, while existing clients can continue
-using the `2024-11-05` initialize handshake. Profiles and exact disabled tools
-form a process-lifetime authorization ceiling (see
-[MCP profiles](MCP-USAGE.md#profiles)). Modern `tools/list` is stable,
-deterministically ordered, and private-cacheable for one hour; task-local schema
-selection belongs in the host rather than a connection-mutating dispatcher.
+The stdio server speaks MCP `2026-07-28` (stateless) and, through `initialize`,
+`2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`. See
+[Protocol revisions](MCP-USAGE.md#protocol-revisions). Profiles and exact disabled
+tools form a process-lifetime authorization ceiling (see
+[MCP profiles](MCP-USAGE.md#profiles)). `tools/list` is stable, sorted by name and
+privately cacheable for one hour. Selecting tools for one task belongs in the host.
+
+### Measuring the startup payload
+
+```text
+codevetra mcp-budget [--profile coding|core|full|read-only|review] [--check] [--json]
+                     [--no-write-tools] [--disable-tool <TOOL>...] [--top <N>]
+```
+
+The report gives the size of `tools/list`, of the tools that hosts are asked to
+load at startup, of the deferred tools, and of the server instructions. Values
+above a limit appear on an `OVER LIMIT` line and in the JSON array `overLimit`
+(`measure`, `measured`, `limit`). The JSON objects `upFrontTools` and
+`deferredTools` hold `toolCount`, `chars` and `estimatedTokens`.
+
+Without `--check` the command reports and exits with status 0. With `--check` it
+exits with status 1 when a value is above its limit. The limits are in
+[MCP startup payload limits](PERF-TUNING.md#mcp-startup-payload-limits).
 
 ## Upgrade
 
@@ -727,7 +795,7 @@ codevetra llm migrate-credentials [PROJECT] [--tier-env TIER=ENV]
   [--apply --confirm migrate-inline-credentials]
 codevetra llm setup [PROJECT] --preset custom --tier <TIER> --endpoint URL --model MODEL
   [--api-key-env ENV | --api-key-command EXE [--api-key-arg ARG]... | --clear-credentials]
-codevetra llm setup [PROJECT] --preset jev
+codevetra llm setup [PROJECT] --preset jev [--model jev-X.Y.Z]
   [--api-key-env ENV | --api-key-command EXE [--api-key-arg ARG]...]
   [--jev-features explore,context,roles,rename] | [--clear-credentials]
 codevetra llm setup [PROJECT] --preset cli-bridge --tier <chat|local|ask|classify>
@@ -760,7 +828,14 @@ aborts if the config bytes changed after the proof was made.
 - `doctor` and `llm smoke` run a configured command and report only whether it
   produced a credential.
 
-### Jev features
+### Jev release and features
+
+`--preset jev` pins the decision tier to `jev-1.16.0`; `--model jev-X.Y.Z` pins
+another exact release. The moving aliases `jev-latest` and `jev-preview`, and any
+other unversioned name, are refused with the reason. `llm smoke` reports the
+release that answered as `answeredModel` in the decision row and exits non-zero
+when it is not the configured one. See
+[choosing the Jev release](CONFIGURATION.md#choosing-the-jev-release).
 
 `--jev-features` applies only to the Jev preset and writes the decision tier's
 `features` list; without it an existing list is preserved and a new tier permits
@@ -785,6 +860,30 @@ Windows currently requires closing the other primary before a new process opens
 that project. Never delete locks or state to bypass ownership.
 
 ## Exit and error behavior
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | The command succeeded |
+| 1 | The command line or input was rejected, or the operation failed |
+| 2 | The report of `doctor`, `setup` or `llm install` is not ready |
+| 3 | The command needs an existing index, found none for its path and created nothing |
+
+Read-only commands such as `status`, `context`, `find`, `node`, `graph`, `files`,
+`affected` and `review` use the nearest initialized project at or above their
+path. If there is none, they exit with status 3, point to
+`codevetra admin init -i` and create nothing. Commands that maintain an index do
+the same: `embed`, `db prune`, `admin sync`, `admin llm-apply` and
+`admin install-models`. So does `serve --mcp` when it can only read, which is
+`--no-auto-sync` together with `--profile read-only` or `--no-write-tools`.
+`doctor` and `db usage` report the missing index instead, and `doctor --fix`
+prepares the state directory without creating an index. `admin init`, `index`,
+`watch`, `install` and any other `serve --mcp` create project state as before.
+
+**Scripting change.** `codevetra status --format json` in a directory without an
+index used to create an empty index, print a report and exit with status 0. It now
+prints nothing on standard output and exits with status 3. Check for status 3, or
+use `codevetra doctor --format json`, whose `projectReadiness.index` is
+`not_indexed` in that case. `embed` and `db prune` changed in the same way.
 
 Invalid inputs, missing capabilities, stale revision or ownership fences, unavailable
 database/source/Git state, and operation failures return nonzero. Public errors

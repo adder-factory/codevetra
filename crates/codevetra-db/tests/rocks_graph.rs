@@ -13,6 +13,8 @@ mod file_dependencies;
 mod findings;
 #[path = "rocks_graph/hotspots.rs"]
 mod hotspots;
+#[path = "rocks_graph/indexed_checkout.rs"]
+mod indexed_checkout;
 #[path = "rocks_graph/layout.rs"]
 mod layout;
 #[path = "rocks_graph/lexical.rs"]

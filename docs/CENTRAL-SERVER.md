@@ -53,7 +53,7 @@ managed log send warnings to stderr.
 See [troubleshooting](TROUBLESHOOTING.md#memory-peak-or-oom-kill).
 
 After a compatible watcher restarts, keep the MCP session open. On
-`_meta.ownerChanged`, discard prior job IDs, delta cursors and source
+`_meta.ownerChanged`, discard prior job and task IDs, delta cursors and source
 handles. Check `codevetra_status` before starting work again. For
 `owner_busy`, wait one second and retry only the source scan.
 
@@ -105,6 +105,22 @@ usual format. The CLI prints the warning on stderr. A macro retains the warning
 with the affected step, including when the step's output preview is truncated.
 
 ## Querying from another worktree
+
+When a linked worktree shares an index, the main checkout owns auto-sync and
+biomarker refreshes. Match `recentFailures` paths against the main checkout.
+The files changed since a saved biomarker run and the worktree's live changes
+are separate lists. See [biomarker provenance](MCP-USAGE.md#biomarkers).
+
+A server that can read the worktree's files answers for a linked Git worktree
+directly, see
+[linked Git worktrees](MCP-USAGE.md#querying-a-linked-git-worktree). This
+requires that the worktree exists on the server as a linked worktree of the
+indexed repository. A central server cannot read a worktree that exists only on
+the client's machine. Mirroring only the worktree's files is not enough either,
+because Git registers a worktree by its absolute path in both directions: the
+worktree names its directory below `worktrees/` in the repository, and that
+directory names the worktree. Remote clients declare
+their changes with `scope.changedPaths` instead, as follows.
 
 Use the commit represented by the indexed checkout as the comparison base.
 In the caller's worktree, a thin client can collect tracked differences and

@@ -259,8 +259,13 @@ async fn background_client_preserves_an_active_slot_for_foreground_work() {
 #[test]
 fn usage_is_optional_nonnegative_and_cannot_forge_local_accounting() {
     let q = questions();
-    let decode =
-        |response: Value| decode_response(&serde_json::to_vec(&response).unwrap_or_default(), &q);
+    let decode = |response: Value| {
+        decode_response(
+            &JevModel::preset(),
+            &serde_json::to_vec(&response).unwrap_or_default(),
+            &q,
+        )
+    };
     assert!(
         decode(valid_response())
             .unwrap_or_else(|e| panic!("legacy: {e}"))

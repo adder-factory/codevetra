@@ -1,5 +1,7 @@
+mod checkout;
 mod native;
 
+pub use checkout::IndexedCheckout;
 pub(crate) use native::GenerationFileTotals;
 
 use codevetra_domain::{ContentDigest, GenerationDigestVersion, GenerationId, ProjectId};

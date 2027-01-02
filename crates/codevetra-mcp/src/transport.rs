@@ -3,7 +3,10 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{ServeError, protocol::JsonRpcResponse};
+use crate::{
+    ServeError,
+    protocol::{JsonRpcResponse, Outbound},
+};
 
 pub(crate) enum BoundedLine {
     Eof,
@@ -88,25 +91,50 @@ fn finish_line(line: Vec<u8>, overflowed: bool) -> BoundedLine {
 
 pub(crate) async fn write_responses<W>(
     mut output: W,
-    mut responses: mpsc::Receiver<JsonRpcResponse>,
+    mut responses: mpsc::Receiver<Outbound>,
     maximum_bytes: usize,
 ) -> Result<(), ServeError>
 where
     W: AsyncWrite + Unpin,
 {
-    while let Some(response) = responses.recv().await {
-        let mut encoded = encode_bounded(response, maximum_bytes)?;
-        encoded
-            .try_reserve_exact(1)
-            .map_err(|_| ServeError::OutputWriteFailed)?;
-        encoded.push(b'\n');
-        output
-            .write_all(&encoded)
-            .await
-            .map_err(|_| ServeError::OutputWriteFailed)?;
+    while let Some(message) = responses.recv().await {
+        match message {
+            Outbound::Response(response) => {
+                let encoded = encode_bounded(response, maximum_bytes)?;
+                write_line(&mut output, encoded, maximum_bytes).await?;
+            }
+            Outbound::Batch(mut line) => {
+                let encoded = std::mem::take(&mut line.bytes);
+                write_line(&mut output, encoded, maximum_bytes).await?;
+                line.written();
+            }
+        }
     }
     output
         .flush()
+        .await
+        .map_err(|_| ServeError::OutputWriteFailed)
+}
+
+/// Write one complete line, or nothing when it exceeds the bound or its newline
+/// cannot be allocated.
+async fn write_line<W>(
+    output: &mut W,
+    mut encoded: Vec<u8>,
+    maximum_bytes: usize,
+) -> Result<(), ServeError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if encoded.len() > maximum_bytes {
+        return Err(ServeError::OutputWriteFailed);
+    }
+    encoded
+        .try_reserve_exact(1)
+        .map_err(|_| ServeError::OutputWriteFailed)?;
+    encoded.push(b'\n');
+    output
+        .write_all(&encoded)
         .await
         .map_err(|_| ServeError::OutputWriteFailed)
 }
@@ -115,8 +143,11 @@ fn encode_bounded(response: JsonRpcResponse, maximum_bytes: usize) -> Result<Vec
     if let Some(encoded) = encode_bounded_json(&response, maximum_bytes)? {
         return Ok(encoded);
     }
-    encode_bounded_json(&response.output_too_large(), maximum_bytes)?
-        .ok_or(ServeError::OutputWriteFailed)
+    encode_bounded_json(
+        &JsonRpcResponse::too_large(response.into_id()),
+        maximum_bytes,
+    )?
+    .ok_or(ServeError::OutputWriteFailed)
 }
 
 /// Serialize a compact stdio or owner frame, stopping before a write would
@@ -128,10 +159,7 @@ pub fn encode_bounded_json(
     value: &impl serde::Serialize,
     limit: usize,
 ) -> Result<Option<Vec<u8>>, ServeError> {
-    let mut frame = Frame {
-        bytes: Vec::new(),
-        limit,
-    };
+    let mut frame = Frame::new(limit);
     match serde_json::to_writer(&mut frame, value) {
         Ok(()) => Ok(Some(frame.bytes)),
         Err(error) if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => Ok(None),
@@ -139,9 +167,19 @@ pub fn encode_bounded_json(
     }
 }
 
-struct Frame {
-    bytes: Vec<u8>,
+/// One output line under construction. It never holds more than its limit.
+pub(crate) struct Frame {
+    pub(crate) bytes: Vec<u8>,
     limit: usize,
+}
+
+impl Frame {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
 }
 
 impl std::io::Write for Frame {
@@ -175,10 +213,7 @@ mod tests {
     fn frame_stops_at_the_encoded_byte_limit_before_allocating_the_rest()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::io::Write as _;
-        let mut frame = Frame {
-            bytes: Vec::new(),
-            limit: 1000,
-        };
+        let mut frame = Frame::new(1000);
         frame.write_all(&[0; 999])?;
         assert!(frame.write_all(&[0; 20]).is_err());
         assert_eq!(frame.bytes.len(), 999);
@@ -186,5 +221,14 @@ mod tests {
         assert_eq!(encode_bounded_json(&"\n", 4)?, Some(br#""\n""#.to_vec()));
         assert_eq!(encode_bounded_json(&"\n", 3)?, None);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_line_past_the_bound_is_an_output_error_and_leaves_nothing_behind() {
+        let mut output = Vec::new();
+        assert!(write_line(&mut output, vec![b'x'; 5], 4).await.is_err());
+        assert_eq!(output, b"");
+        assert!(write_line(&mut output, vec![b'x'; 4], 4).await.is_ok());
+        assert_eq!(output, b"xxxx\n");
     }
 }

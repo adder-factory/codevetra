@@ -104,7 +104,8 @@ pub use parse_cache::{
 };
 pub use project::{
     FailedGeneration, FileParseCounts, GenerationCounts, GenerationSourceAdmission,
-    GenerationStorageSummary, IndexFailureLocation, ProjectCurrentGeneration, ProjectSnapshot,
+    GenerationStorageSummary, IndexFailureLocation, IndexedCheckout, ProjectCurrentGeneration,
+    ProjectSnapshot,
 };
 pub use qualified::{
     QualifiedCentralityComparator, QualifiedSymbolHit, QualifiedSymbolPage, QualifiedSymbolQuery,

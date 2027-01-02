@@ -176,7 +176,8 @@ otherwise hide v2's additive coverage. New configuration should use version 2.
 Discovery follows Git-compatible ignore behavior, then applies explicit
 CodeVetra policy. There are three ways to exclude a path, and all of them apply
 to `sync-if-dirty` and the managed Git hooks, because an exclusion that stops
-holding the moment the index refreshes is not an exclusion.
+holding the moment the index refreshes is not an exclusion. A linked Git worktree
+without its own index is read with the exclusions of its main checkout's index.
 
 | Form | Scope | Semantics |
 | --- | --- | --- |
@@ -324,7 +325,7 @@ retain one previous file beside `.codevetra/logs/watch.log`.
 | `CODEVETRA_OWNER_HEAVY_READS` | Concurrent source scans (`find` by `content`, `env`, `sql` or `build`) across one owner's projects. Accepts 1 through 4. Missing or invalid values use 1. Each project still runs one source scan at a time. |
 | `CODEVETRA_HOST_INDEX_SLOTS` | Concurrent native index jobs and automatic biomarker refreshes across processes sharing one user's home on the host. Accepts 1 through 4. Missing or invalid values use 1. Includes forced publication. |
 | `CODEVETRA_WATCH_DEBOUNCE_MS` | MCP auto-sync quiet window, 50 through 60,000 ms; an unset, unparsable, or out-of-range value uses the 150 ms default. See [Performance tuning](PERF-TUNING.md#auto-sync-watcher) for the coalescing deadline |
-| `CODEVETRA_ALLOWED_PROJECTS` | Restricts the MCP `projectPath` argument. When set, it is an OS path list (`:`-separated on Unix, `;` on Windows) of directories; a routed project must be the server's own project, a directory below it, or one of the listed directories or below it. Entries that do not resolve to an existing directory are ignored. Other projects fail with `projectPath is outside CODEVETRA_ALLOWED_PROJECTS`. When unset, any initialized project can be routed |
+| `CODEVETRA_ALLOWED_PROJECTS` | Restricts the MCP `projectPath` argument. When set, it is an OS path list (`:`-separated on Unix, `;` on Windows) of directories; a routed project must be the server's own project, a directory below it, or one of the listed directories or below it. Entries that do not resolve to an existing directory are ignored. Other projects fail with `projectPath is outside CODEVETRA_ALLOWED_PROJECTS`. `codevetra_admin` `init` is checked before it creates a directory or changes a setting. A linked Git worktree without its own index is allowed when the project of its main checkout is. When unset, any initialized project can be routed |
 
 On an 8 GB host, start with both limits at 1. Set the same host slot count
 for every watcher, CLI and MCP service account process sharing that home.
@@ -369,7 +370,7 @@ embedding, reranker and chat settings, and adds this optional tier:
     "decisionLlm": {
       "provider": "typesafe",
       "endpoint": "https://api.typesafe.ai/v1/systemone",
-      "model": "jev-1.13.0",
+      "model": "jev-1.16.0",
       "apiKeyEnv": "TYPESAFE_API_KEY"
     }
   }
@@ -378,6 +379,40 @@ embedding, reranker and chat settings, and adds this optional tier:
 
 Without `decisionLlm`, exploration stays native. `--decision native`, summary
 and low-token exploration also skip Jev.
+
+#### Choosing the Jev release
+
+The preset pins `jev-1.16.0`. Name another release with `--model`:
+
+```sh
+codevetra llm setup . --preset jev --model jev-1.17.0
+```
+
+- Only an exact release name `jev-X.Y.Z` is accepted. The moving aliases
+  `jev-latest` and `jev-preview` are refused: they can start answering from a
+  newer release without notice, and then cached decisions, stored roles and the
+  thresholds on this page would mix answers from two releases.
+- A tier configured with another release, such as `jev-1.13.0` from an earlier
+  setup, stays valid. Running `llm setup --preset jev` without `--model` moves it
+  to the preset's release.
+- CodeVetra names the configured release in every request and accepts answers
+  only from it. Another answer is reported as `model_mismatch`, and the surface
+  keeps its native result.
+- Cached decisions and stored roles are kept apart by release, so a new release
+  judges roles again.
+- `codevetra llm smoke` reports the release that answered as `answeredModel`,
+  and fails when it is not the configured one.
+- Diagnostics in `smoke`, `doctor` and job reports show a model name only when it is
+  an exact release or a known alias. Anything else, such as a key pasted into the
+  `model` field, is reported as `an unrecognized model name`.
+- One sweep or request uses one release: changing the settings while it runs takes
+  effect with the next one, so stored roles always name the release that judged them.
+
+> [!IMPORTANT]
+> The decision thresholds on this page (0.6 for roles, 0.3 for rename triage) were
+> measured on `jev-1.13.0`. They have not been verified on the preset's `jev-1.16.0`
+> or on a release you choose with `--model`. Review a sample of its decisions before
+> you rely on them.
 
 #### Supplying the key to an MCP host
 
@@ -395,7 +430,7 @@ codevetra llm setup . --preset jev \
 "decisionLlm": {
   "provider": "typesafe",
   "endpoint": "https://api.typesafe.ai/v1/systemone",
-  "model": "jev-1.13.0",
+  "model": "jev-1.16.0",
   "apiKeyCommand": ["/path/to/secret-helper", "get", "typesafe-api-key"]
 }
 ```
@@ -501,7 +536,7 @@ codevetra llm setup . --preset jev --api-key-env TYPESAFE_API_KEY \
 ```json
 "decisionLlm": {
   "provider": "typesafe",
-  "model": "jev-1.13.0",
+  "model": "jev-1.16.0",
   "apiKeyEnv": "TYPESAFE_API_KEY",
   "features": ["explore", "context"]
 }
@@ -617,11 +652,12 @@ tier is configured.
   (up to 160 bytes, which can contain literals such as default values) and
   export flag, in requests of 24 symbols. Function bodies and other source are
   never sent.
-- A role is accepted only when Jev gives it at least 0.6 probability;
+- A role is accepted only when Jev gives it at least 0.6 probability (measured on
+  `jev-1.13.0`, [unverified on other releases](#choosing-the-jev-release));
   otherwise the name, location and export heuristics apply, then `unknown`.
-- Accepted roles record `via: jev`, the probability and model
-  `jev-1.13.0+roles-v1`; `role` with `via: auto` uses the same path for symbols
-  without a structural role.
+- Accepted roles record `via: jev`, the probability and the configured release
+  with the question design, such as `jev-1.16.0+roles-v1`; `role` with
+  `via: auto` uses the same path for symbols without a structural role.
 
 <details>
 <summary>Details: retries, rejected batches, and measured accuracy</summary>
@@ -634,8 +670,8 @@ the sweep keeps what it judged, reports `jevError`, and leaves the rest for the
 next sweep. A rules-only sweep never replaces roles that Jev or a chat model
 already judged, so turning a model off keeps its results; a different model
 re-judges them. On this repository, structural rules alone cut unknown roles
-from 61% to 25% of 24,369 symbols, and Jev cut them to 9.5%; 58 of 60 sampled
-Jev roles were correct on review.
+from 61% to 25% of 24,369 symbols, and `jev-1.13.0` cut them to 9.5%; 58 of 60
+sampled Jev roles were correct on review.
 
 </details>
 
@@ -652,14 +688,15 @@ Jev judges whether each returned mention refers to the renamed symbol.
 > requests of 24.
 
 Each mention gains `decisionProbability` and `triage`: `likely_other` at 0.3 or
-below, otherwise `textual_review_required`.
+below (measured on `jev-1.13.0`, [unverified on other
+releases](#choosing-the-jev-release)), otherwise `textual_review_required`.
 
 <details>
 <summary>Details: why only the negative label is offered, and reported fields</summary>
 
-Only the negative label is offered: on hand-labelled plans, mentions at 0.3 or
-below were other symbols or generic words in 29 of 30 cases, while high
-probabilities mixed the renamed symbol with same-named helpers and string
+Only the negative label is offered: on hand-labelled plans judged by
+`jev-1.13.0`, mentions at 0.3 or below were other symbols or generic words in
+29 of 30 cases, while high probabilities mixed the renamed symbol with same-named helpers and string
 labels. The plan's `decisionTriage` records the model, outcome (`applied`,
 `no_mentions` or `provider_unavailable` with a redacted `providerError`) and
 judged count; a failed request is retried once, and on failure mentions keep

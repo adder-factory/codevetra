@@ -18,8 +18,8 @@ impl McpProcess {
             .stderr(Stdio::piped())
             .spawn()?;
         let mut process = Self::from_child(child)?;
-        let ready = process.request("ping", json!({})).await?;
-        assert!(ready["result"].is_object(), "MCP ping failed: {ready}");
+        let ready = process.request("server/discover", json!({})).await?;
+        assert!(ready["result"].is_object(), "MCP discovery failed: {ready}");
         Ok(process)
     }
 
@@ -36,22 +36,75 @@ impl McpProcess {
     pub(super) async fn request(
         &mut self,
         method: &str,
+        params: Value,
+    ) -> Result<Value, Box<dyn Error>> {
+        self.request_as(method, params, json!({})).await
+    }
+
+    /// Send one request from a client that declares `capabilities`.
+    pub(super) async fn request_as(
+        &mut self,
+        method: &str,
         mut params: Value,
+        capabilities: Value,
     ) -> Result<Value, Box<dyn Error>> {
         params["_meta"] = json!({
-            "io.modelcontextprotocol/protocolVersion": codevetra_mcp::MODERN_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/protocolVersion": codevetra_mcp::ProtocolRevision::NEWEST,
             "io.modelcontextprotocol/clientInfo": {"name":"owner-read-only-test","version":"1"},
-            "io.modelcontextprotocol/clientCapabilities": {}
+            "io.modelcontextprotocol/clientCapabilities": capabilities
         });
-        let request = json!({"jsonrpc":"2.0","id":"call","method":method,"params":params});
-        self.stdin
-            .write_all(format!("{request}\n").as_bytes())
+        self.exchange(method, params).await
+    }
+
+    /// Send one request with exactly these parameters.
+    pub(super) async fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Box<dyn Error>> {
+        self.send(&json!({"jsonrpc":"2.0","id":"call","method":method,"params":params}))
             .await?;
         let mut line = String::new();
         tokio::time::timeout(Duration::from_secs(20), self.stdout.read_line(&mut line)).await??;
         let response: Value = serde_json::from_str(&line)?;
         assert_eq!(response["id"], "call");
         Ok(response)
+    }
+
+    async fn send(&mut self, message: &Value) -> Result<(), Box<dyn Error>> {
+        self.stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await?;
+        Ok(())
+    }
+
+    /// Start a server for a client that knows only an older revision.
+    pub(super) async fn open_as(
+        root: &Path,
+        arguments: &[&str],
+        revision: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        let child = command(root, arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut process = Self::from_child(child)?;
+        let agreed = process
+            .exchange(
+                "initialize",
+                json!({
+                    "protocolVersion": revision,
+                    "capabilities": {},
+                    "clientInfo": {"name": "older-client", "version": "1"}
+                }),
+            )
+            .await?;
+        assert_eq!(agreed["result"]["protocolVersion"], revision, "{agreed}");
+        process
+            .send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .await?;
+        Ok(process)
     }
 
     pub(super) async fn call(
@@ -73,6 +126,46 @@ impl McpProcess {
         );
         Ok(())
     }
+}
+
+/// A read-only profile hides the tools that can write. A write gate keeps them
+/// listed and refuses only their mutating branches.
+async fn assert_proxy_changes_nothing(
+    proxy: &mut McpProcess,
+    note_id: u64,
+    lists_notes: bool,
+) -> Result<(), Box<dyn Error>> {
+    let listed = proxy
+        .call("codevetra_note", json!({"action":"list"}))
+        .await?;
+    if lists_notes {
+        assert_ne!(listed["result"]["isError"], true, "{listed}");
+        assert_eq!(
+            listed["result"]["structuredContent"]["result"][0]["id"],
+            note_id
+        );
+    } else {
+        assert_eq!(listed["error"]["data"]["code"], "unknown_tool", "{listed}");
+    }
+    for (name, arguments) in [
+        (
+            "codevetra_note",
+            json!({"action":"add","text":"forbidden proxy note"}),
+        ),
+        ("codevetra_note", json!({"action":"delete","id":note_id})),
+        ("codevetra_admin", json!({"action":"index"})),
+    ] {
+        let denied = proxy.call(name, arguments).await?;
+        assert!(
+            if lists_notes {
+                denied.to_string().contains("read-only write gate")
+            } else {
+                denied["error"]["data"]["code"] == "unknown_tool"
+            },
+            "the mutation was not refused at the proxy's own ceiling: {denied}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -105,52 +198,25 @@ async fn full_native_owner_cannot_expand_a_read_only_proxy_branch_ceiling()
             .clone();
     std::fs::write(root.join("lib.rs"), "pub fn changed_source() {}\n")?;
 
-    for arguments in [
-        vec!["serve", "--mcp", "--profile", "read-only", "--no-auto-sync"],
-        vec![
-            "serve",
-            "--mcp",
-            "--profile",
-            "full",
-            "--no-write-tools",
-            "--no-auto-sync",
-        ],
+    for (arguments, lists_notes) in [
+        (
+            vec!["serve", "--mcp", "--profile", "read-only", "--no-auto-sync"],
+            false,
+        ),
+        (
+            vec![
+                "serve",
+                "--mcp",
+                "--profile",
+                "full",
+                "--no-write-tools",
+                "--no-auto-sync",
+            ],
+            true,
+        ),
     ] {
-        let admin_included = arguments.contains(&"--no-write-tools");
         let mut proxy = McpProcess::open(root, &arguments).await?;
-        let listed = proxy
-            .call("codevetra_note", json!({"action":"list"}))
-            .await?;
-        assert!(
-            listed["error"].is_null() && listed["result"]["isError"] != true,
-            "read branch was rejected: {listed}"
-        );
-        assert_eq!(
-            listed["result"]["structuredContent"]["result"][0]["id"],
-            note_id
-        );
-        for (name, arguments) in [
-            (
-                "codevetra_note",
-                json!({"action":"add","text":"forbidden proxy note"}),
-            ),
-            ("codevetra_note", json!({"action":"delete","id":note_id})),
-            ("codevetra_admin", json!({"action":"index"})),
-        ] {
-            let denied = proxy.call(name, arguments).await?;
-            assert!(
-                denied["error"].is_object() || denied["result"]["isError"] == true,
-                "proxy mutation was accepted: {denied}"
-            );
-            assert!(
-                if name == "codevetra_admin" && !admin_included {
-                    denied["error"]["data"]["code"] == "unknown_tool"
-                } else {
-                    denied.to_string().contains("read-only write gate")
-                },
-                "mutation did not reach the branch gate: {denied}"
-            );
-        }
+        assert_proxy_changes_nothing(&mut proxy, note_id, lists_notes).await?;
         proxy.close().await?;
     }
     let listed = full
@@ -314,7 +380,7 @@ async fn restricted_proxy_cannot_run_a_disabled_tool_through_a_full_owners_macro
             .is_some_and(|text| text.contains("authorization ceiling"))
     );
     let owner_permitted = full
-        .call("codevetra_admin", json!({"action":"embedding-status"}))
+        .call("codevetra_admin", json!({"action":"embed"}))
         .await?;
     assert!(
         owner_permitted["error"].is_null() && owner_permitted["result"]["isError"] != true,
@@ -345,7 +411,7 @@ async fn proxy_recovers_after_watch_restart_with_fresh_jobs_and_handles()
     let handle = original["result"]["structuredContent"]["evidence"]["source"]["sourceHandle"]
         .as_str()
         .ok_or("missing source handle")?;
-    let job = json!({"action":"embedding-status"});
+    let job = json!({"action":"embed"});
     let first_job = proxy.call("codevetra_admin", job.clone()).await?;
     assert_eq!(first_job["result"]["structuredContent"]["jobId"], 1);
     tokio::time::timeout(Duration::from_secs(20), first.kill()).await??;
@@ -412,7 +478,7 @@ async fn a_long_lived_proxy_rejects_reused_job_ids_after_owner_replacement()
     )
     .await?;
     let old = proxy
-        .call("codevetra_admin", json!({"action":"embedding-status"}))
+        .call("codevetra_admin", json!({"action":"embed"}))
         .await?;
     assert_eq!(
         old["result"]["structuredContent"]["jobId"], 1,
@@ -425,7 +491,7 @@ async fn a_long_lived_proxy_rejects_reused_job_ids_after_owner_replacement()
     )
     .await?;
     let new = second
-        .call("codevetra_admin", json!({"action":"embedding-status"}))
+        .call("codevetra_admin", json!({"action":"embed"}))
         .await?;
     assert_eq!(
         new["result"]["structuredContent"]["jobId"], 1,
@@ -456,4 +522,98 @@ async fn a_long_lived_proxy_rejects_reused_job_ids_after_owner_replacement()
     proxy.close().await?;
     second.close().await?;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_call_for_an_uninitialized_path_creates_no_state() -> Result<(), Box<dyn Error>>
+{
+    let primary = tempfile::tempdir()?;
+    std::fs::write(primary.path().join("lib.rs"), "pub fn target() {}\n")?;
+    let fresh = tempfile::tempdir()?;
+    let configured = tempfile::tempdir()?;
+    std::fs::create_dir(configured.path().join(".codevetra"))?;
+    let args = &["serve", "--mcp", "--profile", "full", "--no-auto-sync"];
+    let mut host = McpProcess::open(primary.path(), args).await?;
+    for root in [fresh.path(), configured.path()] {
+        for (tool, mut arguments) in [
+            ("codevetra_status", json!({})),
+            ("codevetra_find", json!({"by":"name","query":"target"})),
+        ] {
+            arguments["projectPath"] = json!(root);
+            let reply = host.call(tool, arguments).await?;
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert_eq!(reply["result"]["_meta"]["code"], "not_found", "{reply}");
+            assert!(reply.to_string().contains("not initialized"), "{reply}");
+        }
+        assert!(!root.join(".codevetra/data").exists());
+    }
+    assert!(!fresh.path().join(".codevetra").exists());
+    host.close().await
+}
+
+/// Every path below a directory, with the content of each file.
+type Contents = std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>;
+
+fn contents(root: &Path) -> Result<Contents, Box<dyn Error>> {
+    let mut found = Contents::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let path = entry?.path();
+            let content = if path.is_dir() {
+                pending.push(path.clone());
+                None
+            } else {
+                Some(std::fs::read(&path)?)
+            };
+            found.insert(path, content);
+        }
+    }
+    Ok(found)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_admin_init_leaves_the_filesystem_untouched() -> Result<(), Box<dyn Error>> {
+    let parent = tempfile::tempdir()?;
+    let parent = parent.path().canonicalize()?;
+    let (allowed, foreign) = (parent.join("app"), parent.join("foreign"));
+    std::fs::create_dir(&allowed)?;
+    std::fs::create_dir_all(foreign.join("configured/.codevetra"))?;
+    std::fs::write(foreign.join("configured/.codevetra/config.json"), "{}")?;
+    std::fs::create_dir(foreign.join("empty"))?;
+    let child = command(
+        &allowed,
+        &["serve", "--mcp", "--profile", "full", "--no-auto-sync"],
+    )
+    .env("CODEVETRA_ALLOWED_PROJECTS", &allowed)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()?;
+    let mut server = McpProcess::from_child(child)?;
+    let before = contents(&foreign)?;
+    for name in ["configured", "empty", "missing/project"] {
+        let refused = server
+            .call(
+                "codevetra_admin",
+                json!({"action":"init","path":foreign.join(name),"maxFileSize":"2MB"}),
+            )
+            .await?;
+        assert_eq!(refused["result"]["isError"], true, "{name}: {refused}");
+        assert!(
+            refused.to_string().contains("CODEVETRA_ALLOWED_PROJECTS"),
+            "{name}: {refused}"
+        );
+        assert_eq!(contents(&foreign)?, before, "{name}");
+    }
+    // The arguments are checked before the first directory as well.
+    let invalid = server
+        .call(
+            "codevetra_admin",
+            json!({"action":"init","path":allowed.join("nested"),"maxFileSize":"many"}),
+        )
+        .await?;
+    assert_eq!(invalid["result"]["isError"], true, "{invalid}");
+    assert!(!allowed.join("nested").exists());
+    server.close().await
 }

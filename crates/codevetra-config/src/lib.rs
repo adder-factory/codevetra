@@ -1,5 +1,6 @@
 //! Validated project configuration and native storage migration markers.
 
+mod location;
 mod name_migration;
 mod numeric;
 mod path_map;
@@ -12,6 +13,10 @@ pub use windows_admission::StateAdmission;
 
 pub use storage::{StorageMigrationGuard, record_rocksdb_migration, storage_migration_guard};
 
+pub use location::{
+    LinkedWorktree, ProjectLocation, ProjectLocationError, STORAGE_MANIFEST, has_project_storage,
+    is_in_linked_worktree, linked_worktree_of, locate_project,
+};
 pub use name_migration::{
     NameMigrationError, NameMigrationReport, StatePlacement, migrate_project_name,
     prepare_project_state, project_state_directory,

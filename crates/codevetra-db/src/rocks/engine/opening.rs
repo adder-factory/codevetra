@@ -7,7 +7,7 @@ use super::{
 };
 use crate::rocks::StorageRequest;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -18,17 +18,37 @@ pub struct ProjectOpening {
     pub(in crate::rocks) root: PathBuf,
     pub(in crate::rocks) identity: ContentDigest,
     pub(in crate::rocks) policy: StorePolicy,
+    creation: StoreCreation,
+}
+
+/// Whether an opening may bring project storage into existence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreCreation {
+    /// Create missing storage: an explicit index, initialization or watching host.
+    IfMissing,
+    /// Fail with [`RocksError::StorageMissing`], also when the storage disappears
+    /// between an earlier check and this opening.
+    Never,
 }
 
 impl ProjectOpening {
     /// Bind requested path, expected project identity and resource limits without I/O.
+    /// Opening creates missing storage unless [`Self::with_creation`] forbids it.
     #[must_use]
     pub const fn new(root: PathBuf, identity: ContentDigest, policy: StorePolicy) -> Self {
         Self {
             root,
             identity,
             policy,
+            creation: StoreCreation::IfMissing,
         }
+    }
+
+    /// Choose whether this opening may create missing storage.
+    #[must_use]
+    pub const fn with_creation(mut self, creation: StoreCreation) -> Self {
+        self.creation = creation;
+        self
     }
 
     pub(in crate::rocks) fn open(&self, control: Option<StorageRequest>) -> Result<ProjectStore> {
@@ -70,7 +90,7 @@ impl ProjectOpening {
             control.check()?;
         }
         let state = codevetra_config::prepare_project_state(&root)?;
-        private_directory(&state)?;
+        self.admit_directory(&state)?;
         let primary = ownership::lock_primary(&state)?;
         #[cfg(windows)]
         drop(admission);
@@ -80,6 +100,8 @@ impl ProjectOpening {
         // only when it preserves the exact Windows filename semantics.
         #[cfg(windows)]
         let directory = dunce::simplified(&directory).to_path_buf();
+        // Another process may have removed the storage before this one owned it.
+        self.admit_directory(&state)?;
         private_directory(&directory)?;
         // Refuse foreign storage before RocksDB can recover a WAL, create a
         // column family, or write its options/log files.
@@ -88,7 +110,10 @@ impl ProjectOpening {
         if let Some(control) = &control {
             control.check()?;
         }
-        let (options, families) = options_for(policy);
+        let (mut options, families) = options_for(policy);
+        if self.creation == StoreCreation::Never {
+            options.create_if_missing(false);
+        }
         let database = DB::open_cf_descriptors(&options, &directory, families)
             .map_err(|_| operation("open"))?;
         let store = ProjectStore {
@@ -116,6 +141,14 @@ impl ProjectOpening {
 }
 
 impl ProjectOpening {
+    /// Prepare the state directory, or require that it already holds native storage.
+    fn admit_directory(&self, state: &Path) -> Result<()> {
+        if self.creation == StoreCreation::Never {
+            ownership::require_storage(state)?;
+        }
+        private_directory(state)
+    }
+
     fn initialize(&self, store: &ProjectStore) -> Result<()> {
         let identity = &self.identity;
         let format = store.get_meta(FORMAT_KEY)?;

@@ -59,7 +59,7 @@ async fn cli_reuses_secondary_project_lease_and_reopens_after_mcp_exit()
         .as_u64()
         .ok_or("secondary job missing")?;
     let a_job = host
-        .call("codevetra_admin", json!({"action":"embedding-status"}))
+        .call("codevetra_admin", json!({"action":"embed"}))
         .await?;
     let a_id = a_job["result"]["structuredContent"]["jobId"]
         .as_u64()
@@ -618,7 +618,7 @@ fn mcp_ignoring_sigint(root: &Path) -> std::io::Result<Child> {
 
 async fn verify_mcp_survives_sigint(child: Child) -> Result<(), Box<dyn Error>> {
     let mut mcp = McpProcess::from_child(child)?;
-    assert!(mcp.request("ping", json!({})).await?["result"].is_object());
+    assert!(mcp.request("server/discover", json!({})).await?["result"].is_object());
     send_signal(&mcp.child, "-INT").await?;
     let reply = mcp.call("codevetra_status", json!({})).await?;
     assert!(
@@ -791,7 +791,7 @@ async fn proxy_recovers_after_watch_restart_without_adopting_old_continuations()
     let cursor = original["result"]["structuredContent"]["cursor"]["callId"]
         .as_str()
         .ok_or("cursor missing")?;
-    let job = json!({"action":"embedding-status"});
+    let job = json!({"action":"embed"});
     let old = proxy.call("codevetra_admin", job.clone()).await?;
     assert_eq!(old["result"]["structuredContent"]["jobId"], 1, "{old}");
     tokio::time::timeout(Duration::from_secs(20), first.kill()).await??;
@@ -893,6 +893,8 @@ async fn secondary_project_ipc_preserves_the_serving_hosts_write_gate() -> Resul
     let b = tempfile::tempdir()?;
     std::fs::write(b.path().join("lib.rs"), "pub fn secondary() {}\n")?;
     cli(b.path(), &["index", "--format", "json"]).await?;
+    // A server that only reads does not create the index it serves.
+    cli(a.path(), &["index", "--format", "json"]).await?;
     let mut host = McpProcess::open(
         a.path(),
         &[
@@ -967,7 +969,7 @@ async fn restart_with_reused_job(
     let args = &["serve", "--mcp", "--profile", "full"];
     let mut proxy = McpProcess::open(root, args).await?;
     let old = proxy
-        .call("codevetra_admin", json!({"action":"embedding-status"}))
+        .call("codevetra_admin", json!({"action":"embed"}))
         .await?;
     assert_eq!(old["result"]["structuredContent"]["jobId"], 1, "{old}");
     let saved = proxy

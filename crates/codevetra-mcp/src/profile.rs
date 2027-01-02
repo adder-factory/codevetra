@@ -8,20 +8,29 @@ mod bits;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolProfile {
-    /// Complete agent-facing surface, including writable administration.
+    /// Every tool, including writable administration.
     Full,
-    /// Small default coding-agent surface.
+    /// The default: every tool, for hosts that index and maintain the project.
     #[default]
     Core,
     /// Minimal coding loop: context, discovery, source, graph, tests, and review.
     Coding,
-    /// Read-only discovery and inspection surface.
+    /// Every tool that changes nothing.
     ReadOnly,
-    /// Review and verification surface.
+    /// Comparing and verifying a change, plus navigation.
     Review,
 }
 
 impl ToolProfile {
+    /// Every profile, the largest first.
+    pub const EVERY: [Self; 5] = [
+        Self::Full,
+        Self::Core,
+        Self::Coding,
+        Self::ReadOnly,
+        Self::Review,
+    ];
+
     /// Stable CLI/config spelling.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

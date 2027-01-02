@@ -19,7 +19,7 @@ pub(crate) use runtime::StateTestGate;
 pub use engine::{
     NativeStorageUsage, PrefixScan, ProjectOpening, ProjectStore, PruneReport, RecordChange,
     RecordPage, RetentionPolicy, RevisionSnapshot, RevisionState, RevisionWriter, StateNamespace,
-    StateScan, StateTransaction, StoredRevision,
+    StateScan, StateTransaction, StoreCreation, StoredRevision,
 };
 pub(crate) use graph::codec::{uuid as packed_uuid, uuid_text as unpacked_uuid};
 pub(crate) use graph::{EdgeSite, SymbolKey};
@@ -65,6 +65,9 @@ pub enum RocksError {
     /// A path did not satisfy the project-owned directory contract.
     #[error("project storage directory is unavailable or unsafe")]
     Directory,
+    /// A reader asked for existing storage and the project has none.
+    #[error("project has no native storage")]
+    StorageMissing,
     /// A copied directory belongs to a different project identity.
     #[error("RocksDB directory belongs to a different project")]
     ProjectMismatch,
