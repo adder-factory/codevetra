@@ -365,7 +365,7 @@ pub(crate) async fn compare_sources_at(
     let repository = run_git(&root, &["rev-parse", "--is-inside-work-tree"])
         .await
         .map_err(map_git_error)?;
-    if !repository.success || crate::trim_ascii_bytes(&repository.stdout) != b"true" {
+    if !repository.success || repository.stdout.trim_ascii() != b"true" {
         return Err(SourceCompareError::NotGitRepository);
     }
     let base_commit = resolve_commit(&root, &options.base_ref).await?;
@@ -543,7 +543,7 @@ pub(crate) async fn resolve_commit(
     if !output.success {
         return Err(SourceCompareError::RefNotFound);
     }
-    let commit = std::str::from_utf8(crate::trim_ascii_bytes(&output.stdout))
+    let commit = std::str::from_utf8(output.stdout.trim_ascii())
         .ok()
         .filter(|value| {
             matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -1296,8 +1296,8 @@ fn diff_edges(
     baseline: Option<&ExtractedFile>,
     current: Option<&ExtractedFile>,
 ) -> (Vec<SourceEdgeDelta>, Vec<SourceEdgeDelta>) {
-    let before = baseline.map_or_else(BTreeSet::new, edge_set);
-    let after = current.map_or_else(BTreeSet::new, edge_set);
+    let before = baseline.map_or_default(edge_set);
+    let after = current.map_or_default(edge_set);
     (
         after.difference(&before).cloned().collect(),
         before.difference(&after).cloned().collect(),

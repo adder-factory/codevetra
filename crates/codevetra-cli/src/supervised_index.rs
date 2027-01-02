@@ -2,28 +2,20 @@
 //!
 //! Once its cancellable index request starts, an index run turns its first
 //! SIGINT/SIGTERM (Ctrl-C on Windows) into a cooperative
-//! [`ProjectCancellation`]: the indexer supervisor then fails its staging
-//! generation and releases its exact project lease instead of leaving both
-//! behind until the lease expires. Before that (while the run resolves its
-//! database, connects, and migrates the schema), on a second interrupt, and
-//! after the request ended, an interrupt ends the process as the signal's
-//! default disposition does, even one the process inherited as ignored. A
-//! cancelled request reports `request_cancelled` as its primary failure. It
-//! adds the secondary `cleanup_failure` unless PostgreSQL confirms the cleanup
-//! of what that request itself held. Other writers' leases and generations on
-//! the same project are never part of that proof. MCP admin index jobs run the
-//! same direct path under their job cancellation, so both surfaces report a
-//! cancelled index's cleanup identically.
+//! [`ProjectCancellation`]. The native owner finishes staging cleanup and
+//! reaps workers before the request returns. A second interrupt, or any
+//! interrupt outside the request, ends the process with the signal's default
+//! disposition even if the process inherited it as ignored.
+//!
+//! The CLI and MCP admin jobs preserve the owner's primary `request_cancelled`
+//! failure and any secondary `cleanup_failure` from the same request.
 //!
 //! The hidden `--supervised` mode is the child that `upgrade --apply` runs.
-//! Its parent holds stdin open and closes it to request the same cooperative
-//! cancellation, reads one compact JSON progress line on stderr whenever the
-//! observable work changes (from the child's start, including bounded
-//! liveness while it connects and migrates), and relies on this module
-//! waiting (within [`SUPERVISED_WRITER_WAIT`]) for another live writer on the
-//! project instead of failing immediately with `lease_busy`, including a
-//! writer that started while this child scanned the checkout and now blocks
-//! its attempt. `sync-if-dirty` waits on the same project leases through
+//! Its parent closes stdin to request cancellation and reads compact JSON
+//! progress lines on stderr. The child reports bounded startup liveness
+//! while it opens the project or connects to its owner. Writer contention
+//! during indexing is retried within [`SUPERVISED_WRITER_WAIT`], even if
+//! another writer started during the source scan. `sync-if-dirty` uses
 //! [`WriterCollisionWait`] after its own `lease_busy` attempts.
 
 use std::{
@@ -47,18 +39,12 @@ use tokio::time::{Instant, MissedTickBehavior};
 /// MCP server's auto-sync) to release the project before it reports
 /// `lease_busy`. Each writer's own supervisor bounds its run.
 pub(crate) const SUPERVISED_WRITER_WAIT: Duration = Duration::from_secs(300);
-/// Longest a supervised child reports liveness while it starts: resolving
-/// its database settings, connecting, and applying schema migrations and
-/// startup search-relation repairs, each statement of which runs under the
-/// session statement timeout. A startup still running after this stops
-/// changing its progress line, so the parent's inactivity bound then stops it
-/// like any other child that stopped reporting.
+/// Bound startup liveness while the child opens the native store or connects
+/// to its owner. Once the progress line stops changing, the parent's
+/// inactivity timeout applies.
 pub(crate) const SUPERVISED_STARTUP_ALLOWANCE: Duration = Duration::from_secs(300);
-/// First pause after a `lease_busy` attempt that no live lease explained,
-/// such as a project lock held past the bounded staging-preflight wait by an
-/// operation without a lease, or a schema-maintenance lock; it doubles up to
-/// [`MAXIMUM_COLLISION_BACKOFF`] because every collision costs a source scan.
-/// A collision with a live writer instead waits for that writer's lease.
+/// Initial pause after writer contention. It doubles up to
+/// [`MAXIMUM_COLLISION_BACKOFF`] to avoid repeating source scans too often.
 const INITIAL_COLLISION_BACKOFF: Duration = Duration::from_millis(100);
 /// Longest pause between acquisition collisions.
 const MAXIMUM_COLLISION_BACKOFF: Duration = Duration::from_secs(2);
@@ -100,16 +86,12 @@ pub(crate) struct CancellableIndex<'request> {
     pub(crate) interrupts: Option<&'request InterruptForwarding>,
 }
 
-/// Await the startup of one index request: resolving its database settings,
-/// connecting, and applying schema migrations, before any cancellable index
-/// work exists.
+/// Await the project owner or open the native store before indexing starts.
 ///
 /// A supervised child reports a `starting` progress line from its first
 /// moment and changes it every [`PROGRESS_POLL_INTERVAL`] for at most
-/// [`SUPERVISED_STARTUP_ALLOWANCE`], so its parent does not mistake a long
-/// migration for a stalled child, while a startup that outlives the allowance
-/// falls back under the parent's inactivity bound. A direct index reports
-/// nothing.
+/// [`SUPERVISED_STARTUP_ALLOWANCE`]. The parent's inactivity bound then
+/// applies. A direct index reports nothing during startup.
 pub(crate) async fn start_up<T>(
     supervision: IndexSupervision,
     startup: impl Future<Output = T>,
@@ -219,7 +201,7 @@ async fn run_request(request: CancellableIndex<'_>) -> Result<IndexReport, Index
 /// request runs (between [`Self::request_started`] and
 /// [`Self::request_finished`]) does the first interrupt cancel it
 /// cooperatively; a second one ends the process. Before the request starts
-/// (settings, connection, schema migrations), when nothing would act on a
+/// (while opening the project), when nothing would act on a
 /// cancellation, and after it ended, any interrupt ends the process. Ending the
 /// process emulates the default disposition (see [`end_process_by`]), even
 /// for a signal the process inherited as ignored, as a non-interactive shell's
@@ -304,7 +286,7 @@ pub(crate) async fn with_cleanup_proof<Report>(
 /// cancelled and would hold runtime shutdown open until the parent closed the
 /// pipe. The thread is deliberately not joined; it ends with the process.
 /// Because the read also returns when the parent process dies, an orphaned
-/// supervised index still releases its lease cooperatively.
+/// supervised index still requests cooperative cleanup.
 ///
 /// # Errors
 ///
@@ -499,24 +481,11 @@ async fn run_supervised_index(request: SupervisedIndex<'_>) -> Result<IndexRepor
         cancellation,
         deadline: Instant::now() + SUPERVISED_WRITER_WAIT,
     };
-    let work = index_after_other_writers(&wait, options);
-    tokio::pin!(work);
-    let reporter = report_progress(runtime, &progress, cancellation);
-    tokio::pin!(reporter);
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut work => return result,
-            () = &mut reporter => {}
-        }
+    tokio::select! {
+        biased;
+        result = attempt_until_final(&wait, options) => result,
+        never = report_progress(runtime, &progress, cancellation) => never,
     }
-}
-
-async fn index_after_other_writers(
-    wait: &WriterWait<'_>,
-    options: IndexOptions,
-) -> Result<IndexReport, IndexFailure> {
-    attempt_until_final(wait, options).await
 }
 
 async fn attempt_until_final(
@@ -668,10 +637,9 @@ struct ProgressObservation<'status> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum SupervisedPhase {
-    /// The child resolves its database settings, connects, and applies
-    /// schema migrations; no index attempt has started.
+    /// The child opens the project or connects to the current owner.
     Starting,
-    /// Another live writer holds a lease on the project.
+    /// Another writer holds the project publication guard.
     WaitingForWriter,
     /// An index attempt is preparing, building, or finalizing.
     Indexing,
@@ -685,9 +653,8 @@ enum SupervisedPhase {
 /// before and after the build. The child's own watchdog stops a native build
 /// stage after [`codevetra_agent::NATIVE_PROGRESS_TIMEOUT`] without such
 /// progress and reports `<stage>_progress_stalled`, so the parent need only
-/// detect a child whose counters all stopped. `heartbeats` counts lease
-/// renewals of a supervisor that has them; the native runtime reports none.
-/// `writer_heartbeats` shows another writer is alive during the bounded wait.
+/// detect a child whose counters all stopped. The native runtime keeps the
+/// legacy heartbeat fields at zero.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct ProgressSnapshot {
     phase: SupervisedPhase,
@@ -720,13 +687,12 @@ struct ProgressLine<'snapshot, Snapshot> {
     progress: &'snapshot Snapshot,
 }
 
-/// Write a progress line whenever the observation changes. Never returns;
-/// the caller drops it when the index request ends.
+/// Emit changes until the index request ends and drops this future.
 async fn report_progress(
     runtime: &ProjectRuntime,
     progress: &SupervisedProgress,
     cancellation: &ProjectCancellation,
-) {
+) -> ! {
     let mut ticker = tokio::time::interval(PROGRESS_POLL_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last = None;
@@ -854,9 +820,6 @@ mod tests {
         );
     }
 
-    /// Bound of each live wait that another operation's lease outlasts, and
-    /// how long the competing writer holds its lease before releasing it.
-    /// Bound of the wait that the competing writer's release ends first.
     /// A broken stdin: interrupted once, then failing permanently.
     struct BrokenStdin {
         reads: u8,

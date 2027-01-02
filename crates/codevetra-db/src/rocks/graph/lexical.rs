@@ -314,12 +314,10 @@ fn posting_token(key: &RecordKey) -> Result<&str> {
         .as_bytes()
         .strip_prefix(POSTING)
         .ok_or_else(codec::corrupt)?;
-    let separator = suffix
-        .iter()
-        .position(|&byte| byte == 0)
+    let (token, id) = suffix
+        .split_once(|&byte| byte == 0)
         .ok_or_else(codec::corrupt)?;
-    let (token, id) = suffix.split_at(separator);
-    if token.is_empty() || token.len() > MAXIMUM_TOKEN_BYTES || id.len() != codec::ID_BYTES + 1 {
+    if token.is_empty() || token.len() > MAXIMUM_TOKEN_BYTES || id.len() != codec::ID_BYTES {
         return Err(codec::corrupt());
     }
     std::str::from_utf8(token).map_err(|_| codec::corrupt())
@@ -417,6 +415,21 @@ impl TokenPostings<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posting_token_requires_a_separator_and_an_exact_binary_id() -> Result<()> {
+        let key = posting_key("example", &[0; codec::ID_BYTES])?;
+        assert_eq!(posting_token(&key)?, "example");
+        for size in [codec::ID_BYTES - 1, codec::ID_BYTES + 1] {
+            let key = posting_key("example", &vec![0; size])?;
+            assert_eq!(posting_token(&key), Err(codec::corrupt()));
+        }
+        for suffix in [b"missing".as_slice(), b"\0", b"\xff\0"] {
+            let key = codec::key(POSTING, &[suffix, &[1; codec::ID_BYTES]].concat())?;
+            assert_eq!(posting_token(&key), Err(codec::corrupt()));
+        }
+        Ok(())
+    }
 
     #[test]
     fn streaming_vocabulary_stops_at_the_original_callback_error() {

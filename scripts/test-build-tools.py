@@ -12,11 +12,28 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
 
 import build_tools as tools
+
+
+class WorkspacePolicyTests(unittest.TestCase):
+    def test_direct_release_builds_remap_rust_paths(self):
+        manifest = tomllib.loads((tools.ROOT / 'Cargo.toml').read_text())
+        self.assertEqual(manifest['profile']['release'].get('trim-paths'), 'all')
+
+    def test_every_member_inherits_guard_and_deprecation_checks(self):
+        workspace = tomllib.loads((tools.ROOT / 'Cargo.toml').read_text())['workspace']
+        lints = workspace['lints']
+        self.assertEqual(lints['rust'].get('let_underscore_drop_guard'), 'deny')
+        self.assertEqual(lints['clippy'].get('deprecated_attributes_without_note'), 'deny')
+        for member in workspace['members']:
+            with self.subTest(member=member):
+                manifest = tomllib.loads((tools.ROOT / member / 'Cargo.toml').read_text())
+                self.assertIs(manifest['lints'].get('workspace'), True)
 
 
 class CacheFixture(unittest.TestCase):
@@ -353,7 +370,6 @@ class SourceSnapshotTests(CacheFixture):
 
     def test_snapshot_freshness_rebuilds_rejected_content_then_reuses_identical_binary(self):
         import shutil
-        import tomllib
         checkout = self.root / 'checkout'
         (checkout / 'src').mkdir(parents=True)
         subprocess.run(['git', '-c', 'init.templateDir=', 'init', '--quiet', str(checkout)], check=True)
@@ -448,7 +464,6 @@ class SourceSnapshotTests(CacheFixture):
 
 
     def test_incremental_and_checkout_paths_are_not_normalized_away(self):
-        import tomllib
         config = tomllib.loads((tools.ROOT / '.cargo/config.toml').read_text())
         self.assertNotIn('SCCACHE_BASEDIRS', config['env'])
         self.assertNotIn('CARGO_INCREMENTAL', config['env'])
@@ -490,7 +505,6 @@ class LinuxCacheTests(CacheFixture):
     @unittest.skipIf(os.name == 'nt', 'Unix release compiler cache policy')
     def test_linux_release_reuses_native_cache_and_rust_artifacts(self):
         import re
-        import tomllib
         helper = (tools.ROOT / 'scripts/build-linux-rust-release.sh').read_text()
         env = tools.environment()
         env.update(RUSTC_WRAPPER='sccache', RUSTC_WORKSPACE_WRAPPER='sccache')
@@ -507,7 +521,6 @@ class LinuxCacheTests(CacheFixture):
 
     @unittest.skipIf(os.name == 'nt', 'Unix release probe descendants')
     def test_linux_cache_probe_deadline_reaps_compiler_descendants(self):
-        import tomllib
         cargo = self.root / 'cargo'
         sleeper = ('import os,signal,time; from pathlib import Path; '
                    'signal.signal(signal.SIGTERM, signal.SIG_IGN); '

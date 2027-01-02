@@ -5,7 +5,7 @@ use super::{
     decode_scip_index, native_symbol_candidates, poll, prepare_documents, usize_to_u64,
 };
 
-/// A source-verified replacement plan shared by memory and bounded spill batches.
+/// A source-verified replacement plan for the native generation before publication.
 ///
 /// Native batches must all pass through `retain_native_facts` before the imported
 /// facts are appended exactly once. The plan contains no publication capability.

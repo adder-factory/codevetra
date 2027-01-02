@@ -577,7 +577,7 @@ async fn validated_repository_root(git: GitReader<'_>) -> Result<std::path::Path
     }
     let git = GitReader { root: &root, ..git };
     let repository = git.run(&["rev-parse", "--is-inside-work-tree"]).await?;
-    if !repository.success || crate::trim_ascii_bytes(&repository.stdout) != b"true" {
+    if !repository.success || repository.stdout.trim_ascii() != b"true" {
         return Err(ReviewError::NotGitRepository);
     }
     Ok(root)
@@ -745,8 +745,8 @@ async fn git_worktree_is_dirty(root: &Path) -> bool {
 }
 
 fn parse_commit(output: &[u8]) -> Result<String, ReviewError> {
-    let text = std::str::from_utf8(crate::trim_ascii_bytes(output))
-        .map_err(|_| ReviewError::GitOutputInvalid)?;
+    let text =
+        std::str::from_utf8(output.trim_ascii()).map_err(|_| ReviewError::GitOutputInvalid)?;
     let valid = matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit());
     if valid {
         Ok(text.to_ascii_lowercase())
@@ -758,42 +758,30 @@ fn parse_commit(output: &[u8]) -> Result<String, ReviewError> {
 fn parse_name_status(
     output: &[u8],
 ) -> Result<BTreeMap<NormalizedPath, GitChangeKind>, ReviewError> {
-    let tokens = split_nul(output)?;
+    let mut tokens = split_nul(output)?;
     let mut changed = BTreeMap::new();
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = tokens[index];
-        let (status, path) = if let Some(separator) = token.iter().position(|byte| *byte == b'\t') {
-            (&token[..separator], &token[separator + 1..])
-        } else {
-            let path = tokens
-                .get(index + 1)
-                .copied()
-                .ok_or(ReviewError::GitOutputInvalid)?;
-            index += 1;
-            (token, path)
+    while let Some(token) = tokens.next() {
+        let (status, path) = match token.split_once(|&byte| byte == b'\t') {
+            Some(pair) => pair,
+            None => (token, tokens.next().ok_or(ReviewError::GitOutputInvalid)?),
         };
         let kind = parse_change_kind(status)?;
         changed.insert(parse_path(path)?, kind);
-        index += 1;
     }
     Ok(changed)
 }
 
 fn parse_paths(output: &[u8]) -> Result<Vec<NormalizedPath>, ReviewError> {
-    split_nul(output)?.into_iter().map(parse_path).collect()
+    split_nul(output)?.map(parse_path).collect()
 }
 
-fn split_nul(output: &[u8]) -> Result<Vec<&[u8]>, ReviewError> {
-    if output.is_empty() {
-        return Ok(Vec::new());
-    }
-    if output.last() != Some(&0) {
+fn split_nul(output: &[u8]) -> Result<impl Iterator<Item = &[u8]>, ReviewError> {
+    if !output.is_empty() && output.last() != Some(&0) {
         return Err(ReviewError::GitOutputInvalid);
     }
-    Ok(output[..output.len() - 1]
-        .split(|byte| *byte == 0)
-        .collect())
+    Ok(output
+        .split_inclusive(|&byte| byte == 0)
+        .map(|field| field.trim_suffix(&[0])))
 }
 
 fn parse_change_kind(status: &[u8]) -> Result<GitChangeKind, ReviewError> {
@@ -827,6 +815,33 @@ pub(super) fn valid_git_ref(reference: &str) -> bool {
 #[cfg(test)]
 mod dirtiness_tests {
     use super::*;
+
+    #[test]
+    fn name_status_accepts_both_separators_and_rejects_incomplete_records()
+    -> Result<(), ReviewError> {
+        assert!(parse_name_status(b"")?.is_empty());
+        let changes = parse_name_status(b"M\tsrc/app.rs\0A\0src/new file.rs\0")?;
+        assert_eq!(
+            changes,
+            BTreeMap::from([
+                (parse_path(b"src/app.rs")?, GitChangeKind::Modified),
+                (parse_path(b"src/new file.rs")?, GitChangeKind::Added),
+            ])
+        );
+        for invalid in [
+            b"M\0".as_slice(),
+            b"A\tsrc/app.rs",
+            b"M\ta\tb\0",
+            b"D\t\0",
+            b"A\0x\0\0",
+        ] {
+            assert_eq!(
+                parse_name_status(invalid),
+                Err(ReviewError::GitOutputInvalid)
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn git_dirtiness_requires_a_successful_empty_observation() {

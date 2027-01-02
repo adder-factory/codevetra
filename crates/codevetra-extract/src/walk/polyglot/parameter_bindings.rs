@@ -157,7 +157,7 @@ mod tests {
         scope: Node<'_>,
         names: &mut ScopeNameSet,
     ) -> Result<(), ExtractError> {
-        COLLECTIONS.with(|count| count.set(count.get().saturating_add(1)));
+        COLLECTIONS.update(|count| count.saturating_add(1));
         for parameter in descendants_including_root(scope)
             .filter(|node| node.kind() == "const_parameter")
             .filter_map(|parameter| parameter.child_by_field_name("name"))
@@ -196,7 +196,7 @@ mod tests {
         let mut builder =
             ExtractionBuilder::new(&snapshot, DEFAULT_MAXIMUM_AST_DEPTH, &mut cancelled)
                 .unwrap_or_else(|error| panic!("test extraction builder failed: {error}"));
-        COLLECTIONS.with(|count| count.set(0));
+        COLLECTIONS.set(0);
 
         let mut bound = Vec::new();
         for read in descendants_including_root(tree.root_node()).filter(|node| {
@@ -216,7 +216,7 @@ mod tests {
             );
         }
 
-        assert_eq!(COLLECTIONS.with(Cell::get), 2, "one collection per scope");
+        assert_eq!(COLLECTIONS.get(), 2, "one collection per scope");
         assert_eq!(bound.iter().filter(|bound| !**bound).count(), READS);
         assert_eq!(bound.iter().filter(|bound| **bound).count(), 2);
     }

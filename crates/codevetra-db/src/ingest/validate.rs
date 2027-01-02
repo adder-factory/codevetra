@@ -97,7 +97,7 @@ impl GenerationValidationReport {
         self.input
     }
 
-    /// Conservative canonical output bytes retained for COPY.
+    /// Conservative canonical output bytes retained for publication.
     #[must_use]
     pub const fn output_bytes(self) -> u64 {
         self.output

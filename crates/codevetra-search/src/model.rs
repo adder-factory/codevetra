@@ -145,10 +145,10 @@ pub enum RetrievalError {
         /// Stable field name.
         field: &'static str,
     },
-    /// PostgreSQL retrieval failed with CodeVetra's redacted storage error.
+    /// Native retrieval failed with a redacted storage error.
     #[error(transparent)]
     Storage(#[from] StorageError),
-    /// Model-scoped pgvector retrieval failed without exposing source or credentials.
+    /// Model-scoped vector retrieval failed without exposing source or credentials.
     #[error(transparent)]
     Semantic(#[from] SemanticStorageError),
 }
@@ -492,30 +492,19 @@ impl fmt::Debug for ContextRequest {
         formatter
             .debug_struct("ContextRequest")
             .field("project_id", &self.project_id)
-            .field("query", &Redacted)
+            .field("query", &REDACTED)
             .field("intent", &self.intent)
             .field("graph_direction", &self.graph_direction)
             .field("options", &self.options)
-            .field("anchors", &RedactedCount(self.anchors.len()))
+            .field_with("anchors", |f| {
+                write!(f, "<redacted:{}>", self.anchors.len())
+            })
             .finish()
     }
 }
 
-struct Redacted;
-
-impl fmt::Debug for Redacted {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("<redacted>")
-    }
-}
-
-struct RedactedCount(usize);
-
-impl fmt::Debug for RedactedCount {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "<redacted:{}>", self.0)
-    }
-}
+// Arguments preserves the unquoted marker without borrowing the sensitive value.
+const REDACTED: fmt::Arguments<'_> = format_args!("<redacted>");
 
 /// Bounded borrowed text for an exact name or reference lookup.
 #[derive(Clone, Copy)]
@@ -548,7 +537,7 @@ impl fmt::Debug for ExactTextQuery<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ExactTextQuery")
-            .field("value", &Redacted)
+            .field("value", &REDACTED)
             .field("limit", &self.limit)
             .finish()
     }
@@ -565,7 +554,7 @@ impl fmt::Debug for ExactPathQuery<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ExactPathQuery")
-            .field("path", &Redacted)
+            .field("path", &REDACTED)
             .field("symbol_limit", &self.symbol_limit)
             .finish()
     }
@@ -648,7 +637,7 @@ impl fmt::Debug for LexicalQuery {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("LexicalQuery")
-            .field("query", &Redacted)
+            .field("query", &REDACTED)
             .field("limit", &self.limit)
             .field("preference", &self.preference)
             .finish()
@@ -1540,7 +1529,7 @@ pub enum EvidenceReason {
     ExactReference,
     /// Validated legacy reference anchor whose byte span is intentionally coarse.
     CoarseReference,
-    /// Current-generation `ParadeDB` BM25 candidate.
+    /// Native BM25 candidate from the current generation.
     Bm25,
     /// Current-generation semantic candidate.
     Semantic,

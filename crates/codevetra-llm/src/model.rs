@@ -4,7 +4,7 @@ use thiserror::Error;
 
 const MODEL_FINGERPRINT_DOMAIN: &[u8] = b"cartograph-v2-embedding-model-v1";
 const MODEL_ID_BYTES: usize = 16;
-// pgvector's `vector` HNSW operator class supports at most 2,000 dimensions.
+// Keep provider output within the dimension bound of the native vector store.
 const MAXIMUM_VECTOR_DIMENSION: usize = 2_000;
 
 /// Stable model identity derived without retaining endpoint or credential text.
@@ -31,7 +31,7 @@ impl EmbeddingModelIdentity {
         }
     }
 
-    /// Deterministic model identifier used by PostgreSQL vector rows.
+    /// Deterministic model identifier used by stored embeddings.
     #[must_use]
     pub const fn model_id(&self) -> &ModelId {
         &self.model_id

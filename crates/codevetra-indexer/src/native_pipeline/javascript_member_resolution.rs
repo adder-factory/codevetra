@@ -422,7 +422,7 @@ fn receiver_identifier(source: &str) -> Option<(&str, &str)> {
     let end = characters
         .find(|(_, character)| !character.is_alphanumeric() && !matches!(character, '_' | '$'))
         .map_or(source.len(), |(offset, _)| offset);
-    Some(source.split_at(end))
+    source.split_at_checked(end)
 }
 
 pub(super) fn binding_name<'index>(

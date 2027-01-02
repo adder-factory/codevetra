@@ -456,6 +456,9 @@ checks on production admission, storage, source and protocol contracts,
 alongside the Rust and live gates. Unfinished proof experiments remain explicit.
 
 The repository pins Rust 1.101.0 in `rust-toolchain.toml` and uses edition 2024.
+Release builds remap Rust source paths. For distribution, the
+[release helpers](docs/BUILD-PERFORMANCE.md#release-paths) also remap native
+compiler paths and audit the executable.
 
 ```sh
 git clone https://github.com/adder-factory/codevetra.git

@@ -1,4 +1,4 @@
-//! Compact resolved subscriptions survive spill and call-site retention policy.
+//! Keep resolved subscriptions independent of call-site retention.
 
 use std::collections::{BTreeMap, BTreeSet};
 

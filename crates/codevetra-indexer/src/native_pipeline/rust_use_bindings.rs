@@ -426,8 +426,7 @@ where
 }
 
 fn standard_import(binding: &ExtractedImportBinding) -> bool {
-    let module = binding.module_specifier.as_str();
-    let module = module.strip_prefix("::").unwrap_or(module);
+    let module = binding.module_specifier.trim_prefix("::");
     if matches!(binding.local_name.as_str(), "std" | "core") && matches!(module, "std" | "core") {
         return true;
     }
@@ -1202,7 +1201,7 @@ where
     if super::qualtype_resolution::nominal(request.kind) || request.name.contains("::") {
         return Ok(false);
     }
-    let name = request.name.strip_prefix("r#").unwrap_or(request.name);
+    let name = super::rust_path_guards::raw_name(request.name);
     if !name.is_ascii() {
         // Without NFC identity, an ASCII local (for example K) can also
         // shadow a differently spelled Unicode reference (Kelvin sign).

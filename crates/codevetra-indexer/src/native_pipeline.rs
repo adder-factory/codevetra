@@ -220,7 +220,7 @@ const MAXIMUM_TYPESCRIPT_PATH_MAPPINGS: usize = 256;
 const MAXIMUM_TYPESCRIPT_PATH_SUBSTITUTIONS: usize = 32;
 const MAXIMUM_TYPESCRIPT_PATH_TEXT_BYTES: usize = 4_096;
 const MAXIMUM_PROJECT_NON_VISIBLE_LANGUAGES: usize = 12;
-/// PostgreSQL-backed path/content cache policy for one complete native build.
+/// `RocksDB` parse-cache policy for one complete native build.
 #[derive(Clone)]
 pub struct NativeParseCache {
     database: codevetra_db::NativeDatabase,
@@ -888,7 +888,7 @@ impl NativePipelineReport {
         self.degraded_files_truncated
     }
 
-    /// Conservative Rust-owned bytes retained by the canonical COPY payload.
+    /// Conservative bytes retained by the canonical generation before publication.
     #[must_use]
     pub const fn modeled_generation_bytes(&self) -> u64 {
         self.modeled_generation_bytes
@@ -965,7 +965,7 @@ impl NativeGeneration {
         self.report.clone()
     }
 
-    /// Split the ready-to-COPY facts from their build report.
+    /// Split the validated generation facts from their build report.
     #[must_use]
     pub fn into_parts(self) -> (CanonicalGenerationFacts, NativePipelineReport) {
         (self.facts, self.report)
@@ -1107,7 +1107,7 @@ impl NativeGenerationBuild {
         self
     }
 
-    /// Reuse exact extraction facts through the bounded PostgreSQL cache.
+    /// Reuse exact extraction facts through the bounded native parse cache.
     #[must_use]
     pub fn with_parse_cache(mut self, cache: NativeParseCache) -> Self {
         self.parse_cache = Some(cache);
@@ -1157,7 +1157,7 @@ pub async fn build_native_generation_with_scip(
     build_native_generation_with_scip_and_cache(runner, request).await
 }
 
-/// Build native facts with an optional PostgreSQL path/content extraction cache.
+/// Build native facts with an optional path and content cache in `RocksDB`.
 ///
 /// Cache hits replace only the per-file parser invocation. Every build still assembles all files,
 /// reruns project-wide resolution, validates the complete canonical generation, and publishes it
@@ -5891,13 +5891,9 @@ fn link_partial_candidates(input: PartialCloneLink<'_>) -> Result<(), StageItemF
         minimum_overlap_ppm,
     } = input;
     union_partial_clone_components(candidates, left, right)?;
-    let (left_candidate, right_candidate) = if left < right {
-        let (before_right, from_right) = candidates.split_at_mut(right);
-        (&mut before_right[left], &mut from_right[0])
-    } else {
-        let (before_left, from_left) = candidates.split_at_mut(left);
-        (&mut from_left[0], &mut before_left[right])
-    };
+    let [left_candidate, right_candidate] = candidates
+        .get_disjoint_mut([left, right])
+        .map_err(|_| StageItemFailure)?;
     left_candidate.push_peer(ClonePeerInput {
         peer: right,
         overlap_ppm,
@@ -5934,29 +5930,21 @@ fn union_partial_clone_components(
     left: usize,
     right: usize,
 ) -> Result<(), StageItemFailure> {
-    let mut left_root = partial_clone_component_root(candidates, left)?;
-    let mut right_root = partial_clone_component_root(candidates, right)?;
+    let left_root = partial_clone_component_root(candidates, left)?;
+    let right_root = partial_clone_component_root(candidates, right)?;
     if left_root == right_root {
         return Ok(());
     }
-    let left_rank = candidates
-        .get(left_root)
-        .ok_or(StageItemFailure)?
-        .partial_component_rank;
-    let right_rank = candidates
-        .get(right_root)
-        .ok_or(StageItemFailure)?
-        .partial_component_rank;
-    if left_rank < right_rank {
-        std::mem::swap(&mut left_root, &mut right_root);
-    }
-    candidates
-        .get_mut(right_root)
-        .ok_or(StageItemFailure)?
-        .partial_component_parent = left_root;
-    if left_rank == right_rank {
-        let root = candidates.get_mut(left_root).ok_or(StageItemFailure)?;
-        root.partial_component_rank = root.partial_component_rank.saturating_add(1);
+    let [left_tree, right_tree] = candidates
+        .get_disjoint_mut([left_root, right_root])
+        .map_err(|_| StageItemFailure)?;
+    if left_tree.partial_component_rank < right_tree.partial_component_rank {
+        left_tree.partial_component_parent = right_root;
+    } else {
+        right_tree.partial_component_parent = left_root;
+        if left_tree.partial_component_rank == right_tree.partial_component_rank {
+            left_tree.partial_component_rank = left_tree.partial_component_rank.saturating_add(1);
+        }
     }
     Ok(())
 }
@@ -11042,7 +11030,7 @@ where
     Cancel: FnMut() -> bool,
 {
     let exact_name = if request.dispatch == ReferenceDispatch::RustSelf {
-        request.name.strip_prefix("self::").unwrap_or(request.name)
+        request.name.trim_prefix("self::")
     } else {
         request.name
     };
@@ -20180,9 +20168,8 @@ pub fn score(a: u16, b: u16, value: f32) -> f32 {
         assert_eq!(representatives.len(), 1);
     }
 
-    #[test]
-    fn partial_clone_components_remain_single_beyond_the_display_peer_cap() {
-        let mut candidates = (0..MAXIMUM_LISTED_CLONE_PEERS.saturating_add(2))
+    fn partial_clone_candidates(count: usize) -> Vec<CloneAnalysisCandidate> {
+        (0..count)
             .map(|index| CloneAnalysisCandidate {
                 file_index: index,
                 symbol_index: 0,
@@ -20199,17 +20186,52 @@ pub fn score(a: u16, b: u16, value: f32) -> f32 {
                 partial_component_parent: index,
                 partial_component_rank: 0,
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn link_test_peers(
+        candidates: &mut [CloneAnalysisCandidate],
+        left: usize,
+        right: usize,
+    ) -> Result<(), StageItemFailure> {
+        link_partial_candidates(PartialCloneLink {
+            candidates,
+            left,
+            right,
+            overlap_ppm: DUPLICATE_PARTIAL_DEFAULT_OVERLAP_PPM,
+            minimum_overlap_ppm: DUPLICATE_PARTIAL_DEFAULT_OVERLAP_PPM,
+        })
+    }
+
+    #[test]
+    fn partial_clone_links_require_two_distinct_candidates() -> Result<(), StageItemFailure> {
+        let mut candidates = partial_clone_candidates(3);
+        for (left, right) in [(1, 1), (0, 3), (3, 0)] {
+            assert_eq!(
+                link_test_peers(&mut candidates, left, right),
+                Err(StageItemFailure)
+            );
+        }
+        for (index, candidate) in candidates.iter().enumerate() {
+            assert_eq!(candidate.partial_peer_count, 0);
+            assert_eq!(candidate.partial_component_parent, index);
+        }
+        link_test_peers(&mut candidates, 1, 0)?;
+        assert_eq!(candidates[0].listed_peer_indexes[0], Some(1));
+        assert_eq!(candidates[1].listed_peer_indexes[0], Some(0));
+        assert_eq!(partial_clone_component_root(&candidates, 0)?, 1);
+        link_test_peers(&mut candidates, 2, 0)?;
+        assert_eq!(partial_clone_component_root(&candidates, 2)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_clone_components_remain_single_beyond_the_display_peer_cap() {
+        let mut candidates = partial_clone_candidates(MAXIMUM_LISTED_CLONE_PEERS.saturating_add(2));
         for left in 0..candidates.len() {
             for right in left.saturating_add(1)..candidates.len() {
-                link_partial_candidates(PartialCloneLink {
-                    candidates: &mut candidates,
-                    left,
-                    right,
-                    overlap_ppm: DUPLICATE_PARTIAL_DEFAULT_OVERLAP_PPM,
-                    minimum_overlap_ppm: DUPLICATE_PARTIAL_DEFAULT_OVERLAP_PPM,
-                })
-                .unwrap_or_else(|_| panic!("partial clone component link failed"));
+                link_test_peers(&mut candidates, left, right)
+                    .unwrap_or_else(|_| panic!("partial clone component link failed"));
             }
         }
         let root = partial_clone_component_root(&candidates, 0)
@@ -22353,10 +22375,6 @@ export function secondClone(value: number) {
         assert!(report.all_joined);
         assert!(report.worker_failed);
     }
-
-    /// The spilled reduce runs as one stage item, so the runner only learns
-    /// that the item failed. A spill statement that outlived its timeout used
-    /// to surface as a reason-less `reduce_failed`; it is the reduce deadline.
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cache_hit_revalidation_preserves_typed_file_reasons() {

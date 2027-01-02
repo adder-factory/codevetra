@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    mem::DropGuard,
     path::Path,
     time::Duration,
 };
@@ -708,7 +709,7 @@ impl NativeLookup<'_> {
                 .map_err(|_| ProjectError::RetrievalOperationFailed)
         })
         .await
-        .map(|result| result.map_or_else(Vec::new, |result| result.symbols().to_vec()))
+        .map(|result| result.map_or_default(|result| result.symbols().to_vec()))
     }
 
     /// Declarations named exactly `name`.
@@ -725,14 +726,6 @@ impl NativeLookup<'_> {
     }
 }
 
-struct CancelNavigationOnDrop(ProjectCancellation);
-
-impl Drop for CancelNavigationOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 struct NavigationDeadline {
     cancellation: ProjectCancellation,
     caller: ProjectCancellation,
@@ -744,7 +737,7 @@ impl NavigationDeadline {
         self,
         operation: impl Future<Output = Result<T, ProjectError>>,
     ) -> Result<T, ProjectError> {
-        let cancellation = CancelNavigationOnDrop(self.cancellation);
+        let cancellation = DropGuard::new(self.cancellation, |request| request.cancel());
         tokio::pin!(operation);
         let failure = tokio::select! {
             biased;
@@ -752,7 +745,7 @@ impl NavigationDeadline {
             () = tokio::time::sleep(self.duration) => ProjectError::SourceContextUnavailable,
             result = &mut operation => return result,
         };
-        cancellation.0.cancel();
+        cancellation.cancel();
         // Native source scans own blocking workers. Keep polling to join them after
         // signalling cancellation; dropping this future would detach those workers.
         let _completion = operation.await;

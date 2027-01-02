@@ -92,7 +92,7 @@ impl IndexFailure {
     }
 
     /// Report this failure as the requested cancellation whose cleanup the
-    /// caller settles from its own evidence, such as PostgreSQL state.
+    /// caller settles from its own cleanup evidence.
     ///
     /// The primary becomes [`ProjectError::RequestCancelled`] and the cleanup
     /// outcome is cleared for that evidence to decide. A failed overlay

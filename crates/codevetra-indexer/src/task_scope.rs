@@ -3,6 +3,7 @@ mod admission;
 use std::{
     collections::BTreeMap,
     future::{Future, poll_fn},
+    mem::DropGuard,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -150,14 +151,6 @@ enum WorkerOutcome {
     Cancelled,
 }
 
-struct AbortOnDrop(AbortHandle);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 pub(crate) struct ReapReport {
     pub(crate) active_tasks: usize,
     pub(crate) all_joined: bool,
@@ -220,7 +213,7 @@ impl TaskScope {
         #[cfg(test)]
         let completion_gate = registry.completion_gate.take();
         registry.workers.spawn(async move {
-            let abort_on_drop = AbortOnDrop(worker_abort);
+            let abort_on_drop = DropGuard::new(worker_abort, |worker| worker.abort());
             let joined = worker.await;
             drop(abort_on_drop);
             let (outcome, result) = match joined {

@@ -1068,7 +1068,7 @@ fn single_return_type(signature: &str) -> Option<&str> {
     if returned.contains(['(', ')', '&']) {
         return None;
     }
-    let returned = returned.strip_prefix('?').unwrap_or(returned);
+    let returned = returned.trim_prefix('?');
     let mut types = returned
         .split('|')
         .map(str::trim)
@@ -1089,8 +1089,7 @@ fn declared_return_type(signature: &str) -> Option<&str> {
             b')' => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
-                    let (_, rest) = signature.split_at(offset);
-                    return rest.strip_prefix("): ").map(str::trim);
+                    return signature.get(offset..)?.strip_prefix("): ").map(str::trim);
                 }
             }
             _ => {}

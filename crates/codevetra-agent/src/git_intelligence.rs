@@ -637,7 +637,7 @@ fn parse_nul_paths(output: &[u8]) -> Result<BTreeSet<NormalizedPath>, ReviewErro
     output
         .split(|byte| *byte == 0)
         .filter_map(|field| {
-            let field = crate::trim_ascii_bytes(field);
+            let field = field.trim_ascii();
             (!field.is_empty()).then_some(field)
         })
         .map(|field| {
@@ -655,7 +655,7 @@ fn parse_history(output: &[u8]) -> Result<Vec<GitHistoryCommit>, ReviewError> {
     let mut commits = Vec::new();
     let mut index = 0;
     while index < fields.len() {
-        while index < fields.len() && crate::trim_ascii_bytes(fields[index]).is_empty() {
+        while index < fields.len() && fields[index].trim_ascii().is_empty() {
             index += 1;
         }
         if index == fields.len() {
@@ -837,7 +837,7 @@ fn validate_line_range(start_line: u32, end_line: u32) -> Result<(), ReviewError
 }
 
 fn normalize_commit(value: &str) -> Result<String, ReviewError> {
-    let value = value.strip_prefix('^').unwrap_or(value);
+    let value = value.trim_prefix('^');
     let valid =
         matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit());
     valid
@@ -847,14 +847,14 @@ fn normalize_commit(value: &str) -> Result<String, ReviewError> {
 
 fn parse_commit_field(value: Option<&[u8]>) -> Result<String, ReviewError> {
     let value = value.ok_or(ReviewError::GitOutputInvalid)?;
-    let value = std::str::from_utf8(crate::trim_ascii_bytes(value))
-        .map_err(|_| ReviewError::GitOutputInvalid)?;
+    let value =
+        std::str::from_utf8(value.trim_ascii()).map_err(|_| ReviewError::GitOutputInvalid)?;
     normalize_commit(value)
 }
 
 fn parse_u64_field(value: Option<&[u8]>) -> Result<u64, ReviewError> {
     let value = value.ok_or(ReviewError::GitOutputInvalid)?;
-    std::str::from_utf8(crate::trim_ascii_bytes(value))
+    std::str::from_utf8(value.trim_ascii())
         .ok()
         .and_then(|value| value.parse().ok())
         .ok_or(ReviewError::GitOutputInvalid)
@@ -862,8 +862,8 @@ fn parse_u64_field(value: Option<&[u8]>) -> Result<u64, ReviewError> {
 
 fn parse_metadata_field(value: Option<&[u8]>) -> Result<String, ReviewError> {
     let value = value.ok_or(ReviewError::GitOutputInvalid)?;
-    let value = std::str::from_utf8(crate::trim_ascii_bytes(value))
-        .map_err(|_| ReviewError::GitOutputInvalid)?;
+    let value =
+        std::str::from_utf8(value.trim_ascii()).map_err(|_| ReviewError::GitOutputInvalid)?;
     clean_metadata(value)
 }
 

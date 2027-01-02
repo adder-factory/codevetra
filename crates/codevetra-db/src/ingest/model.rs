@@ -119,7 +119,7 @@ pub enum ReferenceSpanPrecision {
 }
 
 impl ReferenceSpanPrecision {
-    /// Stable PostgreSQL representation.
+    /// Stable storage representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -195,7 +195,7 @@ pub struct NumericalSiteInput {
 /// Search document staged as part of one immutable generation.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SearchDocumentInput {
-    /// Stable logical identity, independent of `ParadeDB`'s bigint key field.
+    /// Stable identity shared by the document and its BM25 postings.
     pub document_id: DocumentId,
     /// Owning file when the structural file row is available.
     pub file_id: Option<FileId>,
@@ -219,7 +219,7 @@ pub struct SearchDocumentInput {
 
 /// Complete unordered worker output for one logical generation.
 ///
-/// Validation sorts, canonicalizes, and deduplicates these facts before COPY.
+/// Validation sorts, canonicalizes and deduplicates these facts before publication.
 #[derive(Clone, Debug, Default)]
 pub struct GenerationFacts {
     /// Source-file facts.
@@ -314,8 +314,8 @@ pub(crate) struct ValidatedFactTables {
 
 /// Storage-validated, deterministically reduced generation payload.
 ///
-/// Construction is the only boundary that accepts unordered raw facts; COPY accepts this
-/// immutable capability so database tasks never perform an unbounded synchronous reduction.
+/// Only construction accepts unordered raw facts. The native publisher receives
+/// validated tables so storage workers need no whole-generation reduction.
 pub struct CanonicalGenerationFacts {
     pub(super) tables: ValidatedFactTables,
     pub(crate) digest: ContentDigest,

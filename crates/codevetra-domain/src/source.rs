@@ -336,7 +336,7 @@ pub enum FileParseStatus {
 }
 
 impl FileParseStatus {
-    /// Stable PostgreSQL representation.
+    /// Stable storage representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {

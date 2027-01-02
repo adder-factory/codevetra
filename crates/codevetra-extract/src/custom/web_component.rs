@@ -197,46 +197,40 @@ fn event_handler_regions(
         let offset = tag.start + 1 + attribute.start;
         let value = attribute.value;
         let handler = if attribute.braced {
-            svelte
-                .then(|| handler_path(value))
-                .flatten()
-                .map(|(relative, name)| (offset + relative, name))
+            svelte.then(|| handler_path(value)).flatten()
         } else if svelte && value.contains('{') {
-            braced_handler(value).map(|(relative, name)| (offset + relative, name))
+            value
+                .trim()
+                .strip_circumfix('{', '}')
+                .and_then(handler_path)
         } else {
-            if handler_path(value).is_none() && !value.trim().is_empty() {
+            let handler = handler_path(value);
+            if handler.is_none() && !value.trim().is_empty() {
                 regions.push(ScriptRegion::template_expression(
                     offset,
                     offset + value.len(),
                     markup.surface.dialect,
                 ));
             }
-            handler_path(value).map(|(relative, name)| (offset + relative, name))
+            handler
         };
-        if let Some((start, name)) = handler {
+        if let Some(name) = handler {
+            let span = value.substr_range(name).ok_or(ExtractError::InvalidSpan)?;
             builder.add_reference(
                 CustomReferenceInput::new(
                     Some(markup.component.clone()),
                     name,
                     ReferenceKind::Calls,
                 )
-                .at(start, start + name.len()),
+                .at(offset + span.start, offset + span.end),
             )?;
         }
     }
     Ok(regions)
 }
 
-/// A handler path wrapped in one pair of braces, with its offset in `value`.
-fn braced_handler(value: &str) -> Option<(usize, &str)> {
-    let open = value.find('{')?;
-    let inner = value.trim().strip_prefix('{')?.strip_suffix('}')?;
-    let (relative, handler) = handler_path(inner)?;
-    Some((open + 1 + relative, handler))
-}
-
-/// A bare handler identifier or member path, with its offset in `value`.
-fn handler_path(value: &str) -> Option<(usize, &str)> {
+/// A bare handler identifier or member path borrowed from the attribute.
+fn handler_path(value: &str) -> Option<&str> {
     let trimmed = value.trim();
     let path_segment = |segment: &str| {
         let mut bytes = segment.bytes();
@@ -245,10 +239,7 @@ fn handler_path(value: &str) -> Option<(usize, &str)> {
             .is_some_and(|byte| byte == b'_' || byte == b'$' || byte.is_ascii_alphabetic())
             && bytes.all(|byte| byte == b'_' || byte == b'$' || byte.is_ascii_alphanumeric())
     };
-    trimmed
-        .split('.')
-        .all(path_segment)
-        .then(|| (value.len() - value.trim_start().len(), trimmed))
+    trimmed.split('.').all(path_segment).then_some(trimmed)
 }
 
 /// A `SvelteKit` `action="?/create"` names the server action `create`. A

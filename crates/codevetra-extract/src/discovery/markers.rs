@@ -116,7 +116,7 @@ fn add_lines(builder: &mut GitignoreBuilder, path: &Path, bytes: &[u8]) -> RuleE
     for (index, raw) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
         let raw = raw
             .strip_suffix(b"\n")
-            .map_or(raw, |line| line.strip_suffix(b"\r").unwrap_or(line));
+            .map_or(raw, |line| line.trim_suffix(b"\r"));
         // Pinned GitignoreBuilder::add skips InvalidData and parses later lines.
         let Ok(line) = std::str::from_utf8(raw) else {
             errors = if errors == RuleErrors::None {
