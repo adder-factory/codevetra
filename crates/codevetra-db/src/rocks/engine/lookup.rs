@@ -14,7 +14,21 @@ mod tests;
 /// At most four native readers borrow the exact graph view that owns them.
 pub(in crate::rocks) struct PointReaders<'view, 'store> {
     snapshot: &'view RevisionSnapshot<'store>,
-    readers: Mutex<BTreeMap<Collection, DBRawIterator<'view>>>,
+    readers: Mutex<BTreeMap<Collection, PointIterator<'view>>>,
+}
+
+pub(super) struct PointIterator<'view> {
+    raw: DBRawIterator<'view>,
+    publication: Option<(u64, bool)>,
+}
+
+impl<'view> From<DBRawIterator<'view>> for PointIterator<'view> {
+    fn from(raw: DBRawIterator<'view>) -> Self {
+        Self {
+            raw,
+            publication: None,
+        }
+    }
 }
 
 impl<'store> RevisionSnapshot<'store> {
@@ -46,7 +60,7 @@ impl PointReaders<'_, '_> {
         // record it visits, including an adjacent record on a missing-key seek.
         let reader = readers
             .entry(collection)
-            .or_insert_with(|| snapshot.snapshot.raw_iterator_cf(&family));
+            .or_insert_with(|| snapshot.snapshot.raw_iterator_cf(&family).into());
         PublishedRead::new(&snapshot.snapshot, &meta, snapshot.revision.sequence)
             .read_from(reader, key, budget)
     }
@@ -136,13 +150,13 @@ impl<'view, 'store> PublishedRead<'view, 'store> {
         if let Some(upper) = key::successor(key.prefix()) {
             options.set_iterate_upper_bound(upper);
         }
-        let mut iterator = self.snapshot.raw_iterator_cf_opt(family, options);
+        let mut iterator = self.snapshot.raw_iterator_cf_opt(family, options).into();
         self.read_from(&mut iterator, key, budget)
     }
 
     pub(super) fn read_from(
         &self,
-        iterator: &mut DBRawIterator<'_>,
+        reader: &mut PointIterator<'_>,
         key: &RecordKey,
         budget: &mut ReadBudget,
     ) -> Result<Option<Vec<u8>>> {
@@ -151,6 +165,7 @@ impl<'view, 'store> PublishedRead<'view, 'store> {
             return Ok(None);
         }
         let prefix = key.prefix();
+        let iterator = &mut reader.raw;
         iterator.seek(key.at_sequence(self.sequence));
         while let Some((encoded_key, value)) = iterator.item() {
             budget.charge(encoded_key.len().saturating_add(value.len()))?;
@@ -158,7 +173,7 @@ impl<'view, 'store> PublishedRead<'view, 'store> {
                 break;
             }
             let (_, candidate) = key::decode(encoded_key)?;
-            if is_published(self.snapshot, self.meta, candidate)? {
+            if is_published(self.snapshot, self.meta, candidate, &mut reader.publication)? {
                 return Ok(decode_value(value)?.map(<[u8]>::to_vec));
             }
             iterator.next();

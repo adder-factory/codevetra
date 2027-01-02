@@ -44,15 +44,44 @@ Four dedicated foreground storage workers isolate native blocking calls from
 Tokio. Admission bounds jobs and bytes, and reserves capacity for reads during
 writes. The CLI reserves 512 MiB of pending request buffers; the lower-level
 worker default is 256 MiB. These are admission limits, not total RSS ceilings.
-RocksDB shares a 64 MiB block cache and a 32 MiB write-buffer budget across
-column families. The cache uses four shards so existing large SST index blocks
-can stay cached without increasing the total budget. Native metadata, request
-buffers, extraction working sets, and the filesystem cache need additional memory.
+
+One process shares a four-shard LRU block cache across its project primaries.
+Read-only catalog validation runs without a block cache. Refusing a newer
+generation contract leaves the store unchanged and adds no blocks to the
+process cache. The last primary close releases the cache.
+Overlapping library opens must agree on cache capacity. The
+default soft target is 64 MiB. `CODEVETRA_ROCKSDB_MEMORY_MIB` sets the
+target for the block cache only. It holds data blocks, SST indexes and
+Bloom filters. Level-zero metadata has no special pin. Large blocks and pinned
+entries can take a shard above its target, so a full cache can still
+admit a read or a newly flushed table.
+
+Each database has its own write-buffer manager for all its column families.
+It accounts for memtables separately so a write in one database cannot
+reserve another project's cache space. Its target is half the configured
+cache size up to 32 MiB per database. As in v4.0.16, twelve projects at
+the default can hold 384 MiB in memtables alone. A writer waits for its own
+database to flush or compact when RocksDB throttles it. Idle databases retain
+their memtables without blocking other projects' writes or opens. Ordinary
+slowdowns do not count toward auto-sync capacity suppression. The WAL and
+publication fences apply to every batch as before.
+
+Allow RAM for all projects' live memtables, batches crossing a target,
+table readers, filter construction, iterators and request buffers. Read-only
+WAL replay cannot flush recovered data. See [owner memory](PERF-TUNING.md#owner-memory)
+for measurements and tuning.
+
+In the [twelve-project comparison](PERF-TUNING.md#lookups-after-publication),
+the databases held 120.19 MiB of memtables after publication. Charging
+them to the shared cache pinned all available space and caused 6,504 index
+misses over 48 lookups. With separate accounting the same lookups recorded
+zero index misses.
 
 Each graph view reuses at most four point-read iterators tied to its exact
 immutable snapshot. Every lookup re-seeks and checks the logical key and
-published revision. Read budgets include adjacent records inspected while
-seeking a missing key.
+published revision. Each iterator remembers the most recent sequence's
+publication check in its own snapshot. Read budgets include adjacent
+records inspected while seeking a missing key.
 
 Paged table and posting scans share one range-iterator slot on the graph view.
 The iterator is released when its range is exhausted or replaced, or when the
@@ -60,7 +89,15 @@ view drops. Interleaved multi-page scans on different prefixes can displace
 each other's iterator. Resuming then reopens the range and seeks the same
 exclusive cursor on the same snapshot. Row and byte allowances, deadlines,
 cancellation, and the order of results apply to every continuation. Scans leave
-data blocks out of the shared block cache.
+data blocks out of the shared block cache. Forward scans with an upper
+bound use RocksDB's automatic readahead. A versioned graph key can inherit
+an older value, so a lookup still seeks across versions.
+
+Exact state reads for vectors and artifact readiness use pinned MultiGet
+with one native result owner per batch. The engine can reuse the memtable
+search path between keys. CodeVetra marks a batch sorted only after checking
+the encoded keys. The 128-key and 8 MiB limits, transaction-local overrides
+and input order still apply.
 
 Graph queries check the requested generation when they acquire the snapshot.
 A publication during a single query leaves its pages and results tied to the

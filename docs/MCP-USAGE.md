@@ -135,6 +135,12 @@ explicit indexes share the host slots with automatic biomarker refreshes.
 Reads can still use the last
 complete generation with the usual freshness checks.
 
+`codevetra_status` reports `autoSync.rocksdbMemoryMiB` even when auto-sync
+is off. This integer is the serving process's effective soft RocksDB cache
+target in MiB across its projects. A proxy reports the owner's setting.
+See [owner memory](PERF-TUNING.md#owner-memory) for the separate per-database
+memtable targets and RSS measurements.
+
 A secondary project opened through `projectPath` gets its own same-user Unix
 IPC endpoint for the lifetime of that cached runtime. CLI calls and additional
 MCP hosts connect to the correct project's owner. The serving host's profile,

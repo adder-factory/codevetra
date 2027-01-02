@@ -154,6 +154,7 @@ impl ProjectAutoSync {
             sync_attempts: self.state.sync_attempts.load(Ordering::Acquire),
             heavy_read_limit: Some(self.state.memory.limit()),
             host_index_slots: Some(codevetra_agent::host_index_slots()),
+            rocksdb_memory_mib: codevetra_db::rocks::StorePolicy::default().cache_mib(),
             publications: self.state.publications.load(Ordering::Acquire),
             noops: self.state.noops.load(Ordering::Acquire),
             errors: self.state.errors.load(Ordering::Acquire),
@@ -561,6 +562,9 @@ pub(crate) struct AutoSyncStatus {
     /// Index slots shared by processes using the same host state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_index_slots: Option<u8>,
+    /// Effective soft block-cache target across this process's open projects.
+    #[serde(rename = "rocksdbMemoryMiB")]
+    pub rocksdb_memory_mib: usize,
     pub publications: u64,
     pub noops: u64,
     pub errors: u64,

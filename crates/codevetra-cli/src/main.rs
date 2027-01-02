@@ -147,6 +147,7 @@ enum Command {
     /// Indexing and automatic biomarker refreshes share `CODEVETRA_HOST_INDEX_SLOTS`
     /// across processes using the same home (1 to 4, default 1). Waiting
     /// consumes the index deadline and leaves snapshot reads available.
+    /// `CODEVETRA_ROCKSDB_MEMORY_MIB` sets the owner's shared block cache target (8 to 4096 MiB, default 64).
     #[command(visible_alias = "quickstart")]
     Index {
         #[command(flatten)]
@@ -180,6 +181,7 @@ enum Command {
         format: OutputFormat,
     },
     /// Report current counts, source freshness, index completeness, skipped items and the last failed index attempt.
+    /// Includes the serving process's `RocksDB` cache target in MiB (`autoSync.rocksdbMemoryMiB` in JSON).
     Status {
         /// Existing project root whose state should be inspected.
         #[arg(default_value = ".")]
@@ -666,6 +668,7 @@ enum Command {
     /// `CODEVETRA_OWNER_HEAVY_READS` limits source scans per owner (1 to 4, default 1).
     /// `CODEVETRA_HOST_INDEX_SLOTS` limits index jobs and automatic biomarker refreshes sharing a home (1 to 4, default 1).
     /// Optional biomarkerAutoRefresh waits for two quiet seconds and embedding catch-up.
+    /// `CODEVETRA_ROCKSDB_MEMORY_MIB` sets the owner's shared block cache target (8 to 4096 MiB, default 64).
     Watch {
         /// Existing project root owned by this foreground process.
         #[arg(short = 'p', long, default_value = ".")]
@@ -687,6 +690,7 @@ enum Command {
     /// After a handoff, cancel by current job ID only, including in macros.
     /// Set `CODEVETRA_OWNER_HEAVY_READS` for scans and `CODEVETRA_HOST_INDEX_SLOTS`
     /// for index jobs and automatic biomarker refreshes sharing the same home (each 1 to 4, default 1).
+    /// `CODEVETRA_ROCKSDB_MEMORY_MIB` sets the owner's shared block cache target (8 to 4096 MiB, default 64).
     /// After admission, resume ignoring SIGINT if the launching process ignored it.
     Serve {
         /// Use the CodeVetra v4 stdio MCP transport.
@@ -3576,6 +3580,12 @@ fn render_watcher_and_biomarkers(value: &Value) {
 }
 
 fn render_database_storage(value: &Value) {
+    if let Some(mib) = value
+        .pointer("/autoSync/rocksdbMemoryMiB")
+        .and_then(Value::as_u64)
+    {
+        println!("RocksDB cache target per process is {mib} MiB");
+    }
     if let Some(text) = database_storage_text(value) {
         println!("{text}");
     }

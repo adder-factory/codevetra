@@ -36,7 +36,32 @@ allows one content or source-reference scan per owner. Multiple owners
 can still scan at once. Lookups continue against the last complete
 snapshot during indexing.
 
-These settings limit overlap. A single large publication can still exhaust
+Keep `CODEVETRA_ROCKSDB_MEMORY_MIB=64` initially. **Cache savings require
+one central server process owning several projects.** Route requests with
+`projectPath` through one `serve --mcp` owner to share a single 64 MiB
+cache target. One watcher process per project saves nothing from cache
+sharing, even on the same server. Twelve watchers have twelve targets
+totaling 768 MiB. The setting covers only the shared block cache for
+data, SST indexes and Bloom filters.
+
+Budget separately for memtables. Each database's write-buffer manager
+targets half the configured cache size, up to 32 MiB. As in v4.0.16,
+twelve open projects can hold twelve times that target (384 MiB at
+defaults) even with one owner. Allow extra RAM for batches crossing those
+targets, native metadata, concurrent requests, extraction and the OS.
+
+Set the budget in the owner's environment, restart it and verify
+`autoSync.rocksdbMemoryMiB` in `codevetra_status`. A proxy cannot resize
+an existing owner's cache.
+
+In the [lookup comparison](PERF-TUNING.md#lookups-after-publication),
+12 projects retained 120.19 MiB of memtables after publishing. Separate
+accounting avoided repeated index misses. The highest sampled RSS was
+6,272 KiB (2.13%) below the per-database cache control, within the range
+of that control's three runs. Use RSS and per-project `db usage` together
+when sizing the owner.
+
+The concurrency settings limit overlap. A single large publication can still exhaust
 memory. The multi-gigabyte peak on a large repository has not been reproduced
 in the [generated workload](PERF-TUNING.md#owner-memory). Leave memory for
 RocksDB, the OS and local model services. Park unused watchers.

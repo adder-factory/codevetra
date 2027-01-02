@@ -60,7 +60,8 @@ source handles. Check `codevetra_status` before starting work again. The
 previous job outcome is unverified. The MCP session stays connected.
 Use a current session job ID to cancel after a handoff. Macro steps use
 the same checks. On `owner_busy`, wait one second and retry the source scan.
-Check `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots` in status.
+Check `autoSync.rocksdbMemoryMiB` for the serving process's cache target.
+Active watchers also report `autoSync.heavyReadLimit` and `autoSync.hostIndexSlots`.
 
 Inspect `autoSync.recentFailures` for `stage`, relative `path`, `errorClass` and
 `retrySucceeded`. `transientReadFailures` counts reads recovered in a scan

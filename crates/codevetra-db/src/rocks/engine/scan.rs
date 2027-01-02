@@ -112,7 +112,6 @@ struct NativeRange<'view> {
     collection: Collection,
     encoded_prefix: Vec<u8>,
     iterator: DBRawIterator<'view>,
-    /// This marker is immutable in the iterator's snapshot, including a miss.
     publication: Option<(u64, bool)>,
 }
 
@@ -158,7 +157,7 @@ impl NativeRange<'_> {
                 iterator.seek(logical_key.at_sequence(snapshot.revision.sequence));
                 continue;
             }
-            if !published_in(snapshot, &meta, sequence, &mut self.publication)? {
+            if !is_published(&snapshot.snapshot, &meta, sequence, &mut self.publication)? {
                 budget.checkpoint()?;
                 iterator.next();
                 continue;
@@ -209,22 +208,6 @@ fn advance_past_published_key(iterator: &mut DBRawIterator<'_>, key: &RecordKey,
     } else {
         iterator.seek(key.after_versions());
     }
-}
-
-fn published_in(
-    snapshot: &RevisionSnapshot<'_>,
-    meta: &std::sync::Arc<rocksdb::BoundColumnFamily<'_>>,
-    sequence: u64,
-    last: &mut Option<(u64, bool)>,
-) -> Result<bool> {
-    if let Some((cached, published)) = *last
-        && sequence == cached
-    {
-        return Ok(published);
-    }
-    let published = is_published(&snapshot.snapshot, meta, sequence)?;
-    *last = Some((sequence, published));
-    Ok(published)
 }
 
 fn scan_read_options(encoded_prefix: &[u8]) -> ReadOptions {

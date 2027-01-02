@@ -1,6 +1,6 @@
 # Performance and freshness tuning
 
-This guide applies to CodeVetra `v3.0.3` and its native RocksDB backend.
+This guide covers CodeVetra v4 and its native RocksDB backend.
 Published PostgreSQL benchmarks remain historical; they do not prove native
 performance. See [storage](STORAGE-BACKENDS.md) for exact limits and commands.
 
@@ -45,8 +45,9 @@ pressure without improving latency. Canonical counts and digests must remain
 identical across worker counts.
 
 Storage uses four dedicated foreground workers and finite task/byte admission.
-Writes leave worker capacity for reads. Native caches and memtables are shared
-across column families, not multiplied by each family. Admission reservations
+Writes leave worker capacity for reads. All projects and column families
+in a process share [one native block cache](#owner-memory). Each database has
+its own write-buffer manager. Admission reservations
 are not a process RSS cap. Raising `maxGenerationBytes` does not raise every
 independent native storage budget or eliminate global extraction working sets.
 
@@ -312,15 +313,44 @@ publication still verify source identities and the complete source fences.
 
 ## Owner memory
 
-On an 8 GB host serving about a dozen projects, start with both limits at
-1 and use the same home and host setting for all CodeVetra processes.
+On an 8 GB host serving about a dozen projects, start with both concurrency
+limits at 1 and a 64 MiB RocksDB cache target per process. Use the same home
+and host slot setting for all CodeVetra processes.
 Park unused watchers. Reserve memory for the OS, each active RocksDB instance
 and any local model services.
 
 | Setting | Default and range | Work it bounds |
 | --- | --- | --- |
 | `CODEVETRA_OWNER_HEAVY_READS` | 1, valid 1–4 | Concurrent `find` scans by `content`, `env`, `sql` and `build` in one owner, including cached projects |
-| `CODEVETRA_HOST_INDEX_SLOTS` | 1, valid 1–4 | Concurrent native index jobs and automatic biomarker refreshes across processes sharing one user's host state |
+| `CODEVETRA_HOST_INDEX_SLOTS` | 1, valid 1–4 | Concurrent native index jobs (automatic and explicit) and automatic biomarker refreshes across processes sharing one user's home |
+| `CODEVETRA_ROCKSDB_MEMORY_MIB` | 64, valid 8–4096 | Soft target in MiB for the shared block cache only. It holds data, SST index and Bloom filter blocks across all projects in one process. |
+
+**Cache savings require one central server process owning several projects.**
+Twelve projects routed through the same `serve --mcp` owner share a 64 MiB
+target. One watcher process per project saves nothing from sharing. Twelve
+watchers have twelve independent targets totaling 768 MiB. See
+[central server](CENTRAL-SERVER.md#sharing-an-8-gb-host).
+
+Set the budget on the process opening the stores and restart it. Unset uses
+64 MiB. An invalid or out-of-range setting produces one warning on stderr
+and uses 64 MiB. Verify `autoSync.rocksdbMemoryMiB` in status. Remove the
+override and restart to roll back. No reindex is required.
+
+The four-shard cache evicts blocks under pressure. Its capacity is a soft
+target, so a large SST index can still load when other blocks are pinned.
+Memtables use no cache space. This keeps a project's writes from reserving
+space that other projects need for [lookups after publication](#lookups-after-publication).
+
+Each database has a separate write-buffer manager across its column families.
+Its target is half the configured cache size, up to 32 MiB **per database**.
+As in v4.0.16, twelve open projects can retain up to twelve times the
+per-database target in memtables (12 × 32 MiB = 384 MiB at defaults),
+in addition to the shared cache. Idle projects can retain memtables too.
+A batch can overshoot the target, and writers can wait for their own
+database to flush or compact. Smaller settings can increase reads and flush
+frequency. Allow additional memory for table readers, filter construction,
+iterators, request workspaces and extraction.
+See [RocksDB memory pressure](TROUBLESHOOTING.md#rocksdb-memory-pressure).
 
 For tool calls forwarded over a Unix socket, the client sends its remaining
 time in whole milliseconds, capped at 300,000 ms. Primary and cached project
@@ -354,9 +384,10 @@ An index waits for a slot within its existing operation deadline. The
 watcher can leave the queue on shutdown without consuming a failure
 attempt. An admitted publication still drains before shutdown. Independent hosts,
 different user homes and older executables have separate budgets. A higher
-slot count can increase peak memory. No setting here reduces the peak of
-a single large publication or caps total RSS. The multi-gigabyte OOM on
-a repository of about 24,000 files has not been reproduced. If a rebuild
+slot count can increase peak memory. The cache budget leaves the working
+set of a single large publication and total RSS outside its scope.
+The multi-gigabyte OOM on a repository of about 24,000 files has not
+been reproduced. If a rebuild
 alone exhausts memory, review the source set and `maxGenerationBytes`.
 A smaller ceiling can refuse publication. Always check freshness after a
 capacity failure.
@@ -386,6 +417,135 @@ for automatic publication. All five requests scanned the full 64 MiB.
 The same host measured 87,040, 89,824 and 233,008 KiB respectively
 before owner admission. Publication dominated both runs. Measure the actual
 repository before sizing a production host.
+
+### Measuring the shared cache
+
+Use the unoptimized test profile and default settings. Run the database
+library test `measure_cache_under_project_pressure` alone with
+`--ignored --nocapture`. It writes six 2 MiB values per project
+across twelve open projects, flushes them and checks all 144 MiB on readback.
+On the same macOS host, the per-project caches retained 154,175,892 bytes
+in total. The shared block cache with separate memtable accounting retained
+**56,645,631 bytes** (54.02 MiB), a 63.3% reduction in cache charges.
+The exact charge varies with how the blocks fall across shards.
+
+The CLI `rocks_owner` tests sample the owner PID. The earlier per-project
+cache and shared control (A) runs measured one test at a time. The
+production design (B) ran with the other ignored owner tests at default
+thread counts, with one host index slot and one heavy-read permit.
+These single runs show the scale of owner RSS. The
+[three-run comparison](#lookups-after-publication) isolates the accounting
+choice on a common read path.
+
+| Test | Workload | Original peak RSS (KiB) | Shared A (KiB) | Shared B (KiB) |
+| --- | --- | ---: | ---: | ---: |
+| `concurrent_content_scans_and_auto_sync_peak_rss` | One project, one 64 MiB scan | 87,088 | 87,808 | 96,448 |
+| Same test | Five concurrent requests for 64 MiB scans | 92,240 | 92,048 | 103,904 |
+| Same test | Automatic publication after one edit | 230,832 | 236,496 | 241,056 |
+| `concurrent_project_lookups_peak_rss` | One owner, 12 projects of 128 files and 4,096 declarations each, 48 name and BM25 lookups, four at once | 169,968 | 164,288 | 162,864 |
+
+The owner tests show no consistent reduction in total RSS. The managed
+watcher's stage records put publication highest in all three runs, at
+230,672, 236,448 and 240,240 KiB respectively. The watcher and the external
+sampler measure at different intervals. In B, all five requests scanned
+64 MiB each. The separate twelve-project owner completed its 48 lookups
+in 1,586 ms including IPC and sampling.
+
+To isolate cache sharing, a separate control ran the same 48 concurrent
+lookups with the new read path and a fresh four-shard cache per project.
+It took 1,358 ms and peaked at 166,032 KiB. The shared four-shard control
+(A) took 1,405 ms. These times include IPC and RSS sampling. One pair cannot
+isolate cache lock contention from other timing variation.
+
+### Idle memtables and publication time
+
+The ignored database library tests `measure_idle_memtables_after_publication`
+and `measure_idle_memtables_after_flush` each open 12 databases and publish
+once per project. Each generated graph has 4,096 files, symbols and search
+documents, with 4,095 edges. Run each test alone in a fresh process with
+`--ignored --nocapture`. The tests sum the same `memtableBytes` estimate as
+`db usage` and sample process RSS after all projects are idle. These
+measurements use the production shared cache with separate memtables (B).
+For each run, add `publicationMs` and `flushMs` before taking the median.
+
+| Median of three unoptimized macOS runs | Idle memtables | Idle process RSS | Total validation and publication time including any flush |
+| --- | ---: | ---: | ---: |
+| Normal engine flushing | 201,523,200 bytes (192.19 MiB) | 254,576 KiB | 14.882 s |
+| Synchronous flush after each publish | 196,608 bytes (0.19 MiB) | 117,360 KiB | 15.159 s |
+
+A forced flush reduced idle RSS and added 1.86% to the median total time.
+The flush calls alone took a median 536 ms in total. CodeVetra
+leaves flushing to RocksDB. The 64 MiB cache target cannot bound idle
+memtables across many projects. Check each project's usage before adding
+more projects to the same host.
+
+### Lookups after publication
+
+The 4,096-file graph above fit entirely in memtables. A pilot saw zero SST
+bytes and zero block misses, so it could not measure block reuse. The
+lookup test uses one 8,192-file graph per project with one symbol and one
+search document per file. RocksDB flushes during publication. The test
+keeps all 12 databases open without a manual flush or a reopen. The
+remaining memtables totaled 126,025,728 bytes (120.19 MiB) in every run.
+
+Four readers at a time run one exact name lookup per project, then one
+BM25 search per project, and repeat the pair for 48 lookups. Both use
+`module_0::inspect` and check the result. Times cover native reads only,
+excluding publication and client IPC. This test calls the database directly.
+The [owner tests](#measuring-the-shared-cache) exercise the host index slots
+and source scan queue separately. Counters are the sums of per-database
+RocksDB ticker deltas across those 48 lookups. Scans that bypass cache
+insertion can still count data misses. Zero filter misses alone cannot
+establish that a lookup used a Bloom filter.
+
+Three fresh processes per design ran on the same macOS host in the
+unoptimized test profile. Peak RSS is the highest lookup-phase sample
+across the three runs, sampled about every 20 ms. All other columns show
+medians. Cache usage includes its pinned subset. Each shared cache counts
+once, and the per-database row sums twelve caches. All three use a 32 MiB
+write-buffer target per database. **CodeVetra uses B**. The two controls,
+A and C, reserve cache space for memtables. The environment setting
+cannot switch between designs.
+
+| Cache and memtable accounting | Median lookup time (ms) | Peak RSS (KiB) | Cache bytes | Pinned bytes | Index misses | Filter misses | Data misses |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A · Shared cache, charged memtables | 1,236.730 | 290,064 | 129,017,739 | 129,017,739 | 6,504 | 0 | 12,984 |
+| **B · Shared cache, separate memtables** | 899.145 | 288,672 | 7,642,931 | 87 | 0 | 0 | 11,160 |
+| C · Per-database cache, charged memtables | 893.142 | 294,944 | 136,661,542 | 129,018,696 | 0 | 0 | 11,160 |
+
+In A, memtable reservations pinned all 129,017,739 cache bytes before
+and after the lookups, exceeding the 64 MiB target. A recorded 6,504 index
+misses in every run and took 38.47% longer than C. B and C both recorded
+zero index misses. B took 0.67% longer than C.
+
+B's highest sampled RSS was 6,272 KiB (2.13%) below C's, within the
+285,440–294,944 KiB range of C's three peaks. Median peaks for A, B and C
+were 282,032, 288,192 and 292,368 KiB. Separate accounting preserves room
+for blocks while the memtables remain resident. The peak samples alone
+do not establish a reduction in total RSS.
+
+To reproduce, leave `CODEVETRA_ROCKSDB_MEMORY_MIB` unset. Run each
+ignored database library test alone in a fresh process three times,
+rotating the starting design between rounds. Use
+`cargo test --locked --all-features -p codevetra-db --lib <test> -- --ignored --nocapture`
+with each of the following names.
+
+- `measure_published_lookups_shared_charged`
+- `measure_published_lookups_shared_separate`
+- `measure_published_lookups_private_charged`
+
+### Snapshot reads
+
+The database library test `measure_snapshot_point_and_batch_reads` checks
+all returned values. In the original comparison of five unoptimized
+samples per implementation, median time for 4,096
+file lookups fell from 43.24 to 38.96 ms as native publication checks
+fell from 4,096 to one. For 256 batches of 128 ordered state keys, the
+median fell from 27.67 to 21.11 ms with batch-owned pinned results and
+memtable lookup reuse. A repeat with the production cache measured
+40.26 ms and 21.37 ms respectively, with one publication check and 256
+MultiGet calls in each sample. Measure your own workload before setting
+latency targets.
 
 ## MCP startup payload limits
 
@@ -476,11 +636,12 @@ history. Refresh for current evidence.
 `publications` or `minutes` from 1 to 65,535. Either threshold can trigger
 one bounded refresh after publication. The watcher waits for two seconds
 without a publication and for automatic embedding catch-up to settle.
-It then takes a host index slot under the 240-second default admin deadline.
-The wait, computation, one retry if inputs change, and publication all
-share this deadline. A newer publication cancels work, drains it before
-releasing the slot and retains only the latest request. With the default
-one slot, automatic refreshes and native indexing run one at a time.
+The watcher then starts the 240-second default admin deadline. Waiting for
+a host index slot, computing findings, retrying once if inputs change and
+publishing the result all share this deadline. A newer publication cancels
+work, drains it before releasing the slot and retains only the latest request.
+With one slot (the default), automatic refreshes and native indexing run
+one at a time.
 Confirmed manual refreshes wait for the watcher's current sync and embedding
 catch-up inside their requested deadline (240 seconds by default, 300 seconds
 maximum). They use the single per-project detector admission.
